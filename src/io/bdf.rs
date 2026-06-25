@@ -1,0 +1,454 @@
+use std::path::Path;
+use std::io::{BufReader, Read};
+use std::fs::File;
+use std::time::Instant;
+use anyhow::{bail, Context, Result};
+use memmap2::Mmap;
+use crate::data::PlotCache;
+
+pub(crate) fn read_i24_le(b: &[u8]) -> i32 {
+    let v = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+    if v & 0x80_0000 != 0 { (v | 0xFF00_0000) as i32 } else { v as i32 }
+}
+
+/// Convert a bin's raw integer min/max to µV and push them in ascending order
+/// (gain may be negative, which swaps which raw extreme is the larger µV value).
+#[inline]
+fn push_minmax(out: &mut Vec<f64>, raw_lo: i32, raw_hi: i32, gs: f64, os: f64) {
+    let a = raw_lo as f64 * gs + os;
+    let z = raw_hi as f64 * gs + os;
+    if a <= z { out.push(a); out.push(z); } else { out.push(z); out.push(a); }
+}
+
+fn ascii_str(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or("").trim()
+}
+
+fn parse_f64(bytes: &[u8])   -> f64   { ascii_str(bytes).parse().unwrap_or(0.0) }
+fn parse_usize(bytes: &[u8]) -> usize { ascii_str(bytes).parse().unwrap_or(0) }
+
+// BDF+/EDF+ annotation (TAL) control bytes.
+const TAL_END:   u8 = 0x00; // ends one time-stamped annotation list
+const TAL_FIELD: u8 = 0x14; // separates onset/duration from texts, and texts
+const TAL_DUR:   u8 = 0x15; // separates onset from duration
+
+fn parse_ascii_num(b: &[u8]) -> Option<f64> {
+    std::str::from_utf8(b).ok()?.trim().parse().ok()
+}
+
+/// Parse the TALs in one record's annotation byte slice, appending any
+/// non-empty annotations.  Each TAL is `onset[\x15 duration]\x14 text\x14…\x00`;
+/// the per-record timekeeping TAL has empty text and is naturally skipped.
+fn parse_tals(block: &[u8], out: &mut Vec<crate::io::Annotation>) {
+    for tal in block.split(|&b| b == TAL_END) {
+        if tal.is_empty() { continue; }
+        let mut fields = tal.split(|&b| b == TAL_FIELD);
+        let Some(head) = fields.next() else { continue };
+
+        let mut head_parts = head.split(|&b| b == TAL_DUR);
+        let Some(onset) = head_parts.next().and_then(parse_ascii_num) else { continue };
+        let duration = head_parts.next().and_then(parse_ascii_num).unwrap_or(0.0);
+
+        for text in fields {
+            if let Ok(s) = std::str::from_utf8(text) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    out.push(crate::io::Annotation {
+                        onset_s:    onset,
+                        duration_s: duration,
+                        text:       s.to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn unit_scale(dim: &str) -> f64 {
+    match dim.trim().to_lowercase().as_str() {
+        "uv" | "µv" | "μv" => 1e-6,
+        "mv" => 1e-3,
+        "v"  => 1.0,
+        "nv" => 1e-9,
+        _    => 1.0,
+    }
+}
+
+pub(crate) struct BdfMeta {
+    pub(crate) channel_names: Vec<String>,
+    pub(crate) keep:          Vec<usize>,
+    pub(crate) gains:         Vec<f64>,
+    pub(crate) phys_offsets:  Vec<f64>,
+    pub(crate) scales:        Vec<f64>,
+    pub(crate) sample_starts: Vec<usize>,
+    pub(crate) n_ch:          usize,
+    pub(crate) n_per:         usize,
+    pub(crate) rec_bytes:     usize,
+    pub(crate) sfreq:         f32,
+    pub(crate) header_bytes:  usize,
+    pub(crate) start:         Option<String>,
+    /// Byte range (start, len) of the annotation channel within each record,
+    /// if the file has one (BDF+).
+    pub(crate) anno:          Option<(usize, usize)>,
+}
+
+/// Build a readable start timestamp from the BDF main-header `startdate`
+/// ("dd.mm.yy") and `starttime` ("hh.mm.ss") fields.  Returns None when the
+/// fields are blank or non-numeric.
+fn parse_start(date: &str, time: &str) -> Option<String> {
+    let d: Vec<&str> = date.trim().split('.').collect();
+    let t: Vec<&str> = time.trim().split('.').collect();
+    if d.len() != 3 || t.len() != 3 { return None; }
+    let dd: u32 = d[0].trim().parse().ok()?;
+    let mm: u32 = d[1].trim().parse().ok()?;
+    let yy: u32 = d[2].trim().parse().ok()?;
+    let hh: u32 = t[0].trim().parse().ok()?;
+    let mi: u32 = t[1].trim().parse().ok()?;
+    let ss: u32 = t[2].trim().parse().ok()?;
+    if dd == 0 || mm == 0 { return None; }
+    // EDF/BDF two-digit-year clipping convention.
+    let year = if yy >= 85 { 1900 + yy } else { 2000 + yy };
+    Some(format!("{year:04}-{mm:02}-{dd:02} {hh:02}:{mi:02}:{ss:02}"))
+}
+
+fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
+    let mut main = [0u8; 256];
+    file.read_exact(&mut main).context("reading BDF main header")?;
+
+    let ns      = parse_usize(&main[252..256]);
+    let rec_dur = parse_f64(&main[244..252]);
+    let start   = parse_start(ascii_str(&main[168..176]), ascii_str(&main[176..184]));
+
+    if ns == 0 { bail!("BDF header reports 0 signals"); }
+
+    let mut shdr = vec![0u8; 256 * ns];
+    file.read_exact(&mut shdr).context("reading BDF signal headers")?;
+
+    let off_label = 0;
+    let off_dim   = off_label + 96 * ns;
+    let off_pmin  = off_dim   +  8 * ns;
+    let off_pmax  = off_pmin  +  8 * ns;
+    let off_dmin  = off_pmax  +  8 * ns;
+    let off_dmax  = off_dmin  +  8 * ns;
+    let off_nsr   = off_dmax  + 88 * ns;
+
+    let mut labels = Vec::with_capacity(ns);
+    let mut dims   = Vec::with_capacity(ns);
+    let mut pmin   = Vec::with_capacity(ns);
+    let mut pmax   = Vec::with_capacity(ns);
+    let mut dmin   = Vec::with_capacity(ns);
+    let mut dmax   = Vec::with_capacity(ns);
+    let mut nsr    = Vec::with_capacity(ns);
+
+    for i in 0..ns {
+        labels.push(ascii_str(&shdr[off_label+16*i .. off_label+16*(i+1)]).to_string());
+        dims  .push(ascii_str(&shdr[off_dim  + 8*i .. off_dim  + 8*(i+1)]).to_string());
+        pmin  .push(parse_f64(&shdr[off_pmin + 8*i .. off_pmin + 8*(i+1)]));
+        pmax  .push(parse_f64(&shdr[off_pmax + 8*i .. off_pmax + 8*(i+1)]));
+        dmin  .push(parse_f64(&shdr[off_dmin + 8*i .. off_dmin + 8*(i+1)]));
+        dmax  .push(parse_f64(&shdr[off_dmax + 8*i .. off_dmax + 8*(i+1)]));
+        nsr   .push(parse_usize(&shdr[off_nsr+ 8*i .. off_nsr + 8*(i+1)]));
+    }
+
+    let keep: Vec<usize> = (0..ns)
+        .filter(|&i| !labels[i].contains("Annotations") && labels[i] != "TimeStamp")
+        .collect();
+
+    if keep.is_empty() { bail!("no valid EEG channels found in BDF"); }
+
+    let n_per = nsr[keep[0]];
+    if keep.iter().any(|&i| nsr[i] != n_per) {
+        bail!("non-uniform sample rates across channels — not supported");
+    }
+
+    let rec_samples: usize = nsr.iter().sum();
+    let rec_bytes = rec_samples * 3;
+
+    let gains: Vec<f64> = (0..ns)
+        .map(|i| (pmax[i] - pmin[i]) / (dmax[i] - dmin[i]).max(1e-30))
+        .collect();
+    let phys_offsets: Vec<f64> = (0..ns)
+        .map(|i| pmin[i] - dmin[i] * gains[i])
+        .collect();
+    let scales: Vec<f64> = (0..ns).map(|i| unit_scale(&dims[i])).collect();
+
+    let mut sample_starts = vec![0usize; ns];
+    for i in 1..ns { sample_starts[i] = sample_starts[i-1] + nsr[i-1]; }
+
+    let sfreq = if rec_dur > 0.0 { (n_per as f64 / rec_dur) as f32 } else { 0.0 };
+    let channel_names: Vec<String> = keep.iter().map(|&i| labels[i].clone()).collect();
+    let n_ch = keep.len();
+    let header_bytes = 256 * (1 + ns);
+
+    // BDF+ annotation channel (label contains "Annotations") — its byte slice
+    // within each record holds the TALs.
+    let anno = (0..ns)
+        .find(|&i| labels[i].contains("Annotations"))
+        .map(|i| (sample_starts[i] * 3, nsr[i] * 3));
+
+    Ok(BdfMeta { channel_names, keep, gains, phys_offsets, scales,
+                 sample_starts, n_ch, n_per, rec_bytes, sfreq, header_bytes, start, anno })
+}
+
+/// A memory-mapped BDF file that decodes data on demand for a given time window.
+/// Mmap is Send + Sync; BdfMeta fields are all Send — so BdfReader is Send.
+pub struct BdfReader {
+    pub(crate) mmap: Mmap,
+    pub(crate) meta: BdfMeta,
+    pub n_records: usize,
+    pub duration_s: f64,
+    pub file_size: u64,
+}
+
+impl BdfReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let t0 = Instant::now();
+
+        let file = File::open(path).context("opening BDF file")?;
+        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let meta = parse_header(&mut reader)?;
+        let file = reader.into_inner();
+
+        let mmap = unsafe { Mmap::map(&file).context("mmapping BDF file")? };
+        // The overview reads the whole file front-to-back; hint the kernel to
+        // read ahead aggressively.  Best-effort — ignore if unsupported.
+        #[cfg(unix)]
+        let _ = mmap.advise(memmap2::Advice::Sequential);
+
+        let data_bytes = file_bytes.saturating_sub(meta.header_bytes as u64) as usize;
+        let n_records  = data_bytes / meta.rec_bytes;
+        if n_records == 0 { bail!("no data records found in BDF"); }
+
+        // Compute file duration from number of records and samples-per-record.
+        let duration_s = n_records as f64 * meta.n_per as f64 / meta.sfreq as f64;
+
+        eprintln!("[BDF] opened {:.1}s ({} ch × {} records) in {:.0} ms",
+            duration_s, meta.n_ch, n_records,
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(Self { mmap, meta, n_records, duration_s, file_size: file_bytes })
+    }
+
+    /// Estimated number of data bytes the records overlapping [t_start, t_end]
+    /// occupy — used by the caller to decide sync vs async decode.
+    pub fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
+        let (rec_start, rec_end) = self.record_range(t_start, t_end);
+        (rec_end - rec_start) * self.meta.rec_bytes
+    }
+
+    /// Records overlapping [t_start, t_end], clamped to the valid range.
+    fn record_range(&self, t_start: f64, t_end: f64) -> (usize, usize) {
+        let m = &self.meta;
+        let rec_start = ((t_start * m.sfreq as f64 / m.n_per as f64).floor() as usize)
+            .min(self.n_records);
+        let rec_end = (((t_end * m.sfreq as f64 / m.n_per as f64).ceil() as usize) + 1)
+            .min(self.n_records)
+            .max(rec_start);
+        (rec_start, rec_end)
+    }
+
+    /// Decode the records overlapping [t_start, t_end] into render-ready traces,
+    /// downsampled to ~`target_points` per channel.
+    ///
+    /// When the window holds more raw samples than `target_points`, each output
+    /// bin keeps BOTH the min and the max sample (a min/max envelope) so the
+    /// trace preserves its true vertical extent instead of thinning out.  When
+    /// it holds fewer, every raw sample is kept (true detail).
+    ///
+    /// Reads only the window's bytes from the mmap and decodes channels in
+    /// parallel.  `fixed_row_height` reuses the overview's vertical scale so the
+    /// baseline spacing stays constant across pans/zooms; pass `None` (overview
+    /// build) to derive it from the data.
+    pub fn decode_view(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        target_points: usize,
+        fixed_row_height: Option<f64>,
+    ) -> PlotCache {
+        use rayon::prelude::*;
+        let t0   = Instant::now();
+        let meta = &self.meta;
+
+        let (rec_start, rec_end) = self.record_range(t_start, t_end);
+        let n_recs = rec_end - rec_start;
+        let n_raw  = n_recs * meta.n_per;
+
+        if n_raw == 0 {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&meta.channel_names, meta.sfreq, self.duration_s, rh);
+        }
+
+        let bins        = (target_points / 2).max(1);
+        let raw_per_bin = (n_raw + bins - 1) / bins; // ≥ 1
+        let envelope    = raw_per_bin >= 2;
+
+        let data_start = meta.header_bytes + rec_start * meta.rec_bytes;
+        let data_end   = meta.header_bytes + rec_end   * meta.rec_bytes;
+        let data       = &self.mmap[data_start..data_end];
+
+        let t_base = rec_start as f64 * meta.n_per as f64 / meta.sfreq as f64;
+        let inv_sf = 1.0 / meta.sfreq as f64;
+        let n_ch   = meta.n_ch;
+
+        // Per-channel physical-unit scale/offset (µV).
+        let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
+        let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
+
+        let traces_uv: Vec<Vec<f64>> = if envelope {
+            // ── Envelope decode, parallel across CONTIGUOUS record ranges ─────
+            //
+            // Each thread owns a whole number of output bins (so no bin straddles
+            // a thread boundary) which maps to a contiguous record range it reads
+            // strictly front-to-back — maximising kernel readahead and cache
+            // locality.  Min/max is tracked in raw integer space and converted to
+            // µV only at the ~2 surviving samples per bin (no per-sample float).
+            let bins_total = (n_raw + raw_per_bin - 1) / raw_per_bin;
+            let n_threads  = rayon::current_num_threads().max(1);
+            let bins_per   = (bins_total + n_threads - 1) / n_threads;
+
+            let parts: Vec<Vec<Vec<f64>>> = (0..n_threads).into_par_iter().map(|t| {
+                let b0 = t * bins_per;
+                let b1 = ((t + 1) * bins_per).min(bins_total);
+                if b0 >= b1 {
+                    return (0..n_ch).map(|_| Vec::new()).collect();
+                }
+                let s0   = b0 * raw_per_bin;             // first sample (window-relative)
+                let s1   = (b1 * raw_per_bin).min(n_raw); // exclusive
+                let rec0 = s0 / meta.n_per;
+                let rec1 = (s1 + meta.n_per - 1) / meta.n_per;
+                let nb   = b1 - b0;
+
+                let mut out: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(nb * 2)).collect();
+                let mut lo  = vec![i32::MAX; n_ch];
+                let mut hi  = vec![i32::MIN; n_ch];
+                let mut cnt = vec![0usize;  n_ch];
+
+                for r in rec0..rec1 {
+                    let rec     = &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
+                    let j_start = if r == rec0     { s0 - rec0 * meta.n_per } else { 0 };
+                    let j_end   = if r == rec1 - 1 { s1 - r * meta.n_per }    else { meta.n_per };
+                    for (ch, &si) in meta.keep.iter().enumerate() {
+                        let base = meta.sample_starts[si];
+                        let (mut clo, mut chi, mut ccnt) = (lo[ch], hi[ch], cnt[ch]);
+                        for j in j_start..j_end {
+                            let b   = (base + j) * 3;
+                            let raw = read_i24_le(&rec[b..b + 3]);
+                            if raw < clo { clo = raw; }
+                            if raw > chi { chi = raw; }
+                            ccnt += 1;
+                            if ccnt == raw_per_bin {
+                                push_minmax(&mut out[ch], clo, chi, gs[ch], os[ch]);
+                                clo = i32::MAX; chi = i32::MIN; ccnt = 0;
+                            }
+                        }
+                        lo[ch] = clo; hi[ch] = chi; cnt[ch] = ccnt;
+                    }
+                }
+                // Trailing partial bin (only ever the final thread's final bin).
+                for ch in 0..n_ch {
+                    if cnt[ch] > 0 {
+                        push_minmax(&mut out[ch], lo[ch], hi[ch], gs[ch], os[ch]);
+                    }
+                }
+                out
+            }).collect();
+
+            // Concatenate per-thread partials in bin order.
+            let mut traces: Vec<Vec<f64>> = (0..n_ch)
+                .map(|_| Vec::with_capacity(bins_total * 2))
+                .collect();
+            for part in parts {
+                for (ch, p) in part.into_iter().enumerate() {
+                    traces[ch].extend(p);
+                }
+            }
+            traces
+        } else {
+            // ── Raw detail (small window) — channel-parallel ─────────────────
+            meta.keep.par_iter().enumerate().map(|(ch, &si)| {
+                let base = meta.sample_starts[si];
+                let mut out = Vec::with_capacity(n_raw);
+                for rec_i in 0..n_recs {
+                    let rec = &data[rec_i * meta.rec_bytes .. (rec_i + 1) * meta.rec_bytes];
+                    for j in 0..meta.n_per {
+                        let b = (base + j) * 3;
+                        out.push(read_i24_le(&rec[b..b + 3]) as f64 * gs[ch] + os[ch]);
+                    }
+                }
+                out
+            }).collect()
+        };
+
+        let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
+
+        eprintln!("[BDF] view [{:.1}s, {:.1}s]: {} recs, {} pts/ch ({}) in {:.0}ms",
+            t_start, t_end, n_recs, timestamps.len(),
+            if envelope { "envelope" } else { "raw" },
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        crate::data::assemble_cache(
+            &meta.channel_names, timestamps, traces_uv,
+            meta.sfreq, self.duration_s, fixed_row_height,
+        )
+    }
+}
+
+impl BdfReader {
+    /// Parse all annotations from the BDF+ annotation channel by scanning each
+    /// record's annotation byte slice for TALs (time-stamped annotation lists).
+    ///
+    /// The annotation channel is interleaved per-record, so this strides the
+    /// whole file — it's bandwidth-bound, so the scan is split across threads
+    /// (each owns a contiguous record range), mirroring `decode_view`.
+    fn parse_annotations(&self) -> Vec<crate::io::Annotation> {
+        use rayon::prelude::*;
+        let Some((bstart, blen)) = self.meta.anno else { return Vec::new() };
+
+        let hb   = self.meta.header_bytes;
+        let rb   = self.meta.rec_bytes;
+        let n    = self.n_records;
+        let mmap = &self.mmap;
+
+        let n_threads = rayon::current_num_threads().max(1);
+        let per       = (n + n_threads - 1) / n_threads;
+
+        // Per-thread contiguous record ranges; results stay in record (time)
+        // order because `collect` preserves iteration order.
+        let parts: Vec<Vec<crate::io::Annotation>> = (0..n_threads)
+            .into_par_iter()
+            .map(|t| {
+                let r0 = t * per;
+                let r1 = ((t + 1) * per).min(n);
+                let mut out = Vec::new();
+                for r in r0..r1 {
+                    let base = hb + r * rb + bstart;
+                    if base + blen > mmap.len() { break; }
+                    parse_tals(&mmap[base..base + blen], &mut out);
+                }
+                out
+            })
+            .collect();
+
+        let mut all: Vec<crate::io::Annotation> = parts.into_iter().flatten().collect();
+        all.sort_by(|a, b| a.onset_s.partial_cmp(&b.onset_s).unwrap_or(std::cmp::Ordering::Equal));
+        all
+    }
+}
+
+impl crate::io::SignalSource for BdfReader {
+    fn duration_s(&self) -> f64 { self.duration_s }
+    fn format(&self) -> &'static str { "BDF" }
+    fn start_time(&self) -> Option<String> { self.meta.start.clone() }
+    fn file_size(&self) -> u64 { self.file_size }
+    fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
+    fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
+        BdfReader::window_bytes(self, t_start, t_end)
+    }
+    fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
+                   fixed_row_height: Option<f64>) -> PlotCache {
+        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height)
+    }
+}

@@ -1,0 +1,179 @@
+use std::path::PathBuf;
+use eframe::egui;
+use egui_phosphor::regular as icon;
+use crate::data::PlotCache;
+use crate::format::format_uv;
+use super::theme::{self, UiExt};
+use super::{AppCmd, N_VISIBLE};
+
+/// Time-zoom multipliers per button click (in shrinks the window, out grows it).
+const ZOOM_IN:  f64 = 0.8;
+const ZOOM_OUT: f64 = 1.0 / ZOOM_IN;
+/// Time pan per click, as a fraction of the visible window.
+const PAN_STEP: f64 = 0.25;
+/// Amplitude multiplier per click.
+const AMP_STEP: f64 = 1.25;
+
+pub struct ToolbarState<'a> {
+    /// Whether a file is loaded — gates the info button & view tools.
+    pub has_file:   bool,
+    /// Whether the active file's annotation parse has finished — gates the
+    /// annotations button (shown even when the file has zero markers, so they
+    /// can be added).
+    pub annotations_ready: bool,
+    /// Whether the active file's annotations are still being parsed.
+    pub annotations_loading: bool,
+    /// Whether undo / redo are available for the active document.
+    pub can_undo:   bool,
+    pub can_redo:   bool,
+    /// Whether annotation edit mode is active.
+    pub edit_mode:  bool,
+    pub cache:      Option<&'a PlotCache>,
+    pub uv_per_div: f64,
+    pub fps:        f32,
+    /// Most-recently-opened file paths (newest first) for the recent menu.
+    pub recent:     &'a [PathBuf],
+}
+
+pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
+    let mut cmd = AppCmd::default();
+
+    egui::TopBottomPanel::top("toolbar")
+        .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(
+            theme::space::MD,
+            theme::space::MD + theme::space::XS,
+        )))
+        .show(ctx, |ui| {
+            // Enlarge toolbar typography (scoped to this panel only).
+            for ts in [egui::TextStyle::Body, egui::TextStyle::Button, egui::TextStyle::Monospace] {
+                if let Some(font) = ui.style_mut().text_styles.get_mut(&ts) {
+                    font.size = theme::text::TOOLBAR;
+                }
+            }
+
+            ui.horizontal(|ui| {
+                // ── Left: file actions ────────────────────────────────────────
+                if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
+                    cmd.open_file = true;
+                }
+                if !s.recent.is_empty() {
+                    ui.menu_button(icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
+                        ui.label(egui::RichText::new("Recent files").color(theme::TEXT_FAINT).small());
+                        for (i, path) in s.recent.iter().enumerate() {
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                            if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
+                                cmd.open_recent = Some(i);
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Recent files");
+                }
+                if s.has_file && tool(ui, icon::INFO, "File information").clicked() {
+                    cmd.toggle_info = true;
+                }
+
+                // ── Right: annotations + edit controls + view tools ───────────
+                // Built right-to-left, so each cluster is written in reverse and
+                // reads left→right as: Zoom · Pan · Amp · Ch … fps
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.mono_faint(format!("{:.0} fps", s.fps));
+
+                    // Annotations + editing + edit history.  Added right-to-left,
+                    // so this reads left→right as: Annotations · edit · undo · redo.
+                    if s.has_file {
+                        ui.separator();
+                        if ui
+                            .add_enabled(s.can_redo, egui::Button::new(icon::ARROW_CLOCKWISE))
+                            .on_hover_text("Redo")
+                            .clicked()
+                        {
+                            cmd.redo = true;
+                        }
+                        if ui
+                            .add_enabled(s.can_undo, egui::Button::new(icon::ARROW_COUNTER_CLOCKWISE))
+                            .on_hover_text("Undo")
+                            .clicked()
+                        {
+                            cmd.undo = true;
+                        }
+                        if s.annotations_ready {
+                            if ui
+                                .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.edit_mode))
+                                .on_hover_text("Edit annotations on the plot (click to add, drag to sweep a span)")
+                                .clicked()
+                            {
+                                cmd.toggle_edit_mode = true;
+                            }
+                            if ui
+                                .button(format!("{}  Annotations", icon::TAG))
+                                .on_hover_text("View / edit annotations")
+                                .clicked()
+                            {
+                                cmd.toggle_annotations = true;
+                            }
+                        } else if s.annotations_loading {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!("{}  Annotations", icon::TAG)),
+                            )
+                            .on_hover_text("Loading annotations…");
+                            ui.add(egui::Spinner::new().size(14.0));
+                        }
+                    }
+
+                    if let Some(cache) = s.cache {
+                        // Channels (only when they overflow the visible window).
+                        if cache.n_channels > N_VISIBLE {
+                            ui.separator();
+                            if tool(ui, icon::CARET_DOWN, "Scroll to later channels").clicked() {
+                                cmd.ch_step = Some(1);
+                            }
+                            if tool(ui, icon::CARET_UP, "Scroll to earlier channels").clicked() {
+                                cmd.ch_step = Some(-1);
+                            }
+                        }
+
+                        // Amplitude.
+                        ui.separator();
+                        if tool(ui, icon::PLUS, "Increase amplitude  ·  Shift+scroll up").clicked() {
+                            cmd.amp_multiply = Some(AMP_STEP);
+                        }
+                        ui.label(egui::RichText::new(format_uv(s.uv_per_div)).monospace());
+                        if tool(ui, icon::MINUS, "Decrease amplitude  ·  Shift+scroll down").clicked() {
+                            cmd.amp_multiply = Some(1.0 / AMP_STEP);
+                        }
+
+                        // Pan.
+                        ui.separator();
+                        if tool(ui, icon::CARET_RIGHT, "Pan right  ·  drag plot").clicked() {
+                            cmd.pan = Some(PAN_STEP);
+                        }
+                        if tool(ui, icon::CARET_LEFT, "Pan left  ·  drag plot").clicked() {
+                            cmd.pan = Some(-PAN_STEP);
+                        }
+
+                        // Zoom.
+                        ui.separator();
+                        if tool(ui, icon::ARROWS_OUT, "Fit the whole recording").clicked() {
+                            cmd.fit_time = true;
+                        }
+                        if tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
+                            cmd.zoom = Some((ZOOM_IN, 0.5));
+                        }
+                        if tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
+                            cmd.zoom = Some((ZOOM_OUT, 0.5));
+                        }
+                    }
+                });
+            });
+        });
+
+    cmd
+}
+
+/// A compact toolbar icon button with a hover hint.
+fn tool(ui: &mut egui::Ui, icon: &str, hover: &str) -> egui::Response {
+    ui.button(icon).on_hover_text(hover)
+}

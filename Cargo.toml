@@ -1,0 +1,19 @@
+[package]
+name = "g-signals"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "g-signals"
+path = "src/main.rs"
+
+[dependencies]
+eframe     = { version = "0.29", features = ["persistence"] }
+rfd        = "0.15"
+anyhow     = "1"
+memmap2    = "0.9"
+rayon      = "1"
+csv        = "1"
+fast-float = "0.2"
+memchr     = "2"
+egui-phosphor = "0.7"

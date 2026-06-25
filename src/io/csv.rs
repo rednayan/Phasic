@@ -1,0 +1,283 @@
+use std::path::{Path, PathBuf};
+use std::io::BufReader;
+use std::fs::File;
+use std::time::Instant;
+use anyhow::{bail, Context, Result};
+use memmap2::Mmap;
+use memchr::memchr_iter;
+use rayon::prelude::*;
+use crate::data::PlotCache;
+
+/// A memory-mapped CSV indexed by row-start byte offset, parsed to views on
+/// demand — the text analogue of the BDF reader.  Opening only scans newlines
+/// (no float parsing) and reads two rows for the sample rate, so the first view
+/// paints quickly and only the visible window is ever parsed.
+/// Assumes a uniform sample rate (EEG export convention).
+pub struct CsvData {
+    mmap:          Mmap,
+    channel_names: Vec<String>,
+    /// Byte offset of each data row, plus a trailing sentinel (= end of file),
+    /// so row `i` occupies `mmap[line_starts[i] .. line_starts[i + 1]]`.
+    line_starts:   Vec<usize>,
+    sfreq:         f32,
+    n_samples:     usize,
+    duration_s:    f64,
+    annotations:   Vec<crate::io::Annotation>,
+}
+
+pub fn read_csv(path: &Path) -> Result<CsvData> {
+    let t_total = Instant::now();
+
+    let file = File::open(path).context("opening CSV")?;
+    let mmap = unsafe { Mmap::map(&file).context("mmapping CSV")? };
+    #[cfg(unix)]
+    let _ = mmap.advise(memmap2::Advice::Sequential);
+    let bytes: &[u8] = &mmap;
+
+    // ── Header ──────────────────────────────────────────────────────────────
+    let nl = bytes.iter().position(|&b| b == b'\n').context("CSV has no rows")?;
+    let header = std::str::from_utf8(&bytes[..nl]).unwrap_or("");
+    let cols: Vec<&str> = header.trim_end_matches(['\r', '\n']).split(',').collect();
+    if cols.len() < 2 {
+        bail!("CSV has fewer than 2 columns (need timestamp + at least one channel)");
+    }
+    let channel_names: Vec<String> = cols[1..].iter().map(|s| s.trim().to_string()).collect();
+
+    // ── Index every non-empty data row (newline scan only — no float parse) ──
+    let t_idx = Instant::now();
+    let body_off = nl + 1;
+    let body     = &bytes[body_off..];
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut start = 0usize;
+    for nl_pos in memchr_iter(b'\n', body) {
+        let end = if nl_pos > start && body[nl_pos - 1] == b'\r' { nl_pos - 1 } else { nl_pos };
+        if end > start { line_starts.push(body_off + start); }
+        start = nl_pos + 1;
+    }
+    if start < body.len() {                       // final row without a newline
+        let end = if body.len() > start && body[body.len() - 1] == b'\r' { body.len() - 1 } else { body.len() };
+        if end > start { line_starts.push(body_off + start); }
+    }
+    let n_samples = line_starts.len();
+    if n_samples == 0 { bail!("no data rows found in CSV"); }
+    line_starts.push(bytes.len());                // sentinel for the last row's end
+
+    eprintln!("[CSV] opened ({} ch, {:.1} MB) — indexed {} rows in {:.0} ms",
+        channel_names.len(), bytes.len() as f64 / 1e6, n_samples,
+        t_idx.elapsed().as_secs_f64() * 1000.0);
+
+    // ── Sample rate: Meta CSV wins, else infer from first/last timestamp ──────
+    let row_t = |row: usize| -> Option<f64> {
+        let slice = &bytes[line_starts[row]..line_starts[row + 1]];
+        let f = slice.split(|&b| b == b',').next()?;
+        fast_float::parse(f.trim_ascii()).ok()
+    };
+    let sfreq = if let Some(sr) = read_meta_sfreq(&meta_csv_path(path)) {
+        sr
+    } else {
+        match (row_t(0), row_t(n_samples - 1)) {
+            (Some(f), Some(l)) if n_samples >= 2 && l > f => ((n_samples - 1) as f64 / (l - f)) as f32,
+            _ => bail!("cannot determine sample rate (no Meta CSV, non-increasing timestamps)"),
+        }
+    };
+
+    let duration_s = n_samples as f64 / sfreq as f64;
+
+    // Markers live in a sibling `…Marker.csv`; onsets are in the ExG time base,
+    // so offset by the first sample's timestamp to land on the plot's 0-axis.
+    let t0 = row_t(0).unwrap_or(0.0);
+    let annotations = read_markers(&marker_csv_path(path), t0).unwrap_or_default();
+
+    eprintln!("[CSV] TOTAL {:.1} ms  ({} samples, {:.0} Hz, {} markers)",
+        t_total.elapsed().as_secs_f64() * 1000.0, n_samples, sfreq, annotations.len());
+
+    Ok(CsvData { mmap, channel_names, line_starts, sfreq, n_samples, duration_s, annotations })
+}
+
+impl CsvData {
+    /// Sample indices overlapping [t_start, t_end], clamped to the valid range.
+    fn sample_range(&self, t_start: f64, t_end: f64) -> (usize, usize) {
+        let sf = self.sfreq as f64;
+        let i0 = ((t_start * sf).floor() as usize).min(self.n_samples);
+        let i1 = (((t_end * sf).ceil() as usize) + 1).min(self.n_samples).max(i0);
+        (i0, i1)
+    }
+
+    /// Parse one row's channel values (µV) into `buf`; missing/garbage → 0.0.
+    #[inline]
+    fn parse_row(&self, row: usize, buf: &mut [f32]) {
+        let slice = &self.mmap[self.line_starts[row]..self.line_starts[row + 1]];
+        let mut it = slice.split(|&b| b == b',');
+        it.next(); // skip timestamp
+        for slot in buf.iter_mut() {
+            *slot = it.next().map_or(0.0, |f| fast_float::parse(f.trim_ascii()).unwrap_or(0.0));
+        }
+    }
+}
+
+impl crate::io::SignalSource for CsvData {
+    fn duration_s(&self) -> f64 { self.duration_s }
+    fn format(&self) -> &'static str { "CSV" }
+    fn start_time(&self) -> Option<String> { None }
+    fn file_size(&self) -> u64 { self.mmap.len() as u64 }
+    fn annotations(&self) -> Vec<crate::io::Annotation> { self.annotations.clone() }
+
+    fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
+        // Actual bytes the window's rows occupy — the real parse cost.
+        let (i0, i1) = self.sample_range(t_start, t_end);
+        self.line_starts[i1].saturating_sub(self.line_starts[i0])
+    }
+
+    fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
+                   fixed_row_height: Option<f64>) -> PlotCache {
+        let t0 = Instant::now();
+        let n_ch = self.channel_names.len();
+        let (i0, i1) = self.sample_range(t_start, t_end);
+        let n_raw = i1 - i0;
+
+        if n_raw == 0 {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&self.channel_names, self.sfreq, self.duration_s, rh);
+        }
+
+        let bins        = (target_points / 2).max(1);
+        let raw_per_bin = (n_raw + bins - 1) / bins; // ≥ 1
+        let envelope    = raw_per_bin >= 2;
+        let inv_sf      = 1.0 / self.sfreq as f64;
+
+        let traces_uv: Vec<Vec<f64>> = if envelope {
+            // Parallel across contiguous, bin-aligned row ranges — each thread
+            // parses (and so faults) its own slice of the mmap front-to-back.
+            let bins_total = (n_raw + raw_per_bin - 1) / raw_per_bin;
+            let n_threads  = rayon::current_num_threads().max(1);
+            let bins_per   = (bins_total + n_threads - 1) / n_threads;
+
+            let parts: Vec<Vec<Vec<f64>>> = (0..n_threads).into_par_iter().map(|t| {
+                let b0 = t * bins_per;
+                let b1 = ((t + 1) * bins_per).min(bins_total);
+                if b0 >= b1 { return (0..n_ch).map(|_| Vec::new()).collect(); }
+                let s0 = b0 * raw_per_bin;
+                let s1 = (b1 * raw_per_bin).min(n_raw);
+                let nb = b1 - b0;
+
+                let mut out: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(nb * 2)).collect();
+                let mut lo  = vec![f32::INFINITY;      n_ch];
+                let mut hi  = vec![f32::NEG_INFINITY;  n_ch];
+                let mut buf = vec![0.0f32; n_ch];
+                let mut cnt = 0usize;
+
+                for s in s0..s1 {
+                    self.parse_row(i0 + s, &mut buf);
+                    for ch in 0..n_ch {
+                        let v = buf[ch];
+                        if v < lo[ch] { lo[ch] = v; }
+                        if v > hi[ch] { hi[ch] = v; }
+                    }
+                    cnt += 1;
+                    if cnt == raw_per_bin {
+                        for ch in 0..n_ch {
+                            out[ch].push(lo[ch] as f64); out[ch].push(hi[ch] as f64);
+                            lo[ch] = f32::INFINITY; hi[ch] = f32::NEG_INFINITY;
+                        }
+                        cnt = 0;
+                    }
+                }
+                if cnt > 0 {
+                    for ch in 0..n_ch { out[ch].push(lo[ch] as f64); out[ch].push(hi[ch] as f64); }
+                }
+                out
+            }).collect();
+
+            let mut traces: Vec<Vec<f64>> = (0..n_ch)
+                .map(|_| Vec::with_capacity(bins_total * 2))
+                .collect();
+            for part in parts {
+                for (ch, p) in part.into_iter().enumerate() { traces[ch].extend(p); }
+            }
+            traces
+        } else {
+            // Raw detail (tiny window): one sequential pass.
+            let mut out: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(n_raw)).collect();
+            let mut buf = vec![0.0f32; n_ch];
+            for s in 0..n_raw {
+                self.parse_row(i0 + s, &mut buf);
+                for ch in 0..n_ch { out[ch].push(buf[ch] as f64); }
+            }
+            out
+        };
+
+        let t_base = i0 as f64 * inv_sf;
+        let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
+
+        eprintln!("[CSV] view [{:.1}s, {:.1}s]: {} pts/ch ({}) in {:.0}ms",
+            t_start, t_end, timestamps.len(),
+            if envelope { "envelope" } else { "raw" },
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        crate::data::assemble_cache(
+            &self.channel_names, timestamps, traces_uv,
+            self.sfreq, self.duration_s, fixed_row_height,
+        )
+    }
+}
+
+/// Mentalab convention: `{base}ExG.csv`  →  `{base}Meta.csv`
+fn meta_csv_path(csv_path: &Path) -> PathBuf {
+    let dir  = csv_path.parent().unwrap_or(Path::new("."));
+    let stem = csv_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let base = stem.strip_suffix("ExG").unwrap_or(stem);
+    dir.join(format!("{}Meta.csv", base))
+}
+
+fn read_meta_sfreq(path: &Path) -> Option<f32> {
+    let file   = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(reader);
+    let headers = rdr.headers().ok()?.clone();
+    let sr_col  = headers.iter().position(|c| c.trim() == "sr")?;
+    let mut rec = csv::StringRecord::new();
+    rdr.read_record(&mut rec).ok()?;
+    rec.get(sr_col)?.trim().parse().ok()
+}
+
+/// Mentalab convention: `{base}ExG.csv`  →  `{base}Marker.csv`
+fn marker_csv_path(csv_path: &Path) -> PathBuf {
+    let dir  = csv_path.parent().unwrap_or(Path::new("."));
+    let stem = csv_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let base = stem.strip_suffix("ExG").unwrap_or(stem);
+    dir.join(format!("{}Marker.csv", base))
+}
+
+/// Read a marker CSV if it exists and its header confirms it (a timestamp-like
+/// column + a code-like column).  Onsets are offset by `t0` (the ExG file's
+/// first timestamp) to land on the plot's 0-based time axis.  Returns `None`
+/// when the file is absent or not a recognisable marker file.
+fn read_markers(path: &Path, t0: f64) -> Option<Vec<crate::io::Annotation>> {
+    let file = File::open(path).ok()?;
+    let mut rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(BufReader::new(file));
+    let headers = rdr.headers().ok()?.clone();
+
+    let find = |names: &[&str]| {
+        headers.iter().position(|c| {
+            let c = c.trim().to_ascii_lowercase();
+            names.contains(&c.as_str())
+        })
+    };
+    // Both columns must be present for this to count as a marker file.
+    let ts_col   = find(&["timestamp", "time", "onset", "t"])?;
+    let code_col = find(&["code", "marker", "label", "annotation", "type", "event"])?;
+
+    let mut out = Vec::new();
+    for rec in rdr.records().flatten() {
+        let Some(ts) = rec.get(ts_col).and_then(|s| s.trim().parse::<f64>().ok()) else { continue };
+        let text = rec.get(code_col).map(|s| s.trim()).unwrap_or("");
+        if text.is_empty() { continue; }
+        out.push(crate::io::Annotation {
+            onset_s:    ts - t0,
+            duration_s: 0.0,
+            text:       text.to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.onset_s.partial_cmp(&b.onset_s).unwrap_or(std::cmp::Ordering::Equal));
+    Some(out)
+}
