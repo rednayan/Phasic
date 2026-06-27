@@ -1,14 +1,21 @@
 use std::sync::Arc;
 use eframe::egui;
+use egui_tiles::Tile;
 use crate::data::PlotCache;
-use crate::ui::tabs::TabsResult;
-use crate::ui::{AppCmd, ViewLayout, N_VISIBLE};
+use crate::ui::side_panel;
+use crate::ui::{AppCmd, N_VISIBLE};
 
 mod document;
 mod edits;
 mod loader;
+mod panes;
+mod view;
 
 pub(crate) use document::Document;
+pub(crate) use view::PlotView;
+
+/// Stable per-file identity; panes reference their document by this.
+pub(crate) type DocId = u64;
 
 /// Each rendered view targets ~this many plot points per channel (min/max
 /// envelope, so ~half this many time bins).
@@ -29,25 +36,25 @@ pub(crate) enum LoadMsg {
     Loaded(Box<dyn crate::io::SignalSource>),
 }
 
-#[derive(Default)]
 pub struct App {
-    /// Open files.  The UI renders `documents[active]`; the others retain their
-    /// own state and caches so switching back to them is instant.
+    /// Open files (data layer), keyed by stable `DocId`.
     pub(crate) documents:   Vec<Document>,
-    pub(crate) active:      usize,
+    pub(crate) next_doc_id: DocId,
+    /// Tiling layout of plot panes; each pane is a `PlotView` onto a document.
+    pub(crate) tree:        egui_tiles::Tree<PlotView>,
+    /// The pane the toolbar / windows / keyboard act on (last interacted).
+    pub(crate) focused:     Option<egui_tiles::TileId>,
     // ── Global UI state ───────────────────────────────────────────────────────
-    /// Whether the file-info window is open (applies to the active document).
     pub(crate) show_info:   bool,
-    /// Whether the annotations window is open (applies to the active document).
     pub(crate) show_annotations: bool,
-    /// Whether the file sidebar is collapsed to its narrow rail (persisted).
+    /// Whether the left inspector panel is hidden (persisted).
     pub(crate) sidebar_collapsed: bool,
-    /// Whether annotation edit mode is active (plot click adds, drag sweeps span).
+    /// Per-section expand/collapse state of the inspector.
+    pub(crate) sections:    side_panel::Sections,
     pub(crate) annotation_edit_mode: bool,
     /// Onset of an in-progress drag-to-create span, if any.
     pub(crate) ann_pending_onset: Option<f64>,
-    /// Working buffers for the selected annotation's inline editor, kept in sync
-    /// with the active document's `selected` marker.
+    /// Working buffers for the selected annotation's inline editor.
     pub(crate) ann_buf_id:       Option<u64>,
     pub(crate) ann_onset_buf:    f64,
     pub(crate) ann_label_buf:    String,
@@ -57,56 +64,39 @@ pub struct App {
     pub(crate) frame_times: std::collections::VecDeque<f32>,
 }
 
-/// Owned, per-frame snapshot of the active document's view, gathered once so the
-/// borrow of the `Document` is released before any panel is shown.
-struct FrameView {
-    fps:                 f32,
-    duration_s:          f64,
-    min_view:            f64,
-    uv_per_div:          f64,
-    zoomed_in:           bool,
-    cache:               Option<Arc<PlotCache>>,
-    layout:              Option<ViewLayout>,
-    view_x0:             f64,
-    view_width:          f64,
-    amplitude:           f64,
-    ch_scroll:           usize,
-    ch_scroll_f:         f64,
-    error:               Option<String>,
-    is_loading:          bool,
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            documents:   Vec::new(),
+            next_doc_id: 0,
+            tree:        egui_tiles::Tree::empty("plots"),
+            focused:     None,
+            show_info:   false,
+            show_annotations: false,
+            sidebar_collapsed: false,
+            sections:    side_panel::Sections::default(),
+            annotation_edit_mode: false,
+            ann_pending_onset: None,
+            ann_buf_id:       None,
+            ann_onset_buf:    0.0,
+            ann_label_buf:    String::new(),
+            ann_duration_buf: 0.0,
+            recent:      Vec::new(),
+            frame_times: std::collections::VecDeque::with_capacity(60),
+        }
+    }
+}
+
+/// Toolbar summary derived from the focused pane.
+#[derive(Default)]
+struct FocusInfo {
     has_file:            bool,
     annotations_ready:   bool,
     annotations_loading: bool,
     can_undo:            bool,
     can_redo:            bool,
-}
-
-impl FrameView {
-    /// The no-document baseline (overwritten per field once an active document
-    /// with a cache is present).
-    fn new(fps: f32) -> Self {
-        Self {
-            fps,
-            duration_s:          1.0,
-            min_view:            1.0,
-            uv_per_div:          0.0,
-            zoomed_in:           false,
-            cache:               None,
-            layout:              None,
-            view_x0:             0.0,
-            view_width:          1.0,
-            amplitude:           1.0,
-            ch_scroll:           0,
-            ch_scroll_f:         0.0,
-            error:               None,
-            is_loading:          false,
-            has_file:            false,
-            annotations_ready:   false,
-            annotations_loading: false,
-            can_undo:            false,
-            can_redo:            false,
-        }
-    }
+    uv_per_div:          f64,
+    cache:               Option<Arc<PlotCache>>,
 }
 
 impl eframe::App for App {
@@ -116,11 +106,18 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Theme is applied once at startup (see `ui::theme::apply`), not per frame.
         self.poll_background(ctx);
-        let view = self.frame_view(ctx);
-        let (cmds, tabs) = self.show_panels(ctx, &view);
-        self.apply_commands(cmds, tabs, &view);
+        let fps = self.tick_fps(ctx);
+
+        let toolbar_cmd = self.show_toolbar(ctx, fps);
+        self.apply_toolbar_cmd(toolbar_cmd);
+
+        if !self.sidebar_collapsed {
+            self.show_inspector(ctx);
+        }
+
+        self.show_plots(ctx);
+
         self.handle_dropped_files(ctx);
         draw_drop_hint(ctx);
         self.show_windows(ctx);
@@ -129,265 +126,313 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// Advance background work: every document keeps loading / overview-building
-    /// / annotation-parsing in parallel regardless of focus (so newly-opened
-    /// tabs light up as they arrive), while only the active document decodes the
-    /// detail window for the current view.
+    /// Advance background work: documents load / build overviews / parse
+    /// annotations; every pane polls its decode; visible panes decode their
+    /// detail window.
     fn poll_background(&mut self, ctx: &egui::Context) {
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
-            doc.poll_window_decode(ctx);
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
         }
-        if let Some(doc) = self.documents.get_mut(self.active) {
-            if let Some(src) = doc.source.as_ref().map(Arc::clone) {
-                doc.update_window(&src);
-                doc.ensure_overview(&src);
-                doc.ensure_annotations(&src);
+        for tile in self.tree.tiles.tiles_mut() {
+            if let Tile::Pane(view) = tile {
+                view.poll_window_decode(ctx);
+            }
+        }
+        let visible = self.tree.active_tiles();
+        let Self { tree, documents, .. } = self;
+        for tid in visible {
+            if let Some(Tile::Pane(view)) = tree.tiles.get_mut(tid) {
+                let doc_id = view.doc;
+                if let Some(doc) = documents.iter_mut().find(|d| d.id == doc_id) {
+                    if doc.source.is_some() {
+                        view.update_window(doc);
+                        doc.ensure_overview();
+                        doc.ensure_annotations();
+                    }
+                }
             }
         }
     }
 
-    /// Update the FPS estimate, normalise the active document's view, and gather
-    /// everything the panels need into an owned `FrameView`.
-    fn frame_view(&mut self, ctx: &egui::Context) -> FrameView {
+    fn tick_fps(&mut self, ctx: &egui::Context) -> f32 {
         let dt = ctx.input(|i| i.unstable_dt);
         if self.frame_times.len() == 60 { self.frame_times.pop_front(); }
         self.frame_times.push_back(dt);
-        let fps = 1.0 / (self.frame_times.iter().sum::<f32>()
-            / self.frame_times.len().max(1) as f32).max(1e-6);
-
-        let mut v = FrameView::new(fps);
-
-        if let Some(doc) = self.documents.get_mut(self.active) {
-            let (dur, row_height_uv, sfreq) = doc.cache.as_deref()
-                .map(|c| (c.duration_s, c.row_height_uv, c.sfreq))
-                .unwrap_or((1.0, 100.0, 1.0));
-            v.duration_s = dur;
-            // Deepest zoom shows ~20 raw samples — an absolute floor, so long
-            // files can zoom in as far as short ones.
-            v.min_view = if sfreq > 0.0 { (20.0 / sfreq as f64).min(dur) } else { dur * 0.0001 };
-
-            doc.amplitude  = doc.amplitude.clamp(0.005, 1000.0);
-            doc.view_width = doc.view_width.clamp(v.min_view, dur);
-            doc.view_x0    = doc.view_x0.clamp(0.0, (dur - doc.view_width).max(0.0));
-
-            v.uv_per_div = row_height_uv / doc.amplitude;
-            v.zoomed_in  = doc.cache.is_some() && doc.view_width < dur * 0.9999;
-
-            v.layout = doc.cache.as_deref().map(|c| {
-                let n_total    = c.n_channels;
-                let max_scroll = n_total.saturating_sub(N_VISIBLE);
-                let ch_start   = doc.ch_scroll.min(max_scroll);
-                let ch_end     = (ch_start + N_VISIBLE).min(n_total);
-                let y_hi = c.offsets_uv[ch_start] + c.row_height_uv * 0.6;
-                let y_lo = c.offsets_uv[ch_end - 1] - c.row_height_uv * 0.6;
-                ViewLayout {
-                    n_total, max_scroll, ch_start, ch_end, y_hi, y_lo,
-                    label_names:   c.channel_names[ch_start..ch_end].to_vec(),
-                    label_offsets: c.offsets_uv[ch_start..ch_end].to_vec(),
-                }
-            });
-            if let Some(ref l) = v.layout {
-                doc.ch_scroll = doc.ch_scroll.min(l.max_scroll);
-            }
-
-            v.cache       = doc.cache.clone();
-            v.view_x0     = doc.view_x0;
-            v.view_width  = doc.view_width;
-            v.amplitude   = doc.amplitude;
-            v.ch_scroll   = doc.ch_scroll;
-            v.ch_scroll_f = doc.ch_scroll_f;
-            v.error       = doc.error.clone();
-            v.is_loading  = doc.loading.is_some();
-            v.has_file    = doc.info.is_some();
-            v.annotations_ready   = doc.annotations_done && doc.info.is_some();
-            v.annotations_loading = doc.annotations_rx.is_some();
-            v.can_undo    = doc.can_undo();
-            v.can_redo    = doc.can_redo();
-        }
-        v
+        1.0 / (self.frame_times.iter().sum::<f32>()
+            / self.frame_times.len().max(1) as f32).max(1e-6)
     }
 
-    /// Register every panel for the frame and collect the commands they emit.
-    /// Read-only over `self` — all mutation happens later in `apply_commands`.
-    fn show_panels(&self, ctx: &egui::Context, v: &FrameView) -> ([AppCmd; 4], TabsResult) {
-        let toolbar_cmd = crate::ui::toolbar::show(ctx, &crate::ui::toolbar::ToolbarState {
-            has_file:            v.has_file,
-            annotations_ready:   v.annotations_ready,
-            annotations_loading: v.annotations_loading,
-            can_undo:            v.can_undo,
-            can_redo:            v.can_redo,
-            edit_mode:           self.annotation_edit_mode,
-            cache:               v.cache.as_deref(),
-            uv_per_div:          v.uv_per_div,
-            fps:                 v.fps,
-            recent:              &self.recent,
-        });
+    // ── Focus accessors ───────────────────────────────────────────────────────
+    fn focused_doc_id(&self) -> Option<DocId> {
+        match self.tree.tiles.get(self.focused?)? {
+            Tile::Pane(v) => Some(v.doc),
+            _ => None,
+        }
+    }
+    fn focused_view(&self) -> Option<&PlotView> {
+        match self.tree.tiles.get(self.focused?)? {
+            Tile::Pane(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_doc(&self) -> Option<&Document> {
+        let id = self.focused_doc_id()?;
+        self.documents.iter().find(|d| d.id == id)
+    }
+    fn focused_view_mut(&mut self) -> Option<&mut PlotView> {
+        match self.tree.tiles.get_mut(self.focused?)? {
+            Tile::Pane(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_doc_mut(&mut self) -> Option<&mut Document> {
+        let id = self.focused_doc_id()?;
+        self.documents.iter_mut().find(|d| d.id == id)
+    }
+    /// Both the focused document and its view, mutably (disjoint fields).
+    fn focused_doc_view_mut(&mut self) -> Option<(&mut Document, &mut PlotView)> {
+        let tile = self.focused?;
+        let Self { tree, documents, .. } = self;
+        let view = match tree.tiles.get_mut(tile)? {
+            Tile::Pane(v) => v,
+            _ => return None,
+        };
+        let doc_id = view.doc;
+        let doc = documents.iter_mut().find(|d| d.id == doc_id)?;
+        Some((doc, view))
+    }
 
-        // File tabs, stacked directly under the toolbar (only when files exist).
-        let tabs_result = if self.documents.is_empty() {
-            TabsResult::default()
-        } else {
-            let tab_infos: Vec<crate::ui::tabs::TabInfo> = self.documents.iter().map(|d| {
-                crate::ui::tabs::TabInfo {
+    // ── Toolbar ───────────────────────────────────────────────────────────────
+    fn focus_info(&self) -> FocusInfo {
+        let mut fi = FocusInfo::default();
+        if let (Some(view), Some(doc)) = (self.focused_view(), self.focused_doc()) {
+            let row_h = view.cache.as_deref().map(|c| c.row_height_uv).unwrap_or(100.0);
+            fi.uv_per_div = row_h / view.amplitude;
+            fi.cache = view.cache.clone();
+            fi.has_file = doc.info.is_some();
+            fi.annotations_ready = doc.annotations_done && doc.info.is_some();
+            fi.annotations_loading = doc.annotations_rx.is_some();
+            fi.can_undo = doc.can_undo();
+            fi.can_redo = doc.can_redo();
+        }
+        fi
+    }
+
+    fn show_toolbar(&self, ctx: &egui::Context, fps: f32) -> AppCmd {
+        let fi = self.focus_info();
+        crate::ui::toolbar::show(ctx, &crate::ui::toolbar::ToolbarState {
+            has_file:            fi.has_file,
+            annotations_ready:   fi.annotations_ready,
+            annotations_loading: fi.annotations_loading,
+            can_undo:            fi.can_undo,
+            can_redo:            fi.can_redo,
+            edit_mode:           self.annotation_edit_mode,
+            cache:               fi.cache.as_deref(),
+            uv_per_div:          fi.uv_per_div,
+            fps,
+            recent:              &self.recent,
+        })
+    }
+
+    fn apply_toolbar_cmd(&mut self, cmd: AppCmd) {
+        if cmd.open_file { self.open_file(); }
+        if let Some(idx) = cmd.open_recent {
+            if let Some(path) = self.recent.get(idx).cloned() {
+                self.open_paths(vec![path]);
+            }
+        }
+        if cmd.toggle_sidebar { self.sidebar_collapsed = !self.sidebar_collapsed; }
+        if cmd.toggle_info { self.show_info = !self.show_info; }
+        if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
+        if cmd.toggle_edit_mode {
+            self.annotation_edit_mode = !self.annotation_edit_mode;
+            self.ann_pending_onset = None;
+        }
+        if cmd.undo || cmd.redo { self.ann_buf_id = None; }
+        if cmd.undo { if let Some(d) = self.focused_doc_mut() { d.undo(); } }
+        if cmd.redo { if let Some(d) = self.focused_doc_mut() { d.redo(); } }
+
+        if let Some(view) = self.focused_view_mut() {
+            let (dur, min_view, max_scroll) = view_bounds(view);
+            if let Some(f) = cmd.amp_multiply { view.amplitude *= f; }
+            if let Some((factor, anchor)) = cmd.zoom {
+                let ax = view.view_x0 + anchor * view.view_width;
+                view.view_width = (view.view_width * factor).clamp(min_view, dur);
+                view.view_x0 = ax - anchor * view.view_width;
+            }
+            if let Some(frac) = cmd.pan { view.view_x0 += frac * view.view_width; }
+            if let Some(step) = cmd.ch_step {
+                let new = (view.ch_scroll as i64 + step as i64).clamp(0, max_scroll as i64) as usize;
+                view.ch_scroll = new;
+                view.ch_scroll_f = new as f64;
+            }
+            if cmd.fit_time { view.view_x0 = 0.0; view.view_width = dur; }
+        }
+    }
+
+    // ── Left inspector panel ──────────────────────────────────────────────────
+    fn show_inspector(&mut self, ctx: &egui::Context) {
+        // Section state is Copy, passed by value so the data borrows below don't
+        // conflict with mutating `self.sections`.
+        let mut sections = self.sections;
+
+        let active = self.focused_doc_id()
+            .and_then(|id| self.documents.iter().position(|d| d.id == id))
+            .unwrap_or(usize::MAX);
+        let (ch_start, ch_end) = {
+            let n = self.focused_view().and_then(|v| v.cache.as_deref())
+                .map_or(0, |c| c.n_channels);
+            let s = self.focused_view().map_or(0, |v| v.ch_scroll).min(n.saturating_sub(N_VISIBLE));
+            (s, (s + N_VISIBLE).min(n))
+        };
+
+        let res = {
+            let files: Vec<side_panel::FileEntry> = self.documents.iter().map(|d| {
+                side_panel::FileEntry {
                     name:    d.file_name.as_deref().unwrap_or("(unnamed)"),
                     loading: d.loading.is_some(),
                     failed:  d.error.is_some(),
                     dirty:   d.dirty,
                 }
             }).collect();
-            crate::ui::tabs::show(ctx, &tab_infos, self.active, self.sidebar_collapsed)
+            const NO_CHANNELS: &[String] = &[];
+            let channels: &[String] = self.focused_view()
+                .and_then(|v| v.cache.as_deref())
+                .map_or(NO_CHANNELS, |c| c.channel_names.as_slice());
+            let data = side_panel::SidePanelData {
+                files: &files,
+                active_file: active,
+                channels,
+                ch_visible: ch_start..ch_end,
+            };
+            side_panel::show(ctx, &data, &mut sections)
         };
+        self.sections = sections;
 
-        let ch_scroll_cmd = crate::ui::scrollbars::show_ch(
-            ctx,
-            v.layout.as_ref().map_or(0, |l| l.n_total),
-            v.ch_scroll,
-            v.ch_scroll_f,
-        );
+        if let Some(i) = res.file_activate {
+            if let Some(id) = self.documents.get(i).map(|d| d.id) {
+                self.focus_or_open_doc(id);
+            }
+        }
+        if let Some(i) = res.file_close {
+            if let Some(id) = self.documents.get(i).map(|d| d.id) {
+                self.close_document(id);
+            }
+        }
+        if let Some(ci) = res.channel_jump {
+            if let Some(view) = self.focused_view_mut() {
+                let max = view.cache.as_deref().map_or(0, |c| c.n_channels.saturating_sub(N_VISIBLE));
+                view.ch_scroll = ci.min(max);
+                view.ch_scroll_f = view.ch_scroll as f64;
+            }
+        }
+    }
 
-        // Register the left label panel *before* the horizontal scrollbar so the
-        // bottom bar carves its width out of the area to the right of the labels —
-        // i.e. it spans only the main plot, not the channel-label side panel.
-        crate::ui::labels::show(ctx, v.layout.as_ref());
+    // ── Central tiling area ───────────────────────────────────────────────────
+    fn show_plots(&mut self, ctx: &egui::Context) {
+        if self.tree.is_empty() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        egui::RichText::new("Open a .bdf or .csv file to get started.")
+                            .size(crate::ui::theme::text::PLACEHOLDER)
+                            .color(crate::ui::theme::TEXT_FAINT),
+                    );
+                });
+            });
+            return;
+        }
 
-        let h_cmd = if v.zoomed_in {
-            crate::ui::scrollbars::show_h(ctx, v.view_x0, v.view_width, v.duration_s)
-        } else {
-            AppCmd::default()
-        };
-
-        // Markers for the plot (id-carrying, with the selected flag) — built from
-        // the active document's editable annotations (already onset-sorted).
-        let markers: Vec<crate::ui::plot::PlotMarker> = self.documents.get(self.active)
-            .map(|d| d.edits.annotations.iter().map(|a| crate::ui::plot::PlotMarker {
-                id:         a.id,
-                onset_s:    a.onset_s,
-                duration_s: a.duration_s,
-                text:       &a.text,
-                selected:   d.selected == Some(a.id),
-            }).collect())
-            .unwrap_or_default();
-
-        let plot_cmd = {
-            let plot_state = v.cache.as_deref().zip(v.layout.as_ref()).map(|(cache, l)| {
-                crate::ui::plot::PlotState {
-                    cache,
-                    ch_start:    l.ch_start,
-                    ch_end:      l.ch_end,
-                    y_hi:        l.y_hi,
-                    y_lo:        l.y_lo,
-                    view_x0:     v.view_x0,
-                    view_width:  v.view_width,
-                    amplitude:   v.amplitude,
-                    uv_per_div:  v.uv_per_div,
-                    annotations:   &markers,
-                    edit_mode:     self.annotation_edit_mode,
-                    pending_onset: self.ann_pending_onset,
+        {
+            let Self { tree, documents, ann_pending_onset, focused, annotation_edit_mode, .. } = self;
+            let edit_mode = *annotation_edit_mode;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut behavior = panes::PaneBehavior {
+                    documents,
+                    edit_mode,
+                    pending_onset: ann_pending_onset,
+                    new_focus: None,
+                };
+                tree.ui(&mut behavior, ui);
+                if let Some(nf) = behavior.new_focus {
+                    *focused = Some(nf);
                 }
             });
-            let content = if let Some(ref e) = v.error {
-                crate::ui::plot::PlotContent::Error(e.as_str())
-            } else if let Some(ref ps) = plot_state {
-                crate::ui::plot::PlotContent::Ready(ps)
-            } else {
-                crate::ui::plot::PlotContent::Idle { loading: v.is_loading }
-            };
-            crate::ui::plot::show(ctx, content)
-        };
-
-        ([toolbar_cmd, ch_scroll_cmd, h_cmd, plot_cmd], tabs_result)
+        }
+        self.reconcile_focus();
     }
 
-    /// Apply the collected panel + tab commands to app and active-document state.
-    fn apply_commands(&mut self, cmds: [AppCmd; 4], tabs: TabsResult, v: &FrameView) {
-        for cmd in cmds {
-            if cmd.open_file { self.open_file(); }
-            if let Some(idx) = cmd.open_recent {
-                if let Some(path) = self.recent.get(idx).cloned() {
-                    self.open_paths(vec![path]);
-                }
-            }
-            if cmd.toggle_info { self.show_info = !self.show_info; }
-            if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
-            if cmd.toggle_edit_mode {
-                self.annotation_edit_mode = !self.annotation_edit_mode;
-                self.ann_pending_onset = None;
-            }
-            // An undo/redo may revert a label/duration the editor buffers cached
-            // without changing the selected id — force a reseed next frame.
-            if cmd.undo || cmd.redo { self.ann_buf_id = None; }
-            if let Some(doc) = self.documents.get_mut(self.active) {
-                if cmd.undo { doc.undo(); }
-                if cmd.redo { doc.redo(); }
-                if let Some(f)  = cmd.amp_multiply { doc.amplitude *= f; }
-                if let Some(x0) = cmd.new_view_x0  { doc.view_x0 = x0; }
-                if let Some((factor, anchor_frac)) = cmd.zoom {
-                    let anchor_x = doc.view_x0 + anchor_frac * doc.view_width;
-                    doc.view_width = (doc.view_width * factor).clamp(v.min_view, v.duration_s);
-                    doc.view_x0 = anchor_x - anchor_frac * doc.view_width;
-                }
-                if let Some((new_scroll, new_scroll_f)) = cmd.ch_scroll {
-                    doc.ch_scroll   = new_scroll;
-                    doc.ch_scroll_f = new_scroll_f;
-                }
-                if let Some(frac) = cmd.pan {
-                    // Clamped next frame by the view-normalisation step.
-                    doc.view_x0 += frac * doc.view_width;
-                }
-                if let Some(step) = cmd.ch_step {
-                    let max = v.layout.as_ref().map_or(0, |l| l.max_scroll) as i64;
-                    let new = (doc.ch_scroll as i64 + step as i64).clamp(0, max) as usize;
-                    doc.ch_scroll   = new;
-                    doc.ch_scroll_f = new as f64;
-                }
-                if cmd.fit_time {
-                    doc.view_x0    = 0.0;
-                    doc.view_width = v.duration_s;
-                }
-            }
-            self.apply_plot_annotation_edits(cmd);
-        }
-
-        if let Some(i) = tabs.activate {
-            self.active = i.min(self.documents.len().saturating_sub(1));
-        }
-        if let Some(i) = tabs.close {
-            self.close_document(i);
-        }
-        if let Some((from, to)) = tabs.reorder {
-            self.move_document(from, to);
-        }
-        if tabs.toggle_collapse {
-            self.sidebar_collapsed = !self.sidebar_collapsed;
-        }
-    }
-
-    /// Open any `.bdf` / `.csv` files dropped onto the window.
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter()
-                .filter_map(|f| f.path.clone())
-                .filter(|p| matches!(
-                    p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-                    Some("bdf") | Some("csv"),
-                ))
-                .collect()
+    /// Keep `focused` pointing at a currently-visible pane.
+    fn reconcile_focus(&mut self) {
+        let visible = self.tree.active_tiles();
+        let ok = self.focused.is_some_and(|t| {
+            visible.contains(&t) && matches!(self.tree.tiles.get(t), Some(Tile::Pane(_)))
         });
-        if !dropped.is_empty() {
-            self.open_paths(dropped);
+        if !ok {
+            self.focused = visible.into_iter()
+                .find(|t| matches!(self.tree.tiles.get(*t), Some(Tile::Pane(_))));
         }
     }
 
-    /// Show the floating info / annotations windows for the active document.
+    /// Focus an existing pane for `doc_id`, or open a new one if none exists.
+    fn focus_or_open_doc(&mut self, doc_id: DocId) {
+        let pane = self.tree.tiles.iter().find_map(|(id, tile)| match tile {
+            Tile::Pane(v) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = pane {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+        } else {
+            self.add_pane(doc_id);
+        }
+    }
+
+    /// Insert a new pane for `doc_id` into the tree and focus it.
+    pub(crate) fn add_pane(&mut self, doc_id: DocId) {
+        let pane_id = self.tree.tiles.insert_pane(PlotView::new(doc_id));
+        match self.tree.root {
+            Some(root) => {
+                if let Some(Tile::Container(c)) = self.tree.tiles.get_mut(root) {
+                    c.add_child(pane_id);
+                } else {
+                    let new_root = self.tree.tiles.insert_tab_tile(vec![root, pane_id]);
+                    self.tree.root = Some(new_root);
+                }
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Remove a pane tile, unlinking it from its parent container.
+    fn remove_pane(&mut self, tid: egui_tiles::TileId) {
+        if let Some(parent) = self.tree.tiles.parent_of(tid) {
+            if let Some(Tile::Container(c)) = self.tree.tiles.get_mut(parent) {
+                c.retain(|child| child != tid);
+            }
+        }
+        self.tree.tiles.remove(tid);
+        if self.tree.root == Some(tid) {
+            self.tree.root = None;
+        }
+    }
+
+    // ── Floating windows ──────────────────────────────────────────────────────
     fn show_windows(&mut self, ctx: &egui::Context) {
-        // File-info window.
+        // File-info window (focused document; channel ranges from its overview,
+        // falling back to the focused view's current window).
         let mut open = self.show_info;
-        if let Some(doc) = self.documents.get(self.active) {
+        let view_cache = self.focused_view().and_then(|vw| vw.cache.clone());
+        if let Some(doc) = self.focused_doc() {
             if let Some(info) = doc.info.as_ref() {
-                let cache = doc.overview.as_deref().or(doc.cache.as_deref());
+                let cache = doc.overview.as_deref().or(view_cache.as_deref());
                 crate::ui::info::show(ctx, &mut open, info, cache);
             }
         }
@@ -396,116 +441,77 @@ impl App {
         self.show_annotations_window(ctx);
     }
 
-    /// The annotations window: list + inline editor.  Edits are applied to the
-    /// active document as undoable commits.
     fn show_annotations_window(&mut self, ctx: &egui::Context) {
         if !self.show_annotations { return; }
-        // Only meaningful once a file's annotation parse has finished.
-        let ready = self.documents.get(self.active)
-            .is_some_and(|d| d.annotations_done && d.info.is_some());
+        let ready = self.focused_doc().is_some_and(|d| d.annotations_done && d.info.is_some());
         if !ready { return; }
 
-        // Keep the inline-editor buffers in sync with the current selection.
         self.sync_ann_buffers();
 
-        let mut open = self.show_annotations;
-        let mut res = crate::ui::annotations::AnnotationsResult::default();
-        if let Some(doc) = self.documents.get(self.active) {
-            let rows: Vec<crate::ui::annotations::AnnRow> = doc.edits.annotations.iter()
-                .map(|a| crate::ui::annotations::AnnRow {
-                    id:         a.id,
-                    onset_s:    a.onset_s,
-                    duration_s: a.duration_s,
-                    text:       &a.text,
-                })
+        // Snapshot the rows + selection into owned data so the document borrow is
+        // released before the editor buffers (other `self` fields) are borrowed.
+        let Some((owned, selected)) = self.focused_doc().map(|doc| {
+            let owned: Vec<(u64, f64, f64, String)> = doc.edits.annotations.iter()
+                .map(|a| (a.id, a.onset_s, a.duration_s, a.text.clone()))
                 .collect();
-            res = crate::ui::annotations::show(
-                ctx,
-                &mut open,
-                &rows,
-                doc.selected,
-                crate::ui::annotations::EditBuffers {
-                    onset:    &mut self.ann_onset_buf,
-                    label:    &mut self.ann_label_buf,
-                    duration: &mut self.ann_duration_buf,
-                },
-            );
-        }
+            (owned, doc.selected)
+        }) else { return };
+
+        let rows: Vec<crate::ui::annotations::AnnRow> = owned.iter()
+            .map(|(id, onset, dur, text)| crate::ui::annotations::AnnRow {
+                id: *id, onset_s: *onset, duration_s: *dur, text,
+            })
+            .collect();
+
+        let mut open = self.show_annotations;
+        let res = crate::ui::annotations::show(
+            ctx,
+            &mut open,
+            &rows,
+            selected,
+            crate::ui::annotations::EditBuffers {
+                onset:    &mut self.ann_onset_buf,
+                label:    &mut self.ann_label_buf,
+                duration: &mut self.ann_duration_buf,
+            },
+        );
         self.show_annotations = open;
         self.apply_annotation_actions(res);
     }
 
-    /// Apply on-plot annotation edits (edit mode): click adds an instant marker
-    /// or selects one; drag sweeps a new span (onset…release).  Markers are
-    /// never moved by dragging — that's done via the window editor.
-    fn apply_plot_annotation_edits(&mut self, cmd: AppCmd) {
-        if let Some(onset) = cmd.ann_span_begin {
-            self.ann_pending_onset = Some(onset);
-        }
-        if let Some(end) = cmd.ann_span_commit {
-            if let Some(start) = self.ann_pending_onset.take() {
-                let onset = start.min(end);
-                let dur   = (end - start).abs();
-                if let Some(doc) = self.documents.get_mut(self.active) {
-                    let new_id = doc.edits.next_id;
-                    doc.commit(|e| {
-                        e.add_annotation(onset, "marker".to_string());
-                        e.set_duration(new_id, dur);
-                    });
-                    doc.selected = Some(new_id);
-                }
-            }
-        }
-        if let Some(id) = cmd.ann_select {
-            if let Some(doc) = self.documents.get_mut(self.active) {
-                doc.selected = Some(id);
-            }
-        }
-        if let Some(t) = cmd.ann_add_at {
-            if let Some(doc) = self.documents.get_mut(self.active) {
-                let new_id = doc.edits.next_id;
-                doc.commit(|e| e.add_annotation(t, "marker".to_string()));
-                doc.selected = Some(new_id);
-            }
-        }
-    }
-
     /// Reseed the editor buffers whenever the selected annotation changes.
     fn sync_ann_buffers(&mut self) {
-        let selected = self.documents.get(self.active).and_then(|d| d.selected);
+        let selected = self.focused_doc().and_then(|d| d.selected);
         if selected == self.ann_buf_id { return; }
         self.ann_buf_id = selected;
-        if let (Some(id), Some(doc)) = (selected, self.documents.get(self.active)) {
-            if let Some(a) = doc.edits.annotations.iter().find(|a| a.id == id) {
-                self.ann_onset_buf    = a.onset_s;
-                self.ann_label_buf    = a.text.clone();
-                self.ann_duration_buf = a.duration_s;
-            }
+        let vals = selected.and_then(|id| self.focused_doc().and_then(|d| {
+            d.edits.annotations.iter().find(|a| a.id == id)
+                .map(|a| (a.onset_s, a.text.clone(), a.duration_s))
+        }));
+        if let Some((onset, text, dur)) = vals {
+            self.ann_onset_buf    = onset;
+            self.ann_label_buf    = text;
+            self.ann_duration_buf = dur;
         }
     }
 
-    /// Apply the annotations window's emitted actions to the active document.
+    /// Apply the annotations window's emitted actions to the focused document.
     fn apply_annotation_actions(&mut self, res: crate::ui::annotations::AnnotationsResult) {
-        let Some(doc) = self.documents.get_mut(self.active) else { return };
+        let Some((doc, view)) = self.focused_doc_view_mut() else { return };
 
         if res.add {
-            // New marker at the start of the visible view (predictable + on
-            // screen); select it so onset/label/duration can be set immediately.
-            let onset = doc.view_x0;
+            let onset = view.view_x0;
             let new_id = doc.edits.next_id;
             doc.commit(|e| e.add_annotation(onset, "marker".to_string()));
             doc.selected = Some(new_id);
         }
-        if let Some(id) = res.select {
-            doc.selected = Some(id);
-        }
+        if let Some(id) = res.select { doc.selected = Some(id); }
         if let Some((id, onset)) = res.set_onset {
             if doc.edits.annotations.iter().any(|a| a.id == id && a.onset_s != onset) {
                 doc.commit(|e| e.set_onset(id, onset));
             }
         }
         if let Some((id, text)) = res.set_text {
-            // Skip no-op commits (focus loss without a change).
             if doc.edits.annotations.iter().any(|a| a.id == id && a.text != text) {
                 doc.commit(|e| e.set_text(id, text));
             }
@@ -520,28 +526,24 @@ impl App {
             if doc.selected == Some(id) { doc.selected = None; }
         }
         if let Some(onset) = res.jump_to {
-            // Centre the active view on the annotation (clamped next frame).
-            doc.view_x0 = onset - doc.view_width * 0.5;
+            view.view_x0 = onset - view.view_width * 0.5;
         }
     }
 
-    /// Keyboard shortcuts (amplitude scale; Delete removes the selected marker
-    /// in edit mode).
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        // Ignore shortcuts while a text field (e.g. the label editor) has focus.
-        if ctx.wants_keyboard_input() {
-            return;
-        }
+        if ctx.wants_keyboard_input() { return; }
         let (amp_up, amp_down, delete) = ctx.input(|i| (
             i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
             i.key_pressed(egui::Key::Minus),
             i.key_pressed(egui::Key::Delete),
         ));
         let edit_mode = self.annotation_edit_mode;
-        if let Some(doc) = self.documents.get_mut(self.active) {
-            if amp_up   { doc.amplitude *= 1.25; }
-            if amp_down { doc.amplitude /= 1.25; }
-            if edit_mode && delete {
+        if let Some(view) = self.focused_view_mut() {
+            if amp_up   { view.amplitude *= 1.25; }
+            if amp_down { view.amplitude /= 1.25; }
+        }
+        if edit_mode && delete {
+            if let Some(doc) = self.focused_doc_mut() {
                 if let Some(id) = doc.selected {
                     doc.commit(|e| e.delete(id));
                     doc.selected = None;
@@ -549,6 +551,15 @@ impl App {
             }
         }
     }
+}
+
+/// (duration, min_view, max_scroll) bounds for a view, from its current cache.
+fn view_bounds(view: &PlotView) -> (f64, f64, usize) {
+    let (dur, sfreq, n) = view.cache.as_deref()
+        .map(|c| (c.duration_s, c.sfreq, c.n_channels))
+        .unwrap_or((1.0, 1.0, 0));
+    let min_view = if sfreq > 0.0 { (20.0 / sfreq as f64).min(dur) } else { dur * 1e-4 };
+    (dur, min_view, n.saturating_sub(N_VISIBLE))
 }
 
 /// Dim the window and show a hint while files are dragged over it.

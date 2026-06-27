@@ -1,7 +1,12 @@
+//! Self-contained plot widget: channel-label gutter, trace area, time axis, and
+//! both scrollbars, all drawn within one rect.  This lets a plot live anywhere
+//! (a `CentralPanel` today, a tiling pane later) without relying on surrounding
+//! egui panels.
+
 use eframe::egui;
 use crate::data::PlotCache;
 use crate::format::{format_time, format_uv};
-use super::{theme, AppCmd};
+use super::{theme, AppCmd, N_VISIBLE};
 
 /// A marker as handed to the plot for drawing + hit-testing (id-carrying so the
 /// plot can report which marker was clicked/dragged).
@@ -13,24 +18,32 @@ pub struct PlotMarker<'a> {
     pub selected:   bool,
 }
 
-/// All data the central-panel needs for one frame.  Assembled in
-/// App::update() before any panel is shown, so the &PlotCache borrow
-/// is scoped to the block that builds this struct.
+/// Everything one plot needs for a frame.  Assembled in `App::update` before the
+/// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
-    pub cache:       &'a PlotCache,
-    pub ch_start:    usize,
-    pub ch_end:      usize,
-    pub y_hi:        f64,
-    pub y_lo:        f64,
-    pub view_x0:     f64,
-    pub view_width:  f64,
-    pub amplitude:   f64,
-    pub uv_per_div:  f64,
-    pub annotations: &'a [PlotMarker<'a>],
+    pub cache:        &'a PlotCache,
+    pub ch_start:     usize,
+    pub ch_end:       usize,
+    pub y_hi:         f64,
+    pub y_lo:         f64,
+    pub view_x0:      f64,
+    pub view_width:   f64,
+    pub amplitude:    f64,
+    pub uv_per_div:   f64,
+    pub annotations:  &'a [PlotMarker<'a>],
     /// Annotation edit mode is active (click adds a marker, drag sweeps a span).
-    pub edit_mode:   bool,
+    pub edit_mode:    bool,
     /// Onset of the span currently being drag-created, if any (for live preview).
     pub pending_onset: Option<f64>,
+    // ── Channel labels + scrollbars ───────────────────────────────────────────
+    pub label_names:  &'a [String],
+    pub label_offsets: &'a [f64],
+    pub n_total:      usize,
+    pub max_scroll:   usize,
+    pub ch_scroll:    usize,
+    pub ch_scroll_f:  f64,
+    pub duration_s:   f64,
+    pub zoomed_in:    bool,
 }
 
 pub enum PlotContent<'a> {
@@ -41,50 +54,125 @@ pub enum PlotContent<'a> {
     Ready(&'a PlotState<'a>),
 }
 
-pub fn show(ctx: &egui::Context, content: PlotContent<'_>) -> AppCmd {
+// Widget chrome sizes.
+const LABEL_W:   f32 = 76.0;
+const SCROLL_W:  f32 = 14.0;
+const AXIS_H:    f32 = 26.0;
+const HSCROLL_H: f32 = 14.0;
+
+/// Show the plot within an existing `Ui` (fills its available rect).
+pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
+    match content {
+        PlotContent::Error(msg) => {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Error: {msg}"))
+                        .color(theme::ERROR)
+                        .size(theme::text::CHANNEL),
+                );
+            });
+            AppCmd::default()
+        }
+        PlotContent::Idle { loading } => {
+            ui.centered_and_justified(|ui| {
+                let text = if loading {
+                    let n_dots = (ui.input(|i| i.time) * 2.0) as usize % 4;
+                    format!("Loading{}", ".".repeat(n_dots))
+                } else {
+                    "Open a .bdf or .csv file to get started.".to_string()
+                };
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(theme::text::PLACEHOLDER)
+                        .color(theme::TEXT_FAINT),
+                );
+            });
+            AppCmd::default()
+        }
+        PlotContent::Ready(s) => draw_widget(ui, s),
+    }
+}
+
+/// Lay out the sub-rects and draw the gutter, plot, axis, and scrollbars.
+fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
+    let ctx = ui.ctx().clone();
     let mut cmd = AppCmd::default();
 
-    egui::CentralPanel::default().show(ctx, |ui| {
-        match content {
-            PlotContent::Error(msg) => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Error: {msg}"))
-                            .color(theme::ERROR)
-                            .size(theme::text::CHANNEL),
-                    );
-                });
-            }
-            PlotContent::Idle { loading } => {
-                ui.centered_and_justified(|ui| {
-                    if loading {
-                        let n_dots = (ctx.input(|i| i.time) * 2.0) as usize % 4;
-                        ui.label(
-                            egui::RichText::new(format!("Loading{}", ".".repeat(n_dots)))
-                                .size(theme::text::PLACEHOLDER)
-                                .color(theme::TEXT_FAINT),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Open a .bdf or .csv file to get started.")
-                                .size(theme::text::PLACEHOLDER)
-                                .color(theme::TEXT_FAINT),
-                        );
-                    }
-                });
-            }
-            PlotContent::Ready(s) => {
-                cmd = draw_plot(ui, ctx, s);
-            }
+    let full = ui.available_rect_before_wrap();
+    let hscroll_on = s.zoomed_in;
+    let mid_left  = full.left() + LABEL_W;
+    let mid_right = full.right() - SCROLL_W;
+    let plot_bottom = full.bottom() - if hscroll_on { HSCROLL_H } else { 0.0 };
+
+    let labels_rect = egui::Rect::from_min_max(full.min, egui::pos2(mid_left, full.bottom()));
+    let chscroll_rect = egui::Rect::from_min_max(egui::pos2(mid_right, full.top()), full.max);
+    let plot_rect = egui::Rect::from_min_max(
+        egui::pos2(mid_left, full.top()),
+        egui::pos2(mid_right, plot_bottom - AXIS_H),
+    );
+    let axis_rect = egui::Rect::from_min_max(
+        egui::pos2(mid_left, plot_bottom - AXIS_H),
+        egui::pos2(mid_right, plot_bottom),
+    );
+    let content_rect = egui::Rect::from_min_max(egui::pos2(mid_left, full.top()), egui::pos2(mid_right, plot_bottom));
+
+    // ── Backgrounds + gutter separator ────────────────────────────────────────
+    let bg = ui.painter_at(full);
+    bg.rect_filled(labels_rect, 0.0, theme::PANEL);
+    bg.rect_filled(plot_rect, 0.0, theme::SURFACE);
+    bg.rect_filled(axis_rect, 0.0, theme::AXIS_BG);
+    bg.line_segment(
+        [egui::pos2(mid_left, full.top()), egui::pos2(mid_left, full.bottom())],
+        egui::Stroke::new(theme::BORDER_W, theme::BORDER),
+    );
+
+    // ── Plot + axis + annotations ─────────────────────────────────────────────
+    let resp = ui.allocate_rect(content_rect, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(content_rect);
+    draw_plot(&ctx, &resp, &painter, plot_rect, axis_rect, s, &mut cmd);
+
+    // ── Channel-label gutter (mapped over the plot rect so names align with
+    //    the traces' baselines exactly) ──────────────────────────────────────
+    let y_range = s.y_hi - s.y_lo;
+    if y_range > 0.0 {
+        let lp = ui.painter_at(labels_rect);
+        for (name, &off) in s.label_names.iter().zip(s.label_offsets.iter()) {
+            let frac = ((s.y_hi - off) / y_range) as f32;
+            let y = plot_rect.top() + frac * plot_rect.height();
+            lp.text(
+                egui::pos2(labels_rect.right() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                name,
+                egui::FontId::proportional(theme::text::CHANNEL),
+                theme::TEXT,
+            );
         }
-    });
+    }
+
+    // ── Scrollbars ────────────────────────────────────────────────────────────
+    draw_ch_scrollbar(ui, chscroll_rect, s, &mut cmd);
+    if hscroll_on {
+        let hscroll_rect = egui::Rect::from_min_max(
+            egui::pos2(mid_left, plot_bottom),
+            egui::pos2(mid_right, full.bottom()),
+        );
+        draw_h_scrollbar(ui, hscroll_rect, s, &mut cmd);
+    }
 
     cmd
 }
 
-fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCmd {
-    let mut cmd = AppCmd::default();
-
+/// Draw the traces, grid, axis, cursor, and annotations into `plot_rect` /
+/// `axis_rect`, and translate pointer interaction on `resp` into commands.
+fn draw_plot(
+    ctx:       &egui::Context,
+    resp:      &egui::Response,
+    painter:   &egui::Painter,
+    plot_rect: egui::Rect,
+    axis_rect: egui::Rect,
+    s:         &PlotState<'_>,
+    cmd:       &mut AppCmd,
+) {
     let cache    = s.cache;
     let ch_start = s.ch_start;
     let ch_end   = s.ch_end;
@@ -94,24 +182,6 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
     let x1       = x0 + s.view_width;
     let amp      = s.amplitude;
 
-    const AXIS_H: f32 = 26.0;
-    let full_rect = ui.available_rect_before_wrap();
-    let plot_rect = egui::Rect::from_min_max(
-        full_rect.min,
-        egui::pos2(full_rect.max.x, full_rect.max.y - AXIS_H),
-    );
-    let axis_rect = egui::Rect::from_min_max(
-        egui::pos2(full_rect.min.x, full_rect.max.y - AXIS_H),
-        full_rect.max,
-    );
-
-    let resp    = ui.allocate_rect(full_rect, egui::Sense::click_and_drag());
-    let painter = ui.painter_at(full_rect);
-
-    painter.rect_filled(plot_rect, 0.0, theme::SURFACE);
-    painter.rect_filled(axis_rect, 0.0, theme::AXIS_BG);
-
-    // Coordinate transforms
     let pw = plot_rect.width() as f64;
     let ph = plot_rect.height() as f64;
     let to_px_x = |t: f64| -> f32 {
@@ -121,7 +191,7 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
         (plot_rect.top() as f64 + (y_hi - y) / (y_hi - y_lo) * ph) as f32
     };
 
-    // Time grid + X-axis tick labels (target ~8 ticks; always in seconds)
+    // Time grid + X-axis tick labels (target ~8 ticks; always in seconds).
     let raw_interval = (x1 - x0) / 8.0;
     let exp      = raw_interval.log10().floor();
     let base     = 10f64.powf(exp);
@@ -133,12 +203,10 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
     let mut tick = (x0 / interval).ceil() * interval;
     while tick <= x1 {
         let px = to_px_x(tick);
-        // Vertical grid line (plot area only)
         painter.line_segment(
             [egui::pos2(px, plot_rect.top()), egui::pos2(px, plot_rect.bottom())],
             egui::Stroke::new(0.75, theme::GRID),
         );
-        // Tick mark into the axis strip
         painter.line_segment(
             [egui::pos2(px, axis_rect.top()), egui::pos2(px, axis_rect.top() + 5.0)],
             egui::Stroke::new(1.0, theme::TICK),
@@ -152,7 +220,6 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
         );
         tick += interval;
     }
-    // Unit label at right end of axis
     painter.text(
         egui::pos2(axis_rect.right() - 4.0, axis_rect.center().y + 1.0),
         egui::Align2::RIGHT_CENTER,
@@ -161,7 +228,7 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
         theme::UNIT_LABEL,
     );
 
-    // Channel baselines + inter-channel separator lines
+    // Channel baselines + inter-channel separators.
     for ch in ch_start..ch_end {
         let off = cache.offsets_uv[ch];
         let rh  = cache.row_height_uv;
@@ -179,7 +246,7 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
         }
     }
 
-    // Vertical cursor line
+    // Vertical cursor line.
     if let Some(hover_pos) = ctx.pointer_hover_pos() {
         if plot_rect.contains(hover_pos) {
             painter.line_segment(
@@ -206,17 +273,14 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
         }
     }
 
-    // Annotation markers — a vertical line (or shaded span for duration > 0) at
-    // every onset in view, the selected one drawn bolder.  Labels are drawn
-    // left-to-right (markers are onset-sorted) and skipped when they'd overlap
-    // the previous label, so dense clusters stay readable; the selected label
-    // always shows.  Zooming in reveals the skipped ones.
+    // Annotation markers — vertical line (or shaded span), collision-skipped
+    // labels (the selected one always shows).
     let ann_font = egui::FontId::proportional(theme::text::ANNOTATION);
     let (top, bot) = (plot_rect.top(), plot_rect.bottom());
     let mut last_label_right = f32::NEG_INFINITY;
     for m in s.annotations {
         let end_s = m.onset_s + m.duration_s;
-        if end_s < x0 || m.onset_s > x1 { continue; } // span outside the view
+        if end_s < x0 || m.onset_s > x1 { continue; }
         let px = to_px_x(m.onset_s);
         let width = if m.selected { 2.0 } else { 1.0 };
 
@@ -235,31 +299,35 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
 
         if m.text.is_empty() { continue; }
         let label_x = px + 3.0;
-        if !m.selected && label_x <= last_label_right { continue; } // would overlap
+        if !m.selected && label_x <= last_label_right { continue; }
         let galley = painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), theme::ANNOTATION);
         let lw = galley.size().x;
         painter.galley(egui::pos2(label_x, top + 2.0), galley, theme::ANNOTATION);
-        last_label_right = label_x + lw + 4.0; // 4px gap before the next label
+        last_label_right = label_x + lw + 4.0;
     }
 
-    // Scale bar label — bold-simulated by double-drawing with slight offset
+    // Scale-bar label — faux-bold by double drawing.
     let sb_x    = to_px_x(x1 - (x1 - x0) * 0.005);
     let sb_y    = to_px_y(cache.offsets_uv[ch_end - 1] - cache.row_height_uv * 0.35);
     let sb_text = format_uv(s.uv_per_div);
     let sb_pos  = egui::pos2(sb_x, sb_y);
     let sb_font = egui::FontId::proportional(theme::text::SCALE_BAR);
-    let sb_color = theme::TEXT;
-    painter.text(sb_pos + egui::vec2(0.7, 0.0), egui::Align2::RIGHT_BOTTOM, &sb_text, sb_font.clone(), sb_color);
-    painter.text(sb_pos, egui::Align2::RIGHT_BOTTOM, &sb_text, sb_font, sb_color);
+    painter.text(sb_pos + egui::vec2(0.7, 0.0), egui::Align2::RIGHT_BOTTOM, &sb_text, sb_font.clone(), theme::TEXT);
+    painter.text(sb_pos, egui::Align2::RIGHT_BOTTOM, &sb_text, sb_font, theme::TEXT);
 
     // ── Interactions ─────────────────────────────────────────────────────────
-    let plot_width = resp.rect.width() as f64;
+    let plot_width = plot_rect.width() as f64;
     let time_at = |sx: f32| -> f64 {
         x0 + (sx as f64 - plot_rect.left() as f64) / pw * (x1 - x0)
     };
+    // Any pointer interaction in the plot body focuses this pane.
+    if resp.clicked() || resp.dragged()
+        || (resp.hovered() && ctx.input(|i| i.smooth_scroll_delta.y != 0.0))
+    {
+        cmd.focus_requested = true;
+    }
 
     if s.edit_mode {
-        // Hit-test the pointer against marker onset lines (and spans).
         let hit = |pos: egui::Pos2| -> Option<u64> {
             if !plot_rect.contains(pos) { return None; }
             const HIT: f32 = 6.0;
@@ -278,7 +346,6 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
 
         let pointer = resp.interact_pointer_pos();
 
-        // Live preview of the span being drag-created.
         if let (Some(onset), Some(p)) = (s.pending_onset, pointer) {
             let a = to_px_x(onset);
             let b = p.x.clamp(plot_rect.left(), plot_rect.right());
@@ -296,17 +363,11 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
             }
         }
 
-        // Drag sweeps a new span (markers are never moved by dragging);
-        // a plain click adds an instant marker or selects an existing one.
         if resp.drag_started() {
-            if let Some(p) = pointer {
-                cmd.ann_span_begin = Some(time_at(p.x).max(0.0));
-            }
+            if let Some(p) = pointer { cmd.ann_span_begin = Some(time_at(p.x).max(0.0)); }
         }
         if resp.drag_stopped() {
-            if let Some(p) = pointer {
-                cmd.ann_span_commit = Some(time_at(p.x).max(0.0));
-            }
+            if let Some(p) = pointer { cmd.ann_span_commit = Some(time_at(p.x).max(0.0)); }
         }
         if resp.clicked() {
             if let Some(p) = pointer {
@@ -330,15 +391,83 @@ fn draw_plot(ui: &mut egui::Ui, ctx: &egui::Context, s: &PlotState<'_>) -> AppCm
             if shift {
                 cmd.amp_multiply = Some(if scroll > 0.0 { 1.25 } else { 1.0 / 1.25 });
             } else {
-                let factor     = if scroll > 0.0 { 0.85_f64 } else { 1.0 / 0.85 };
+                let factor      = if scroll > 0.0 { 0.85_f64 } else { 1.0 / 0.85 };
                 let anchor_frac = ctx.input(|i| i.pointer.hover_pos())
-                    .map(|p| ((p.x - resp.rect.left()) / resp.rect.width())
-                        .clamp(0.0, 1.0) as f64)
+                    .map(|p| ((p.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0) as f64)
                     .unwrap_or(0.5);
                 cmd.zoom = Some((factor, anchor_frac));
             }
         }
     }
+}
 
-    cmd
+/// Vertical channel scrollbar within `rect`.
+fn draw_ch_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd: &mut AppCmd) {
+    if s.n_total == 0 { return; }
+    let resp = ui.allocate_rect(rect, egui::Sense::drag());
+    let active = resp.hovered() || resp.dragged();
+    let pad = if active { 1.0_f32 } else { 2.0 };
+    let thumb_color = if s.max_scroll == 0 {
+        theme::SCROLL_THUMB_DISABLED
+    } else if active {
+        theme::SCROLL_THUMB_HOVER
+    } else {
+        theme::SCROLL_THUMB
+    };
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme::SCROLL_TRACK);
+
+    let thumb_frac_top = s.ch_scroll as f32 / s.n_total as f32;
+    let thumb_frac_h   = N_VISIBLE.min(s.n_total) as f32 / s.n_total as f32;
+    let thumb_y = rect.top() + thumb_frac_top * rect.height();
+    let thumb_h = (thumb_frac_h * rect.height()).max(20.0);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad, thumb_y),
+            egui::vec2(rect.width() - pad * 2.0, thumb_h),
+        ),
+        3.0, thumb_color,
+    );
+
+    if resp.drag_started() || resp.dragged() {
+        let base = if resp.drag_started() { s.ch_scroll as f64 } else { s.ch_scroll_f };
+        let delta = if resp.dragged() {
+            resp.drag_delta().y as f64 / rect.height() as f64 * s.n_total as f64
+        } else {
+            0.0
+        };
+        let new_f = (base + delta).clamp(0.0, s.max_scroll as f64);
+        cmd.ch_scroll = Some((new_f.round() as usize, new_f));
+    }
+}
+
+/// Horizontal time scrollbar within `rect`.
+fn draw_h_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd: &mut AppCmd) {
+    let resp = ui.allocate_rect(rect, egui::Sense::drag());
+    let active = resp.hovered() || resp.dragged();
+    let pad = if active { 1.0_f32 } else { 2.0 };
+    let thumb_color = if active { theme::SCROLL_THUMB_HOVER } else { theme::SCROLL_THUMB };
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme::SCROLL_TRACK);
+
+    let thumb_frac_left = (s.view_x0 / s.duration_s) as f32;
+    let thumb_frac_w    = (s.view_width / s.duration_s) as f32;
+    let thumb_x = rect.left() + thumb_frac_left * rect.width();
+    let thumb_w = (thumb_frac_w * rect.width()).max(20.0);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(thumb_x, rect.top() + pad),
+            egui::vec2(thumb_w, rect.height() - pad * 2.0),
+        ),
+        3.0, thumb_color,
+    );
+
+    if resp.dragged() {
+        let dx = resp.drag_delta().x as f64;
+        let new_x0 = (s.view_x0 + dx / rect.width() as f64 * s.duration_s)
+            .clamp(0.0, (s.duration_s - s.view_width).max(0.0));
+        cmd.new_view_x0 = Some(new_x0);
+    }
 }

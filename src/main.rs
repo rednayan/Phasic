@@ -7,7 +7,7 @@ mod ui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Explore Signals")
+            .with_title("G-Signals")
             .with_inner_size([1280.0, 720.0]),
         ..Default::default()
     };

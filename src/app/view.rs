@@ -1,0 +1,150 @@
+use std::sync::Arc;
+use eframe::egui;
+use crate::data::PlotCache;
+use super::Document;
+
+/// A viewport onto a `Document`: its own zoom / pan / amplitude / channel scroll
+/// plus the detail-window decode pipeline that feeds it.  Multiple `PlotView`s
+/// can target the same document at different viewports (each decodes its own
+/// window); document-level data (source, overview, row scale, edits) is shared.
+pub(crate) struct PlotView {
+    /// The document this view renders.
+    pub(crate) doc:            super::DocId,
+    /// Cache currently drawn — an adaptively-decoded window or the shared overview.
+    pub(crate) cache:          Option<Arc<PlotCache>>,
+    /// Time window currently rendered in `cache` (its decoded extent).
+    pub(crate) decoded_window: (f64, f64),
+    /// In-flight async window decode: (PlotCache, window_start, window_end).
+    pub(crate) decode_rx:      Option<std::sync::mpsc::Receiver<(PlotCache, f64, f64)>>,
+    /// Window the in-flight decode covers (avoids redundant spawns).
+    pub(crate) pending_window: Option<(f64, f64)>,
+    /// Whether the initial view width has been fitted to the file duration.
+    pub(crate) initialized:    bool,
+    // ── Viewport ──────────────────────────────────────────────────────────────
+    pub(crate) ch_scroll:      usize,
+    pub(crate) ch_scroll_f:    f64,
+    pub(crate) view_x0:        f64,
+    pub(crate) view_width:     f64,
+    pub(crate) amplitude:      f64,
+}
+
+impl PlotView {
+    /// A fresh viewport onto `doc`, fitted to the file on first decode.
+    pub(crate) fn new(doc: super::DocId) -> Self {
+        Self {
+            doc,
+            cache:          None,
+            decoded_window: (f64::INFINITY, f64::INFINITY),
+            decode_rx:      None,
+            pending_window: None,
+            initialized:    false,
+            ch_scroll:      0,
+            ch_scroll_f:    0.0,
+            view_x0:        0.0,
+            view_width:     1.0,
+            amplitude:      1.0,
+        }
+    }
+}
+
+impl PlotView {
+    /// Receive a finished background window decode and swap it in.
+    pub(crate) fn poll_window_decode(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.decode_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok((cache, ws, we)) => {
+                self.cache          = Some(Arc::new(cache));
+                self.decoded_window = (ws, we);
+                self.decode_rx      = None;
+                self.pending_window = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.decode_rx      = None;
+                self.pending_window = None;
+            }
+        }
+    }
+
+    /// Ensure `cache` holds a window appropriate for this view's viewport,
+    /// decoding (sync or async) when the existing one no longer covers it
+    /// densely enough.  Shared document state (overview, canonical row scale) is
+    /// read/updated through `doc`.
+    pub(crate) fn update_window(&mut self, doc: &mut Document) {
+        let Some(src) = doc.source.clone() else { return };
+        let dur = src.duration_s();
+        if dur <= 0.0 { return; }
+
+        // On first sight of the loaded file, fit the view to a default window.
+        if !self.initialized {
+            self.view_width = dur.min(30.0);
+            self.initialized = true;
+        }
+
+        // Match the clamping that view normalization applies later this frame.
+        let view_w   = self.view_width.clamp(dur * 1e-4, dur);
+        let view_x0  = self.view_x0.clamp(0.0, (dur - view_w).max(0.0));
+        let view_end = (view_x0 + view_w).min(dur);
+
+        // A window is adequate when it spatially covers the view AND is still
+        // fine-grained enough — re-decode once the user zooms in past ~2.5×.
+        let adequate = |(ws, we): (f64, f64)| -> bool {
+            ws.is_finite()
+                && view_x0 >= ws
+                && view_end <= we
+                && view_w >= (we - ws) * 0.4
+        };
+
+        if adequate(self.decoded_window) { return; }
+        if self.pending_window.is_some_and(adequate) { return; }
+
+        // Decode the view plus a 50% margin each side (so small pans are free).
+        let margin = view_w * 0.5;
+        let ws = (view_x0  - margin).max(0.0);
+        let we = (view_end + margin).min(dur);
+
+        // Near-full view: the overview already has the right resolution.  If it
+        // isn't built yet, keep whatever is on screen — it will arrive shortly.
+        if we - ws >= dur * 0.98 {
+            if let Some(ov) = doc.overview.clone() {
+                self.cache          = Some(ov);
+                self.decoded_window = (0.0, dur);
+                self.decode_rx      = None;
+                self.pending_window = None;
+            }
+            return;
+        }
+
+        // Canonical vertical scale: fixed by the first decoded window (or the
+        // overview if it landed first) so baselines never shift between windows.
+        let row_h = doc.row_height.or_else(|| doc.overview.as_deref().map(|o| o.row_height_uv));
+
+        if src.window_bytes(ws, we) <= super::SYNC_BYTES {
+            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
+            doc.row_height.get_or_insert(cache.row_height_uv);
+            self.cache          = Some(Arc::new(cache));
+            self.decoded_window = (ws, we);
+            self.decode_rx      = None;
+            self.pending_window = None;
+        } else {
+            // While the overview is still building, don't launch a competing
+            // near-full decode — just wait for it.  It covers wide views and
+            // lands within ~2 s; spawning here would only slow it down.
+            if doc.overview_rx.is_some() { return; }
+
+            // Keep the overview (if any) on screen while the larger window decodes.
+            if let Some(ov) = doc.overview.clone() {
+                self.cache          = Some(ov);
+                self.decoded_window = (0.0, dur);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.decode_rx      = Some(rx); // drops old rx → cancels stale decode
+            self.pending_window = Some((ws, we));
+            std::thread::spawn(move || {
+                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
+                let _ = tx.send((cache, ws, we));
+            });
+        }
+    }
+}

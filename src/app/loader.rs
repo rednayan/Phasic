@@ -21,12 +21,12 @@ impl super::App {
     }
 
     /// Append each path as a new document loaded on its own background thread,
-    /// record it in the recent list, and focus the first newly-opened file.
+    /// open a pane for it, and focus the first newly-opened file.
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        let first_new = self.documents.len();
+        let mut first_focus = None;
         for path in paths {
             self.add_recent(&path);
             let file_name = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
@@ -47,11 +47,30 @@ impl super::App {
                 };
                 let _ = tx.send(result.map(LoadMsg::Loaded));
             });
-            self.documents.push(Document::loading(file_name, rx));
+            let id = self.next_doc_id;
+            self.next_doc_id += 1;
+            self.documents.push(Document::loading(id, file_name, rx));
+            self.add_pane(id); // creates + focuses a pane
+            first_focus.get_or_insert(self.focused);
         }
-
-        self.active    = first_new;
+        self.focused = first_focus.flatten();
         self.show_info = false;
+    }
+
+    /// Open any `.bdf` / `.csv` files dropped onto the window.
+    pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| matches!(
+                    p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+                    Some("bdf") | Some("csv"),
+                ))
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.open_paths(dropped);
+        }
     }
 
     /// Load persisted UI state (recent files + sidebar) at startup.
@@ -85,144 +104,30 @@ impl super::App {
         self.recent.truncate(RECENT_MAX);
     }
 
-    /// Close document `i`, keeping `active` pointing at a sensible neighbour.
-    pub(crate) fn close_document(&mut self, i: usize) {
-        if i >= self.documents.len() {
-            return;
+    /// Close a file: remove the document and every pane showing it.
+    pub(crate) fn close_document(&mut self, id: super::DocId) {
+        let panes: Vec<egui_tiles::TileId> = self.tree.tiles.iter()
+            .filter_map(|(tid, tile)| match tile {
+                egui_tiles::Tile::Pane(v) if v.doc == id => Some(*tid),
+                _ => None,
+            })
+            .collect();
+        for tid in panes {
+            self.remove_pane(tid);
         }
-        self.documents.remove(i);
-        if self.active > i {
-            self.active -= 1;
-        } else if self.active >= self.documents.len() {
-            self.active = self.documents.len().saturating_sub(1);
-        }
+        self.documents.retain(|d| d.id != id);
+        self.reconcile_focus();
     }
 
-    /// Move document `from` to insertion index `to` (in the pre-move list),
-    /// keeping `active` on the same file.
-    pub(crate) fn move_document(&mut self, from: usize, to: usize) {
-        let len = self.documents.len();
-        if from >= len {
-            return;
-        }
-        let insert = (if to > from { to - 1 } else { to }).min(len - 1);
-        if insert == from {
-            return;
-        }
-        let was_active = self.active;
-        let doc = self.documents.remove(from);
-        self.documents.insert(insert, doc);
-
-        // Re-point `active` at the document it referred to before the move.
-        self.active = if was_active == from {
-            insert
-        } else {
-            let mut p = if was_active > from { was_active - 1 } else { was_active };
-            if p >= insert { p += 1; }
-            p
-        };
-    }
 }
 
 impl Document {
-    /// Receive a finished background window decode and swap it in.
-    pub(crate) fn poll_window_decode(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.decode_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok((cache, ws, we)) => {
-                self.cache          = Some(Arc::new(cache));
-                self.decoded_window = (ws, we);
-                self.decode_rx      = None;
-                self.pending_window = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.decode_rx      = None;
-                self.pending_window = None;
-            }
-        }
-    }
-
-    /// Ensure `cache` holds a window appropriate for the current view, decoding
-    /// (sync or async) when the existing one no longer covers it densely enough.
-    pub(crate) fn update_window(&mut self, src: &Arc<dyn crate::io::SignalSource>) {
-        let dur = src.duration_s();
-        if dur <= 0.0 { return; }
-
-        // Match the clamping that view normalization applies later this frame.
-        let view_w   = self.view_width.clamp(dur * 1e-4, dur);
-        let view_x0  = self.view_x0.clamp(0.0, (dur - view_w).max(0.0));
-        let view_end = (view_x0 + view_w).min(dur);
-
-        // A window is adequate when it spatially covers the view AND is still
-        // fine-grained enough — re-decode once the user zooms in past ~2.5×.
-        let adequate = |(ws, we): (f64, f64)| -> bool {
-            ws.is_finite()
-                && view_x0 >= ws
-                && view_end <= we
-                && view_w >= (we - ws) * 0.4
-        };
-
-        if adequate(self.decoded_window) { return; }
-        if self.pending_window.is_some_and(adequate) { return; }
-
-        // Decode the view plus a 50% margin each side (so small pans are free).
-        let margin = view_w * 0.5;
-        let ws = (view_x0  - margin).max(0.0);
-        let we = (view_end + margin).min(dur);
-
-        // Near-full view: the overview already has the right resolution.  If it
-        // isn't built yet, keep whatever is on screen — it will arrive shortly.
-        if we - ws >= dur * 0.98 {
-            if let Some(ov) = self.overview.clone() {
-                self.cache          = Some(ov);
-                self.decoded_window = (0.0, dur);
-                self.decode_rx      = None;
-                self.pending_window = None;
-            }
-            return;
-        }
-
-        // Canonical vertical scale: fixed by the first decoded window (or the
-        // overview if it landed first) so baselines never shift between windows.
-        let row_h = self.row_height.or_else(|| self.overview.as_deref().map(|o| o.row_height_uv));
-
-        if src.window_bytes(ws, we) <= super::SYNC_BYTES {
-            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
-            self.row_height.get_or_insert(cache.row_height_uv);
-            self.cache          = Some(Arc::new(cache));
-            self.decoded_window = (ws, we);
-            self.decode_rx      = None;
-            self.pending_window = None;
-        } else {
-            // While the overview is still building, don't launch a competing
-            // near-full decode — just wait for it.  It covers wide views and
-            // lands within ~2 s; spawning here would only slow it down.
-            if self.overview_rx.is_some() { return; }
-
-            // Keep the overview (if any) on screen while the larger window decodes.
-            if let Some(ov) = self.overview.clone() {
-                self.cache          = Some(ov);
-                self.decoded_window = (0.0, dur);
-            }
-            let src = Arc::clone(src);
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.decode_rx      = Some(rx); // drops old rx → cancels stale decode
-            self.pending_window = Some((ws, we));
-            std::thread::spawn(move || {
-                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
-                let _ = tx.send((cache, ws, we));
-            });
-        }
-    }
-
     /// Kick off the whole-file overview build once the first window has fixed
     /// the canonical scale.  Runs once per file, on a background thread.
-    pub(crate) fn ensure_overview(&mut self, src: &Arc<dyn crate::io::SignalSource>) {
+    pub(crate) fn ensure_overview(&mut self) {
         if self.overview.is_some() || self.overview_rx.is_some() { return; }
         let Some(row_h) = self.row_height else { return }; // wait for first window
-        let src = Arc::clone(src);
+        let Some(src) = self.source.clone() else { return };
         let dur = src.duration_s();
         let (tx, rx) = std::sync::mpsc::channel();
         self.overview_rx = Some(rx);
@@ -234,9 +139,9 @@ impl Document {
 
     /// Parse the file's annotations once, off-thread (BDF scans the whole
     /// annotation channel; CSV returns its already-parsed markers).
-    pub(crate) fn ensure_annotations(&mut self, src: &Arc<dyn crate::io::SignalSource>) {
+    pub(crate) fn ensure_annotations(&mut self) {
         if self.annotations_done || self.annotations_rx.is_some() { return; }
-        let src = Arc::clone(src);
+        let Some(src) = self.source.clone() else { return };
         let (tx, rx) = std::sync::mpsc::channel();
         self.annotations_rx = Some(rx);
         std::thread::spawn(move || {
@@ -284,8 +189,8 @@ impl Document {
         let load_result = self.loading.as_ref().map(|rx| rx.try_recv());
         match load_result {
             Some(Ok(Ok(LoadMsg::Loaded(source)))) => {
-                // Cache stays None — update_window decodes the first window
-                // synchronously this same frame, then ensure_overview kicks off
+                // The view's first `update_window` decodes the first window this
+                // same frame and fits its width; `ensure_overview` then kicks off
                 // the background overview build.
                 self.info = Some(crate::ui::FileInfo {
                     name:       self.file_name.clone().unwrap_or_default(),
@@ -293,10 +198,8 @@ impl Document {
                     start_time: source.start_time(),
                     size_bytes: source.file_size(),
                 });
-                self.view_width     = source.duration_s().min(30.0);
-                self.source         = Some(Arc::from(source));
-                self.decoded_window = (f64::INFINITY, f64::INFINITY);
-                self.loading        = None;
+                self.source  = Some(Arc::from(source));
+                self.loading = None;
                 ctx.request_repaint();
             }
             Some(Ok(Err(e))) => {

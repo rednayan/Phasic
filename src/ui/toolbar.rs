@@ -53,6 +53,13 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
 
             ui.horizontal(|ui| {
                 // ── Left: file actions ────────────────────────────────────────
+                if ui
+                    .add(egui::Button::new(icon::SIDEBAR_SIMPLE).frame(false))
+                    .on_hover_text("Toggle inspector panel")
+                    .clicked()
+                {
+                    cmd.toggle_sidebar = true;
+                }
                 if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
                     cmd.open_file = true;
                 }

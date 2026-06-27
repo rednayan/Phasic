@@ -3,34 +3,28 @@ use crate::data::PlotCache;
 use super::edits::Edits;
 use super::LoadMsg;
 
-/// One open file: its signal source, decode pipeline, caches, metadata, and its
-/// own view state (zoom / pan / amplitude / channel scroll).  Everything here is
-/// per-file, so multiple `Document`s can coexist and the UI just points at one.
+/// One open file: its signal source, shared whole-file overview, metadata, and
+/// non-destructive edit overlay.  Viewport state and the per-view detail decode
+/// live in `PlotView` (`view.rs`), so several views can target one document.
 ///
-/// The `source` is treated as read-only; future editing will layer on top of a
-/// `Document` (channel map, crop range, annotations) rather than mutate it.
+/// The `source` is treated as read-only; editing layers on top of a `Document`
+/// (annotations now; channel map / crop / filters later) rather than mutating it.
 ///
-/// Loading, decoding, and annotation parsing live in `loader.rs` (`impl
-/// Document`); this file owns the data definition and construction only.
+/// Loading, overview building, and annotation parsing live in `loader.rs`
+/// (`impl Document`); this file owns the data definition and construction only.
 pub(crate) struct Document {
-    /// Current rendering cache — the overview or an adaptively-decoded window.
-    pub(crate) cache:          Option<Arc<PlotCache>>,
+    /// Stable identity — panes reference their document by this id.
+    pub(crate) id:            super::DocId,
     /// Whole-file min/max envelope, built in the background after load; used at
     /// full zoom-out and as the on-screen fallback while a window decodes.
     pub(crate) overview:       Option<Arc<PlotCache>>,
     /// In-flight background overview build.
     pub(crate) overview_rx:    Option<std::sync::mpsc::Receiver<PlotCache>>,
     /// Canonical vertical scale (µV per row), fixed by the first decoded window
-    /// so baselines don't shift as windows/overview swap in.
+    /// so baselines don't shift across views/windows of this file.
     pub(crate) row_height:     Option<f64>,
     /// Kept for on-demand window decoding when zoomed in (BDF mmap or CSV RAM).
     pub(crate) source:         Option<Arc<dyn crate::io::SignalSource>>,
-    /// Time window currently rendered in `cache` (its decoded extent).
-    pub(crate) decoded_window: (f64, f64),
-    /// In-flight async window decode: (PlotCache, window_start, window_end).
-    pub(crate) decode_rx:      Option<std::sync::mpsc::Receiver<(PlotCache, f64, f64)>>,
-    /// Window the in-flight decode covers (avoids redundant spawns).
-    pub(crate) pending_window: Option<(f64, f64)>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
     pub(crate) file_name:      Option<String>,
     /// Static file metadata for the info panel; built when the source loads.
@@ -50,29 +44,21 @@ pub(crate) struct Document {
     pub(crate) dirty:          bool,
     /// Currently selected annotation (by stable id), for plot/window editing.
     pub(crate) selected:       Option<u64>,
-    // ── Per-file view state ───────────────────────────────────────────────────
-    pub(crate) ch_scroll:      usize,
-    pub(crate) ch_scroll_f:    f64,
-    pub(crate) view_x0:        f64,
-    pub(crate) view_width:     f64,
-    pub(crate) amplitude:      f64,
 }
 
 impl Document {
     /// A freshly-opened document awaiting its background load.
     pub(crate) fn loading(
+        id:        super::DocId,
         file_name: Option<String>,
         rx:        std::sync::mpsc::Receiver<Result<LoadMsg, String>>,
     ) -> Self {
         Self {
-            cache:          None,
+            id,
             overview:       None,
             overview_rx:    None,
             row_height:     None,
             source:         None,
-            decoded_window: (f64::INFINITY, f64::INFINITY),
-            decode_rx:      None,
-            pending_window: None,
             loading:        Some(rx),
             file_name,
             info:           None,
@@ -84,11 +70,6 @@ impl Document {
             redo:             Vec::new(),
             dirty:            false,
             selected:         None,
-            ch_scroll:      0,
-            ch_scroll_f:    0.0,
-            view_x0:        0.0,
-            view_width:     1.0,
-            amplitude:      1.0,
         }
     }
 

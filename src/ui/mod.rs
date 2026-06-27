@@ -1,9 +1,7 @@
 pub mod annotations;
 pub mod info;
-pub mod labels;
 pub mod plot;
-pub mod scrollbars;
-pub mod tabs;
+pub mod side_panel;
 pub mod theme;
 pub mod toolbar;
 
@@ -73,4 +71,8 @@ pub struct AppCmd {
     pub ann_span_begin: Option<f64>,
     /// Finish the drag-to-create span at this end time (release).
     pub ann_span_commit: Option<f64>,
+    /// The plot body was interacted with this frame (focus this pane).
+    pub focus_requested: bool,
+    /// Toggle the left inspector panel's visibility.
+    pub toggle_sidebar: bool,
 }
