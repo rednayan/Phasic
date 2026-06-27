@@ -1,10 +1,63 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use eframe::egui;
+use crate::io::Annotation;
 use super::{Document, LoadMsg};
 
 /// Most-recent-files list cap.
 const RECENT_MAX: usize = 10;
+
+/// Remap annotations onto a concatenation of `regions` (each `(start, end)`):
+/// onset becomes the summed length of prior regions plus its offset within its
+/// region; annotations in no region are dropped.  Empty `regions` = unchanged.
+fn remap_annotations(anns: &[Annotation], regions: &[(f64, f64)]) -> Vec<Annotation> {
+    if regions.is_empty() {
+        return anns.to_vec();
+    }
+    anns.iter().filter_map(|a| {
+        let mut base = 0.0;
+        for &(s, e) in regions {
+            if a.onset_s >= s && a.onset_s <= e {
+                return Some(Annotation {
+                    onset_s:    base + (a.onset_s - s),
+                    duration_s: a.duration_s.min(e - a.onset_s).max(0.0),
+                    text:       a.text.clone(),
+                });
+            }
+            base += e - s;
+        }
+        None
+    }).collect()
+}
+
+/// Merge overlapping or touching `(start, end)` ranges into disjoint ones, in
+/// time order.  Used for concatenate-export so the stitched file matches the
+/// plot (which already merges) and shared samples aren't written twice.
+fn merge_ranges(mut r: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    r.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(r.len());
+    for (s, e) in r {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => { if e > last.1 { last.1 = e; } }
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// `<dir>/<stem>_NN_<region>.<ext>` for a per-region export.  The 1-based index
+/// `NN` guarantees a distinct file per region even when names repeat (e.g. the
+/// default "crop"); the region name is sanitised to a safe filename fragment.
+fn region_path(template: &Path, index: usize, region: &str) -> PathBuf {
+    let dir  = template.parent().unwrap_or(Path::new("."));
+    let stem = template.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
+    let ext  = template.extension().and_then(|e| e.to_str()).unwrap_or("bdf");
+    let safe: String = region.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let safe = if safe.trim_matches('_').is_empty() { "region".to_string() } else { safe };
+    dir.join(format!("{stem}_{index:02}_{safe}.{ext}"))
+}
 
 impl super::App {
     /// Open one or more files via the native dialog.
@@ -102,6 +155,102 @@ impl super::App {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT_MAX);
+    }
+
+    /// Begin an export of the focused document.  With crop regions present the
+    /// caller chooses the mode via the export-choice window; with none we go
+    /// straight to a single full-file export.
+    pub(crate) fn request_export(&mut self) {
+        if self.saving.is_some() { return; }
+        let has_crops = self.focused_doc().is_some_and(|d| !d.edits.crops.is_empty());
+        if has_crops {
+            self.show_export_choice = true;
+        } else {
+            self.do_export(super::ExportMode::Single);
+        }
+    }
+
+    /// Run the export (format defaults to the source format).  Reads full-res
+    /// signal + edits off-thread and writes one file (`Single`: full, or all crop
+    /// regions concatenated) or one file per crop region (`PerRegion`).
+    pub(crate) fn do_export(&mut self, mode: super::ExportMode) {
+        if self.saving.is_some() { return; }
+        let Some(doc) = self.focused_doc() else { return };
+        let Some(source) = doc.source.clone() else { return };
+        let id = doc.id;
+        let ext = if source.format() == "BDF" { "bdf" } else { "csv" };
+        let default_name = doc.file_name.clone().unwrap_or_else(|| format!("export.{ext}"));
+        let annotations = doc.edits.annotations_io();
+        let proj: Option<Vec<(usize, String)>> = doc.edits.channels.as_ref().map(|c|
+            c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect());
+        // Crop regions with names (for per-region filenames).
+        let regions: Vec<(f64, f64, String)> = doc.edits.crops.iter()
+            .map(|c| (c.start_s, c.end_s, c.name.clone())).collect();
+
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export to a new file")
+            .set_file_name(&default_name)
+            .add_filter(source.format(), &[ext])
+            .save_file()
+        else {
+            return;
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut data = source.export();
+            if let Some(p) = proj { data = data.project_channels(&p); }
+
+            let res: Result<(), String> = match mode {
+                super::ExportMode::Single => {
+                    // Merge overlapping/touching regions so the concatenation has
+                    // no duplicated samples and matches the plot.
+                    let ranges = merge_ranges(regions.iter().map(|(s, e, _)| (*s, *e)).collect());
+                    let out = if ranges.is_empty() { data } else { data.with_regions(&ranges) };
+                    let anns = remap_annotations(&annotations, &ranges);
+                    crate::io::writer::write(&path, &out, &anns).map_err(|e| e.to_string())
+                }
+                super::ExportMode::PerRegion => {
+                    let mut result = Ok(());
+                    for (i, (s, e, name)) in regions.iter().enumerate() {
+                        let one = [(*s, *e)];
+                        let out = data.with_regions(&one);
+                        let anns = remap_annotations(&annotations, &one);
+                        let p = region_path(&path, i + 1, name);
+                        if let Err(err) = crate::io::writer::write(&p, &out, &anns) {
+                            result = Err(format!("{}: {err}", p.display()));
+                            break;
+                        }
+                    }
+                    result
+                }
+            };
+            let _ = tx.send(res);
+        });
+        self.save_error = None;
+        self.saving = Some((id, rx));
+    }
+
+    /// Poll the in-flight export; on success, clear the document's dirty flag.
+    pub(crate) fn poll_save(&mut self, ctx: &eframe::egui::Context) {
+        let Some((id, rx)) = self.saving.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(result) => {
+                let id = *id;
+                match result {
+                    Ok(()) => {
+                        if let Some(d) = self.documents.iter_mut().find(|d| d.id == id) {
+                            d.dirty = false;
+                        }
+                    }
+                    Err(e) => self.save_error = Some(e),
+                }
+                self.saving = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.saving = None; }
+        }
     }
 
     /// Close a file: remove the document and every pane showing it.

@@ -113,11 +113,39 @@ impl CsvData {
             *slot = it.next().map_or(0.0, |f| fast_float::parse(f.trim_ascii()).unwrap_or(0.0));
         }
     }
+
+    /// Parse every row into per-channel sample vectors for export.
+    fn export_data(&self) -> crate::io::ExportData {
+        let n_ch = self.channel_names.len();
+        let mut chans: Vec<Vec<f32>> = (0..n_ch).map(|_| Vec::with_capacity(self.n_samples)).collect();
+        let mut buf = vec![0.0f32; n_ch];
+        for row in 0..self.n_samples {
+            self.parse_row(row, &mut buf);
+            for ch in 0..n_ch { chans[ch].push(buf[ch]); }
+        }
+        let channels = self.channel_names.iter().cloned().zip(chans)
+            .map(|(name, samples)| crate::io::ExportChannel {
+                name,
+                unit: "uV".to_string(),
+                samples,
+                bdf: None,
+            })
+            .collect();
+        crate::io::ExportData {
+            channels,
+            sfreq: self.sfreq,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: None,
+            n_samples: self.n_samples,
+        }
+    }
 }
 
 impl crate::io::SignalSource for CsvData {
     fn duration_s(&self) -> f64 { self.duration_s }
     fn format(&self) -> &'static str { "CSV" }
+    fn export(&self) -> crate::io::ExportData { self.export_data() }
     fn start_time(&self) -> Option<String> { None }
     fn file_size(&self) -> u64 { self.mmap.len() as u64 }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.annotations.clone() }

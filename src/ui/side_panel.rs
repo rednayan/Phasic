@@ -15,15 +15,30 @@ pub struct FileEntry<'a> {
     pub dirty:   bool,
 }
 
+/// One channel row in the Channels section (display order).
+pub struct ChannelRow<'a> {
+    pub name:      &'a str,
+    pub visible:   bool,
+    /// Currently scrolled into view in the focused plot.
+    pub on_screen: bool,
+}
+
 /// Inputs for the panel, derived from app state each frame.
 pub struct SidePanelData<'a> {
-    pub files:       &'a [FileEntry<'a>],
+    pub files:        &'a [FileEntry<'a>],
     /// Index of the focused file, or `usize::MAX` if none.
-    pub active_file: usize,
-    /// Channel names of the focused file (empty if none / not loaded).
-    pub channels:    &'a [String],
-    /// Which channel rows are currently on screen in the focused plot.
-    pub ch_visible:  std::ops::Range<usize>,
+    pub active_file:  usize,
+    /// Channels of the focused file in display order (empty if none / loading).
+    pub channels:     &'a [ChannelRow<'a>],
+    /// Which channel row is currently being renamed inline.
+    pub channel_edit: Option<usize>,
+}
+
+/// Mutable edit buffers the panel writes into, owned by the app.
+pub struct PanelBuffers<'a> {
+    pub ch_name:    &'a mut String,
+    /// One-shot focus of the rename field on the frame editing begins.
+    pub ch_focus:   bool,
 }
 
 /// Per-section expanded/collapsed state, owned by the app.
@@ -40,10 +55,18 @@ impl Default for Sections {
 /// What the user did in the panel this frame.
 #[derive(Default)]
 pub struct SidePanelResult {
-    pub file_activate: Option<usize>,
-    pub file_close:    Option<usize>,
-    /// Scroll the focused plot so this channel index is at the top.
-    pub channel_jump:  Option<usize>,
+    pub file_activate:  Option<usize>,
+    pub file_close:     Option<usize>,
+    /// Show/hide a channel (by display index).
+    pub channel_toggle: Option<usize>,
+    /// Drag-reorder: move channel `.0` to insertion index `.1` (pre-move list).
+    pub channel_reorder: Option<(usize, usize)>,
+    /// Single-click: scroll this channel into view in the focused plot.
+    pub channel_jump:   Option<usize>,
+    /// Double-click: start renaming a channel inline.
+    pub channel_begin_rename:  Option<usize>,
+    /// Commit a channel's new name.
+    pub channel_commit_rename: Option<(usize, String)>,
 }
 
 const HEADER_H: f32 = 24.0;
@@ -53,6 +76,7 @@ pub fn show(
     ctx:      &egui::Context,
     data:     &SidePanelData<'_>,
     sections: &mut Sections,
+    bufs:     &mut PanelBuffers<'_>,
 ) -> SidePanelResult {
     let mut res = SidePanelResult::default();
 
@@ -89,7 +113,7 @@ pub fn show(
                 .show_inside(ui, |ui| {
                     toggle_ch = section_header(ui, "CHANNELS", ch_open);
                     if ch_open {
-                        channels_body(ui, data, &mut res);
+                        channels_body(ui, data, bufs.ch_name, bufs.ch_focus, &mut res);
                     }
                 });
             if toggle_ch { sections.channels = !sections.channels; }
@@ -154,34 +178,79 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
     });
 }
 
-fn channels_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
+fn channels_body(
+    ui:       &mut egui::Ui,
+    data:     &SidePanelData<'_>,
+    ch_buf:   &mut String,
+    ch_focus: bool,
+    res:      &mut SidePanelResult,
+) {
     if data.channels.is_empty() {
         ui.add_space(theme::space::SM);
         ui.label(egui::RichText::new("No file focused.").color(theme::TEXT_FAINT).small());
         return;
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (i, name) in data.channels.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), ROW_H), egui::Sense::click(),
-            );
-            let visible = data.ch_visible.contains(&i);
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
-            } else if visible {
-                ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
-            }
-            let color = if visible { theme::TEXT } else { theme::TEXT_MUTED };
-            ui.painter().text(
-                egui::pos2(rect.left() + 8.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::proportional(theme::text::BODY),
-                color,
-            );
-            if resp.on_hover_text("Scroll this channel into view").clicked() {
-                res.channel_jump = Some(i);
-            }
+        for (i, row) in data.channels.iter().enumerate() {
+            ui.horizontal(|ui| {
+                // Show/hide.
+                let mut vis = row.visible;
+                if ui.checkbox(&mut vis, "").on_hover_text("Show / hide").changed() {
+                    res.channel_toggle = Some(i);
+                }
+
+                // Inline rename for the row being edited.
+                if data.channel_edit == Some(i) {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(ch_buf).desired_width(f32::INFINITY),
+                    );
+                    if ch_focus { resp.request_focus(); }
+                    if resp.lost_focus() {
+                        res.channel_commit_rename = Some((i, ch_buf.clone()));
+                    }
+                    return;
+                }
+
+                // Name cell: drag = reorder, single-click = jump, double = rename.
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), ROW_H),
+                    egui::Sense::click_and_drag(),
+                );
+                if row.on_screen {
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+                }
+                let color = if row.visible { theme::TEXT } else { theme::TEXT_FAINT };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 6.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    row.name,
+                    egui::FontId::proportional(theme::text::BODY),
+                    color,
+                );
+
+                resp.dnd_set_drag_payload(i);
+                if resp.double_clicked() {
+                    res.channel_begin_rename = Some(i);
+                } else if resp.clicked() {
+                    res.channel_jump = Some(i);
+                }
+
+                // Insertion marker + drop while another row is dragged over this.
+                if let (Some(p), Some(_)) = (
+                    ui.input(|inp| inp.pointer.interact_pos()),
+                    resp.dnd_hover_payload::<usize>(),
+                ) {
+                    let before = p.y < rect.center().y;
+                    let y = if before { rect.top() } else { rect.bottom() };
+                    ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, theme::ACCENT));
+                    if let Some(from) = resp.dnd_release_payload::<usize>() {
+                        let to = if before { i } else { i + 1 };
+                        res.channel_reorder = Some((*from, to));
+                    }
+                }
+            });
         }
     });
 }

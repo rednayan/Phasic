@@ -3,9 +3,8 @@ use rayon::prelude::*;
 pub struct PlotCache {
     pub timestamps: Vec<f64>,
     /// traces[channel][point], mean-subtracted µV — NO stacking offset applied
+    /// (the plot computes per-display-row stacking offsets after projection).
     pub traces: Vec<Vec<f64>>,
-    /// Per-channel Y offset in µV for stacking (apply at draw time)
-    pub offsets_uv: Vec<f64>,
     pub channel_names: Vec<String>,
     pub row_height_uv: f64,
     pub n_channels: usize,
@@ -73,14 +72,9 @@ pub fn assemble_cache(
         let base = sr.get(p90).map_or(10.0, |&r| (r * 1.25).max(10.0));
         super::pick_round_scale(base)
     });
-    let offsets_uv: Vec<f64> = (0..n_ch)
-        .map(|i| (n_ch - 1 - i) as f64 * row_height_uv)
-        .collect();
-
     PlotCache {
         timestamps,
         traces,
-        offsets_uv,
         channel_names: channel_names.to_vec(),
         row_height_uv,
         n_channels: n_ch,
@@ -103,7 +97,6 @@ pub fn empty_cache(
     PlotCache {
         timestamps: Vec::new(),
         traces: (0..n_ch).map(|_| Vec::new()).collect(),
-        offsets_uv: (0..n_ch).map(|i| (n_ch - 1 - i) as f64 * row_height_uv).collect(),
         channel_names: channel_names.to_vec(),
         row_height_uv,
         n_channels: n_ch,

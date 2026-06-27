@@ -3,7 +3,7 @@ use eframe::egui;
 use egui_tiles::Tile;
 use crate::data::PlotCache;
 use crate::ui::side_panel;
-use crate::ui::{AppCmd, N_VISIBLE};
+use crate::ui::{AppCmd, PlotMode, N_VISIBLE};
 
 mod document;
 mod edits;
@@ -36,6 +36,15 @@ pub(crate) enum LoadMsg {
     Loaded(Box<dyn crate::io::SignalSource>),
 }
 
+/// How crop regions are written on export.
+#[derive(Clone, Copy)]
+pub(crate) enum ExportMode {
+    /// One file — the whole recording, or all crop regions concatenated.
+    Single,
+    /// One file per crop region.
+    PerRegion,
+}
+
 pub struct App {
     /// Open files (data layer), keyed by stable `DocId`.
     pub(crate) documents:   Vec<Document>,
@@ -51,9 +60,23 @@ pub struct App {
     pub(crate) sidebar_collapsed: bool,
     /// Per-section expand/collapse state of the inspector.
     pub(crate) sections:    side_panel::Sections,
-    pub(crate) annotation_edit_mode: bool,
+    /// Channel inline-rename state (display index + buffer + one-shot focus).
+    pub(crate) ch_edit_idx:   Option<usize>,
+    pub(crate) ch_edit_buf:   String,
+    pub(crate) ch_edit_focus: bool,
+    /// Whether the crop-regions window is open.
+    pub(crate) show_crops:     bool,
+    /// Crop-region inline-edit buffers (which region + name/start/end + focus).
+    pub(crate) crop_buf_id:    Option<u64>,
+    pub(crate) crop_name_buf:  String,
+    pub(crate) crop_start_buf: f64,
+    pub(crate) crop_end_buf:   f64,
+    /// What a plot-body drag does (pan / annotate / crop).
+    pub(crate) plot_mode: crate::ui::PlotMode,
     /// Onset of an in-progress drag-to-create span, if any.
     pub(crate) ann_pending_onset: Option<f64>,
+    /// Anchor of an in-progress crop drag, if any.
+    pub(crate) crop_pending: Option<f64>,
     /// Working buffers for the selected annotation's inline editor.
     pub(crate) ann_buf_id:       Option<u64>,
     pub(crate) ann_onset_buf:    f64,
@@ -61,6 +84,12 @@ pub struct App {
     pub(crate) ann_duration_buf: f64,
     /// Recently-opened file paths, newest first (persisted across sessions).
     pub(crate) recent:      Vec<std::path::PathBuf>,
+    /// Whether the concatenate-vs-per-region export choice window is open.
+    pub(crate) show_export_choice: bool,
+    /// In-flight export: (document being saved, result receiver).
+    pub(crate) saving:      Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    /// Last export error, shown until the next save.
+    pub(crate) save_error:  Option<String>,
     pub(crate) frame_times: std::collections::VecDeque<f32>,
 }
 
@@ -75,13 +104,25 @@ impl Default for App {
             show_annotations: false,
             sidebar_collapsed: false,
             sections:    side_panel::Sections::default(),
-            annotation_edit_mode: false,
+            ch_edit_idx:   None,
+            ch_edit_buf:   String::new(),
+            ch_edit_focus: false,
+            show_crops:     false,
+            crop_buf_id:    None,
+            crop_name_buf:  String::new(),
+            crop_start_buf: 0.0,
+            crop_end_buf:   0.0,
+            plot_mode: crate::ui::PlotMode::default(),
             ann_pending_onset: None,
+            crop_pending: None,
             ann_buf_id:       None,
             ann_onset_buf:    0.0,
             ann_label_buf:    String::new(),
             ann_duration_buf: 0.0,
             recent:      Vec::new(),
+            show_export_choice: false,
+            saving:      None,
+            save_error:  None,
             frame_times: std::collections::VecDeque::with_capacity(60),
         }
     }
@@ -95,6 +136,7 @@ struct FocusInfo {
     annotations_loading: bool,
     can_undo:            bool,
     can_redo:            bool,
+    dirty:               bool,
     uv_per_div:          f64,
     cache:               Option<Arc<PlotCache>>,
 }
@@ -130,6 +172,7 @@ impl App {
     /// annotations; every pane polls its decode; visible panes decode their
     /// detail window.
     fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_save(ctx);
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
@@ -216,6 +259,7 @@ impl App {
             fi.annotations_loading = doc.annotations_rx.is_some();
             fi.can_undo = doc.can_undo();
             fi.can_redo = doc.can_redo();
+            fi.dirty = doc.dirty;
         }
         fi
     }
@@ -228,7 +272,10 @@ impl App {
             annotations_loading: fi.annotations_loading,
             can_undo:            fi.can_undo,
             can_redo:            fi.can_redo,
-            edit_mode:           self.annotation_edit_mode,
+            annotate_mode:       self.plot_mode == PlotMode::Annotate,
+            crop_mode:           self.plot_mode == PlotMode::Crop,
+            dirty:               fi.dirty,
+            saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
             uv_per_div:          fi.uv_per_div,
             fps,
@@ -244,11 +291,27 @@ impl App {
             }
         }
         if cmd.toggle_sidebar { self.sidebar_collapsed = !self.sidebar_collapsed; }
+        if cmd.save { self.request_export(); }
         if cmd.toggle_info { self.show_info = !self.show_info; }
         if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
+        if cmd.toggle_crops { self.show_crops = !self.show_crops; }
         if cmd.toggle_edit_mode {
-            self.annotation_edit_mode = !self.annotation_edit_mode;
+            self.plot_mode = if self.plot_mode == PlotMode::Annotate {
+                PlotMode::Normal
+            } else {
+                PlotMode::Annotate
+            };
             self.ann_pending_onset = None;
+            self.crop_pending = None;
+        }
+        if cmd.toggle_crop_mode {
+            self.plot_mode = if self.plot_mode == PlotMode::Crop {
+                PlotMode::Normal
+            } else {
+                PlotMode::Crop
+            };
+            self.ann_pending_onset = None;
+            self.crop_pending = None;
         }
         if cmd.undo || cmd.redo { self.ann_buf_id = None; }
         if cmd.undo { if let Some(d) = self.focused_doc_mut() { d.undo(); } }
@@ -281,36 +344,60 @@ impl App {
         let active = self.focused_doc_id()
             .and_then(|id| self.documents.iter().position(|d| d.id == id))
             .unwrap_or(usize::MAX);
-        let (ch_start, ch_end) = {
-            let n = self.focused_view().and_then(|v| v.cache.as_deref())
-                .map_or(0, |c| c.n_channels);
-            let s = self.focused_view().map_or(0, |v| v.ch_scroll).min(n.saturating_sub(N_VISIBLE));
-            (s, (s + N_VISIBLE).min(n))
-        };
+
+        // Source channel names of the focused file (owned, for edit closures).
+        let src_names: Vec<String> = self.focused_view()
+            .and_then(|v| v.cache.as_deref())
+            .map(|c| c.channel_names.clone())
+            .unwrap_or_default();
+        let ch_scroll = self.focused_view().map_or(0, |v| v.ch_scroll);
+
+        // Build the channel-edit rows (name, visible, on_screen) in display order.
+        // `on_screen` marks the visible rows currently scrolled into the plot.
+        let chan_rows: Vec<(String, bool, bool)> = self.focused_doc().map(|doc| {
+            let list: Vec<(String, bool)> = match &doc.edits.channels {
+                Some(c) => c.iter().map(|e| (e.name.clone(), e.visible)).collect(),
+                None => src_names.iter().map(|n| (n.clone(), true)).collect(),
+            };
+            let mut vis_k = 0usize;
+            list.into_iter().map(|(name, visible)| {
+                let on = visible && vis_k >= ch_scroll && vis_k < ch_scroll + N_VISIBLE;
+                if visible { vis_k += 1; }
+                (name, visible, on)
+            }).collect()
+        }).unwrap_or_default();
+
+        // Owned file rows so no `self` borrow is held during `show`.
+        let file_rows: Vec<(String, bool, bool, bool)> = self.documents.iter().map(|d| (
+            d.file_name.clone().unwrap_or_else(|| "(unnamed)".into()),
+            d.loading.is_some(), d.error.is_some(), d.dirty,
+        )).collect();
 
         let res = {
-            let files: Vec<side_panel::FileEntry> = self.documents.iter().map(|d| {
-                side_panel::FileEntry {
-                    name:    d.file_name.as_deref().unwrap_or("(unnamed)"),
-                    loading: d.loading.is_some(),
-                    failed:  d.error.is_some(),
-                    dirty:   d.dirty,
-                }
-            }).collect();
-            const NO_CHANNELS: &[String] = &[];
-            let channels: &[String] = self.focused_view()
-                .and_then(|v| v.cache.as_deref())
-                .map_or(NO_CHANNELS, |c| c.channel_names.as_slice());
+            let files: Vec<side_panel::FileEntry> = file_rows.iter()
+                .map(|(name, loading, failed, dirty)| side_panel::FileEntry {
+                    name, loading: *loading, failed: *failed, dirty: *dirty,
+                }).collect();
+            let channels: Vec<side_panel::ChannelRow> = chan_rows.iter()
+                .map(|(name, visible, on_screen)| side_panel::ChannelRow {
+                    name, visible: *visible, on_screen: *on_screen,
+                }).collect();
             let data = side_panel::SidePanelData {
                 files: &files,
                 active_file: active,
-                channels,
-                ch_visible: ch_start..ch_end,
+                channels: &channels,
+                channel_edit: self.ch_edit_idx,
             };
-            side_panel::show(ctx, &data, &mut sections)
+            let mut bufs = side_panel::PanelBuffers {
+                ch_name:    &mut self.ch_edit_buf,
+                ch_focus:   self.ch_edit_focus,
+            };
+            side_panel::show(ctx, &data, &mut sections, &mut bufs)
         };
         self.sections = sections;
+        self.ch_edit_focus = false;
 
+        // ── Files ─────────────────────────────────────────────────────────────
         if let Some(i) = res.file_activate {
             if let Some(id) = self.documents.get(i).map(|d| d.id) {
                 self.focus_or_open_doc(id);
@@ -321,12 +408,44 @@ impl App {
                 self.close_document(id);
             }
         }
-        if let Some(ci) = res.channel_jump {
-            if let Some(view) = self.focused_view_mut() {
-                let max = view.cache.as_deref().map_or(0, |c| c.n_channels.saturating_sub(N_VISIBLE));
-                view.ch_scroll = ci.min(max);
-                view.ch_scroll_f = view.ch_scroll as f64;
+
+        // ── Channels (undoable; init the edit list on first change) ───────────
+        if let Some(i) = res.channel_toggle {
+            if let Some(doc) = self.focused_doc_mut() {
+                doc.commit(|e| { e.ensure_channels(&src_names); e.toggle_channel(i); });
             }
+        }
+        if let Some((from, to)) = res.channel_reorder {
+            if let Some(doc) = self.focused_doc_mut() {
+                doc.commit(|e| { e.ensure_channels(&src_names); e.reorder_channel(from, to); });
+            }
+        }
+        if let Some(i) = res.channel_jump {
+            // Scroll the plot so this channel (if visible) is at the top.
+            let i = i.min(chan_rows.len());
+            let visible_total = chan_rows.iter().filter(|r| r.1).count();
+            let vis_index = chan_rows[..i].iter().filter(|r| r.1).count();
+            if chan_rows.get(i).is_some_and(|r| r.1) {
+                let max = visible_total.saturating_sub(N_VISIBLE);
+                if let Some(view) = self.focused_view_mut() {
+                    view.ch_scroll = vis_index.min(max);
+                    view.ch_scroll_f = view.ch_scroll as f64;
+                }
+            }
+        }
+        if let Some(i) = res.channel_begin_rename {
+            self.ch_edit_idx   = Some(i);
+            self.ch_edit_buf   = chan_rows.get(i).map(|r| r.0.clone()).unwrap_or_default();
+            self.ch_edit_focus = true;
+        }
+        if let Some((i, name)) = res.channel_commit_rename {
+            let changed = chan_rows.get(i).is_some_and(|r| r.0 != name);
+            if changed {
+                if let Some(doc) = self.focused_doc_mut() {
+                    doc.commit(|e| { e.ensure_channels(&src_names); e.set_channel_name(i, name); });
+                }
+            }
+            self.ch_edit_idx = None;
         }
     }
 
@@ -346,13 +465,14 @@ impl App {
         }
 
         {
-            let Self { tree, documents, ann_pending_onset, focused, annotation_edit_mode, .. } = self;
-            let edit_mode = *annotation_edit_mode;
+            let Self { tree, documents, ann_pending_onset, crop_pending, focused, plot_mode, .. } = self;
+            let mode = *plot_mode;
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut behavior = panes::PaneBehavior {
                     documents,
-                    edit_mode,
+                    mode,
                     pending_onset: ann_pending_onset,
+                    crop_pending,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -439,6 +559,48 @@ impl App {
         self.show_info = open;
 
         self.show_annotations_window(ctx);
+        self.show_crops_window(ctx);
+
+        // Export-mode choice (shown when exporting a file that has crop regions).
+        if self.show_export_choice {
+            let mut open = true;
+            let mut choice: Option<ExportMode> = None;
+            egui::Window::new("Export crop regions")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("This file has crop regions — how should it export?");
+                    ui.add_space(crate::ui::theme::space::SM);
+                    if ui.button("Concatenate kept regions into one file").clicked() {
+                        choice = Some(ExportMode::Single);
+                    }
+                    if ui.button("One file per region").clicked() {
+                        choice = Some(ExportMode::PerRegion);
+                    }
+                });
+            if let Some(mode) = choice {
+                self.show_export_choice = false;
+                self.do_export(mode);
+            } else if !open {
+                self.show_export_choice = false;
+            }
+        }
+
+        // Export-error notice (dismissible).
+        if self.save_error.is_some() {
+            let mut open = true;
+            egui::Window::new("Export failed")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    if let Some(e) = self.save_error.as_deref() {
+                        ui.colored_label(crate::ui::theme::ERROR, e);
+                    }
+                });
+            if !open { self.save_error = None; }
+        }
     }
 
     fn show_annotations_window(&mut self, ctx: &egui::Context) {
@@ -477,6 +639,94 @@ impl App {
         );
         self.show_annotations = open;
         self.apply_annotation_actions(res);
+    }
+
+    /// The crop-regions window: list + inline editor; drag-on-plot adds regions.
+    fn show_crops_window(&mut self, ctx: &egui::Context) {
+        if !self.show_crops { return; }
+        let ready = self.focused_doc().is_some_and(|d| d.info.is_some());
+        if !ready { return; }
+
+        self.sync_crop_buffers();
+        let duration = self.focused_view().and_then(|v| v.cache.as_deref())
+            .map_or(0.0, |c| c.duration_s);
+
+        // Owned rows so the document borrow is released before the buffers.
+        let Some((rows, selected)) = self.focused_doc().map(|doc| {
+            let rows: Vec<(u64, f64, f64, String)> = doc.edits.crops.iter()
+                .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
+                .collect();
+            (rows, doc.crop_selected)
+        }) else { return };
+
+        let view_rows: Vec<crate::ui::crop::CropRow> = rows.iter()
+            .map(|(id, s, e, name)| crate::ui::crop::CropRow {
+                id: *id, start_s: *s, end_s: *e, name,
+            })
+            .collect();
+
+        let mut open = self.show_crops;
+        let res = crate::ui::crop::show(
+            ctx, &mut open, &view_rows, selected, duration,
+            crate::ui::crop::CropBuffers {
+                name:  &mut self.crop_name_buf,
+                start: &mut self.crop_start_buf,
+                end:   &mut self.crop_end_buf,
+            },
+        );
+        self.show_crops = open;
+        self.apply_crop_actions(res, duration);
+    }
+
+    /// Reseed the crop editor buffers when the selected region changes.
+    fn sync_crop_buffers(&mut self) {
+        let selected = self.focused_doc().and_then(|d| d.crop_selected);
+        if selected == self.crop_buf_id { return; }
+        self.crop_buf_id = selected;
+        let vals = selected.and_then(|id| self.focused_doc().and_then(|d| {
+            d.edits.crops.iter().find(|c| c.id == id)
+                .map(|c| (c.start_s, c.end_s, c.name.clone()))
+        }));
+        if let Some((s, e, name)) = vals {
+            self.crop_start_buf = s;
+            self.crop_end_buf   = e;
+            self.crop_name_buf  = name;
+        }
+    }
+
+    /// Apply the crop window's actions to the focused document (all undoable).
+    fn apply_crop_actions(&mut self, res: crate::ui::crop::CropResult, duration: f64) {
+        let Some((doc, view)) = self.focused_doc_view_mut() else { return };
+        if res.add {
+            // New region spanning the current view.
+            let (a, b) = (view.view_x0, view.view_x0 + view.view_width);
+            let mut new_id = None;
+            doc.commit(|e| new_id = e.add_crop(a, b, duration, "crop".to_string()));
+            if new_id.is_some() { doc.crop_selected = new_id; }
+        }
+        if let Some(id) = res.select { doc.crop_selected = Some(id); }
+        if let Some((id, s)) = res.set_start {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.start_s != s) {
+                doc.commit(|e| e.set_crop_start(id, s, duration));
+            }
+        }
+        if let Some((id, e2)) = res.set_end {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.end_s != e2) {
+                doc.commit(|e| e.set_crop_end(id, e2, duration));
+            }
+        }
+        if let Some((id, name)) = res.set_name {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.name != name) {
+                doc.commit(|e| e.set_crop_name(id, name));
+            }
+        }
+        if let Some(id) = res.delete {
+            doc.commit(|e| e.delete_crop(id));
+            if doc.crop_selected == Some(id) { doc.crop_selected = None; }
+        }
+        if let Some(start) = res.jump_to {
+            view.view_x0 = start - view.view_width * 0.5;
+        }
     }
 
     /// Reseed the editor buffers whenever the selected annotation changes.
@@ -532,17 +782,19 @@ impl App {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() { return; }
-        let (amp_up, amp_down, delete) = ctx.input(|i| (
+        let (amp_up, amp_down, delete, save) = ctx.input(|i| (
             i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
             i.key_pressed(egui::Key::Minus),
             i.key_pressed(egui::Key::Delete),
+            i.modifiers.command && i.key_pressed(egui::Key::S),
         ));
-        let edit_mode = self.annotation_edit_mode;
+        if save { self.request_export(); }
+        let annotate = self.plot_mode == PlotMode::Annotate;
         if let Some(view) = self.focused_view_mut() {
             if amp_up   { view.amplitude *= 1.25; }
             if amp_down { view.amplitude /= 1.25; }
         }
-        if edit_mode && delete {
+        if annotate && delete {
             if let Some(doc) = self.focused_doc_mut() {
                 if let Some(id) = doc.selected {
                     doc.commit(|e| e.delete(id));

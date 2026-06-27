@@ -90,6 +90,13 @@ pub(crate) struct BdfMeta {
     /// Byte range (start, len) of the annotation channel within each record,
     /// if the file has one (BDF+).
     pub(crate) anno:          Option<(usize, usize)>,
+    // ── Original header fields (per signal, indexed 0..ns), kept for export ───
+    pub(crate) dims:          Vec<String>,
+    pub(crate) phys_min:      Vec<f64>,
+    pub(crate) phys_max:      Vec<f64>,
+    pub(crate) dig_min:       Vec<f64>,
+    pub(crate) dig_max:       Vec<f64>,
+    pub(crate) rec_dur:       f64,
 }
 
 /// Build a readable start timestamp from the BDF main-header `startdate`
@@ -187,7 +194,8 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
         .map(|i| (sample_starts[i] * 3, nsr[i] * 3));
 
     Ok(BdfMeta { channel_names, keep, gains, phys_offsets, scales,
-                 sample_starts, n_ch, n_per, rec_bytes, sfreq, header_bytes, start, anno })
+                 sample_starts, n_ch, n_per, rec_bytes, sfreq, header_bytes, start, anno,
+                 dims, phys_min: pmin, phys_max: pmax, dig_min: dmin, dig_max: dmax, rec_dur })
 }
 
 /// A memory-mapped BDF file that decodes data on demand for a given time window.
@@ -436,6 +444,50 @@ impl BdfReader {
         all.sort_by(|a, b| a.onset_s.partial_cmp(&b.onset_s).unwrap_or(std::cmp::Ordering::Equal));
         all
     }
+
+    /// Read every kept channel at full resolution into physical units, with the
+    /// original BDF digital encoding preserved so a re-encode round-trips
+    /// faithfully.  Channels are decoded in parallel.
+    fn export_data(&self) -> crate::io::ExportData {
+        use rayon::prelude::*;
+        let m = &self.meta;
+        let n_samples = self.n_records * m.n_per;
+
+        let channels: Vec<crate::io::ExportChannel> = m.keep.par_iter().enumerate().map(|(ch, &si)| {
+            let base   = m.sample_starts[si];
+            let gain   = m.gains[si];
+            let offset = m.phys_offsets[si];
+            let mut samples = Vec::with_capacity(n_samples);
+            for r in 0..self.n_records {
+                let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
+                for j in 0..m.n_per {
+                    let b = (base + j) * 3;
+                    let dig = read_i24_le(&rec[b..b + 3]) as f64;
+                    samples.push((dig * gain + offset) as f32);
+                }
+            }
+            crate::io::ExportChannel {
+                name: m.channel_names[ch].clone(),
+                unit: m.dims[si].clone(),
+                samples,
+                bdf: Some(crate::io::BdfEncoding {
+                    phys_min: m.phys_min[si],
+                    phys_max: m.phys_max[si],
+                    dig_min:  m.dig_min[si] as i32,
+                    dig_max:  m.dig_max[si] as i32,
+                }),
+            }
+        }).collect();
+
+        crate::io::ExportData {
+            channels,
+            sfreq: m.sfreq,
+            samples_per_record: m.n_per,
+            record_duration_s: m.rec_dur,
+            start: m.start.clone(),
+            n_samples,
+        }
+    }
 }
 
 impl crate::io::SignalSource for BdfReader {
@@ -444,6 +496,7 @@ impl crate::io::SignalSource for BdfReader {
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn file_size(&self) -> u64 { self.file_size }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
+    fn export(&self) -> crate::io::ExportData { self.export_data() }
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
         BdfReader::window_bytes(self, t_start, t_end)
     }

@@ -72,6 +72,10 @@ pub const UNIT_LABEL: Color32 = TEXT_FAINT;
 pub const CURSOR: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 180);
 /// Annotation / event markers drawn on the plot (themed red).
 pub const ANNOTATION: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
+/// Crop boundary lines (the kept range's edges).
+pub const CROP_EDGE: Color32 = ACCENT_ACTIVE;
+/// Translucent dim over the regions a crop would cut.
+pub const CROP_DIM: Color32 = Color32::from_rgba_premultiplied(0x10, 0x12, 0x14, 0x66);
 /// Translucent fill for ranged (duration > 0) annotation spans.
 pub const ANNOTATION_FILL: Color32 = Color32::from_rgba_premultiplied(0x1A, 0x04, 0x04, 0x1E);
 

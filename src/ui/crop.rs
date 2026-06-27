@@ -1,0 +1,176 @@
+//! Crop window — lists the file's named keep-regions and edits them: add, select,
+//! set start / end / name, delete.  Clicking a row jumps the plot to that region.
+//! On export the kept regions are concatenated in time order.  Purely a view:
+//! it reports actions via `CropResult`; the document applies them as undoable
+//! commits.  Mirrors the annotations window.
+
+use eframe::egui;
+use egui_phosphor::regular as icon;
+use crate::format::format_time;
+use super::theme::{self, UiExt};
+
+/// One editable crop region, as handed to the window for display.
+pub struct CropRow<'a> {
+    pub id:      u64,
+    pub start_s: f64,
+    pub end_s:   f64,
+    pub name:    &'a str,
+}
+
+/// Working edit buffers for the selected region, owned by the caller.
+pub struct CropBuffers<'a> {
+    pub name:  &'a mut String,
+    pub start: &'a mut f64,
+    pub end:   &'a mut f64,
+}
+
+/// User actions emitted by the crop window this frame.
+#[derive(Default)]
+pub struct CropResult {
+    /// Jump the plot to this region's start (row clicked).
+    pub jump_to:   Option<f64>,
+    /// Select this region (by id).
+    pub select:    Option<u64>,
+    /// Add a new region (at the current view).
+    pub add:       bool,
+    /// Delete this region.
+    pub delete:    Option<u64>,
+    /// Commit a new start (seconds) for the selected region.
+    pub set_start: Option<(u64, f64)>,
+    /// Commit a new end (seconds) for the selected region.
+    pub set_end:   Option<(u64, f64)>,
+    /// Commit a new name for the selected region.
+    pub set_name:  Option<(u64, String)>,
+}
+
+const TIME_W: f32 = 80.0;
+
+/// Render the crop window.  `duration` bounds the number fields.
+pub fn show(
+    ctx:      &egui::Context,
+    open:     &mut bool,
+    rows:     &[CropRow<'_>],
+    selected: Option<u64>,
+    duration: f64,
+    bufs:     CropBuffers<'_>,
+) -> CropResult {
+    let mut res = CropResult::default();
+
+    egui::Window::new("Crop regions")
+        .open(open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(420.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(format!("{}  Add region", icon::PLUS)).clicked() {
+                    res.add = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let kept: f64 = rows.iter().map(|r| (r.end_s - r.start_s).max(0.0)).sum();
+                    ui.muted_label(format!("{} regions · keep {:.2} s", rows.len(), kept));
+                });
+            });
+            ui.add_space(theme::space::SM);
+
+            if rows.is_empty() {
+                ui.muted_label("No crop — whole recording exported.  Add a region, or \
+                                toggle Crop in the toolbar and drag on the plot.");
+            } else {
+                table(ui, rows, selected, &mut res);
+            }
+
+            if let Some(id) = selected {
+                if let Some(row) = rows.iter().find(|r| r.id == id) {
+                    ui.add_space(theme::space::SM);
+                    ui.separator();
+                    ui.add_space(theme::space::SM);
+                    editor(ui, row, duration, bufs, &mut res);
+                }
+            }
+        });
+
+    res
+}
+
+/// Full-width region table; clicking a row selects + jumps to its start.
+fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &mut CropResult) {
+    let mono = egui::FontId::monospace(theme::text::SMALL);
+    let body = egui::FontId::proportional(theme::text::BODY);
+    let head = egui::FontId::proportional(theme::text::SMALL);
+    let row_h = ui.spacing().interact_size.y.max(20.0);
+
+    let (hrect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_h * 0.9), egui::Sense::hover());
+    let cy = hrect.center().y;
+    for (label, x) in [("Start", hrect.left() + 4.0),
+                       ("End",   hrect.left() + TIME_W),
+                       ("Name",  hrect.left() + TIME_W * 2.0)] {
+        ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, label,
+            head.clone(), theme::TEXT_MUTED);
+    }
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for (idx, row) in rows.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                let sel = selected == Some(row.id);
+                if sel {
+                    ui.painter().rect_filled(rect, 2.0, theme::ACCENT_WEAK);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 2.0, theme::BG);
+                } else if idx % 2 == 1 {
+                    ui.painter().rect_filled(rect, 0.0, theme::PANEL);
+                }
+
+                let p = ui.painter();
+                let cy = rect.center().y;
+                let left = rect.left();
+                p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
+                    format_time(row.start_s), mono.clone(), theme::TEXT);
+                p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
+                    format_time(row.end_s), mono.clone(), theme::TEXT);
+                let name_rect = egui::Rect::from_min_max(
+                    egui::pos2(left + TIME_W * 2.0, rect.top()), rect.right_bottom());
+                p.with_clip_rect(name_rect).text(
+                    egui::pos2(name_rect.left(), cy), egui::Align2::LEFT_CENTER,
+                    row.name, body.clone(), theme::TEXT);
+
+                if resp.clicked() {
+                    res.select  = Some(row.id);
+                    res.jump_to = Some(row.start_s);
+                }
+            }
+        });
+}
+
+/// Start / end / name / delete controls for the selected region.
+fn editor(ui: &mut egui::Ui, row: &CropRow<'_>, duration: f64, bufs: CropBuffers<'_>, res: &mut CropResult) {
+    ui.horizontal(|ui| {
+        ui.muted_label("Start");
+        let r = ui.add(egui::DragValue::new(bufs.start).speed(0.05).range(0.0..=duration).suffix(" s"));
+        if r.drag_stopped() || r.lost_focus() { res.set_start = Some((row.id, *bufs.start)); }
+
+        ui.add_space(theme::space::MD);
+        ui.muted_label("End");
+        let r = ui.add(egui::DragValue::new(bufs.end).speed(0.05).range(0.0..=duration).suffix(" s"));
+        if r.drag_stopped() || r.lost_focus() { res.set_end = Some((row.id, *bufs.end)); }
+    });
+
+    ui.horizontal(|ui| {
+        ui.muted_label("Name");
+        let r = ui.add(egui::TextEdit::singleline(bufs.name).desired_width(200.0));
+        if r.lost_focus() { res.set_name = Some((row.id, bufs.name.clone())); }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::ERROR))
+                .clicked()
+            {
+                res.delete = Some(row.id);
+            }
+        });
+    });
+}

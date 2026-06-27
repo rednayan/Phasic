@@ -27,7 +27,13 @@ pub struct ToolbarState<'a> {
     pub can_undo:   bool,
     pub can_redo:   bool,
     /// Whether annotation edit mode is active.
-    pub edit_mode:  bool,
+    pub annotate_mode: bool,
+    /// Whether crop mode is active.
+    pub crop_mode:  bool,
+    /// Whether the focused document has unsaved edits.
+    pub dirty:      bool,
+    /// Whether an export is currently running.
+    pub saving:     bool,
     pub cache:      Option<&'a PlotCache>,
     pub uv_per_div: f64,
     pub fps:        f32,
@@ -87,6 +93,21 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.mono_faint(format!("{:.0} fps", s.fps));
 
+                    // Export the focused document to a new file.
+                    if s.has_file {
+                        ui.separator();
+                        if s.saving {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.add_enabled(false, egui::Button::new(format!("{}  Export", icon::EXPORT)));
+                        } else {
+                            let label = egui::RichText::new(format!("{}  Export", icon::EXPORT));
+                            let label = if s.dirty { label.color(theme::ACCENT) } else { label };
+                            if ui.button(label).on_hover_text("Export to a new file").clicked() {
+                                cmd.save = true;
+                            }
+                        }
+                    }
+
                     // Annotations + editing + edit history.  Added right-to-left,
                     // so this reads left→right as: Annotations · edit · undo · redo.
                     if s.has_file {
@@ -105,9 +126,24 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         {
                             cmd.undo = true;
                         }
+                        // Crop: dialog button + mode toggle (drag to select).
+                        if ui
+                            .add(egui::Button::new(icon::CROP).selected(s.crop_mode))
+                            .on_hover_text("Crop mode — drag on the plot to select a region to keep")
+                            .clicked()
+                        {
+                            cmd.toggle_crop_mode = true;
+                        }
+                        if ui
+                            .button("Crop")
+                            .on_hover_text("View / edit crop regions")
+                            .clicked()
+                        {
+                            cmd.toggle_crops = true;
+                        }
                         if s.annotations_ready {
                             if ui
-                                .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.edit_mode))
+                                .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.annotate_mode))
                                 .on_hover_text("Edit annotations on the plot (click to add, drag to sweep a span)")
                                 .clicked()
                             {

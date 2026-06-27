@@ -17,6 +17,16 @@ pub(crate) struct AnnEdit {
     pub text:       String,
 }
 
+/// An editable channel: which source channel it maps to, its display/export
+/// name, and whether it's shown.  Order within `Edits::channels` is the display
+/// order, so reorder = moving entries and remove = `visible = false`.
+#[derive(Clone)]
+pub(crate) struct ChannelEdit {
+    pub src:     usize,
+    pub name:    String,
+    pub visible: bool,
+}
+
 /// The full set of edits layered over a document's read-only source.
 #[derive(Clone, Default)]
 pub(crate) struct Edits {
@@ -24,9 +34,33 @@ pub(crate) struct Edits {
     pub annotations: Vec<AnnEdit>,
     /// Monotonic id source for new annotations.
     pub next_id:     u64,
+    /// Channel projection; `None` until first edited = identity over the source.
+    pub channels:    Option<Vec<ChannelEdit>>,
+    /// Named keep-regions, sorted by start.  Empty = export the whole recording;
+    /// otherwise export keeps these regions concatenated in time order.
+    pub crops:       Vec<CropRegion>,
+    pub next_crop_id: u64,
+}
+
+/// A named keep-region with a stable id (survives the start-order re-sort).
+#[derive(Clone)]
+pub(crate) struct CropRegion {
+    pub id:      u64,
+    pub start_s: f64,
+    pub end_s:   f64,
+    pub name:    String,
 }
 
 impl Edits {
+    /// The editable annotations as plain `io::Annotation`s, for the writer.
+    pub fn annotations_io(&self) -> Vec<Annotation> {
+        self.annotations.iter().map(|a| Annotation {
+            onset_s:    a.onset_s,
+            duration_s: a.duration_s,
+            text:       a.text.clone(),
+        }).collect()
+    }
+
     /// Seed the editable annotations from a freshly parsed source set, assigning
     /// ids.  Called once when the background annotation parse completes.
     pub fn seed_annotations(&mut self, anns: &[Annotation]) {
@@ -78,5 +112,95 @@ impl Edits {
     fn sort(&mut self) {
         self.annotations
             .sort_by(|a, b| a.onset_s.partial_cmp(&b.onset_s).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    // ── Channels ──────────────────────────────────────────────────────────────
+
+    /// Initialise the channel list from the source names on first edit (identity:
+    /// every channel visible, source order, source names).
+    pub fn ensure_channels(&mut self, source_names: &[String]) {
+        if self.channels.is_none() {
+            self.channels = Some(source_names.iter().enumerate()
+                .map(|(src, name)| ChannelEdit { src, name: name.clone(), visible: true })
+                .collect());
+        }
+    }
+
+    pub fn set_channel_name(&mut self, i: usize, name: String) {
+        if let Some(c) = self.channels.as_mut().and_then(|c| c.get_mut(i)) { c.name = name; }
+    }
+
+    pub fn toggle_channel(&mut self, i: usize) {
+        if let Some(c) = self.channels.as_mut().and_then(|c| c.get_mut(i)) { c.visible = !c.visible; }
+    }
+
+    /// Move channel `from` to insertion index `to` (in the pre-move list).
+    pub fn reorder_channel(&mut self, from: usize, to: usize) {
+        if let Some(c) = self.channels.as_mut() {
+            if from >= c.len() { return; }
+            let insert = (if to > from { to - 1 } else { to }).min(c.len() - 1);
+            if insert == from { return; }
+            let e = c.remove(from);
+            c.insert(insert, e);
+        }
+    }
+
+    // ── Crop regions ────────────────────────────────────────────────────────
+
+    /// Add a keep-region (normalised, clamped), returning its id.  Zero-width
+    /// ranges are ignored (returns None).
+    pub fn add_crop(&mut self, start: f64, end: f64, duration: f64, name: String) -> Option<u64> {
+        let a = start.clamp(0.0, duration);
+        let b = end.clamp(0.0, duration);
+        let (lo, hi) = (a.min(b), a.max(b));
+        if hi <= lo { return None; }
+        let id = self.next_crop_id;
+        self.next_crop_id += 1;
+        self.crops.push(CropRegion { id, start_s: lo, end_s: hi, name });
+        self.sort_crops();
+        Some(id)
+    }
+
+    pub fn delete_crop(&mut self, id: u64) {
+        self.crops.retain(|c| c.id != id);
+    }
+
+    pub fn set_crop_name(&mut self, id: u64, name: String) {
+        if let Some(c) = self.crops.iter_mut().find(|c| c.id == id) { c.name = name; }
+    }
+
+    pub fn set_crop_start(&mut self, id: u64, start: f64, duration: f64) {
+        if let Some(c) = self.crops.iter_mut().find(|c| c.id == id) {
+            c.start_s = start.clamp(0.0, c.end_s.min(duration));
+        }
+        self.sort_crops();
+    }
+
+    pub fn set_crop_end(&mut self, id: u64, end: f64, duration: f64) {
+        if let Some(c) = self.crops.iter_mut().find(|c| c.id == id) {
+            c.end_s = end.clamp(c.start_s, duration);
+        }
+        self.sort_crops();
+    }
+
+    fn sort_crops(&mut self) {
+        self.crops.sort_by(|a, b| a.start_s.partial_cmp(&b.start_s).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    /// Keep-regions as `(start, end)` pairs in time order (for the writer).
+    pub fn crop_ranges(&self) -> Vec<(f64, f64)> {
+        self.crops.iter().map(|c| (c.start_s, c.end_s)).collect()
+    }
+
+    /// Visible `(source_index, display_name)` pairs in display order.  Identity
+    /// over `source_names` when channels haven't been edited.
+    pub fn channel_projection(&self, source_names: &[String]) -> Vec<(usize, String)> {
+        match &self.channels {
+            Some(c) => c.iter()
+                .filter(|e| e.visible && e.src < source_names.len())
+                .map(|e| (e.src, e.name.clone()))
+                .collect(),
+            None => source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
+        }
     }
 }

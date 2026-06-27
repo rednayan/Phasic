@@ -22,8 +22,6 @@ pub struct PlotMarker<'a> {
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
     pub cache:        &'a PlotCache,
-    pub ch_start:     usize,
-    pub ch_end:       usize,
     pub y_hi:         f64,
     pub y_lo:         f64,
     pub view_x0:      f64,
@@ -31,13 +29,23 @@ pub struct PlotState<'a> {
     pub amplitude:    f64,
     pub uv_per_div:   f64,
     pub annotations:  &'a [PlotMarker<'a>],
-    /// Annotation edit mode is active (click adds a marker, drag sweeps a span).
-    pub edit_mode:    bool,
+    /// What a plot-body drag does (annotate span / crop select / pan).
+    pub mode:         super::PlotMode,
     /// Onset of the span currently being drag-created, if any (for live preview).
     pub pending_onset: Option<f64>,
-    // ── Channel labels + scrollbars ───────────────────────────────────────────
-    pub label_names:  &'a [String],
-    pub label_offsets: &'a [f64],
+    /// Committed crop keep-regions `(start_s, end_s)`; empty = uncropped.
+    pub crops:        &'a [(f64, f64)],
+    /// Id of the selected crop region's range (drawn emphasised), if any.
+    pub crop_sel:     Option<(f64, f64)>,
+    /// Anchor of an in-progress crop drag (for the live preview band).
+    pub crop_pending: Option<f64>,
+    // ── Projected channels (on-screen rows) + scrollbar state ─────────────────
+    /// On-screen rows → source channel index (into `cache.traces`).
+    pub vis_src:      &'a [usize],
+    /// On-screen rows → stacking offset (µV).
+    pub vis_offset:   &'a [f64],
+    /// On-screen rows → display name.
+    pub vis_names:    &'a [String],
     pub n_total:      usize,
     pub max_scroll:   usize,
     pub ch_scroll:    usize,
@@ -136,7 +144,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     let y_range = s.y_hi - s.y_lo;
     if y_range > 0.0 {
         let lp = ui.painter_at(labels_rect);
-        for (name, &off) in s.label_names.iter().zip(s.label_offsets.iter()) {
+        for (name, &off) in s.vis_names.iter().zip(s.vis_offset.iter()) {
             let frac = ((s.y_hi - off) / y_range) as f32;
             let y = plot_rect.top() + frac * plot_rect.height();
             lp.text(
@@ -174,8 +182,6 @@ fn draw_plot(
     cmd:       &mut AppCmd,
 ) {
     let cache    = s.cache;
-    let ch_start = s.ch_start;
-    let ch_end   = s.ch_end;
     let y_hi     = s.y_hi;
     let y_lo     = s.y_lo;
     let x0       = s.view_x0;
@@ -228,17 +234,17 @@ fn draw_plot(
         theme::UNIT_LABEL,
     );
 
-    // Channel baselines + inter-channel separators.
-    for ch in ch_start..ch_end {
-        let off = cache.offsets_uv[ch];
-        let rh  = cache.row_height_uv;
+    // Channel baselines + inter-channel separators (over the projected rows).
+    let n_vis = s.vis_offset.len();
+    for k in 0..n_vis {
+        let off = s.vis_offset[k];
         let cy  = to_px_y(off);
         painter.line_segment(
             [egui::pos2(plot_rect.left(), cy), egui::pos2(plot_rect.right(), cy)],
             egui::Stroke::new(1.0, theme::BASELINE),
         );
-        if ch + 1 < ch_end {
-            let sy = to_px_y(off - rh * 0.5);
+        if k + 1 < n_vis {
+            let sy = to_px_y((off + s.vis_offset[k + 1]) * 0.5);
             painter.line_segment(
                 [egui::pos2(plot_rect.left(), sy), egui::pos2(plot_rect.right(), sy)],
                 egui::Stroke::new(1.5, theme::SEPARATOR),
@@ -257,11 +263,12 @@ fn draw_plot(
         }
     }
 
-    // Signal polylines — only points within the visible time window.
-    for ch in ch_start..ch_end {
-        let offset = cache.offsets_uv[ch];
+    // Signal polylines — projected rows; only points within the visible window.
+    for k in 0..n_vis {
+        let src    = s.vis_src[k];
+        let offset = s.vis_offset[k];
         let ts     = &cache.timestamps;
-        let trace  = &cache.traces[ch];
+        let trace  = &cache.traces[src];
         let i_start = ts.partition_point(|&t| t < x0).saturating_sub(1);
         let i_end   = (ts.partition_point(|&t| t <= x1) + 1).min(ts.len());
         let points: Vec<egui::Pos2> = ts[i_start..i_end].iter()
@@ -306,9 +313,57 @@ fn draw_plot(
         last_label_right = label_x + lw + 4.0;
     }
 
-    // Scale-bar label — faux-bold by double drawing.
+    // Crop: dim everything outside the kept regions and mark each region's edges.
+    // A drag in progress previews the anchor→pointer band as an extra region.
+    let (l, r) = (plot_rect.left(), plot_rect.right());
+    let preview = match (s.crop_pending, ctx.pointer_hover_pos()) {
+        (Some(anchor), Some(p)) => {
+            let t = x0 + (p.x.clamp(l, r) as f64 - l as f64) / pw * (x1 - x0);
+            Some((anchor.min(t), anchor.max(t)))
+        }
+        _ => None,
+    };
+    let mut bands: Vec<(f64, f64)> = s.crops.to_vec();
+    if let Some(b) = preview { bands.push(b); }
+    if !bands.is_empty() {
+        // Pixel keep-spans, clamped to the plot, used to compute the dimmed gaps.
+        let mut spans: Vec<(f32, f32)> = bands.iter()
+            .map(|&(cs, ce)| (to_px_x(cs).clamp(l, r), to_px_x(ce).clamp(l, r)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Dim the gaps between kept spans (merging overlaps via a running edge).
+        let mut x = l;
+        for &(a, b) in &spans {
+            if a > x {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(a, bot)),
+                    0.0, theme::CROP_DIM);
+            }
+            x = x.max(b);
+        }
+        if x < r {
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(r, bot)),
+                0.0, theme::CROP_DIM);
+        }
+        // Edge lines per region (selected region drawn thicker).
+        for &(cs, ce) in &bands {
+            let sel = s.crop_sel == Some((cs, ce));
+            let w = if sel { 2.5 } else { 1.5 };
+            for t in [cs, ce] {
+                let px = to_px_x(t).clamp(l, r);
+                painter.line_segment([egui::pos2(px, top), egui::pos2(px, bot)],
+                    egui::Stroke::new(w, theme::CROP_EDGE));
+            }
+        }
+    }
+
+    // Scale-bar label — faux-bold by double drawing.  Anchored to the bottom
+    // projected row (skip when no channels are visible).
     let sb_x    = to_px_x(x1 - (x1 - x0) * 0.005);
-    let sb_y    = to_px_y(cache.offsets_uv[ch_end - 1] - cache.row_height_uv * 0.35);
+    let sb_base = s.vis_offset.last().copied().unwrap_or(0.0);
+    let sb_y    = to_px_y(sb_base - cache.row_height_uv * 0.35);
     let sb_text = format_uv(s.uv_per_div);
     let sb_pos  = egui::pos2(sb_x, sb_y);
     let sb_font = egui::FontId::proportional(theme::text::SCALE_BAR);
@@ -327,7 +382,7 @@ fn draw_plot(
         cmd.focus_requested = true;
     }
 
-    if s.edit_mode {
+    if s.mode == super::PlotMode::Annotate {
         let hit = |pos: egui::Pos2| -> Option<u64> {
             if !plot_rect.contains(pos) { return None; }
             const HIT: f32 = 6.0;
@@ -375,6 +430,18 @@ fn draw_plot(
                     Some(id) => cmd.ann_select = Some(id),
                     None     => cmd.ann_add_at = Some(time_at(p.x).max(0.0)),
                 }
+            }
+        }
+    } else if s.mode == super::PlotMode::Crop {
+        // Drag selects the keep-range (anchor → release).
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                cmd.crop_begin = Some(time_at(p.x).max(0.0));
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                cmd.crop_commit = Some(time_at(p.x).max(0.0));
             }
         }
     } else if resp.dragged_by(egui::PointerButton::Primary) {

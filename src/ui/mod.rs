@@ -1,4 +1,5 @@
 pub mod annotations;
+pub mod crop;
 pub mod info;
 pub mod plot;
 pub mod side_panel;
@@ -6,6 +7,16 @@ pub mod theme;
 pub mod toolbar;
 
 pub const N_VISIBLE: usize = 8;
+
+/// What a drag on the plot body does.  Annotate and Crop are mutually exclusive
+/// toolbar toggles; Normal pans.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlotMode {
+    #[default]
+    Normal,
+    Annotate,
+    Crop,
+}
 
 /// Static, file-level metadata shown in the info panel.  Built once when a
 /// source finishes loading; dynamic facts (channel count, sample rate, ranges)
@@ -17,18 +28,20 @@ pub struct FileInfo {
     pub size_bytes: u64,
 }
 
-/// Computed per-frame layout derived from PlotCache + scroll state.
-/// All fields are owned so the borrow of PlotCache is released before
-/// any panel is shown.
+/// Per-frame channel layout for one pane, after the channel projection
+/// (subset / reorder / rename) is applied.  `vis_*` cover only the on-screen
+/// rows; `n_total` is the projected channel count for the scrollbar.
 pub struct ViewLayout {
-    pub n_total:       usize,
-    pub max_scroll:    usize,
-    pub ch_start:      usize,
-    pub ch_end:        usize,
-    pub y_hi:          f64,
-    pub y_lo:          f64,
-    pub label_names:   Vec<String>,
-    pub label_offsets: Vec<f64>,
+    pub n_total:    usize,
+    pub max_scroll: usize,
+    pub y_hi:       f64,
+    pub y_lo:       f64,
+    /// On-screen rows → source channel index (into the cache's channels).
+    pub vis_src:    Vec<usize>,
+    /// On-screen rows → stacking offset (µV).
+    pub vis_offset: Vec<f64>,
+    /// On-screen rows → display name.
+    pub vis_names:  Vec<String>,
 }
 
 /// Flat command returned by every panel function.
@@ -71,8 +84,18 @@ pub struct AppCmd {
     pub ann_span_begin: Option<f64>,
     /// Finish the drag-to-create span at this end time (release).
     pub ann_span_commit: Option<f64>,
+    /// Toggle crop mode.
+    pub toggle_crop_mode: bool,
+    /// Toggle the crop-regions window.
+    pub toggle_crops: bool,
+    /// Begin a crop drag-selection at this time (press).
+    pub crop_begin:  Option<f64>,
+    /// Finish the crop drag-selection at this end time (release).
+    pub crop_commit: Option<f64>,
     /// The plot body was interacted with this frame (focus this pane).
     pub focus_requested: bool,
     /// Toggle the left inspector panel's visibility.
     pub toggle_sidebar: bool,
+    /// Export the focused document to a new file.
+    pub save: bool,
 }

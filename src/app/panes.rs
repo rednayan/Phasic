@@ -9,8 +9,10 @@ use super::{Document, PlotView};
 
 pub(crate) struct PaneBehavior<'a> {
     pub documents:     &'a mut Vec<Document>,
-    pub edit_mode:     bool,
+    pub mode:          crate::ui::PlotMode,
     pub pending_onset: &'a mut Option<f64>,
+    /// Anchor of an in-progress crop drag (the live preview's fixed edge).
+    pub crop_pending:  &'a mut Option<f64>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -24,7 +26,7 @@ impl egui_tiles::Behavior<PlotView> for PaneBehavior<'_> {
     ) -> egui_tiles::UiResponse {
         let doc_id = view.doc;
         if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
-            if render_pane(ui, view, doc, self.edit_mode, self.pending_onset) {
+            if render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending) {
                 self.new_focus = Some(tile_id);
             }
         }
@@ -55,8 +57,9 @@ fn render_pane(
     ui:            &mut egui::Ui,
     view:          &mut PlotView,
     doc:           &mut Document,
-    edit_mode:     bool,
+    mode:          crate::ui::PlotMode,
     pending_onset: &mut Option<f64>,
+    crop_pending:  &mut Option<f64>,
 ) -> bool {
     // ── Normalise viewport from the current cache ─────────────────────────────
     let (dur, row_height_uv, sfreq) = view.cache.as_deref()
@@ -69,22 +72,33 @@ fn render_pane(
     let uv_per_div = row_height_uv / view.amplitude;
     let zoomed_in  = view.cache.is_some() && view.view_width < dur * 0.9999;
 
+    // Apply the document's channel projection (subset / reorder / rename) to the
+    // decoded cache: `proj[display_row] = (source_channel, display_name)`.
     let layout = view.cache.as_deref().map(|c| {
-        let n_total    = c.n_channels;
+        let proj       = doc.edits.channel_projection(&c.channel_names);
+        let n_total    = proj.len();
         let max_scroll = n_total.saturating_sub(N_VISIBLE);
         let ch_start   = view.ch_scroll.min(max_scroll);
         let ch_end     = (ch_start + N_VISIBLE).min(n_total);
-        let y_hi = c.offsets_uv[ch_start] + c.row_height_uv * 0.6;
-        let y_lo = c.offsets_uv[ch_end - 1] - c.row_height_uv * 0.6;
-        ui::ViewLayout {
-            n_total, max_scroll, ch_start, ch_end, y_hi, y_lo,
-            label_names:   c.channel_names[ch_start..ch_end].to_vec(),
-            label_offsets: c.offsets_uv[ch_start..ch_end].to_vec(),
-        }
+        let row_h      = c.row_height_uv;
+        // Display offset for a projected row (top row highest µV).
+        let off = |d: usize| (n_total - 1 - d) as f64 * row_h;
+        let vis_src:    Vec<usize>  = proj[ch_start..ch_end].iter().map(|(s, _)| *s).collect();
+        let vis_offset: Vec<f64>    = (ch_start..ch_end).map(off).collect();
+        let vis_names:  Vec<String> = proj[ch_start..ch_end].iter().map(|(_, n)| n.clone()).collect();
+        let y_hi = vis_offset.first().copied().unwrap_or(row_h * 0.6) + row_h * 0.6;
+        let y_lo = vis_offset.last().copied().unwrap_or(-row_h * 0.6) - row_h * 0.6;
+        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names }
     });
     if let Some(ref l) = layout {
         view.ch_scroll = view.ch_scroll.min(l.max_scroll);
     }
+
+    // Crop regions to draw + the selected region's range (for emphasis).
+    let crops = doc.edits.crop_ranges();
+    let crop_sel = doc.crop_selected
+        .and_then(|id| doc.edits.crops.iter().find(|c| c.id == id))
+        .map(|c| (c.start_s, c.end_s));
 
     // ── Draw (borrows scoped so the apply section can mutate freely) ──────────
     let cmd = {
@@ -101,8 +115,6 @@ fn render_pane(
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
                 cache,
-                ch_start:      l.ch_start,
-                ch_end:        l.ch_end,
                 y_hi:          l.y_hi,
                 y_lo:          l.y_lo,
                 view_x0:       view.view_x0,
@@ -110,10 +122,14 @@ fn render_pane(
                 amplitude:     view.amplitude,
                 uv_per_div,
                 annotations:   &markers,
-                edit_mode,
+                mode,
                 pending_onset: *pending_onset,
-                label_names:   &l.label_names,
-                label_offsets: &l.label_offsets,
+                crops:         &crops,
+                crop_sel,
+                crop_pending:  *crop_pending,
+                vis_src:       &l.vis_src,
+                vis_offset:    &l.vis_offset,
+                vis_names:     &l.vis_names,
                 n_total:       l.n_total,
                 max_scroll:    l.max_scroll,
                 ch_scroll:     view.ch_scroll,
@@ -169,6 +185,18 @@ fn render_pane(
         let new_id = doc.edits.next_id;
         doc.commit(|e| e.add_annotation(t, "marker".to_string()));
         doc.selected = Some(new_id);
+    }
+
+    // ── Apply crop drag-selection to this pane's document ─────────────────────
+    if let Some(t) = cmd.crop_begin {
+        *crop_pending = Some(t);
+    }
+    if let Some(end) = cmd.crop_commit {
+        if let Some(start) = crop_pending.take() {
+            let mut new_id = None;
+            doc.commit(|e| new_id = e.add_crop(start, end, dur, "crop".to_string()));
+            if new_id.is_some() { doc.crop_selected = new_id; }
+        }
     }
 
     cmd.focus_requested

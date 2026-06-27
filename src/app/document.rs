@@ -44,6 +44,8 @@ pub(crate) struct Document {
     pub(crate) dirty:          bool,
     /// Currently selected annotation (by stable id), for plot/window editing.
     pub(crate) selected:       Option<u64>,
+    /// Currently selected crop region (by stable id).
+    pub(crate) crop_selected:  Option<u64>,
 }
 
 impl Document {
@@ -70,6 +72,7 @@ impl Document {
             redo:             Vec::new(),
             dirty:            false,
             selected:         None,
+            crop_selected:    None,
         }
     }
 
@@ -120,11 +123,17 @@ impl Document {
         }
     }
 
-    /// Drop the selection if it no longer points at an existing annotation.
+    /// Drop selections that no longer point at an existing annotation / region
+    /// (e.g. after undo/redo).
     fn prune_selection(&mut self) {
         if let Some(id) = self.selected {
             if !self.edits.annotations.iter().any(|a| a.id == id) {
                 self.selected = None;
+            }
+        }
+        if let Some(id) = self.crop_selected {
+            if !self.edits.crops.iter().any(|c| c.id == id) {
+                self.crop_selected = None;
             }
         }
     }
