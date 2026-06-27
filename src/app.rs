@@ -58,8 +58,10 @@ pub struct App {
     pub(crate) show_annotations: bool,
     /// Whether the left inspector panel is hidden (persisted).
     pub(crate) sidebar_collapsed: bool,
-    /// Per-section expand/collapse state of the inspector.
+    /// Per-section expand/collapse state of the left inspector.
     pub(crate) sections:    side_panel::Sections,
+    /// Per-section fold state of the right tools panel.
+    pub(crate) tool_sections: crate::ui::tools_panel::ToolSections,
     /// Channel inline-rename state (display index + buffer + one-shot focus).
     pub(crate) ch_edit_idx:   Option<usize>,
     pub(crate) ch_edit_buf:   String,
@@ -84,8 +86,9 @@ pub struct App {
     pub(crate) ann_duration_buf: f64,
     /// Recently-opened file paths, newest first (persisted across sessions).
     pub(crate) recent:      Vec<std::path::PathBuf>,
-    /// Whether the concatenate-vs-per-region export choice window is open.
-    pub(crate) show_export_choice: bool,
+    /// Crop export mode: `true` = one file per region, `false` = concatenate
+    /// kept regions into one file.  Chosen in the crop panel's export options.
+    pub(crate) export_per_region: bool,
     /// In-flight export: (document being saved, result receiver).
     pub(crate) saving:      Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
@@ -104,6 +107,7 @@ impl Default for App {
             show_annotations: false,
             sidebar_collapsed: false,
             sections:    side_panel::Sections::default(),
+            tool_sections: crate::ui::tools_panel::ToolSections::default(),
             ch_edit_idx:   None,
             ch_edit_buf:   String::new(),
             ch_edit_focus: false,
@@ -120,7 +124,7 @@ impl Default for App {
             ann_label_buf:    String::new(),
             ann_duration_buf: 0.0,
             recent:      Vec::new(),
-            show_export_choice: false,
+            export_per_region: false,
             saving:      None,
             save_error:  None,
             frame_times: std::collections::VecDeque::with_capacity(60),
@@ -157,6 +161,10 @@ impl eframe::App for App {
         if !self.sidebar_collapsed {
             self.show_inspector(ctx);
         }
+
+        // Right tools panel (File info / Crop / Annotations) — reserved before the
+        // central plot area so the plots reflow alongside it.
+        self.show_tools_panel(ctx);
 
         self.show_plots(ctx);
 
@@ -415,6 +423,11 @@ impl App {
                 doc.commit(|e| { e.ensure_channels(&src_names); e.toggle_channel(i); });
             }
         }
+        if let Some(visible) = res.channel_set_all {
+            if let Some(doc) = self.focused_doc_mut() {
+                doc.commit(|e| { e.ensure_channels(&src_names); e.set_all_channels_visible(visible); });
+            }
+        }
         if let Some((from, to)) = res.channel_reorder {
             if let Some(doc) = self.focused_doc_mut() {
                 doc.commit(|e| { e.ensure_channels(&src_names); e.reorder_channel(from, to); });
@@ -544,55 +557,15 @@ impl App {
         }
     }
 
-    // ── Floating windows ──────────────────────────────────────────────────────
+    // ── Floating modal dialogs ────────────────────────────────────────────────
     fn show_windows(&mut self, ctx: &egui::Context) {
-        // File-info window (focused document; channel ranges from its overview,
-        // falling back to the focused view's current window).
-        let mut open = self.show_info;
-        let view_cache = self.focused_view().and_then(|vw| vw.cache.clone());
-        if let Some(doc) = self.focused_doc() {
-            if let Some(info) = doc.info.as_ref() {
-                let cache = doc.overview.as_deref().or(view_cache.as_deref());
-                crate::ui::info::show(ctx, &mut open, info, cache);
-            }
-        }
-        self.show_info = open;
-
-        self.show_annotations_window(ctx);
-        self.show_crops_window(ctx);
-
-        // Export-mode choice (shown when exporting a file that has crop regions).
-        if self.show_export_choice {
-            let mut open = true;
-            let mut choice: Option<ExportMode> = None;
-            egui::Window::new("Export crop regions")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("This file has crop regions — how should it export?");
-                    ui.add_space(crate::ui::theme::space::SM);
-                    if ui.button("Concatenate kept regions into one file").clicked() {
-                        choice = Some(ExportMode::Single);
-                    }
-                    if ui.button("One file per region").clicked() {
-                        choice = Some(ExportMode::PerRegion);
-                    }
-                });
-            if let Some(mode) = choice {
-                self.show_export_choice = false;
-                self.do_export(mode);
-            } else if !open {
-                self.show_export_choice = false;
-            }
-        }
-
-        // Export-error notice (dismissible).
+        // Export-error notice (centered, dismissible).
         if self.save_error.is_some() {
             let mut open = true;
             egui::Window::new("Export failed")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .open(&mut open)
                 .show(ctx, |ui| {
                     if let Some(e) = self.save_error.as_deref() {
@@ -603,79 +576,90 @@ impl App {
         }
     }
 
-    fn show_annotations_window(&mut self, ctx: &egui::Context) {
-        if !self.show_annotations { return; }
-        let ready = self.focused_doc().is_some_and(|d| d.annotations_done && d.info.is_some());
-        if !ready { return; }
+    // ── Right tools panel (File info / Crop / Annotations) ────────────────────
+    /// Render the right tools panel with whichever tool sections the toolbar has
+    /// turned on.  Snapshots all needed data into owned locals first, so the
+    /// document borrows are released before the editor buffers (other `self`
+    /// fields) are borrowed mutably for the panel call.
+    fn show_tools_panel(&mut self, ctx: &egui::Context) {
+        let has_file  = self.focused_doc().is_some_and(|d| d.info.is_some());
+        let ann_ready = self.focused_doc().is_some_and(|d| d.annotations_done && d.info.is_some());
 
-        self.sync_ann_buffers();
+        let show_info  = self.show_info && has_file;
+        let show_crops = self.show_crops && has_file;
+        let show_ann   = self.show_annotations && ann_ready;
+        if !(show_info || show_crops || show_ann) { return; }
 
-        // Snapshot the rows + selection into owned data so the document borrow is
-        // released before the editor buffers (other `self` fields) are borrowed.
-        let Some((owned, selected)) = self.focused_doc().map(|doc| {
-            let owned: Vec<(u64, f64, f64, String)> = doc.edits.annotations.iter()
+        // Reseed editor buffers when the selection changed (no-ops otherwise).
+        if show_crops { self.sync_crop_buffers(); }
+        if show_ann   { self.sync_ann_buffers(); }
+
+        // ── Owned snapshots (release &self borrows) ───────────────────────────
+        let info: Option<crate::ui::FileInfo> = self.focused_doc().and_then(|d| d.info.clone());
+        let info_cache: Option<Arc<PlotCache>> = {
+            let view_cache = self.focused_view().and_then(|v| v.cache.clone());
+            self.focused_doc().and_then(|d| d.overview.clone()).or(view_cache)
+        };
+        let duration = self.focused_view().and_then(|v| v.cache.as_deref())
+            .map_or(0.0, |c| c.duration_s);
+
+        let (crop_owned, crop_selected) = self.focused_doc().map(|doc| {
+            let rows: Vec<(u64, f64, f64, String)> = doc.edits.crops.iter()
+                .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
+                .collect();
+            (rows, doc.crop_selected)
+        }).unwrap_or_default();
+
+        let (ann_owned, ann_selected) = self.focused_doc().map(|doc| {
+            let rows: Vec<(u64, f64, f64, String)> = doc.edits.annotations.iter()
                 .map(|a| (a.id, a.onset_s, a.duration_s, a.text.clone()))
                 .collect();
-            (owned, doc.selected)
-        }) else { return };
+            (rows, doc.selected)
+        }).unwrap_or_default();
 
-        let rows: Vec<crate::ui::annotations::AnnRow> = owned.iter()
+        let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned.iter()
+            .map(|(id, s, e, name)| crate::ui::crop::CropRow {
+                id: *id, start_s: *s, end_s: *e, name,
+            })
+            .collect();
+        let ann_rows: Vec<crate::ui::annotations::AnnRow> = ann_owned.iter()
             .map(|(id, onset, dur, text)| crate::ui::annotations::AnnRow {
                 id: *id, onset_s: *onset, duration_s: *dur, text,
             })
             .collect();
 
-        let mut open = self.show_annotations;
-        let res = crate::ui::annotations::show(
-            ctx,
-            &mut open,
-            &rows,
-            selected,
-            crate::ui::annotations::EditBuffers {
-                onset:    &mut self.ann_onset_buf,
-                label:    &mut self.ann_label_buf,
-                duration: &mut self.ann_duration_buf,
-            },
-        );
-        self.show_annotations = open;
-        self.apply_annotation_actions(res);
-    }
+        // ── Render (borrow only the buffer fields + fold state) ───────────────
+        let per_region = self.export_per_region;
+        let res = {
+            let Self {
+                tool_sections,
+                crop_name_buf, crop_start_buf, crop_end_buf,
+                ann_onset_buf, ann_label_buf, ann_duration_buf,
+                ..
+            } = self;
+            crate::ui::tools_panel::show(
+                ctx,
+                crate::ui::tools_panel::PanelInput {
+                    show_info,        info: info.as_ref(), info_cache: info_cache.as_deref(),
+                    show_crops,       crop_rows: &crop_rows, crop_selected,
+                    crop_per_region: per_region, duration,
+                    show_annotations: show_ann, ann_rows: &ann_rows, ann_selected,
+                },
+                tool_sections,
+                crate::ui::tools_panel::Buffers {
+                    crop: crate::ui::crop::CropBuffers {
+                        name: crop_name_buf, start: crop_start_buf, end: crop_end_buf,
+                    },
+                    ann: crate::ui::annotations::EditBuffers {
+                        onset: ann_onset_buf, label: ann_label_buf, duration: ann_duration_buf,
+                    },
+                },
+            )
+        };
 
-    /// The crop-regions window: list + inline editor; drag-on-plot adds regions.
-    fn show_crops_window(&mut self, ctx: &egui::Context) {
-        if !self.show_crops { return; }
-        let ready = self.focused_doc().is_some_and(|d| d.info.is_some());
-        if !ready { return; }
-
-        self.sync_crop_buffers();
-        let duration = self.focused_view().and_then(|v| v.cache.as_deref())
-            .map_or(0.0, |c| c.duration_s);
-
-        // Owned rows so the document borrow is released before the buffers.
-        let Some((rows, selected)) = self.focused_doc().map(|doc| {
-            let rows: Vec<(u64, f64, f64, String)> = doc.edits.crops.iter()
-                .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
-                .collect();
-            (rows, doc.crop_selected)
-        }) else { return };
-
-        let view_rows: Vec<crate::ui::crop::CropRow> = rows.iter()
-            .map(|(id, s, e, name)| crate::ui::crop::CropRow {
-                id: *id, start_s: *s, end_s: *e, name,
-            })
-            .collect();
-
-        let mut open = self.show_crops;
-        let res = crate::ui::crop::show(
-            ctx, &mut open, &view_rows, selected, duration,
-            crate::ui::crop::CropBuffers {
-                name:  &mut self.crop_name_buf,
-                start: &mut self.crop_start_buf,
-                end:   &mut self.crop_end_buf,
-            },
-        );
-        self.show_crops = open;
-        self.apply_crop_actions(res, duration);
+        // ── Apply emitted actions (default results are no-ops) ────────────────
+        self.apply_crop_actions(res.crop, duration);
+        self.apply_annotation_actions(res.ann);
     }
 
     /// Reseed the crop editor buffers when the selected region changes.
@@ -696,6 +680,8 @@ impl App {
 
     /// Apply the crop window's actions to the focused document (all undoable).
     fn apply_crop_actions(&mut self, res: crate::ui::crop::CropResult, duration: f64) {
+        // Export-mode preference is app state, not a document edit.
+        if let Some(pr) = res.set_per_region { self.export_per_region = pr; }
         let Some((doc, view)) = self.focused_doc_view_mut() else { return };
         if res.add {
             // New region spanning the current view.

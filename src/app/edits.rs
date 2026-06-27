@@ -134,6 +134,13 @@ impl Edits {
         if let Some(c) = self.channels.as_mut().and_then(|c| c.get_mut(i)) { c.visible = !c.visible; }
     }
 
+    /// Show or hide every channel at once.
+    pub fn set_all_channels_visible(&mut self, visible: bool) {
+        if let Some(c) = self.channels.as_mut() {
+            for e in c.iter_mut() { e.visible = visible; }
+        }
+    }
+
     /// Move channel `from` to insertion index `to` (in the pre-move list).
     pub fn reorder_channel(&mut self, from: usize, to: usize) {
         if let Some(c) = self.channels.as_mut() {

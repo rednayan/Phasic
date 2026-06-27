@@ -157,17 +157,17 @@ impl super::App {
         self.recent.truncate(RECENT_MAX);
     }
 
-    /// Begin an export of the focused document.  With crop regions present the
-    /// caller chooses the mode via the export-choice window; with none we go
-    /// straight to a single full-file export.
+    /// Begin an export of the focused document.  The mode follows the crop
+    /// panel's export option (`export_per_region`); with no crop regions both
+    /// modes collapse to a single full-file export.
     pub(crate) fn request_export(&mut self) {
         if self.saving.is_some() { return; }
-        let has_crops = self.focused_doc().is_some_and(|d| !d.edits.crops.is_empty());
-        if has_crops {
-            self.show_export_choice = true;
+        let mode = if self.export_per_region {
+            super::ExportMode::PerRegion
         } else {
-            self.do_export(super::ExportMode::Single);
-        }
+            super::ExportMode::Single
+        };
+        self.do_export(mode);
     }
 
     /// Run the export (format defaults to the source format).  Reads full-res

@@ -5,6 +5,7 @@ pub mod plot;
 pub mod side_panel;
 pub mod theme;
 pub mod toolbar;
+pub mod tools_panel;
 
 pub const N_VISIBLE: usize = 8;
 
@@ -21,6 +22,7 @@ pub enum PlotMode {
 /// Static, file-level metadata shown in the info panel.  Built once when a
 /// source finishes loading; dynamic facts (channel count, sample rate, ranges)
 /// are read from the cache at render time instead.
+#[derive(Clone)]
 pub struct FileInfo {
     pub name:       String,
     pub format:     &'static str,

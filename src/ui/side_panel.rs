@@ -1,7 +1,7 @@
 //! Left inspector panel — a width-resizable side panel of collapsible,
 //! height-resizable sections (Files, Channels, …) for the focused pane's file.
 //! Each section folds to its header on click; expanded sections get a draggable
-//! divider.  Markers / Info sections will move in here next.
+//! divider.  (File info / Crop / Annotations live in the right `tools_panel`.)
 
 use eframe::egui;
 use egui_phosphor::regular as icon;
@@ -59,6 +59,8 @@ pub struct SidePanelResult {
     pub file_close:     Option<usize>,
     /// Show/hide a channel (by display index).
     pub channel_toggle: Option<usize>,
+    /// Show (`true`) or hide (`false`) every channel at once.
+    pub channel_set_all: Option<bool>,
     /// Drag-reorder: move channel `.0` to insertion index `.1` (pre-move list).
     pub channel_reorder: Option<(usize, usize)>,
     /// Single-click: scroll this channel into view in the focused plot.
@@ -190,6 +192,33 @@ fn channels_body(
         ui.label(egui::RichText::new("No file focused.").color(theme::TEXT_FAINT).small());
         return;
     }
+
+    // Bulk visibility controls (disabled when already all-on / all-off).
+    let visible_n = data.channels.iter().filter(|c| c.visible).count();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(visible_n < data.channels.len(), egui::Button::new("Show all").frame(false))
+            .clicked()
+        {
+            res.channel_set_all = Some(true);
+        }
+        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+        if ui
+            .add_enabled(visible_n > 0, egui::Button::new("Hide all").frame(false))
+            .clicked()
+        {
+            res.channel_set_all = Some(false);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!("{visible_n}/{}", data.channels.len()))
+                    .color(theme::TEXT_FAINT)
+                    .small(),
+            );
+        });
+    });
+    ui.add_space(theme::space::XS);
+
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (i, row) in data.channels.iter().enumerate() {
             ui.horizontal(|ui| {

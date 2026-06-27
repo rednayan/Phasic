@@ -47,22 +47,32 @@ pub struct AnnotationsResult {
 const TIME_W: f32 = 76.0;
 const DUR_W:  f32 = 60.0;
 
-/// Render the annotations window.
-pub fn show(
-    ctx:      &egui::Context,
-    open:     &mut bool,
+/// Render the annotations section into `ui`.
+pub fn body(
+    ui:       &mut egui::Ui,
     rows:     &[AnnRow<'_>],
     selected: Option<u64>,
     bufs:     EditBuffers<'_>,
 ) -> AnnotationsResult {
     let mut res = AnnotationsResult::default();
+    let selected_row = selected.and_then(|id| rows.iter().position(|r| r.id == id));
 
-    egui::Window::new("Annotations")
-        .open(open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(420.0)
-        .show(ctx, |ui| {
+    // ── Editor for the selected marker, pinned at the bottom (always visible) ─
+    if let Some(idx) = selected_row {
+        egui::TopBottomPanel::bottom("ann_editor")
+            .frame(egui::Frame::none())
+            .show_inside(ui, |ui| {
+                ui.add_space(theme::space::SM);
+                ui.separator();
+                ui.add_space(theme::space::SM);
+                editor(ui, &rows[idx], bufs, &mut res);
+            });
+    }
+
+    // ── Add row + scrollable marker list, filling the space above ────────────
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none())
+        .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button(format!("{}  Add marker", icon::PLUS)).clicked() {
                     res.add = true;
@@ -73,21 +83,13 @@ pub fn show(
             });
             ui.add_space(theme::space::SM);
 
-            if rows.is_empty() {
-                ui.muted_label("No annotations — add one, or none in this file.");
-            } else {
-                table(ui, rows, selected, &mut res);
-            }
-
-            // ── Editor for the selected marker ───────────────────────────────
-            if let Some(id) = selected {
-                if let Some(row) = rows.iter().find(|r| r.id == id) {
-                    ui.add_space(theme::space::SM);
-                    ui.separator();
-                    ui.add_space(theme::space::SM);
-                    editor(ui, row, bufs, &mut res);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.muted_label("No annotations — add one, or none in this file.");
+                } else {
+                    table(ui, rows, selected, &mut res);
                 }
-            }
+            });
         });
 
     res
@@ -115,49 +117,44 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
         );
     }
 
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .max_height(320.0)
-        .show(ui, |ui| {
-            for (idx, row) in rows.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), row_h),
-                    egui::Sense::click(),
-                );
-                let sel = selected == Some(row.id);
-                if sel {
-                    ui.painter().rect_filled(rect, 2.0, theme::ACCENT_WEAK);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, 2.0, theme::BG);
-                } else if idx % 2 == 1 {
-                    ui.painter().rect_filled(rect, 0.0, theme::PANEL);
-                }
+    for (idx, row) in rows.iter().enumerate() {
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_h),
+            egui::Sense::click(),
+        );
+        let sel = selected == Some(row.id);
+        if sel {
+            ui.painter().rect_filled(rect, 2.0, theme::ACCENT_WEAK);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 2.0, theme::BG);
+        } else if idx % 2 == 1 {
+            ui.painter().rect_filled(rect, 0.0, theme::PANEL);
+        }
 
-                let p  = ui.painter();
-                let cy = rect.center().y;
-                let left = rect.left();
-                p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-                    format_time(row.onset_s), mono.clone(), theme::TEXT);
-                if row.duration_s > 0.0 {
-                    p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
-                        format!("{:.2}s", row.duration_s), mono.clone(), theme::TEXT_MUTED);
-                }
-                // Clip the label to its column so long text doesn't overflow.
-                let label_rect = egui::Rect::from_min_max(
-                    egui::pos2(left + TIME_W + DUR_W, rect.top()),
-                    rect.right_bottom(),
-                );
-                p.with_clip_rect(label_rect).text(
-                    egui::pos2(label_rect.left(), cy), egui::Align2::LEFT_CENTER,
-                    row.text, body.clone(), theme::TEXT,
-                );
+        let p  = ui.painter();
+        let cy = rect.center().y;
+        let left = rect.left();
+        p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
+            format_time(row.onset_s), mono.clone(), theme::TEXT);
+        if row.duration_s > 0.0 {
+            p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
+                format!("{:.2}s", row.duration_s), mono.clone(), theme::TEXT_MUTED);
+        }
+        // Clip the label to its column so long text doesn't overflow.
+        let label_rect = egui::Rect::from_min_max(
+            egui::pos2(left + TIME_W + DUR_W, rect.top()),
+            rect.right_bottom(),
+        );
+        p.with_clip_rect(label_rect).text(
+            egui::pos2(label_rect.left(), cy), egui::Align2::LEFT_CENTER,
+            row.text, body.clone(), theme::TEXT,
+        );
 
-                if resp.clicked() {
-                    res.select  = Some(row.id);
-                    res.jump_to = Some(row.onset_s);
-                }
-            }
-        });
+        if resp.clicked() {
+            res.select  = Some(row.id);
+            res.jump_to = Some(row.onset_s);
+        }
+    }
 }
 
 /// Onset / label / duration / delete controls for the selected marker.
