@@ -48,11 +48,16 @@ pub(crate) struct Document {
     pub(crate) crop_selected:  Option<u64>,
     /// Compiled filter cascade derived from `edits.filters`; `None` = no active
     /// filters (decode takes the untouched fast path).  Rebuilt by
-    /// `sync_filter_chain` whenever the spec list changes.
+    /// `sync_processing` whenever the spec list changes.
     pub(crate) chain:          Option<Arc<crate::dsp::FilterChain>>,
     /// The spec list `chain` was compiled from, for cheap change-detection
     /// (covers commit, undo, and redo uniformly).
     pub(crate) chain_for:      Vec<crate::dsp::FilterSpec>,
+    /// Compiled montage (derived channels) from `edits.montage`; `None` = raw
+    /// channels.  Rebuilt by `sync_processing` when the spec changes.
+    pub(crate) montage:        Option<Arc<Vec<crate::montage::MontageChannel>>>,
+    /// The montage spec `montage` was compiled from, for change-detection.
+    pub(crate) montage_for:    Option<crate::montage::MontageSpec>,
 }
 
 impl Document {
@@ -82,20 +87,31 @@ impl Document {
             crop_selected:    None,
             chain:            None,
             chain_for:        Vec::new(),
+            montage:          None,
+            montage_for:      None,
         }
     }
 
-    /// Rebuild the compiled filter chain when `edits.filters` has changed since it
-    /// was last compiled.  Returns `true` when a rebuild happened so the caller
-    /// can invalidate decoded caches.  Cheap no-op otherwise (one `Vec` compare).
-    pub(crate) fn sync_filter_chain(&mut self, sfreq: f32) -> bool {
-        if self.chain_for == self.edits.filters {
-            return false;
+    /// Rebuild the compiled filter chain and/or montage when their specs have
+    /// changed since last compiled.  Returns `true` when anything was rebuilt so
+    /// the caller can invalidate decoded caches (both change the samples).  Cheap
+    /// no-op otherwise.  Covers commit, undo, and redo uniformly.  `names` are the
+    /// source channel names the montage's indices refer to.
+    pub(crate) fn sync_processing(&mut self, sfreq: f32, names: &[String]) -> bool {
+        let mut changed = false;
+        if self.chain_for != self.edits.filters {
+            self.chain_for = self.edits.filters.clone();
+            let compiled = crate::dsp::FilterChain::design(&self.edits.filters, sfreq);
+            self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
+            changed = true;
         }
-        self.chain_for = self.edits.filters.clone();
-        let compiled = crate::dsp::FilterChain::design(&self.edits.filters, sfreq);
-        self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
-        true
+        if self.montage_for != self.edits.montage {
+            self.montage_for = self.edits.montage.clone();
+            self.montage = self.edits.montage.as_ref()
+                .map(|spec| Arc::new(spec.compile(names)));
+            changed = true;
+        }
+        changed
     }
 
     /// Cap on retained undo snapshots.

@@ -114,16 +114,18 @@ impl CsvData {
         }
     }
 
-    /// Filtered decode: read full-resolution µV for the window plus a warm-up
-    /// margin each side, then hand off to the shared zero-phase filter + envelope.
-    fn decode_view_filtered(
+    /// Processed decode: read full-resolution µV for the window plus a warm-up
+    /// margin each side, apply the montage and/or zero-phase filter, then envelope.
+    fn decode_view_processed(
         &self,
         t_start: f64,
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
-        filter: &crate::dsp::FilterChain,
+        montage: Option<&[crate::montage::MontageChannel]>,
+        filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache {
+        use rayon::prelude::*;
         let t0   = Instant::now();
         let n_ch = self.channel_names.len();
         let (i0, i1) = self.sample_range(t_start, t_end);
@@ -132,12 +134,13 @@ impl CsvData {
             return crate::data::empty_cache(&self.channel_names, self.sfreq, self.duration_s, rh);
         }
 
-        let warmup = filter.warmup_samples();
+        // Montage is memoryless, so only the filter needs the warm-up margin.
+        let warmup = filter.map_or(0, |f| f.warmup_samples());
         let ext0   = i0.saturating_sub(warmup);
         let ext1   = (i1 + warmup).min(self.n_samples);
 
-        // Full-resolution µV per channel over the extended window (sequential
-        // row parse fills all channels at once).
+        // Full-resolution µV per source channel over the extended window
+        // (sequential row parse fills all channels at once).
         let mut raw: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(ext1 - ext0)).collect();
         let mut buf = vec![0.0f32; n_ch];
         for s in ext0..ext1 {
@@ -145,17 +148,32 @@ impl CsvData {
             for ch in 0..n_ch { raw[ch].push(buf[ch] as f64); }
         }
 
+        // Apply the montage (re-derive channels) before filtering.
+        let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
+            Some(m) => {
+                let ext_len = ext1 - ext0;
+                let derived = m.par_iter().map(|ch| {
+                    let mut out = vec![0.0; ext_len];
+                    crate::montage::apply_channel(ch, &raw, &mut out);
+                    out
+                }).collect();
+                (derived, m.iter().map(|c| c.name.clone()).collect())
+            }
+            None => (raw, self.channel_names.clone()),
+        };
+
         let head   = i0 - ext0;
         let tail   = ext1 - i1;
         let inv_sf = 1.0 / self.sfreq as f64;
         let t_base = i0 as f64 * inv_sf;
 
-        eprintln!("[CSV] filtered view [{:.1}s, {:.1}s]: {} samples (+{} warmup) in {:.0}ms",
+        eprintln!("[CSV] processed view [{:.1}s, {:.1}s]: {} samples (+{} warmup){} in {:.0}ms",
             t_start, t_end, i1 - i0, (ext1 - ext0) - (i1 - i0),
+            if montage.is_some() { " montaged" } else { "" },
             t0.elapsed().as_secs_f64() * 1000.0);
 
-        crate::data::filtered_cache(
-            &self.channel_names, raw, head, tail, filter,
+        crate::data::processed_cache(
+            &names, buffers, head, tail, filter,
             target_points, t_base, inv_sf, self.sfreq, self.duration_s, fixed_row_height,
         )
     }
@@ -191,6 +209,7 @@ impl CsvData {
 impl crate::io::SignalSource for CsvData {
     fn duration_s(&self) -> f64 { self.duration_s }
     fn sfreq(&self) -> f32 { self.sfreq }
+    fn channel_names(&self) -> &[String] { &self.channel_names }
     fn format(&self) -> &'static str { "CSV" }
     fn export(&self) -> crate::io::ExportData { self.export_data() }
     fn start_time(&self) -> Option<String> { None }
@@ -205,11 +224,12 @@ impl crate::io::SignalSource for CsvData {
 
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
                    fixed_row_height: Option<f64>,
+                   montage: Option<&[crate::montage::MontageChannel]>,
                    filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
-        if let Some(f) = filter {
-            if !f.is_empty() {
-                return self.decode_view_filtered(t_start, t_end, target_points, fixed_row_height, f);
-            }
+        let filter = filter.filter(|f| !f.is_empty());
+        if montage.is_some() || filter.is_some() {
+            return self.decode_view_processed(
+                t_start, t_end, target_points, fixed_row_height, montage, filter);
         }
         let t0 = Instant::now();
         let n_ch = self.channel_names.len();

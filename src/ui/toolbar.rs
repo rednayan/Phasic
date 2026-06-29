@@ -32,6 +32,8 @@ pub struct ToolbarState<'a> {
     pub crop_mode:  bool,
     /// Whether the focused document has any enabled filters (button accent).
     pub filters_active: bool,
+    /// Whether the focused document has an active montage (button accent).
+    pub montage_active: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
@@ -151,6 +153,15 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             .clicked()
                         {
                             cmd.toggle_filters = true;
+                        }
+                        // Montage: re-reference / re-combine channels.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Montage", icon::ARROWS_MERGE))
+                                .selected(s.montage_active))
+                            .on_hover_text("Re-reference channels (average / re-reference)")
+                            .clicked()
+                        {
+                            cmd.toggle_montage = true;
                         }
                         if s.annotations_ready {
                             if ui

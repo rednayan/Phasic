@@ -75,9 +75,14 @@ pub struct App {
     pub(crate) crop_end_buf:   f64,
     /// Whether the filters panel is shown.
     pub(crate) show_filters:   bool,
+    /// Whether the montage panel is shown.
+    pub(crate) show_montage:   bool,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
     pub(crate) filter_selected: Option<usize>,
     pub(crate) filter_buf_for:  Option<usize>,
+    /// Bipolar "add pair" combo selections (source channel indices).
+    pub(crate) montage_pair_a:    usize,
+    pub(crate) montage_pair_b:    usize,
     pub(crate) filter_cutoff_buf: f64,
     pub(crate) filter_low_buf:    f64,
     pub(crate) filter_high_buf:   f64,
@@ -128,6 +133,9 @@ impl Default for App {
             crop_start_buf: 0.0,
             crop_end_buf:   0.0,
             show_filters:     false,
+            show_montage:     false,
+            montage_pair_a:   0,
+            montage_pair_b:   1,
             filter_selected:  None,
             filter_buf_for:   None,
             filter_cutoff_buf: 1.0,
@@ -162,6 +170,7 @@ struct FocusInfo {
     can_redo:            bool,
     dirty:               bool,
     filters_active:      bool,
+    montage_active:      bool,
     uv_per_div:          f64,
     cache:               Option<Arc<PlotCache>>,
 }
@@ -208,23 +217,26 @@ impl App {
             doc.poll_annotations(ctx);
         }
 
-        // Rebuild filter chains whose specs changed (commit / undo / redo) and
-        // invalidate every decoded cache of the affected documents so the next
-        // frame re-decodes through the new filter.
-        let mut refiltered: Vec<DocId> = Vec::new();
+        // Rebuild filter chains / montages whose specs changed (commit / undo /
+        // redo) and invalidate every decoded cache of the affected documents so
+        // the next frame re-decodes through the new processing.
+        let mut reprocessed: Vec<DocId> = Vec::new();
         for doc in &mut self.documents {
-            let Some(src) = doc.source.as_ref() else { continue };
-            if doc.sync_filter_chain(src.sfreq()) {
+            // Read sfreq + channel names first so the source borrow is released
+            // before the &mut self call.
+            let Some((sf, names)) = doc.source.as_ref()
+                .map(|s| (s.sfreq(), s.channel_names().to_vec())) else { continue };
+            if doc.sync_processing(sf, &names) {
                 doc.overview    = None;
                 doc.overview_rx = None;
                 doc.row_height  = None;
-                refiltered.push(doc.id);
+                reprocessed.push(doc.id);
             }
         }
-        if !refiltered.is_empty() {
+        if !reprocessed.is_empty() {
             for tile in self.tree.tiles.tiles_mut() {
                 if let Tile::Pane(view) = tile {
-                    if refiltered.contains(&view.doc) {
+                    if reprocessed.contains(&view.doc) {
                         // Keep the current cache on screen until the re-decode
                         // lands (avoids a blank flash); force a re-decode by
                         // marking the decoded window stale.
@@ -320,6 +332,7 @@ impl App {
             fi.can_redo = doc.can_redo();
             fi.dirty = doc.dirty;
             fi.filters_active = doc.edits.filters.iter().any(|f| f.enabled);
+            fi.montage_active = doc.edits.montage.is_some();
         }
         fi
     }
@@ -335,6 +348,7 @@ impl App {
             annotate_mode:       self.plot_mode == PlotMode::Annotate,
             crop_mode:           self.plot_mode == PlotMode::Crop,
             filters_active:      fi.filters_active,
+            montage_active:      fi.montage_active,
             dirty:               fi.dirty,
             saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
@@ -357,6 +371,7 @@ impl App {
         if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
         if cmd.toggle_crops { self.show_crops = !self.show_crops; }
         if cmd.toggle_filters { self.show_filters = !self.show_filters; }
+        if cmd.toggle_montage { self.show_montage = !self.show_montage; }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -649,8 +664,9 @@ impl App {
         let show_info    = self.show_info && has_file;
         let show_crops   = self.show_crops && has_file;
         let show_filters = self.show_filters && has_file;
+        let show_montage = self.show_montage && has_file;
         let show_ann     = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_filters || show_ann) { return; }
+        if !(show_info || show_crops || show_filters || show_montage || show_ann) { return; }
 
         // Reseed editor buffers when the selection changed (no-ops otherwise).
         if show_crops   { self.sync_crop_buffers(); }
@@ -690,6 +706,14 @@ impl App {
             .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
             .unwrap_or(0.0);
 
+        // Montage snapshot: the active spec + the *source* channel names its
+        // references index into (not the cache's, which may be montage names).
+        let montage_spec: Option<crate::montage::MontageSpec> =
+            self.focused_doc().and_then(|d| d.edits.montage.clone());
+        let montage_names: Vec<String> = self.focused_doc()
+            .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
+            .unwrap_or_default();
+
         let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned.iter()
             .map(|(id, s, e, name)| crate::ui::crop::CropRow {
                 id: *id, start_s: *s, end_s: *e, name,
@@ -709,6 +733,7 @@ impl App {
                 crop_name_buf, crop_start_buf, crop_end_buf,
                 filter_cutoff_buf, filter_low_buf, filter_high_buf,
                 filter_freq_buf, filter_q_buf, filter_order_buf,
+                montage_pair_a, montage_pair_b,
                 ann_onset_buf, ann_label_buf, ann_duration_buf,
                 ..
             } = self;
@@ -720,6 +745,9 @@ impl App {
                     crop_per_region: per_region, duration,
                     show_filters,     filter_rows: &filter_rows, filter_selected,
                     filter_nyquist,
+                    show_montage,     montage: crate::ui::montage::MontageView {
+                        spec: montage_spec.as_ref(), channel_names: &montage_names,
+                    },
                     show_annotations: show_ann, ann_rows: &ann_rows, ann_selected,
                 },
                 tool_sections,
@@ -735,6 +763,9 @@ impl App {
                         q:      filter_q_buf,
                         order:  filter_order_buf,
                     },
+                    montage: crate::ui::montage::MontageBuffers {
+                        pair_a: montage_pair_a, pair_b: montage_pair_b,
+                    },
                     ann: crate::ui::annotations::EditBuffers {
                         onset: ann_onset_buf, label: ann_label_buf, duration: ann_duration_buf,
                     },
@@ -745,7 +776,21 @@ impl App {
         // ── Apply emitted actions (default results are no-ops) ────────────────
         self.apply_crop_actions(res.crop, duration);
         self.apply_filter_actions(res.filter);
+        self.apply_montage_actions(res.montage);
         self.apply_annotation_actions(res.ann);
+    }
+
+    /// Apply the montage section's change to the focused document (undoable).  The
+    /// committed `edits.montage` change is picked up by `sync_processing` next
+    /// frame, which re-decodes through the new montage.
+    fn apply_montage_actions(&mut self, res: crate::ui::montage::MontageResult) {
+        if let Some(new) = res.set {
+            if let Some(doc) = self.focused_doc_mut() {
+                if doc.edits.montage != new {
+                    doc.commit(|e| e.montage = new);
+                }
+            }
+        }
     }
 
     /// Reseed the crop editor buffers when the selected region changes.

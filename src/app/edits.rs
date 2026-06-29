@@ -6,6 +6,7 @@
 
 use crate::io::Annotation;
 use crate::dsp::{FilterKind, FilterSpec};
+use crate::montage::MontageSpec;
 
 /// An editable annotation.  Carries a **stable `id`** so selection and drag
 /// survive the re-sort that keeps `Edits::annotations` ordered by onset.
@@ -44,6 +45,9 @@ pub(crate) struct Edits {
     /// Signal filters applied (in order) to raw samples before enveloping /
     /// export.  Empty = no filtering (untouched fast path).
     pub filters:     Vec<FilterSpec>,
+    /// Active montage (re-reference / re-combine channels); `None` = raw
+    /// recorded channels.  When set, it owns the displayed channel set.
+    pub montage:     Option<MontageSpec>,
 }
 
 /// A named keep-region with a stable id (survives the start-order re-sort).
@@ -226,6 +230,12 @@ impl Edits {
     /// Visible `(source_index, display_name)` pairs in display order.  Identity
     /// over `source_names` when channels haven't been edited.
     pub fn channel_projection(&self, source_names: &[String]) -> Vec<(usize, String)> {
+        // A montage owns the channel set: `source_names` here are already the
+        // montage's derived channels, so project them through unchanged (the
+        // hide/reorder/rename projection is bypassed while a montage is active).
+        if self.montage.is_some() {
+            return source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect();
+        }
         match &self.channels {
             Some(c) => c.iter()
                 .filter(|e| e.visible && e.src < source_names.len())

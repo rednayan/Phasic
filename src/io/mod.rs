@@ -85,6 +85,34 @@ impl ExportData {
         self.clone_meta(channels, total)
     }
 
+    /// Re-derive the channels from a compiled montage (each output is a weighted
+    /// sum of source channels).  Replaces `self.channels` with the derived set,
+    /// in montage order with montage names.  For BDF sources each derived channel
+    /// gets a fresh digital encoding sized to bound its value range (so the
+    /// re-quantised samples never clip); CSV channels stay unitless/unencoded.
+    pub fn apply_montage(&mut self, channels: &[crate::montage::MontageChannel]) {
+        let n = self.n_samples;
+        let unit = self.channels.first().map(|c| c.unit.clone()).unwrap_or_default();
+        let derived: Vec<ExportChannel> = channels.iter().map(|mc| {
+            let mut acc = vec![0.0f64; n];
+            for &(si, w) in &mc.terms {
+                if let Some(src) = self.channels.get(si) {
+                    for (a, &x) in acc.iter_mut().zip(src.samples.iter()) {
+                        *a += w * x as f64;
+                    }
+                }
+            }
+            let samples: Vec<f32> = acc.into_iter().map(|v| v as f32).collect();
+            ExportChannel {
+                name: mc.name.clone(),
+                unit: unit.clone(),
+                samples,
+                bdf:  montage_encoding(mc, &self.channels),
+            }
+        }).collect();
+        self.channels = derived;
+    }
+
     /// Zero-phase filter every channel in place over the full signal.  Run
     /// before cropping so filtering never crosses a crop seam.  No-op for an
     /// empty chain.
@@ -121,6 +149,27 @@ impl ExportData {
     }
 }
 
+/// A safe digital encoding for a montage-derived BDF channel.  The derived value
+/// is `Σ wⱼ·sourceⱼ`, so `|derived| ≤ Σ |wⱼ|·max(|phys_min|,|phys_max|)` of its
+/// source channels — use that symmetric bound so re-quantising never clips.
+/// Returns `None` if any referenced source channel lacks a BDF encoding (CSV) or
+/// the channel is flat (no terms), in which case the writer's default applies.
+fn montage_encoding(
+    mc:     &crate::montage::MontageChannel,
+    source: &[ExportChannel],
+) -> Option<BdfEncoding> {
+    let mut bound = 0.0_f64;
+    let mut dig: Option<(i32, i32)> = None;
+    for &(si, w) in &mc.terms {
+        let b = source.get(si)?.bdf?;
+        bound += w.abs() * b.phys_min.abs().max(b.phys_max.abs());
+        dig.get_or_insert((b.dig_min, b.dig_max));
+    }
+    let (dig_min, dig_max) = dig?;
+    let bound = if bound > 0.0 { bound } else { 1.0 };
+    Some(BdfEncoding { phys_min: -bound, phys_max: bound, dig_min, dig_max })
+}
+
 /// A timestamped marker/event read from the file (BDF annotation channel or a
 /// CSV `Marker.csv` sibling).  Onsets are seconds from the recording start, i.e.
 /// directly on the plot's time axis.
@@ -139,6 +188,10 @@ pub trait SignalSource: Send + Sync {
 
     /// Sample rate in Hz — needed to compile a `FilterChain` for this source.
     fn sfreq(&self) -> f32;
+
+    /// The kept channels' display names, in source order — the basis a montage's
+    /// channel indices refer to.
+    fn channel_names(&self) -> &[String];
 
     /// Human-readable file format ("BDF", "CSV").
     fn format(&self) -> &'static str;
@@ -168,14 +221,17 @@ pub trait SignalSource: Send + Sync {
     /// Larger windows use a min/max envelope (two points per bin, preserving the
     /// true vertical extent); windows with fewer raw samples keep them all.
     /// `fixed_row_height` reuses an established vertical scale; `None` derives it.
-    /// `filter`, when present and non-empty, is applied (zero-phase) to the raw
-    /// samples before enveloping; `None`/empty takes the untouched fast path.
+    /// `montage`, when present, re-derives the channels (linear combination of
+    /// source channels) and `filter`, when present and non-empty, is applied
+    /// (zero-phase) to the resulting channels before enveloping.  When both are
+    /// `None` the untouched fast path runs.
     fn decode_view(
         &self,
         t_start: f64,
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
+        montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache;
 }
@@ -221,6 +277,59 @@ mod export_filter_tests {
         let mut data = data_with(vec![7.0; 256]);
         data.apply_filter(&chain);
         assert!(data.channels[0].samples.iter().all(|&v| v == 7.0));
+    }
+
+    fn export_channel(name: &str, samples: Vec<f32>, bdf: Option<BdfEncoding>) -> ExportChannel {
+        ExportChannel { name: name.into(), unit: "uV".into(), samples, bdf }
+    }
+
+    /// `apply_montage` re-derives channels in the export pipeline (CAR: each
+    /// channel minus the mean of all), matching the decode path.
+    #[test]
+    fn apply_montage_average_in_export() {
+        use crate::montage::MontageSpec;
+        let mut data = ExportData {
+            channels: vec![
+                export_channel("a", vec![1.0, 1.0], None),
+                export_channel("b", vec![2.0, 2.0], None),
+                export_channel("c", vec![3.0, 3.0], None),
+            ],
+            sfreq: 256.0, samples_per_record: 0, record_duration_s: 0.0,
+            start: None, n_samples: 2,
+        };
+        let m = MontageSpec::Average.compile(&["a".into(), "b".into(), "c".into()]);
+        data.apply_montage(&m);
+
+        assert_eq!(data.channels.len(), 3);
+        // mean = 2 ⇒ derived −1, 0, +1.
+        assert!((data.channels[0].samples[0] - (-1.0)).abs() < 1e-6);
+        assert!((data.channels[1].samples[0] - 0.0).abs()    < 1e-6);
+        assert!((data.channels[2].samples[0] - 1.0).abs()    < 1e-6);
+    }
+
+    /// A montage-derived BDF channel gets an encoding wide enough that its values
+    /// never clip on re-quantisation (bound = Σ|w|·source amplitude).
+    #[test]
+    fn montage_encoding_bounds_difference() {
+        use crate::montage::MontageSpec;
+        let enc = BdfEncoding { phys_min: -100.0, phys_max: 100.0, dig_min: -8_388_608, dig_max: 8_388_607 };
+        let mut data = ExportData {
+            channels: vec![
+                export_channel("a", vec![100.0], Some(enc)),
+                export_channel("b", vec![-100.0], Some(enc)),
+            ],
+            sfreq: 256.0, samples_per_record: 0, record_duration_s: 0.0,
+            start: None, n_samples: 1,
+        };
+        // Bipolar a−b = 200 (exceeds a single channel's ±100 range).
+        let m = MontageSpec::Bipolar { pairs: vec![(0, 1)] }.compile(&["a".into(), "b".into()]);
+        data.apply_montage(&m);
+
+        let b = data.channels[0].bdf.expect("derived channel should carry an encoding");
+        // bound = |1|·100 + |−1|·100 = 200 ⇒ encoding spans ±200, covering a−b = 200.
+        assert!(b.phys_max >= 200.0 - 1e-9, "phys_max {} should cover 200", b.phys_max);
+        assert!(b.phys_min <= -200.0 + 1e-9);
+        assert!((data.channels[0].samples[0] - 200.0).abs() < 1e-4);
     }
 }
 

@@ -275,13 +275,16 @@ impl BdfReader {
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
+        montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache {
         use rayon::prelude::*;
-        if let Some(f) = filter {
-            if !f.is_empty() {
-                return self.decode_view_filtered(t_start, t_end, target_points, fixed_row_height, f);
-            }
+        // A montage and/or an active filter take the full-resolution processed
+        // path; otherwise the untouched integer envelope path runs.
+        let filter = filter.filter(|f| !f.is_empty());
+        if montage.is_some() || filter.is_some() {
+            return self.decode_view_processed(
+                t_start, t_end, target_points, fixed_row_height, montage, filter);
         }
         let t0   = Instant::now();
         let meta = &self.meta;
@@ -409,17 +412,19 @@ impl BdfReader {
         )
     }
 
-    /// Filtered decode: read full-resolution µV for the window plus a record-
-    /// aligned warm-up margin each side (channel-parallel), then hand off to the
-    /// shared zero-phase filter + envelope.  Used only when a non-empty chain is
-    /// active; the integer fast path above is untouched otherwise.
-    fn decode_view_filtered(
+    /// Processed decode: read full-resolution µV for the window plus a record-
+    /// aligned warm-up margin each side (channel-parallel), apply the montage
+    /// (re-derive channels) and/or the zero-phase filter, then envelope.  Used
+    /// whenever a montage or non-empty filter is active; the integer fast path
+    /// above is untouched otherwise.
+    fn decode_view_processed(
         &self,
         t_start: f64,
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
-        filter: &crate::dsp::FilterChain,
+        montage: Option<&[crate::montage::MontageChannel]>,
+        filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache {
         use rayon::prelude::*;
         let t0   = Instant::now();
@@ -431,8 +436,10 @@ impl BdfReader {
             return crate::data::empty_cache(&meta.channel_names, meta.sfreq, self.duration_s, rh);
         }
 
-        // Extend by the warm-up margin, rounded out to whole records.
-        let warmup_recs = (filter.warmup_samples() + meta.n_per - 1) / meta.n_per;
+        // Extend by the filter's warm-up margin, rounded out to whole records.
+        // (Montage is memoryless, so it needs no margin.)
+        let warmup = filter.map_or(0, |f| f.warmup_samples());
+        let warmup_recs = (warmup + meta.n_per - 1) / meta.n_per;
         let ext_start   = rec_start.saturating_sub(warmup_recs);
         let ext_end     = (rec_end + warmup_recs).min(self.n_records);
         let n_ext_recs  = ext_end - ext_start;
@@ -444,7 +451,7 @@ impl BdfReader {
         let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
         let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
 
-        // Full-resolution µV per kept channel over the extended window.
+        // Full-resolution µV per kept (source) channel over the extended window.
         let raw: Vec<Vec<f64>> = meta.keep.par_iter().enumerate().map(|(ch, &si)| {
             let base = meta.sample_starts[si];
             let mut out = Vec::with_capacity(n_ext_recs * meta.n_per);
@@ -458,17 +465,33 @@ impl BdfReader {
             out
         }).collect();
 
+        // Apply the montage (re-derive channels) before filtering, parallel
+        // across derived channels.  Names follow the montage when active.
+        let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
+            Some(m) => {
+                let ext_len = raw.first().map_or(0, |c| c.len());
+                let derived = m.par_iter().map(|ch| {
+                    let mut out = vec![0.0; ext_len];
+                    crate::montage::apply_channel(ch, &raw, &mut out);
+                    out
+                }).collect();
+                (derived, m.iter().map(|c| c.name.clone()).collect())
+            }
+            None => (raw, meta.channel_names.clone()),
+        };
+
         let head   = (rec_start - ext_start) * meta.n_per;
         let tail   = (ext_end - rec_end) * meta.n_per;
         let inv_sf = 1.0 / meta.sfreq as f64;
         let t_base = rec_start as f64 * meta.n_per as f64 * inv_sf;
 
-        eprintln!("[BDF] filtered view [{:.1}s, {:.1}s]: {} recs (+{} warmup) in {:.0}ms",
+        eprintln!("[BDF] processed view [{:.1}s, {:.1}s]: {} recs (+{} warmup){} in {:.0}ms",
             t_start, t_end, rec_end - rec_start, n_ext_recs - (rec_end - rec_start),
+            if montage.is_some() { " montaged" } else { "" },
             t0.elapsed().as_secs_f64() * 1000.0);
 
-        crate::data::filtered_cache(
-            &meta.channel_names, raw, head, tail, filter,
+        crate::data::processed_cache(
+            &names, buffers, head, tail, filter,
             target_points, t_base, inv_sf, meta.sfreq, self.duration_s, fixed_row_height,
         )
     }
@@ -563,6 +586,7 @@ impl BdfReader {
 impl crate::io::SignalSource for BdfReader {
     fn duration_s(&self) -> f64 { self.duration_s }
     fn sfreq(&self) -> f32 { self.meta.sfreq }
+    fn channel_names(&self) -> &[String] { &self.meta.channel_names }
     fn format(&self) -> &'static str { "BDF" }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn file_size(&self) -> u64 { self.file_size }
@@ -573,7 +597,8 @@ impl crate::io::SignalSource for BdfReader {
     }
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
                    fixed_row_height: Option<f64>,
+                   montage: Option<&[crate::montage::MontageChannel]>,
                    filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
-        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, filter)
+        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, montage, filter)
     }
 }

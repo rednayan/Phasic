@@ -3,6 +3,7 @@ mod data;
 mod dsp;
 mod format;
 mod io;
+mod montage;
 mod ui;
 
 fn main() -> eframe::Result<()> {

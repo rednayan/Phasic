@@ -4,20 +4,24 @@ pub use cache::{assemble_cache, empty_cache, PlotCache};
 
 use crate::dsp::FilterChain;
 
-/// Build a render-ready cache from full-resolution per-channel samples by
-/// zero-phase filtering the extended window, discarding the warm-up margins, and
-/// envelope-downsampling the visible portion.  Shared by both formats' filtered
-/// decode path (the unfiltered fast paths bypass this entirely).
+/// Build a render-ready cache from full-resolution per-channel samples: zero-phase
+/// filter the extended window (if a chain is given), discard the warm-up margins,
+/// and envelope-downsample the visible portion.  Shared by both formats' processed
+/// decode path (the unfiltered/unmontaged fast paths bypass this entirely).
+///
+/// Any montage is applied by the caller *before* this (so `raw`/`channel_names`
+/// are already the derived channels); montage is memoryless, so only the filter
+/// needs the warm-up margin.
 ///
 /// `raw[ch]` holds the window's samples in µV plus `head`/`tail` warm-up samples
 /// on each side.  `t_base` is the time of the first *visible* sample (i.e. after
 /// `head`); `inv_sf = 1 / sfreq`.
-pub fn filtered_cache(
+pub fn processed_cache(
     channel_names:    &[String],
     mut raw:          Vec<Vec<f64>>,
     head:             usize,
     tail:             usize,
-    filter:           &FilterChain,
+    filter:           Option<&FilterChain>,
     target_points:    usize,
     t_base:           f64,
     inv_sf:           f64,
@@ -28,8 +32,11 @@ pub fn filtered_cache(
     use rayon::prelude::*;
 
     // Zero-phase filter each channel over the full extended buffer (margins
-    // included so the visible region is already settled), in parallel.
-    raw.par_iter_mut().for_each(|ch| filter.apply_zero_phase(ch));
+    // included so the visible region is already settled), in parallel.  Skipped
+    // for a montage-only decode (no filter).
+    if let Some(f) = filter {
+        raw.par_iter_mut().for_each(|ch| f.apply_zero_phase(ch));
+    }
 
     let n_ext     = raw.first().map_or(0, |c| c.len());
     let win_end   = n_ext.saturating_sub(tail);
@@ -106,8 +113,8 @@ mod filter_tests {
         let empty = FilterChain::design(&[], sf);
         // Margins hold huge spikes; the visible region is 10,11,12.
         let raw = vec![vec![999.0, 999.0, 10.0, 11.0, 12.0, 999.0, 999.0]];
-        let cache = filtered_cache(
-            &names(1), raw, 2, 2, &empty, 10_000, 0.0, 1.0 / sf as f64, sf, 1.0, None);
+        let cache = processed_cache(
+            &names(1), raw, 2, 2, Some(&empty), 10_000, 0.0, 1.0 / sf as f64, sf, 1.0, None);
 
         // Small visible window ⇒ raw (non-envelope) path: one point per sample.
         assert_eq!(cache.timestamps.len(), 3);
@@ -126,18 +133,18 @@ mod filter_tests {
         let inv_sf = 1.0 / sf as f64;
 
         // Empty chain: DC passes through → range stays at the DC level.
-        let pass = filtered_cache(
+        let pass = processed_cache(
             &names(1), vec![vec![5.0; total]], head, tail,
-            &FilterChain::design(&[], sf), 100_000, 0.0, inv_sf, sf, 10.0, None);
+            Some(&FilterChain::design(&[], sf)), 100_000, 0.0, inv_sf, sf, 10.0, None);
         assert!((pass.data_max_uv[0] - 5.0).abs() < 1e-9, "passthrough {}", pass.data_max_uv[0]);
 
         // High-pass: the DC level (5.0) is strongly attenuated.  The small
         // residual is the transient still decaying at the visible-window edges
         // (the 256-sample / 1 s margin is only ~6 τ for a 1 Hz high-pass); the
         // window centre is ~0.  >95 % removal proves the filter is applied.
-        let filt = filtered_cache(
+        let filt = processed_cache(
             &names(1), vec![vec![5.0; total]], head, tail,
-            &hp(1.0, 4), 100_000, 0.0, inv_sf, sf, 10.0, None);
+            Some(&hp(1.0, 4)), 100_000, 0.0, inv_sf, sf, 10.0, None);
         assert!(filt.data_max_uv[0].abs() < 0.25, "DC not removed: {}", filt.data_max_uv[0]);
         assert!(filt.data_min_uv[0].abs() < 0.25, "DC not removed: {}", filt.data_min_uv[0]);
     }
@@ -151,8 +158,8 @@ mod filter_tests {
             .map(|i| (2.0 * std::f64::consts::PI * 40.0 * i as f64 / sf as f64).sin())
             .collect();
         let target = 1_000usize;
-        let cache = filtered_cache(
-            &names(1), vec![raw], 0, 0, &hp(1.0, 2), target, 0.0, 1.0 / sf as f64, sf, n as f64 / sf as f64, None);
+        let cache = processed_cache(
+            &names(1), vec![raw], 0, 0, Some(&hp(1.0, 2)), target, 0.0, 1.0 / sf as f64, sf, n as f64 / sf as f64, None);
 
         // bins = target/2 = 500, raw_per_bin = ceil(20000/500) = 40,
         // bins_total = 20000/40 = 500 ⇒ 2 points (min,max) per bin = 1000.

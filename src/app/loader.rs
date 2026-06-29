@@ -182,8 +182,16 @@ impl super::App {
         let default_name = doc.file_name.clone().unwrap_or_else(|| format!("export.{ext}"));
         let annotations = doc.edits.annotations_io();
         let filters = doc.edits.filters.clone();
-        let proj: Option<Vec<(usize, String)>> = doc.edits.channels.as_ref().map(|c|
-            c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect());
+        // Compile the montage now (needs the source channel names); when active it
+        // owns the channel set, so the hide/reorder/rename projection is skipped.
+        let montage = doc.edits.montage.as_ref()
+            .map(|spec| spec.compile(source.channel_names()));
+        let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
+            None
+        } else {
+            doc.edits.channels.as_ref().map(|c|
+                c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+        };
         // Crop regions with names (for per-region filenames).
         let regions: Vec<(f64, f64, String)> = doc.edits.crops.iter()
             .map(|c| (c.start_s, c.end_s, c.name.clone())).collect();
@@ -200,8 +208,11 @@ impl super::App {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut data = source.export();
-            // Filter the full continuous signal before any crop/projection so it
-            // never crosses a crop seam and matches the on-screen (zero-phase) view.
+            // Re-derive channels (montage) first, then filter — both before any
+            // crop/projection so processing never crosses a crop seam and matches
+            // the on-screen (zero-phase) view.  Montage and filter commute, so the
+            // order between them is immaterial; montage first is cheaper.
+            if let Some(m) = &montage { data.apply_montage(m); }
             let chain = crate::dsp::FilterChain::design(&filters, source.sfreq());
             data.apply_filter(&chain);
             if let Some(p) = proj { data = data.project_channels(&p); }
@@ -288,10 +299,12 @@ impl Document {
         let row_h = self.row_height;
         let dur = src.duration_s();
         let chain = self.chain.clone();
+        let montage = self.montage.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.overview_rx = Some(rx);
         std::thread::spawn(move || {
-            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, chain.as_deref());
+            let m = montage.as_deref().map(Vec::as_slice);
+            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, m, chain.as_deref());
             let _ = tx.send(cache);
         });
     }
