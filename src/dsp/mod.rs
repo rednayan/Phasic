@@ -1,0 +1,375 @@
+//! Pure DSP layer: filter specs, biquad sections, and a compiled filter chain.
+//!
+//! No UI/IO dependencies — everything here is plain data + math so it can be
+//! unit-tested in isolation.  A `FilterSpec` is the serialisable, undoable edit
+//! that lives in `Edits`; a `FilterChain` is the compiled cascade derived from a
+//! spec list + sample rate, cached on a `Document`.
+//!
+//! Adding a new filter type is a two-line change: one `FilterKind` variant and
+//! one arm in `FilterChain::design`.  Everything downstream (apply / warmup /
+//! decode / UI) is type-agnostic.
+
+use std::f64::consts::PI;
+
+/// One filter's type and its parameters.  `order` is the Butterworth order
+/// (rounded up to the next even number, min 2) realised as a cascade of
+/// second-order sections.
+#[derive(Clone, Copy, PartialEq)]
+pub enum FilterKind {
+    /// Removes frequencies below `cutoff_hz` (DC / baseline drift).
+    HighPass { cutoff_hz: f64, order: u32 },
+    /// Removes frequencies above `cutoff_hz` (high-frequency noise).
+    LowPass  { cutoff_hz: f64, order: u32 },
+    /// Keeps the band between `low_hz` and `high_hz` (high-pass then low-pass).
+    BandPass { low_hz: f64, high_hz: f64, order: u32 },
+    /// Removes a narrow band around `freq_hz` (e.g. 50/60 Hz line noise); `q`
+    /// sets the notch width (higher = narrower).
+    Notch    { freq_hz: f64, q: f64 },
+}
+
+/// A single filter in the chain: its kind plus an enable flag (so it can be
+/// toggled in the UI without losing its parameters).
+#[derive(Clone, Copy, PartialEq)]
+pub struct FilterSpec {
+    pub kind:    FilterKind,
+    pub enabled: bool,
+}
+
+/// Normalised second-order-section coefficients (`a0` divided out).  Immutable —
+/// the per-pass runtime state lives separately in `BiquadState` so a chain can be
+/// shared (`Arc`) and applied from several threads without interior mutability.
+#[derive(Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+/// Direct-Form-II-transposed state for one section.  `f64` throughout for
+/// numerical stability even when I/O is `f32`.
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    s1: f64,
+    s2: f64,
+}
+
+impl BiquadState {
+    /// Process one sample through `c` (DF2T), advancing the state.
+    #[inline]
+    fn step(&mut self, c: &BiquadCoeffs, x: f64) -> f64 {
+        let y = c.b0 * x + self.s1;
+        self.s1 = c.b1 * x - c.a1 * y + self.s2;
+        self.s2 = c.b2 * x - c.a2 * y;
+        y
+    }
+}
+
+/// A compiled cascade of biquad sections plus the sample rate it was designed
+/// for and an estimated settling margin.  Built once from `&[FilterSpec]`, then
+/// applied to per-channel sample buffers during decode and export.
+pub struct FilterChain {
+    sections: Vec<BiquadCoeffs>,
+    /// Estimated samples needed for the filter to settle (the read-margin to
+    /// discard each side of a display window).
+    warmup:   usize,
+}
+
+impl FilterChain {
+    /// Compile the enabled specs into a biquad cascade for `sfreq`.  Disabled
+    /// specs are skipped; an all-disabled/empty list yields an empty (identity)
+    /// chain.
+    pub fn design(specs: &[FilterSpec], sfreq: f32) -> FilterChain {
+        let fs = sfreq as f64;
+        let mut sections = Vec::new();
+        for spec in specs {
+            if !spec.enabled {
+                continue;
+            }
+            match spec.kind {
+                FilterKind::HighPass { cutoff_hz, order } => {
+                    butterworth(Pass::High, cutoff_hz, order, fs, &mut sections);
+                }
+                FilterKind::LowPass { cutoff_hz, order } => {
+                    butterworth(Pass::Low, cutoff_hz, order, fs, &mut sections);
+                }
+                FilterKind::BandPass { low_hz, high_hz, order } => {
+                    // High-pass at the low edge, then low-pass at the high edge.
+                    butterworth(Pass::High, low_hz,  order, fs, &mut sections);
+                    butterworth(Pass::Low,  high_hz, order, fs, &mut sections);
+                }
+                FilterKind::Notch { freq_hz, q } => {
+                    sections.push(notch_section(freq_hz, q, fs));
+                }
+            }
+        }
+        FilterChain { sections, warmup: compute_warmup(specs, fs) }
+    }
+
+    /// True when the chain has no sections (no enabled filters) — callers use the
+    /// untouched fast path in that case.
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+
+    /// Samples to read (and then discard) on each side of a display window so the
+    /// filter has settled by the time the visible region begins.
+    pub fn warmup_samples(&self) -> usize {
+        self.warmup
+    }
+
+    /// Apply the cascade forward through `buf` (mutating in place).  One fresh
+    /// state per section; sections are applied in series.
+    fn run(&self, buf: &mut [f64]) {
+        for c in &self.sections {
+            let mut st = BiquadState::default();
+            for x in buf.iter_mut() {
+                *x = st.step(c, *x);
+            }
+        }
+    }
+
+    /// Zero-phase filtering (filtfilt): forward then reverse pass, cancelling
+    /// phase distortion at the cost of squaring the magnitude response (so the
+    /// effective order is doubled — expected for a viewer).  No-op when empty.
+    pub fn apply_zero_phase(&self, buf: &mut [f64]) {
+        if self.sections.is_empty() {
+            return;
+        }
+        self.run(buf);
+        buf.reverse();
+        self.run(buf);
+        buf.reverse();
+    }
+}
+
+/// Low- vs high-pass selector for the shared Butterworth designer.
+#[derive(Clone, Copy)]
+enum Pass { Low, High }
+
+/// Append the second-order sections of a Butterworth low/high-pass at `cutoff`
+/// (Hz) to `out`.  `order` is rounded up to the next even number (min 2); each
+/// section is an RBJ-cookbook biquad whose Q places the Butterworth poles.  Low-
+/// and high-pass share the denominator (poles); only the numerator (zeros) differ.
+fn butterworth(pass: Pass, cutoff: f64, order: u32, fs: f64, out: &mut Vec<BiquadCoeffs>) {
+    let nyq = fs * 0.5;
+    let f0 = cutoff.clamp(1e-4, nyq * 0.999);
+    // Even order, at least 2.
+    let order = (order.max(2) + 1) & !1;
+    let n_sections = order / 2;
+
+    let w0 = 2.0 * PI * f0 / fs;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+
+    for k in 0..n_sections {
+        // Butterworth section Q: poles equally spaced on the unit circle.
+        let theta = PI * (2 * k + 1) as f64 / (2.0 * order as f64);
+        let q = 1.0 / (2.0 * theta.cos());
+        let alpha = sin_w0 / (2.0 * q);
+
+        let (b0, b1, b2) = match pass {
+            Pass::High => ((1.0 + cos_w0) / 2.0, -(1.0 + cos_w0), (1.0 + cos_w0) / 2.0),
+            Pass::Low  => ((1.0 - cos_w0) / 2.0,   1.0 - cos_w0,  (1.0 - cos_w0) / 2.0),
+        };
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        out.push(BiquadCoeffs {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+        });
+    }
+}
+
+/// A single RBJ-cookbook notch (band-stop) biquad at `freq` (Hz) with quality
+/// factor `q` (higher = narrower notch).
+fn notch_section(freq: f64, q: f64, fs: f64) -> BiquadCoeffs {
+    let nyq = fs * 0.5;
+    let f0  = freq.clamp(1e-4, nyq * 0.999);
+    let q   = q.max(0.1);
+
+    let w0 = 2.0 * PI * f0 / fs;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+
+    let b0 = 1.0;
+    let b1 = -2.0 * cos_w0;
+    let b2 = 1.0;
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+
+    BiquadCoeffs {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+    }
+}
+
+/// Estimate the settling margin (samples) for the chain — the longest of any
+/// filter's settling time.  High-pass / band-pass settling is set by the low
+/// cut-off (τ = 1/(2π f), ~10 τ for a bidirectional filtfilt); a notch rings for
+/// ~Q/(π f) so we allow ~10·Q/(2π f).  Low-pass settling is negligible.  Capped
+/// at 10 s.
+fn compute_warmup(specs: &[FilterSpec], fs: f64) -> usize {
+    let mut secs = 0.0_f64;
+    for s in specs {
+        if !s.enabled {
+            continue;
+        }
+        let t = match s.kind {
+            FilterKind::HighPass { cutoff_hz, .. } => 10.0 / (2.0 * PI * cutoff_hz.max(1e-4)),
+            FilterKind::BandPass { low_hz, .. }    => 10.0 / (2.0 * PI * low_hz.max(1e-4)),
+            FilterKind::LowPass  { cutoff_hz, .. } => 10.0 / (2.0 * PI * cutoff_hz.max(1e-4)),
+            FilterKind::Notch    { freq_hz, q }    => 10.0 * q.max(0.1) / (2.0 * PI * freq_hz.max(1e-4)),
+        };
+        secs = secs.max(t);
+    }
+    let n = (secs * fs).ceil() as usize;
+    n.min((fs * 10.0) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hp(cutoff_hz: f64, order: u32) -> FilterSpec {
+        FilterSpec { kind: FilterKind::HighPass { cutoff_hz, order }, enabled: true }
+    }
+
+    #[test]
+    fn empty_chain_is_identity() {
+        let chain = FilterChain::design(&[], 256.0);
+        assert!(chain.is_empty());
+        assert_eq!(chain.warmup_samples(), 0);
+
+        let mut buf: Vec<f64> = (0..100).map(|i| i as f64).collect();
+        let orig = buf.clone();
+        chain.apply_zero_phase(&mut buf);
+        assert_eq!(buf, orig, "empty chain must leave the buffer untouched");
+    }
+
+    #[test]
+    fn disabled_spec_is_identity() {
+        let spec = FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }, enabled: false };
+        let chain = FilterChain::design(&[spec], 256.0);
+        assert!(chain.is_empty());
+    }
+
+    #[test]
+    fn high_pass_removes_dc() {
+        let fs = 256.0;
+        let chain = FilterChain::design(&[hp(1.0, 4)], fs as f32);
+        assert!(!chain.is_empty());
+
+        let mut buf = vec![5.0f64; 4096];
+        chain.apply_zero_phase(&mut buf);
+
+        // Interior (away from edge transients) must settle to ~0.
+        let mid = buf[2048];
+        assert!(mid.abs() < 1e-3, "DC not removed: mid = {mid}");
+    }
+
+    #[test]
+    fn high_pass_preserves_passband() {
+        let fs = 256.0;
+        let f_sig = 40.0; // well above the 1 Hz cutoff
+        let chain = FilterChain::design(&[hp(1.0, 4)], fs as f32);
+
+        let n = 4096;
+        let mut buf: Vec<f64> =
+            (0..n).map(|i| (2.0 * PI * f_sig * i as f64 / fs).sin()).collect();
+        chain.apply_zero_phase(&mut buf);
+
+        // Peak amplitude in the interior should stay ≈ 1 (passband gain ~1).
+        let peak = buf[1024..3072].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+        assert!((peak - 1.0).abs() < 0.05, "passband amplitude off: peak = {peak}");
+    }
+
+    #[test]
+    fn zero_phase_is_symmetric() {
+        // A symmetric input must yield a symmetric output (no time lag) — the
+        // defining property of zero-phase filtering.
+        let fs = 256.0;
+        let chain = FilterChain::design(&[hp(2.0, 2)], fs as f32);
+
+        let n = 2048;
+        let c = (n - 1) as f64 / 2.0;
+        let mut buf: Vec<f64> =
+            (0..n).map(|i| (-((i as f64 - c) / 50.0).powi(2)).exp()).collect();
+        chain.apply_zero_phase(&mut buf);
+
+        for i in 0..n / 2 {
+            let a = buf[i];
+            let b = buf[n - 1 - i];
+            assert!((a - b).abs() < 1e-9, "asymmetry at {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn warmup_grows_as_cutoff_drops() {
+        let fs = 256.0;
+        let low = FilterChain::design(&[hp(0.5, 2)], fs as f32).warmup_samples();
+        let high = FilterChain::design(&[hp(5.0, 2)], fs as f32).warmup_samples();
+        assert!(low > high, "lower cutoff should need a longer warmup: {low} vs {high}");
+        assert!(high > 0);
+    }
+
+    fn spec(kind: FilterKind) -> FilterSpec { FilterSpec { kind, enabled: true } }
+
+    /// Amplitude of `freq` (Hz) at the interior of a filtered sine — a crude
+    /// magnitude-response probe.
+    fn response(chain: &FilterChain, freq: f64, fs: f64) -> f64 {
+        let n = 8192;
+        let mut buf: Vec<f64> =
+            (0..n).map(|i| (2.0 * PI * freq * i as f64 / fs).sin()).collect();
+        chain.apply_zero_phase(&mut buf);
+        buf[n / 4..3 * n / 4].iter().fold(0.0f64, |m, &v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn low_pass_passes_low_blocks_high() {
+        let fs = 256.0;
+        let chain = FilterChain::design(
+            &[spec(FilterKind::LowPass { cutoff_hz: 20.0, order: 4 })], fs as f32);
+        assert!(response(&chain, 2.0, fs) > 0.95, "low freq should pass");
+        assert!(response(&chain, 80.0, fs) < 0.05, "high freq should be blocked");
+    }
+
+    #[test]
+    fn band_pass_passes_mid_blocks_edges() {
+        let fs = 256.0;
+        let chain = FilterChain::design(
+            &[spec(FilterKind::BandPass { low_hz: 5.0, high_hz: 40.0, order: 4 })], fs as f32);
+        assert!(response(&chain, 20.0, fs) > 0.9,  "in-band should pass");
+        assert!(response(&chain, 0.5, fs)  < 0.2,  "below band should be attenuated");
+        assert!(response(&chain, 100.0, fs) < 0.1, "above band should be attenuated");
+    }
+
+    #[test]
+    fn notch_rejects_target_passes_others() {
+        let fs = 512.0;
+        let chain = FilterChain::design(
+            &[spec(FilterKind::Notch { freq_hz: 50.0, q: 30.0 })], fs as f32);
+        assert!(response(&chain, 50.0, fs) < 0.2,  "target freq should be notched");
+        assert!(response(&chain, 10.0, fs) > 0.9,  "far-below freq should pass");
+        assert!(response(&chain, 120.0, fs) > 0.9, "far-above freq should pass");
+    }
+
+    #[test]
+    fn notch_warmup_grows_with_q() {
+        let fs = 256.0;
+        let lo_q = FilterChain::design(
+            &[spec(FilterKind::Notch { freq_hz: 50.0, q: 5.0 })], fs as f32).warmup_samples();
+        let hi_q = FilterChain::design(
+            &[spec(FilterKind::Notch { freq_hz: 50.0, q: 50.0 })], fs as f32).warmup_samples();
+        assert!(hi_q > lo_q, "higher Q rings longer: {hi_q} vs {lo_q}");
+    }
+}

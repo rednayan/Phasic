@@ -121,7 +121,7 @@ impl PlotView {
         let row_h = doc.row_height.or_else(|| doc.overview.as_deref().map(|o| o.row_height_uv));
 
         if src.window_bytes(ws, we) <= super::SYNC_BYTES {
-            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
+            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, doc.chain.as_deref());
             doc.row_height.get_or_insert(cache.row_height_uv);
             self.cache          = Some(Arc::new(cache));
             self.decoded_window = (ws, we);
@@ -141,8 +141,9 @@ impl PlotView {
             let (tx, rx) = std::sync::mpsc::channel();
             self.decode_rx      = Some(rx); // drops old rx → cancels stale decode
             self.pending_window = Some((ws, we));
+            let chain = doc.chain.clone();
             std::thread::spawn(move || {
-                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h);
+                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, chain.as_deref());
                 let _ = tx.send((cache, ws, we));
             });
         }

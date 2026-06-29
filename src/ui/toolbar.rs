@@ -30,6 +30,8 @@ pub struct ToolbarState<'a> {
     pub annotate_mode: bool,
     /// Whether crop mode is active.
     pub crop_mode:  bool,
+    /// Whether the focused document has any enabled filters (button accent).
+    pub filters_active: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
@@ -140,6 +142,15 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             .clicked()
                         {
                             cmd.toggle_crops = true;
+                        }
+                        // Filters: dialog button with an "active" accent.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Filters", icon::WAVE_SINE))
+                                .selected(s.filters_active))
+                            .on_hover_text("View / edit signal filters (high-pass, …)")
+                            .clicked()
+                        {
+                            cmd.toggle_filters = true;
                         }
                         if s.annotations_ready {
                             if ui

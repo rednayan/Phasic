@@ -114,6 +114,52 @@ impl CsvData {
         }
     }
 
+    /// Filtered decode: read full-resolution µV for the window plus a warm-up
+    /// margin each side, then hand off to the shared zero-phase filter + envelope.
+    fn decode_view_filtered(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        target_points: usize,
+        fixed_row_height: Option<f64>,
+        filter: &crate::dsp::FilterChain,
+    ) -> PlotCache {
+        let t0   = Instant::now();
+        let n_ch = self.channel_names.len();
+        let (i0, i1) = self.sample_range(t_start, t_end);
+        if i1 == i0 {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&self.channel_names, self.sfreq, self.duration_s, rh);
+        }
+
+        let warmup = filter.warmup_samples();
+        let ext0   = i0.saturating_sub(warmup);
+        let ext1   = (i1 + warmup).min(self.n_samples);
+
+        // Full-resolution µV per channel over the extended window (sequential
+        // row parse fills all channels at once).
+        let mut raw: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(ext1 - ext0)).collect();
+        let mut buf = vec![0.0f32; n_ch];
+        for s in ext0..ext1 {
+            self.parse_row(s, &mut buf);
+            for ch in 0..n_ch { raw[ch].push(buf[ch] as f64); }
+        }
+
+        let head   = i0 - ext0;
+        let tail   = ext1 - i1;
+        let inv_sf = 1.0 / self.sfreq as f64;
+        let t_base = i0 as f64 * inv_sf;
+
+        eprintln!("[CSV] filtered view [{:.1}s, {:.1}s]: {} samples (+{} warmup) in {:.0}ms",
+            t_start, t_end, i1 - i0, (ext1 - ext0) - (i1 - i0),
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        crate::data::filtered_cache(
+            &self.channel_names, raw, head, tail, filter,
+            target_points, t_base, inv_sf, self.sfreq, self.duration_s, fixed_row_height,
+        )
+    }
+
     /// Parse every row into per-channel sample vectors for export.
     fn export_data(&self) -> crate::io::ExportData {
         let n_ch = self.channel_names.len();
@@ -144,6 +190,7 @@ impl CsvData {
 
 impl crate::io::SignalSource for CsvData {
     fn duration_s(&self) -> f64 { self.duration_s }
+    fn sfreq(&self) -> f32 { self.sfreq }
     fn format(&self) -> &'static str { "CSV" }
     fn export(&self) -> crate::io::ExportData { self.export_data() }
     fn start_time(&self) -> Option<String> { None }
@@ -157,7 +204,13 @@ impl crate::io::SignalSource for CsvData {
     }
 
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
-                   fixed_row_height: Option<f64>) -> PlotCache {
+                   fixed_row_height: Option<f64>,
+                   filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
+        if let Some(f) = filter {
+            if !f.is_empty() {
+                return self.decode_view_filtered(t_start, t_end, target_points, fixed_row_height, f);
+            }
+        }
         let t0 = Instant::now();
         let n_ch = self.channel_names.len();
         let (i0, i1) = self.sample_range(t_start, t_end);

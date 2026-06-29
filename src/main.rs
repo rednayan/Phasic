@@ -1,5 +1,6 @@
 mod app;
 mod data;
+mod dsp;
 mod format;
 mod io;
 mod ui;

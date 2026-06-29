@@ -85,6 +85,23 @@ impl ExportData {
         self.clone_meta(channels, total)
     }
 
+    /// Zero-phase filter every channel in place over the full signal.  Run
+    /// before cropping so filtering never crosses a crop seam.  No-op for an
+    /// empty chain.
+    pub fn apply_filter(&mut self, chain: &crate::dsp::FilterChain) {
+        use rayon::prelude::*;
+        if chain.is_empty() {
+            return;
+        }
+        self.channels.par_iter_mut().for_each(|ch| {
+            let mut buf: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
+            chain.apply_zero_phase(&mut buf);
+            for (dst, v) in ch.samples.iter_mut().zip(buf) {
+                *dst = v as f32;
+            }
+        });
+    }
+
     /// Rebuild an `ExportData` with new per-channel samples but this one's
     /// channel metadata and timing.
     fn clone_meta(&self, samples: Vec<Vec<f32>>, n_samples: usize) -> ExportData {
@@ -120,6 +137,9 @@ pub struct Annotation {
 pub trait SignalSource: Send + Sync {
     fn duration_s(&self) -> f64;
 
+    /// Sample rate in Hz — needed to compile a `FilterChain` for this source.
+    fn sfreq(&self) -> f32;
+
     /// Human-readable file format ("BDF", "CSV").
     fn format(&self) -> &'static str;
 
@@ -148,13 +168,60 @@ pub trait SignalSource: Send + Sync {
     /// Larger windows use a min/max envelope (two points per bin, preserving the
     /// true vertical extent); windows with fewer raw samples keep them all.
     /// `fixed_row_height` reuses an established vertical scale; `None` derives it.
+    /// `filter`, when present and non-empty, is applied (zero-phase) to the raw
+    /// samples before enveloping; `None`/empty takes the untouched fast path.
     fn decode_view(
         &self,
         t_start: f64,
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
+        filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache;
+}
+
+#[cfg(test)]
+mod export_filter_tests {
+    use super::*;
+    use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+
+    fn data_with(samples: Vec<f32>) -> ExportData {
+        let n = samples.len();
+        ExportData {
+            channels: vec![ExportChannel {
+                name: "ch".into(), unit: "uV".into(), samples, bdf: None,
+            }],
+            sfreq: 256.0,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: None,
+            n_samples: n,
+        }
+    }
+
+    /// `apply_filter` zero-phase-filters every channel: a DC signal collapses to
+    /// ~0 in the interior after a high-pass.
+    #[test]
+    fn apply_filter_high_pass_removes_dc() {
+        let chain = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            256.0,
+        );
+        let n = 4096;
+        let mut data = data_with(vec![7.0; n]);
+        data.apply_filter(&chain);
+        assert!(data.channels[0].samples[n / 2].abs() < 0.05,
+            "interior DC not removed: {}", data.channels[0].samples[n / 2]);
+    }
+
+    /// An empty chain leaves the samples untouched.
+    #[test]
+    fn apply_filter_empty_is_noop() {
+        let chain = FilterChain::design(&[], 256.0);
+        let mut data = data_with(vec![7.0; 256]);
+        data.apply_filter(&chain);
+        assert!(data.channels[0].samples.iter().all(|&v| v == 7.0));
+    }
 }
 
 /// Timestamps matching an envelope/raw decode produced with `raw_per_bin`.

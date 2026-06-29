@@ -73,6 +73,17 @@ pub struct App {
     pub(crate) crop_name_buf:  String,
     pub(crate) crop_start_buf: f64,
     pub(crate) crop_end_buf:   f64,
+    /// Whether the filters panel is shown.
+    pub(crate) show_filters:   bool,
+    /// Filter inline-edit state (which filter + cut-off/order buffers).
+    pub(crate) filter_selected: Option<usize>,
+    pub(crate) filter_buf_for:  Option<usize>,
+    pub(crate) filter_cutoff_buf: f64,
+    pub(crate) filter_low_buf:    f64,
+    pub(crate) filter_high_buf:   f64,
+    pub(crate) filter_freq_buf:   f64,
+    pub(crate) filter_q_buf:      f64,
+    pub(crate) filter_order_buf:  u32,
     /// What a plot-body drag does (pan / annotate / crop).
     pub(crate) plot_mode: crate::ui::PlotMode,
     /// Onset of an in-progress drag-to-create span, if any.
@@ -116,6 +127,15 @@ impl Default for App {
             crop_name_buf:  String::new(),
             crop_start_buf: 0.0,
             crop_end_buf:   0.0,
+            show_filters:     false,
+            filter_selected:  None,
+            filter_buf_for:   None,
+            filter_cutoff_buf: 1.0,
+            filter_low_buf:    1.0,
+            filter_high_buf:   40.0,
+            filter_freq_buf:   50.0,
+            filter_q_buf:      30.0,
+            filter_order_buf:  2,
             plot_mode: crate::ui::PlotMode::default(),
             ann_pending_onset: None,
             crop_pending: None,
@@ -141,6 +161,7 @@ struct FocusInfo {
     can_undo:            bool,
     can_redo:            bool,
     dirty:               bool,
+    filters_active:      bool,
     uv_per_div:          f64,
     cache:               Option<Arc<PlotCache>>,
 }
@@ -186,6 +207,36 @@ impl App {
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
         }
+
+        // Rebuild filter chains whose specs changed (commit / undo / redo) and
+        // invalidate every decoded cache of the affected documents so the next
+        // frame re-decodes through the new filter.
+        let mut refiltered: Vec<DocId> = Vec::new();
+        for doc in &mut self.documents {
+            let Some(src) = doc.source.as_ref() else { continue };
+            if doc.sync_filter_chain(src.sfreq()) {
+                doc.overview    = None;
+                doc.overview_rx = None;
+                doc.row_height  = None;
+                refiltered.push(doc.id);
+            }
+        }
+        if !refiltered.is_empty() {
+            for tile in self.tree.tiles.tiles_mut() {
+                if let Tile::Pane(view) = tile {
+                    if refiltered.contains(&view.doc) {
+                        // Keep the current cache on screen until the re-decode
+                        // lands (avoids a blank flash); force a re-decode by
+                        // marking the decoded window stale.
+                        view.decoded_window = (f64::INFINITY, f64::INFINITY);
+                        view.decode_rx      = None;
+                        view.pending_window = None;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
         for tile in self.tree.tiles.tiles_mut() {
             if let Tile::Pane(view) = tile {
                 view.poll_window_decode(ctx);
@@ -268,6 +319,7 @@ impl App {
             fi.can_undo = doc.can_undo();
             fi.can_redo = doc.can_redo();
             fi.dirty = doc.dirty;
+            fi.filters_active = doc.edits.filters.iter().any(|f| f.enabled);
         }
         fi
     }
@@ -282,6 +334,7 @@ impl App {
             can_redo:            fi.can_redo,
             annotate_mode:       self.plot_mode == PlotMode::Annotate,
             crop_mode:           self.plot_mode == PlotMode::Crop,
+            filters_active:      fi.filters_active,
             dirty:               fi.dirty,
             saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
@@ -303,6 +356,7 @@ impl App {
         if cmd.toggle_info { self.show_info = !self.show_info; }
         if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
         if cmd.toggle_crops { self.show_crops = !self.show_crops; }
+        if cmd.toggle_filters { self.show_filters = !self.show_filters; }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -585,14 +639,16 @@ impl App {
         let has_file  = self.focused_doc().is_some_and(|d| d.info.is_some());
         let ann_ready = self.focused_doc().is_some_and(|d| d.annotations_done && d.info.is_some());
 
-        let show_info  = self.show_info && has_file;
-        let show_crops = self.show_crops && has_file;
-        let show_ann   = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_ann) { return; }
+        let show_info    = self.show_info && has_file;
+        let show_crops   = self.show_crops && has_file;
+        let show_filters = self.show_filters && has_file;
+        let show_ann     = self.show_annotations && ann_ready;
+        if !(show_info || show_crops || show_filters || show_ann) { return; }
 
         // Reseed editor buffers when the selection changed (no-ops otherwise).
-        if show_crops { self.sync_crop_buffers(); }
-        if show_ann   { self.sync_ann_buffers(); }
+        if show_crops   { self.sync_crop_buffers(); }
+        if show_filters { self.sync_filter_buffers(); }
+        if show_ann     { self.sync_ann_buffers(); }
 
         // ── Owned snapshots (release &self borrows) ───────────────────────────
         let info: Option<crate::ui::FileInfo> = self.focused_doc().and_then(|d| d.info.clone());
@@ -617,6 +673,16 @@ impl App {
             (rows, doc.selected)
         }).unwrap_or_default();
 
+        let filter_rows: Vec<crate::ui::filters::FilterRow> = self.focused_doc()
+            .map(|d| d.edits.filters.iter()
+                .map(|f| crate::ui::filters::FilterRow { enabled: f.enabled, kind: f.kind })
+                .collect())
+            .unwrap_or_default();
+        let filter_selected = self.filter_selected.filter(|&i| i < filter_rows.len());
+        let filter_nyquist = self.focused_doc()
+            .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
+            .unwrap_or(0.0);
+
         let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned.iter()
             .map(|(id, s, e, name)| crate::ui::crop::CropRow {
                 id: *id, start_s: *s, end_s: *e, name,
@@ -634,6 +700,8 @@ impl App {
             let Self {
                 tool_sections,
                 crop_name_buf, crop_start_buf, crop_end_buf,
+                filter_cutoff_buf, filter_low_buf, filter_high_buf,
+                filter_freq_buf, filter_q_buf, filter_order_buf,
                 ann_onset_buf, ann_label_buf, ann_duration_buf,
                 ..
             } = self;
@@ -643,12 +711,22 @@ impl App {
                     show_info,        info: info.as_ref(), info_cache: info_cache.as_deref(),
                     show_crops,       crop_rows: &crop_rows, crop_selected,
                     crop_per_region: per_region, duration,
+                    show_filters,     filter_rows: &filter_rows, filter_selected,
+                    filter_nyquist,
                     show_annotations: show_ann, ann_rows: &ann_rows, ann_selected,
                 },
                 tool_sections,
                 crate::ui::tools_panel::Buffers {
                     crop: crate::ui::crop::CropBuffers {
                         name: crop_name_buf, start: crop_start_buf, end: crop_end_buf,
+                    },
+                    filter: crate::ui::filters::FilterBuffers {
+                        cutoff: filter_cutoff_buf,
+                        low:    filter_low_buf,
+                        high:   filter_high_buf,
+                        freq:   filter_freq_buf,
+                        q:      filter_q_buf,
+                        order:  filter_order_buf,
                     },
                     ann: crate::ui::annotations::EditBuffers {
                         onset: ann_onset_buf, label: ann_label_buf, duration: ann_duration_buf,
@@ -659,6 +737,7 @@ impl App {
 
         // ── Apply emitted actions (default results are no-ops) ────────────────
         self.apply_crop_actions(res.crop, duration);
+        self.apply_filter_actions(res.filter);
         self.apply_annotation_actions(res.ann);
     }
 
@@ -713,6 +792,59 @@ impl App {
         if let Some(start) = res.jump_to {
             view.view_x0 = start - view.view_width * 0.5;
         }
+    }
+
+    /// Reseed the filter editor buffers when the selected filter changes.
+    fn sync_filter_buffers(&mut self) {
+        if self.filter_selected == self.filter_buf_for { return; }
+        self.filter_buf_for = self.filter_selected;
+        let kind = self.filter_selected.and_then(|i| self.focused_doc()
+            .and_then(|d| d.edits.filters.get(i).map(|f| f.kind)));
+        match kind {
+            Some(crate::dsp::FilterKind::HighPass { cutoff_hz, order })
+            | Some(crate::dsp::FilterKind::LowPass { cutoff_hz, order }) => {
+                self.filter_cutoff_buf = cutoff_hz;
+                self.filter_order_buf  = order;
+            }
+            Some(crate::dsp::FilterKind::BandPass { low_hz, high_hz, order }) => {
+                self.filter_low_buf   = low_hz;
+                self.filter_high_buf  = high_hz;
+                self.filter_order_buf = order;
+            }
+            Some(crate::dsp::FilterKind::Notch { freq_hz, q }) => {
+                self.filter_freq_buf = freq_hz;
+                self.filter_q_buf    = q;
+            }
+            None => {}
+        }
+    }
+
+    /// Apply the filters section's actions to the focused document (all undoable).
+    /// Each commit changes `edits.filters`, which `poll_background` detects next
+    /// frame to rebuild the chain and re-decode.
+    fn apply_filter_actions(&mut self, res: crate::ui::filters::FiltersResult) {
+        if let Some(i) = res.select { self.filter_selected = Some(i); }
+
+        let Some(doc) = self.focused_doc_mut() else { return };
+        let mut new_sel: Option<Option<usize>> = None;
+
+        if let Some(kind) = res.add {
+            doc.commit(|e| e.add_filter(kind));
+            new_sel = Some(Some(doc.edits.filters.len().saturating_sub(1)));
+        }
+        if let Some(i) = res.toggle {
+            doc.commit(|e| e.toggle_filter(i));
+        }
+        if let Some((i, kind)) = res.set_kind {
+            if doc.edits.filters.get(i).is_some_and(|f| f.kind != kind) {
+                doc.commit(|e| e.set_filter_kind(i, kind));
+            }
+        }
+        if let Some(i) = res.delete {
+            doc.commit(|e| e.delete_filter(i));
+            new_sel = Some(None);
+        }
+        if let Some(ns) = new_sel { self.filter_selected = ns; }
     }
 
     /// Reseed the editor buffers whenever the selected annotation changes.

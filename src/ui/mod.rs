@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod crop;
+pub mod filters;
 pub mod info;
 pub mod plot;
 pub mod side_panel;
@@ -70,6 +71,8 @@ pub struct AppCmd {
     pub toggle_info:  bool,
     /// Toggle the annotations panel.
     pub toggle_annotations: bool,
+    /// Toggle the filters panel.
+    pub toggle_filters: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

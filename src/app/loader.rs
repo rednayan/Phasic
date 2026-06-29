@@ -181,6 +181,7 @@ impl super::App {
         let ext = if source.format() == "BDF" { "bdf" } else { "csv" };
         let default_name = doc.file_name.clone().unwrap_or_else(|| format!("export.{ext}"));
         let annotations = doc.edits.annotations_io();
+        let filters = doc.edits.filters.clone();
         let proj: Option<Vec<(usize, String)>> = doc.edits.channels.as_ref().map(|c|
             c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect());
         // Crop regions with names (for per-region filenames).
@@ -199,6 +200,10 @@ impl super::App {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut data = source.export();
+            // Filter the full continuous signal before any crop/projection so it
+            // never crosses a crop seam and matches the on-screen (zero-phase) view.
+            let chain = crate::dsp::FilterChain::design(&filters, source.sfreq());
+            data.apply_filter(&chain);
             if let Some(p) = proj { data = data.project_channels(&p); }
 
             let res: Result<(), String> = match mode {
@@ -275,13 +280,18 @@ impl Document {
     /// the canonical scale.  Runs once per file, on a background thread.
     pub(crate) fn ensure_overview(&mut self) {
         if self.overview.is_some() || self.overview_rx.is_some() { return; }
-        let Some(row_h) = self.row_height else { return }; // wait for first window
         let Some(src) = self.source.clone() else { return };
+        // Reuse the canonical scale once a window has set it; otherwise let the
+        // build derive its own (and adopt it in `poll_overview`).  Deriving here
+        // lets the overview bootstrap even when `row_height` was just cleared by
+        // a filter change at full zoom-out.
+        let row_h = self.row_height;
         let dur = src.duration_s();
+        let chain = self.chain.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.overview_rx = Some(rx);
         std::thread::spawn(move || {
-            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, Some(row_h));
+            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, chain.as_deref());
             let _ = tx.send(cache);
         });
     }
@@ -323,6 +333,9 @@ impl Document {
         let Some(rx) = self.overview_rx.as_ref() else { return };
         match rx.try_recv() {
             Ok(cache) => {
+                // Adopt the overview's scale as canonical if no window has set
+                // one yet (e.g. right after a filter change at full zoom-out).
+                self.row_height.get_or_insert(cache.row_height_uv);
                 self.overview    = Some(Arc::new(cache));
                 self.overview_rx = None;
                 ctx.request_repaint();

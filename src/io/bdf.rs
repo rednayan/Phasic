@@ -275,8 +275,14 @@ impl BdfReader {
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
+        filter: Option<&crate::dsp::FilterChain>,
     ) -> PlotCache {
         use rayon::prelude::*;
+        if let Some(f) = filter {
+            if !f.is_empty() {
+                return self.decode_view_filtered(t_start, t_end, target_points, fixed_row_height, f);
+            }
+        }
         let t0   = Instant::now();
         let meta = &self.meta;
 
@@ -402,6 +408,70 @@ impl BdfReader {
             meta.sfreq, self.duration_s, fixed_row_height,
         )
     }
+
+    /// Filtered decode: read full-resolution µV for the window plus a record-
+    /// aligned warm-up margin each side (channel-parallel), then hand off to the
+    /// shared zero-phase filter + envelope.  Used only when a non-empty chain is
+    /// active; the integer fast path above is untouched otherwise.
+    fn decode_view_filtered(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        target_points: usize,
+        fixed_row_height: Option<f64>,
+        filter: &crate::dsp::FilterChain,
+    ) -> PlotCache {
+        use rayon::prelude::*;
+        let t0   = Instant::now();
+        let meta = &self.meta;
+
+        let (rec_start, rec_end) = self.record_range(t_start, t_end);
+        if rec_end == rec_start {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&meta.channel_names, meta.sfreq, self.duration_s, rh);
+        }
+
+        // Extend by the warm-up margin, rounded out to whole records.
+        let warmup_recs = (filter.warmup_samples() + meta.n_per - 1) / meta.n_per;
+        let ext_start   = rec_start.saturating_sub(warmup_recs);
+        let ext_end     = (rec_end + warmup_recs).min(self.n_records);
+        let n_ext_recs  = ext_end - ext_start;
+
+        let data_start = meta.header_bytes + ext_start * meta.rec_bytes;
+        let data_end   = meta.header_bytes + ext_end   * meta.rec_bytes;
+        let data       = &self.mmap[data_start..data_end];
+
+        let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
+        let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
+
+        // Full-resolution µV per kept channel over the extended window.
+        let raw: Vec<Vec<f64>> = meta.keep.par_iter().enumerate().map(|(ch, &si)| {
+            let base = meta.sample_starts[si];
+            let mut out = Vec::with_capacity(n_ext_recs * meta.n_per);
+            for r in 0..n_ext_recs {
+                let rec = &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
+                for j in 0..meta.n_per {
+                    let b = (base + j) * 3;
+                    out.push(read_i24_le(&rec[b..b + 3]) as f64 * gs[ch] + os[ch]);
+                }
+            }
+            out
+        }).collect();
+
+        let head   = (rec_start - ext_start) * meta.n_per;
+        let tail   = (ext_end - rec_end) * meta.n_per;
+        let inv_sf = 1.0 / meta.sfreq as f64;
+        let t_base = rec_start as f64 * meta.n_per as f64 * inv_sf;
+
+        eprintln!("[BDF] filtered view [{:.1}s, {:.1}s]: {} recs (+{} warmup) in {:.0}ms",
+            t_start, t_end, rec_end - rec_start, n_ext_recs - (rec_end - rec_start),
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        crate::data::filtered_cache(
+            &meta.channel_names, raw, head, tail, filter,
+            target_points, t_base, inv_sf, meta.sfreq, self.duration_s, fixed_row_height,
+        )
+    }
 }
 
 impl BdfReader {
@@ -492,6 +562,7 @@ impl BdfReader {
 
 impl crate::io::SignalSource for BdfReader {
     fn duration_s(&self) -> f64 { self.duration_s }
+    fn sfreq(&self) -> f32 { self.meta.sfreq }
     fn format(&self) -> &'static str { "BDF" }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn file_size(&self) -> u64 { self.file_size }
@@ -501,7 +572,8 @@ impl crate::io::SignalSource for BdfReader {
         BdfReader::window_bytes(self, t_start, t_end)
     }
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
-                   fixed_row_height: Option<f64>) -> PlotCache {
-        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height)
+                   fixed_row_height: Option<f64>,
+                   filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
+        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, filter)
     }
 }

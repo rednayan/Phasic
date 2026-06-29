@@ -46,6 +46,13 @@ pub(crate) struct Document {
     pub(crate) selected:       Option<u64>,
     /// Currently selected crop region (by stable id).
     pub(crate) crop_selected:  Option<u64>,
+    /// Compiled filter cascade derived from `edits.filters`; `None` = no active
+    /// filters (decode takes the untouched fast path).  Rebuilt by
+    /// `sync_filter_chain` whenever the spec list changes.
+    pub(crate) chain:          Option<Arc<crate::dsp::FilterChain>>,
+    /// The spec list `chain` was compiled from, for cheap change-detection
+    /// (covers commit, undo, and redo uniformly).
+    pub(crate) chain_for:      Vec<crate::dsp::FilterSpec>,
 }
 
 impl Document {
@@ -73,7 +80,22 @@ impl Document {
             dirty:            false,
             selected:         None,
             crop_selected:    None,
+            chain:            None,
+            chain_for:        Vec::new(),
         }
+    }
+
+    /// Rebuild the compiled filter chain when `edits.filters` has changed since it
+    /// was last compiled.  Returns `true` when a rebuild happened so the caller
+    /// can invalidate decoded caches.  Cheap no-op otherwise (one `Vec` compare).
+    pub(crate) fn sync_filter_chain(&mut self, sfreq: f32) -> bool {
+        if self.chain_for == self.edits.filters {
+            return false;
+        }
+        self.chain_for = self.edits.filters.clone();
+        let compiled = crate::dsp::FilterChain::design(&self.edits.filters, sfreq);
+        self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
+        true
     }
 
     /// Cap on retained undo snapshots.

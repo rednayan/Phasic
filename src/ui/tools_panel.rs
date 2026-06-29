@@ -8,7 +8,7 @@ use eframe::egui;
 use egui_phosphor::regular as icon;
 use crate::data::PlotCache;
 use super::theme;
-use super::{annotations, crop, info, FileInfo};
+use super::{annotations, crop, filters, info, FileInfo};
 
 /// Per-section expanded/collapsed (fold) state, owned by the app.  Independent of
 /// whether a section is *present* (that is the toolbar's `show_*` flags).
@@ -16,11 +16,12 @@ use super::{annotations, crop, info, FileInfo};
 pub struct ToolSections {
     pub info:        bool,
     pub crops:       bool,
+    pub filters:     bool,
     pub annotations: bool,
 }
 
 impl Default for ToolSections {
-    fn default() -> Self { Self { info: true, crops: true, annotations: true } }
+    fn default() -> Self { Self { info: true, crops: true, filters: true, annotations: true } }
 }
 
 /// Per-frame inputs for the panel, derived from app state.  A `show_*` flag false
@@ -36,6 +37,11 @@ pub struct PanelInput<'a> {
     pub crop_per_region:  bool,
     pub duration:         f64,
 
+    pub show_filters:     bool,
+    pub filter_rows:      &'a [filters::FilterRow],
+    pub filter_selected:  Option<usize>,
+    pub filter_nyquist:   f64,
+
     pub show_annotations: bool,
     pub ann_rows:         &'a [annotations::AnnRow<'a>],
     pub ann_selected:     Option<u64>,
@@ -43,16 +49,18 @@ pub struct PanelInput<'a> {
 
 /// Mutable edit buffers the section editors write into, owned by the app.
 pub struct Buffers<'a> {
-    pub crop: crop::CropBuffers<'a>,
-    pub ann:  annotations::EditBuffers<'a>,
+    pub crop:   crop::CropBuffers<'a>,
+    pub filter: filters::FilterBuffers<'a>,
+    pub ann:    annotations::EditBuffers<'a>,
 }
 
 /// What the user did in the panel this frame — forwarded to the existing
 /// per-tool apply paths in the app.
 #[derive(Default)]
 pub struct PanelResult {
-    pub crop: crop::CropResult,
-    pub ann:  annotations::AnnotationsResult,
+    pub crop:   crop::CropResult,
+    pub filter: filters::FiltersResult,
+    pub ann:    annotations::AnnotationsResult,
 }
 
 const HEADER_H:  f32 = 24.0;
@@ -74,8 +82,9 @@ pub fn show(
     // last one, which fills the remainder as a `CentralPanel` (so the dividers
     // sit between sections — exactly like the left inspector).  Order is fixed:
     // info, crops, annotations; `last_*` marks the final present section.
-    let last_info  = input.show_info && !input.show_crops && !input.show_annotations;
-    let last_crops = input.show_crops && !input.show_annotations;
+    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_annotations;
+    let last_crops = input.show_crops && !input.show_filters && !input.show_annotations;
+    let last_filt  = input.show_filters && !input.show_annotations;
 
     egui::SidePanel::right("tools_panel")
         .resizable(true)
@@ -83,6 +92,16 @@ pub fn show(
         .min_width(260.0)
         .max_width(560.0)
         .show(ctx, |ui| {
+            // Force the content to span the full panel width.  egui stores the
+            // *content* rect as the panel's new width each frame; with stacked
+            // sections the content can fall short of the dragged width, so the
+            // panel would snap back on the next frame.  Pinning min-width to the
+            // panel rect makes the stored width equal the dragged width.
+            ui.set_min_width(ui.max_rect().width());
+            // egui paints the panel frame only out to the content width, so any
+            // surplus would show the (black) window backdrop.  Paint the whole
+            // panel rect first; sections draw on top.
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANEL);
             if input.show_info {
                 let toggled = section(ui, "ts_info", "FILE INFORMATION", secs.info, last_info, |ui| {
                     info::body(ui, input.info, input.info_cache);
@@ -97,6 +116,15 @@ pub fn show(
                     );
                 });
                 if toggled { secs.crops = !secs.crops; }
+            }
+            if input.show_filters {
+                let toggled = section(ui, "ts_filters", "FILTERS", secs.filters, last_filt, |ui| {
+                    res.filter = filters::body(
+                        ui, input.filter_rows, input.filter_selected,
+                        input.filter_nyquist, bufs.filter,
+                    );
+                });
+                if toggled { secs.filters = !secs.filters; }
             }
             if input.show_annotations {
                 // Annotations is always last when present.

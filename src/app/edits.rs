@@ -5,6 +5,7 @@
 //! annotations; channels / crop / filters will join `Edits` in later slices.
 
 use crate::io::Annotation;
+use crate::dsp::{FilterKind, FilterSpec};
 
 /// An editable annotation.  Carries a **stable `id`** so selection and drag
 /// survive the re-sort that keeps `Edits::annotations` ordered by onset.
@@ -40,6 +41,9 @@ pub(crate) struct Edits {
     /// otherwise export keeps these regions concatenated in time order.
     pub crops:       Vec<CropRegion>,
     pub next_crop_id: u64,
+    /// Signal filters applied (in order) to raw samples before enveloping /
+    /// export.  Empty = no filtering (untouched fast path).
+    pub filters:     Vec<FilterSpec>,
 }
 
 /// A named keep-region with a stable id (survives the start-order re-sort).
@@ -199,6 +203,26 @@ impl Edits {
         self.crops.iter().map(|c| (c.start_s, c.end_s)).collect()
     }
 
+    // ── Filters ─────────────────────────────────────────────────────────────
+
+    /// Append a filter (enabled) to the chain.
+    pub fn add_filter(&mut self, kind: FilterKind) {
+        self.filters.push(FilterSpec { kind, enabled: true });
+    }
+
+    pub fn delete_filter(&mut self, i: usize) {
+        if i < self.filters.len() { self.filters.remove(i); }
+    }
+
+    pub fn toggle_filter(&mut self, i: usize) {
+        if let Some(f) = self.filters.get_mut(i) { f.enabled = !f.enabled; }
+    }
+
+    /// Replace filter `i`'s kind/parameters (keeps its enabled state).
+    pub fn set_filter_kind(&mut self, i: usize, kind: FilterKind) {
+        if let Some(f) = self.filters.get_mut(i) { f.kind = kind; }
+    }
+
     /// Visible `(source_index, display_name)` pairs in display order.  Identity
     /// over `source_names` when channels haven't been edited.
     pub fn channel_projection(&self, source_names: &[String]) -> Vec<(usize, String)> {
@@ -209,5 +233,58 @@ impl Edits {
                 .collect(),
             None => source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use crate::dsp::FilterChain;
+
+    fn hp(cutoff_hz: f64, order: u32) -> FilterKind {
+        FilterKind::HighPass { cutoff_hz, order }
+    }
+
+    #[test]
+    fn add_toggle_set_delete() {
+        let mut e = Edits::default();
+
+        e.add_filter(hp(1.0, 2));
+        assert_eq!(e.filters.len(), 1);
+        assert!(e.filters[0].enabled);
+
+        e.toggle_filter(0);
+        assert!(!e.filters[0].enabled);
+
+        e.set_filter_kind(0, hp(2.0, 4));
+        assert!(matches!(e.filters[0].kind, FilterKind::HighPass { cutoff_hz, order }
+            if (cutoff_hz - 2.0).abs() < 1e-9 && order == 4));
+        // set_filter_kind keeps the (disabled) enabled state.
+        assert!(!e.filters[0].enabled);
+
+        e.delete_filter(0);
+        assert!(e.filters.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_indices_are_ignored() {
+        let mut e = Edits::default();
+        e.add_filter(hp(1.0, 2));
+        e.toggle_filter(5);          // no panic, no change
+        e.set_filter_kind(9, hp(3.0, 2));
+        e.delete_filter(7);
+        assert_eq!(e.filters.len(), 1);
+        assert!(e.filters[0].enabled);
+    }
+
+    /// A chain compiled from an all-disabled spec list is empty (the decode/
+    /// export fast path), matching `Document::sync_filter_chain`'s contract.
+    #[test]
+    fn all_disabled_compiles_to_empty_chain() {
+        let mut e = Edits::default();
+        e.add_filter(hp(1.0, 2));
+        e.toggle_filter(0); // now disabled
+        let chain = FilterChain::design(&e.filters, 256.0);
+        assert!(chain.is_empty());
     }
 }
