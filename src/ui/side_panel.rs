@@ -56,6 +56,8 @@ impl Default for Sections {
 #[derive(Default)]
 pub struct SidePanelResult {
     pub file_activate:  Option<usize>,
+    /// Open this file in a new pane (a second view), even if one already exists.
+    pub file_new_pane:  Option<usize>,
     pub file_close:     Option<usize>,
     /// Show/hide a channel (by display index).
     pub channel_toggle: Option<usize>,
@@ -143,11 +145,12 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (i, f) in data.files.iter().enumerate() {
             ui.horizontal(|ui| {
-                let close_w = 22.0;
+                // Two trailing icon buttons: open-in-new-pane and close.
+                let btns_w = 44.0;
                 if f.loading {
                     ui.add(egui::Spinner::new().size(12.0));
                 }
-                let name_w = (ui.available_width() - close_w).max(10.0);
+                let name_w = (ui.available_width() - btns_w).max(10.0);
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(name_w, ROW_H), egui::Sense::click(),
                 );
@@ -172,6 +175,12 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                 let resp = resp.on_hover_text(f.name);
                 if resp.clicked() { res.file_activate = Some(i); }
 
+                if ui.add(egui::Button::new(icon::COLUMNS_PLUS_RIGHT).frame(false))
+                    .on_hover_text("Open in a new pane")
+                    .clicked()
+                {
+                    res.file_new_pane = Some(i);
+                }
                 if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text("Close file").clicked() {
                     res.file_close = Some(i);
                 }

@@ -40,6 +40,18 @@ impl egui_tiles::Behavior<PlotView> for PaneBehavior<'_> {
         if dirty { format!("● {name}").into() } else { name.to_owned().into() }
     }
 
+    /// Every pane (view) can be closed individually via its tab's ✕.  Closing the
+    /// last pane of a file just hides it from the plot area; the document stays
+    /// open in the sidebar and can be reopened from there.  egui_tiles removes the
+    /// tile itself (default `on_tab_close`); `reconcile_focus` fixes focus next.
+    fn is_tab_closable(
+        &self,
+        _tiles:   &egui_tiles::Tiles<PlotView>,
+        _tile_id: egui_tiles::TileId,
+    ) -> bool {
+        true
+    }
+
     fn simplification_options(&self) -> egui_tiles::SimplificationOptions {
         egui_tiles::SimplificationOptions {
             all_panes_must_have_tabs: true,

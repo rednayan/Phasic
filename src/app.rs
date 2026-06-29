@@ -465,6 +465,13 @@ impl App {
                 self.focus_or_open_doc(id);
             }
         }
+        if let Some(i) = res.file_new_pane {
+            // Force a second view even if one already exists (drag the new tab to
+            // split it alongside the original).
+            if let Some(id) = self.documents.get(i).map(|d| d.id) {
+                self.add_pane(id);
+            }
+        }
         if let Some(i) = res.file_close {
             if let Some(id) = self.documents.get(i).map(|d| d.id) {
                 self.close_document(id);
