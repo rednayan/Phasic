@@ -40,7 +40,6 @@ pub struct ToolbarState<'a> {
     pub saving:     bool,
     pub cache:      Option<&'a PlotCache>,
     pub uv_per_div: f64,
-    pub fps:        f32,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
 }
@@ -93,10 +92,8 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
 
                 // ── Right: annotations + edit controls + view tools ───────────
                 // Built right-to-left, so each cluster is written in reverse and
-                // reads left→right as: Zoom · Pan · Amp · Ch … fps
+                // reads left→right as: Zoom · Pan · Amp · Ch …
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.mono_faint(format!("{:.0} fps", s.fps));
-
                     // Export the focused document to a new file.
                     if s.has_file {
                         ui.separator();

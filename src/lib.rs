@@ -1,0 +1,38 @@
+//! g-signals library crate.
+//!
+//! All functionality lives here so it can be exercised by tests *and* by the
+//! `benches/` performance suite (a separate crate that can only link a library
+//! target, not a binary).  `src/main.rs` is a thin shim that calls [`run`].
+
+pub mod app;
+pub mod data;
+pub mod dsp;
+pub mod format;
+pub mod io;
+pub mod montage;
+#[cfg(feature = "dev-profiler")]
+pub mod profiler;
+pub mod ui;
+
+/// Launch the GUI: build the eframe app, apply the theme, restore persisted
+/// state.  Blocks until the window closes.
+pub fn run() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("G-Signals")
+            .with_inner_size([1280.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Signals",
+        options,
+        Box::new(|cc| {
+            ui::theme::apply(&cc.egui_ctx);
+            let mut app = app::App::default();
+            if let Some(storage) = cc.storage {
+                app.load_persisted(storage);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}

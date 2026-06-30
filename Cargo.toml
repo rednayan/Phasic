@@ -7,6 +7,13 @@ edition = "2021"
 name = "g-signals"
 path = "src/main.rs"
 
+[features]
+# Developer-only performance overlay (Phase 6, slice 1): installs a counting
+# global allocator and an in-app metrics HUD (toggle with F12).  Off by default
+# so normal/release builds carry zero cost.  Run with:
+#   cargo run --features dev-profiler
+dev-profiler = []
+
 [dependencies]
 eframe     = { version = "0.29", features = ["persistence"] }
 rfd        = "0.15"
@@ -18,3 +25,12 @@ fast-float = "0.2"
 memchr     = "2"
 egui-phosphor = "0.7"
 egui_tiles = "0.10"
+
+[dev-dependencies]
+criterion = "0.5"
+
+# Perf-program microbenchmarks (Phase 6).  `harness = false` hands the binary to
+# criterion's own runner.  Run with: cargo bench
+[[bench]]
+name = "kernels"
+harness = false

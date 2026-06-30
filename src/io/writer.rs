@@ -199,27 +199,27 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
 }
 
 /// Write a signed 24-bit little-endian sample.
-fn write_i24_le(w: &mut impl Write, v: i32) -> std::io::Result<()> {
+pub(crate) fn write_i24_le(w: &mut impl Write, v: i32) -> std::io::Result<()> {
     let b = v.to_le_bytes();
     w.write_all(&b[0..3])
 }
 
 /// Left-justify `s` into a fixed-width ASCII field, space-padded / truncated.
-fn field(dst: &mut [u8], s: &str) {
+pub(crate) fn field(dst: &mut [u8], s: &str) {
     for b in dst.iter_mut() { *b = b' '; }
     let bytes = s.as_bytes();
     let n = bytes.len().min(dst.len());
     dst[..n].copy_from_slice(&bytes[..n]);
 }
 
-fn push_field(out: &mut Vec<u8>, width: usize, s: &str) {
+pub(crate) fn push_field(out: &mut Vec<u8>, width: usize, s: &str) {
     let mut f = vec![b' '; width];
     field(&mut f, s);
     out.extend_from_slice(&f);
 }
 
 /// Format a number compactly to fit an 8-char header field.
-fn trim_num(v: f64) -> String {
+pub(crate) fn trim_num(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e8 {
         return format!("{}", v as i64);
     }

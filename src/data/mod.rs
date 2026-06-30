@@ -54,29 +54,37 @@ pub fn processed_cache(
 
     let traces_uv: Vec<Vec<f64>> = raw.par_iter().map(|ch| {
         let w = &ch[win_start..win_end];
-        if envelope {
-            let mut out = Vec::with_capacity((n_raw / raw_per_bin + 1) * 2);
-            let mut i = 0;
-            while i < n_raw {
-                let end = (i + raw_per_bin).min(n_raw);
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &v in &w[i..end] {
-                    if v < lo { lo = v; }
-                    if v > hi { hi = v; }
-                }
-                out.push(lo);
-                out.push(hi);
-                i = end;
-            }
-            out
-        } else {
-            w.to_vec()
-        }
+        if envelope { envelope_minmax(w, raw_per_bin) } else { w.to_vec() }
     }).collect();
 
     let timestamps =
         crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
     assemble_cache(channel_names, timestamps, traces_uv, sfreq, duration_s, fixed_row_height)
+}
+
+/// Min/max envelope of `w`: for each consecutive run of `raw_per_bin` samples,
+/// emit that bin's minimum then its maximum.  Output length is
+/// `2 * ceil(w.len() / raw_per_bin)`.  Preserves the trace's true vertical
+/// extent when decimating, unlike point-thinning.  Extracted from
+/// `processed_cache` so the decimation kernel can be tested and benchmarked
+/// in isolation.
+pub fn envelope_minmax(w: &[f64], raw_per_bin: usize) -> Vec<f64> {
+    let step = raw_per_bin.max(1);
+    let n = w.len();
+    let mut out = Vec::with_capacity((n / step + 1) * 2);
+    let mut i = 0;
+    while i < n {
+        let end = (i + step).min(n);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in &w[i..end] {
+            if v < lo { lo = v; }
+            if v > hi { hi = v; }
+        }
+        out.push(lo);
+        out.push(hi);
+        i = end;
+    }
+    out
 }
 
 /// Round `value` up to the nearest 1/2/5 × 10^n.

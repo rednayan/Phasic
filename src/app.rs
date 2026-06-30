@@ -109,7 +109,9 @@ pub struct App {
     pub(crate) saving:      Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
     pub(crate) save_error:  Option<String>,
-    pub(crate) frame_times: std::collections::VecDeque<f32>,
+    /// Developer performance overlay (only built with the `dev-profiler` feature).
+    #[cfg(feature = "dev-profiler")]
+    pub(crate) profiler:    crate::profiler::ProfilerHud,
 }
 
 impl Default for App {
@@ -155,7 +157,8 @@ impl Default for App {
             export_per_region: false,
             saving:      None,
             save_error:  None,
-            frame_times: std::collections::VecDeque::with_capacity(60),
+            #[cfg(feature = "dev-profiler")]
+            profiler:    crate::profiler::ProfilerHud::default(),
         }
     }
 }
@@ -183,9 +186,8 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
-        let fps = self.tick_fps(ctx);
 
-        let toolbar_cmd = self.show_toolbar(ctx, fps);
+        let toolbar_cmd = self.show_toolbar(ctx);
         self.apply_toolbar_cmd(toolbar_cmd);
 
         if !self.sidebar_collapsed {
@@ -202,6 +204,13 @@ impl eframe::App for App {
         draw_drop_hint(ctx);
         self.show_windows(ctx);
         self.handle_keys(ctx);
+
+        // Developer performance overlay — drawn last so it sits on top.
+        #[cfg(feature = "dev-profiler")]
+        {
+            let stats = self.collect_profiler_stats();
+            self.profiler.draw(ctx, &stats);
+        }
     }
 }
 
@@ -270,14 +279,6 @@ impl App {
         }
     }
 
-    fn tick_fps(&mut self, ctx: &egui::Context) -> f32 {
-        let dt = ctx.input(|i| i.unstable_dt);
-        if self.frame_times.len() == 60 { self.frame_times.pop_front(); }
-        self.frame_times.push_back(dt);
-        1.0 / (self.frame_times.iter().sum::<f32>()
-            / self.frame_times.len().max(1) as f32).max(1e-6)
-    }
-
     // ── Focus accessors ───────────────────────────────────────────────────────
     fn focused_doc_id(&self) -> Option<DocId> {
         match self.tree.tiles.get(self.focused?)? {
@@ -299,6 +300,52 @@ impl App {
         match self.tree.tiles.get_mut(self.focused?)? {
             Tile::Pane(v) => Some(v),
             _ => None,
+        }
+    }
+
+    /// Gather the per-frame metrics for the developer overlay.  Cheap: counts
+    /// panes/pending decodes and sums each *distinct* cache's footprint (panes
+    /// can share an `Arc<PlotCache>`, so dedupe by pointer to avoid overcounting).
+    #[cfg(feature = "dev-profiler")]
+    fn collect_profiler_stats(&self) -> crate::profiler::Stats {
+        let mut n_panes = 0usize;
+        let mut n_pending = 0usize;
+        let mut seen: Vec<*const PlotCache> = Vec::new();
+        let mut cache_bytes = 0usize;
+        for tile in self.tree.tiles.tiles() {
+            if let Tile::Pane(view) = tile {
+                n_panes += 1;
+                if view.decode_rx.is_some() { n_pending += 1; }
+                if let Some(c) = &view.cache {
+                    let ptr = Arc::as_ptr(c);
+                    if !seen.contains(&ptr) {
+                        seen.push(ptr);
+                        cache_bytes += crate::profiler::cache_bytes(c);
+                    }
+                }
+            }
+        }
+        let focus = self.focused_view().map(|v| {
+            let (ch, pts) = v.cache.as_deref()
+                .map_or((0, 0), |c| (c.n_channels, c.timestamps.len()));
+            let span = match v.decoded_window {
+                (ws, we) if ws.is_finite() && we.is_finite() => we - ws,
+                _ => 0.0,
+            };
+            crate::profiler::FocusStats {
+                channels:      ch,
+                points:        pts,
+                window_span_s: span,
+                view_width_s:  v.view_width,
+            }
+        });
+        crate::profiler::Stats {
+            n_docs:      self.documents.len(),
+            n_panes,
+            n_visible:   self.tree.active_tiles().len(),
+            n_pending,
+            cache_bytes,
+            focus,
         }
     }
     fn focused_doc_mut(&mut self) -> Option<&mut Document> {
@@ -337,7 +384,7 @@ impl App {
         fi
     }
 
-    fn show_toolbar(&self, ctx: &egui::Context, fps: f32) -> AppCmd {
+    fn show_toolbar(&self, ctx: &egui::Context) -> AppCmd {
         let fi = self.focus_info();
         crate::ui::toolbar::show(ctx, &crate::ui::toolbar::ToolbarState {
             has_file:            fi.has_file,
@@ -353,7 +400,6 @@ impl App {
             saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
             uv_per_div:          fi.uv_per_div,
-            fps,
             recent:              &self.recent,
         })
     }
@@ -951,6 +997,12 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // F12 toggles the developer overlay — checked before the text-input
+        // guard so it works regardless of focus.
+        #[cfg(feature = "dev-profiler")]
+        if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
+            self.profiler.toggle();
+        }
         if ctx.wants_keyboard_input() { return; }
         let (amp_up, amp_down, delete, save) = ctx.input(|i| (
             i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),

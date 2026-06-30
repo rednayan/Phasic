@@ -1,6 +1,8 @@
 use crate::data::PlotCache;
 
 pub mod bdf;
+#[cfg(feature = "dev-profiler")]
+pub mod corpus;
 pub mod csv;
 pub mod writer;
 
