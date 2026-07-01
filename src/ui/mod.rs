@@ -8,6 +8,8 @@ pub mod preprocess;
 pub mod side_panel;
 pub mod theme;
 pub mod toolbar;
+pub mod topo3d;
+pub mod topomap;
 pub mod tools_panel;
 
 pub const N_VISIBLE: usize = 8;
@@ -69,6 +71,9 @@ pub struct AppCmd {
     pub ch_step:      Option<i32>,
     /// Reset the time view to the full recording.
     pub fit_time:     bool,
+    /// Time (s) under the pointer while hovering the plot body — drives the
+    /// topomap's sample point.  `None` when the plot isn't hovered.
+    pub hover_time:   Option<f64>,
     /// Toggle the file-info panel.
     pub toggle_info:  bool,
     /// Toggle the annotations panel.
@@ -79,6 +84,12 @@ pub struct AppCmd {
     pub toggle_montage: bool,
     /// Toggle the preprocess panel.
     pub toggle_preprocess: bool,
+    /// Open a scalp-topomap pane for the focused document.
+    pub open_topomap: bool,
+    /// Reset the focused topomap's 3D camera to the default view.
+    pub topo_reset: bool,
+    /// Toggle the focused topomap's 3D auto-rotate.
+    pub topo_autorotate: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

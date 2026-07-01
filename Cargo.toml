@@ -25,6 +25,9 @@ fast-float = "0.2"
 memchr     = "2"
 egui-phosphor = "0.7"
 egui_tiles = "0.10"
+# egui↔glow bridge for the 3D topomap's raw-GL paint callback (glow is the
+# renderer eframe already uses; this is the callback glue, not a 3D engine).
+egui_glow = "0.29"
 
 [dev-dependencies]
 criterion = "0.5"

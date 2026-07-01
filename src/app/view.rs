@@ -26,6 +26,9 @@ pub(crate) struct PlotView {
     pub(crate) view_x0:        f64,
     pub(crate) view_width:     f64,
     pub(crate) amplitude:      f64,
+    /// Time (s) last under the pointer while hovering this plot, or `None` when
+    /// not hovered.  A topomap of the same document samples at this time.
+    pub(crate) hover_time:     Option<f64>,
 }
 
 impl PlotView {
@@ -43,6 +46,7 @@ impl PlotView {
             view_x0:        0.0,
             view_width:     1.0,
             amplitude:      1.0,
+            hover_time:     None,
         }
     }
 }

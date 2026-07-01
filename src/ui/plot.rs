@@ -375,6 +375,12 @@ fn draw_plot(
     let time_at = |sx: f32| -> f64 {
         x0 + (sx as f64 - plot_rect.left() as f64) / pw * (x1 - x0)
     };
+    // Report the hovered time (for a topomap of this file to sample at).
+    if let Some(hp) = ctx.pointer_hover_pos() {
+        if plot_rect.contains(hp) {
+            cmd.hover_time = Some(time_at(hp.x).clamp(0.0, s.duration_s));
+        }
+    }
     // Any pointer interaction in the plot body focuses this pane.
     if resp.clicked() || resp.dragged()
         || (resp.hovered() && ctx.input(|i| i.smooth_scroll_delta.y != 0.0))

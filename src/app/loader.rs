@@ -280,7 +280,7 @@ impl super::App {
     pub(crate) fn close_document(&mut self, id: super::DocId) {
         let panes: Vec<egui_tiles::TileId> = self.tree.tiles.iter()
             .filter_map(|(tid, tile)| match tile {
-                egui_tiles::Tile::Pane(v) if v.doc == id => Some(*tid),
+                egui_tiles::Tile::Pane(v) if v.doc() == id => Some(*tid),
                 _ => None,
             })
             .collect();

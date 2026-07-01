@@ -1477,6 +1477,7 @@ dependencies = [
  "csv",
  "eframe",
  "egui-phosphor",
+ "egui_glow",
  "egui_tiles",
  "fast-float",
  "memchr",

@@ -17,6 +17,32 @@ pub struct PlotCache {
     pub data_max_uv: Vec<f64>,
 }
 
+impl PlotCache {
+    /// Sample channel `ch`'s (mean-subtracted µV) value at time `t`, taking the
+    /// nearest decoded point.  `None` when the channel is out of range or the
+    /// cache is empty.  Used by the topomap to read one value per channel at the
+    /// cursor time.
+    pub fn value_at(&self, ch: usize, t: f64) -> Option<f64> {
+        let trace = self.traces.get(ch)?;
+        if trace.is_empty() || self.timestamps.is_empty() {
+            return None;
+        }
+        let ts = &self.timestamps;
+        // First index whose timestamp is ≥ t, then pick the closer neighbour.
+        let i = ts.partition_point(|&x| x < t);
+        let idx = if i == 0 {
+            0
+        } else if i >= ts.len() {
+            ts.len() - 1
+        } else if (ts[i] - t).abs() < (t - ts[i - 1]).abs() {
+            i
+        } else {
+            i - 1
+        };
+        trace.get(idx).copied()
+    }
+}
+
 /// Build a render-ready cache from already-downsampled per-channel traces (in
 /// µV, not yet mean-subtracted).  Mean-subtracts each trace and derives the
 /// vertical row scale from p2/p98 ranges — unless `fixed_row_height` is given,
@@ -94,6 +120,35 @@ pub fn assemble_cache(
         duration_s,
         data_min_uv,
         data_max_uv,
+    }
+}
+
+#[cfg(test)]
+mod value_at_tests {
+    use super::*;
+
+    fn cache(ts: Vec<f64>, trace: Vec<f64>) -> PlotCache {
+        PlotCache {
+            timestamps: ts, traces: vec![trace.clone()],
+            channel_names: vec!["c".into()], row_height_uv: 1.0, n_channels: 1,
+            sfreq: 1.0, duration_s: 1.0,
+            data_min_uv: vec![0.0], data_max_uv: vec![0.0],
+        }
+    }
+
+    #[test]
+    fn nearest_point_is_selected() {
+        let c = cache(vec![0.0, 1.0, 2.0, 3.0], vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(c.value_at(0, 1.1), Some(20.0)); // closest to t=1
+        assert_eq!(c.value_at(0, 1.6), Some(30.0)); // closest to t=2
+        assert_eq!(c.value_at(0, -5.0), Some(10.0)); // clamps to first
+        assert_eq!(c.value_at(0, 99.0), Some(40.0)); // clamps to last
+    }
+
+    #[test]
+    fn empty_or_missing_is_none() {
+        assert_eq!(cache(vec![], vec![]).value_at(0, 0.0), None);
+        assert_eq!(cache(vec![0.0], vec![1.0]).value_at(5, 0.0), None);
     }
 }
 

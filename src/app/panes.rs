@@ -3,9 +3,42 @@
 //! interactions (pan / zoom / channel scroll / on-plot annotation edits) apply
 //! to *that* pane; the toolbar acts on the focused pane separately.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use eframe::egui;
-use crate::ui::{self, N_VISIBLE};
-use super::{Document, PlotView};
+use crate::data::PlotCache;
+use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+use crate::ui::{self, theme, N_VISIBLE};
+use super::{Band, Dim, Document, DocId, PlotView, ScalarMode, TopoView};
+
+/// The per-frame value source for a topomap pane: a plot cache of the same
+/// document and the query time to sample it at (the plot's view centre for now;
+/// B4 will make this follow the cursor).
+pub(crate) struct TopoInput {
+    pub time:  f64,
+    pub cache: Arc<PlotCache>,
+}
+
+/// One tile in the plot area: either a signal plot or a scalp topomap.  Both
+/// target a `Document` by id; a topomap has no viewport, so viewport/decode logic
+/// filters to the `Plot` variant (`as_plot*`).
+pub(crate) enum Pane {
+    Plot(PlotView),
+    Topo(TopoView),
+}
+
+impl Pane {
+    /// The document this pane visualises (either variant carries one).
+    pub(crate) fn doc(&self) -> DocId {
+        match self { Pane::Plot(v) => v.doc, Pane::Topo(v) => v.doc }
+    }
+    pub(crate) fn as_plot(&self) -> Option<&PlotView> {
+        match self { Pane::Plot(v) => Some(v), Pane::Topo(_) => None }
+    }
+    pub(crate) fn as_plot_mut(&mut self) -> Option<&mut PlotView> {
+        match self { Pane::Plot(v) => Some(v), Pane::Topo(_) => None }
+    }
+}
 
 pub(crate) struct PaneBehavior<'a> {
     pub documents:     &'a mut Vec<Document>,
@@ -13,40 +46,58 @@ pub(crate) struct PaneBehavior<'a> {
     pub pending_onset: &'a mut Option<f64>,
     /// Anchor of an in-progress crop drag (the live preview's fixed edge).
     pub crop_pending:  &'a mut Option<f64>,
+    /// Per-document value source for topomap panes (keyed by document id).
+    pub topo:          &'a HashMap<DocId, TopoInput>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
 
-impl egui_tiles::Behavior<PlotView> for PaneBehavior<'_> {
+impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
     fn pane_ui(
         &mut self,
         ui:      &mut egui::Ui,
         tile_id: egui_tiles::TileId,
-        view:    &mut PlotView,
+        pane:    &mut Pane,
     ) -> egui_tiles::UiResponse {
-        let doc_id = view.doc;
-        if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
-            if render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending) {
-                self.new_focus = Some(tile_id);
+        let interacted = match pane {
+            Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
+                .is_some_and(|doc|
+                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending)),
+            Pane::Topo(view) => {
+                let input = self.topo.get(&view.doc);
+                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
+                    render_topo(ui, view, doc, input)
+                } else {
+                    false
+                }
             }
+        };
+        if interacted {
+            self.new_focus = Some(tile_id);
         }
         egui_tiles::UiResponse::None
     }
 
-    fn tab_title_for_pane(&mut self, view: &PlotView) -> egui::WidgetText {
-        let doc = self.documents.iter().find(|d| d.id == view.doc);
+    fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
+        let doc = self.documents.iter().find(|d| d.id == pane.doc());
         let name = doc.and_then(|d| d.file_name.as_deref()).unwrap_or("(file)");
-        let dirty = doc.is_some_and(|d| d.dirty);
-        if dirty { format!("● {name}").into() } else { name.to_owned().into() }
+        match pane {
+            Pane::Plot(_) => {
+                let dirty = doc.is_some_and(|d| d.dirty);
+                if dirty { format!("● {name}").into() } else { name.to_owned().into() }
+            }
+            // Distinguish a topomap tab from its file's plot tab.
+            Pane::Topo(_) => format!("◐ {name}").into(),
+        }
     }
 
-    /// Every pane (view) can be closed individually via its tab's ✕.  Closing the
-    /// last pane of a file just hides it from the plot area; the document stays
-    /// open in the sidebar and can be reopened from there.  egui_tiles removes the
-    /// tile itself (default `on_tab_close`); `reconcile_focus` fixes focus next.
+    /// Every pane can be closed individually via its tab's ✕.  Closing the last
+    /// pane of a file just hides it from the plot area; the document stays open in
+    /// the sidebar and can be reopened from there.  egui_tiles removes the tile
+    /// itself (default `on_tab_close`); `reconcile_focus` fixes focus next.
     fn is_tab_closable(
         &self,
-        _tiles:   &egui_tiles::Tiles<PlotView>,
+        _tiles:   &egui_tiles::Tiles<Pane>,
         _tile_id: egui_tiles::TileId,
     ) -> bool {
         true
@@ -60,6 +111,132 @@ impl egui_tiles::Behavior<PlotView> for PaneBehavior<'_> {
             ..egui_tiles::SimplificationOptions::OFF
         }
     }
+}
+
+/// Draw the topomap pane: a control bar (scalar mode / band), then resolve each
+/// channel to its 10-20 position, compute its scalar, and render the interpolated
+/// scalp map with contours + electrode selection.  Returns whether the map body
+/// was clicked (so the tile focuses).
+fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&TopoInput>) -> bool {
+    // ── Control bar: scalar mode, and the band when in band-power mode ─────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Show").small().color(theme::TEXT_MUTED));
+        egui::ComboBox::from_id_salt(ui.id().with("topo_mode"))
+            .selected_text(view.scalar.label())
+            .show_ui(ui, |ui| {
+                for m in ScalarMode::ALL {
+                    ui.selectable_value(&mut view.scalar, m, m.label());
+                }
+            });
+        if view.scalar == ScalarMode::Band {
+            egui::ComboBox::from_id_salt(ui.id().with("topo_band"))
+                .selected_text(view.band.label())
+                .show_ui(ui, |ui| {
+                    for b in Band::ALL {
+                        ui.selectable_value(&mut view.band, b, b.label());
+                    }
+                });
+        }
+        // 2D disc vs 3D head, right-aligned.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(&mut view.dim, Dim::D3, "3D");
+            ui.selectable_value(&mut view.dim, Dim::D2, "2D");
+        });
+    });
+
+    let rect = ui.available_rect_before_wrap();
+    let resp = ui.interact(rect, ui.id().with("topo_body"), egui::Sense::click_and_drag());
+
+    // A bipolar montage's channels are edges between two electrodes, not single
+    // scalp points, so a topomap is ill-defined — say so rather than mislead.
+    if matches!(doc.edits.montage, Some(crate::montage::MontageSpec::Bipolar { .. })) {
+        note(ui, rect, "Topomap is unavailable for a bipolar montage");
+        return resp.clicked();
+    }
+    let Some(input) = input else {
+        note(ui, rect, "No decoded data yet — open this file in a plot pane");
+        return resp.clicked();
+    };
+    let cache = &input.cache;
+    // Band power needs the true samples; a min/max-enveloped (zoomed-out) cache
+    // can't give them, so ask the user to zoom in rather than show a wrong map.
+    if view.scalar == ScalarMode::Band && enveloped(cache) {
+        note(ui, rect, "Zoom in on the plot to compute band power");
+        return resp.clicked();
+    }
+
+    // One placed electrode per channel that maps to a standard position; the value
+    // is the chosen scalar.  Kept generic so both the 2D and 3D views can use it.
+    let mut placed = Vec::new();
+    let mut unplaced = 0usize;
+    for (i, name) in cache.channel_names.iter().enumerate() {
+        let Some(e) = crate::topo::lookup(name) else { unplaced += 1; continue };
+        let value = match view.scalar {
+            ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
+            ScalarMode::Rms     => rms(&cache.traces[i]),
+            ScalarMode::Band    => band_power(&cache.traces[i], cache.sfreq, view.band),
+        };
+        let label = crate::topo::canonical(name).unwrap_or(name).to_string();
+        placed.push((i, e, value, label));
+    }
+
+    let signed = view.scalar.signed();
+    let hit = match view.dim {
+        Dim::D2 => {
+            let markers: Vec<ui::topomap::Marker> = placed.iter()
+                .map(|(ch, e, v, l)| ui::topomap::Marker { ch: *ch, pos: e.pos2, value: *v, label: l.clone() })
+                .collect();
+            let click_pos = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
+            ui::topomap::draw(ui, &markers, unplaced, signed, view.selected, click_pos)
+        }
+        Dim::D3 => {
+            // Auto-rotate: advance the azimuth and keep repainting.
+            if view.spin {
+                view.cam.az += 0.012;
+                ui.ctx().request_repaint();
+            }
+            let markers: Vec<ui::topo3d::Marker3> = placed.iter()
+                .map(|(ch, e, v, l)| ui::topo3d::Marker3 { ch: *ch, pos3: e.pos3, value: *v, label: l.clone() })
+                .collect();
+            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam, &view.gl)
+        }
+    };
+    // Click an electrode to select it (readout); click empty space clears it.
+    if resp.clicked() {
+        view.selected = hit;
+    }
+    resp.clicked() || resp.dragged()
+}
+
+/// A centred muted message filling `rect` (topomap fallbacks).
+fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg,
+        egui::FontId::proportional(theme::text::BODY), theme::TEXT_MUTED);
+}
+
+/// Root-mean-square of a (mean-subtracted) trace.
+fn rms(trace: &[f64]) -> f32 {
+    if trace.is_empty() { return 0.0; }
+    (trace.iter().map(|v| v * v).sum::<f64>() / trace.len() as f64).sqrt() as f32
+}
+
+/// Band-limited RMS amplitude: zero-phase band-pass the trace to `band`, then take
+/// its RMS.  A crude but dependency-free power estimate that reuses the DSP layer.
+fn band_power(trace: &[f64], sfreq: f32, band: Band) -> f32 {
+    let (low_hz, high_hz) = band.range();
+    let chain = FilterChain::design(
+        &[FilterSpec { kind: FilterKind::BandPass { low_hz, high_hz, order: 4 }, enabled: true }],
+        sfreq,
+    );
+    let mut buf = trace.to_vec();
+    chain.apply_zero_phase(&mut buf);
+    rms(&buf)
+}
+
+/// Whether a cache is min/max-enveloped (zoomed out) rather than at true sample
+/// resolution — the envelope emits two equal-time points per bin.
+fn enveloped(cache: &PlotCache) -> bool {
+    cache.timestamps.len() >= 2 && cache.timestamps[0] == cache.timestamps[1]
 }
 
 /// Normalise the pane's viewport, draw it, and apply the resulting commands to
@@ -162,6 +339,9 @@ fn render_pane(
     };
 
     // ── Apply viewport commands to this pane's view ───────────────────────────
+    // Latch the hovered time (for a topomap of this file to sample); `None` clears
+    // it when the pointer leaves, so the topomap falls back to the view centre.
+    view.hover_time = cmd.hover_time;
     if let Some(f)  = cmd.amp_multiply { view.amplitude *= f; }
     if let Some(x0) = cmd.new_view_x0  { view.view_x0 = x0; }
     if let Some((factor, anchor)) = cmd.zoom {

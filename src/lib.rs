@@ -12,6 +12,7 @@ pub mod io;
 pub mod montage;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
+pub mod topo;
 pub mod ui;
 
 /// Launch the GUI: build the eframe app, apply the theme, restore persisted
@@ -21,6 +22,8 @@ pub fn run() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("G-Signals")
             .with_inner_size([1280.0, 720.0]),
+        // A depth buffer so the 3D topomap pane can depth-test its head mesh.
+        depth_buffer: 24,
         ..Default::default()
     };
     eframe::run_native(

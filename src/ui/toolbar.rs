@@ -36,6 +36,10 @@ pub struct ToolbarState<'a> {
     pub montage_active: bool,
     /// Whether the focused document has active preprocessing (button accent).
     pub preprocess_active: bool,
+    /// Whether the focused pane is a topomap (shows the head-view controls).
+    pub topo_focused: bool,
+    /// Whether the focused topomap is auto-rotating (button accent).
+    pub topo_spinning: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
@@ -171,6 +175,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         {
                             cmd.toggle_preprocess = true;
                         }
+                        // Topomap: open a scalp heat-map pane for this document.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Topomap", icon::CIRCLE_HALF)))
+                            .on_hover_text("Open a scalp topomap of this file in a new pane")
+                            .clicked()
+                        {
+                            cmd.open_topomap = true;
+                        }
                         if s.annotations_ready {
                             if ui
                                 .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.annotate_mode))
@@ -193,6 +205,22 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             )
                             .on_hover_text("Loading annotations…");
                             ui.add(egui::Spinner::new().size(14.0));
+                        }
+                    }
+
+                    // Topomap head-view controls — the view-tools area is empty
+                    // for a focused topomap, so these live here.
+                    if s.topo_focused {
+                        ui.separator();
+                        if ui
+                            .add(egui::Button::new(icon::ARROWS_CLOCKWISE).selected(s.topo_spinning))
+                            .on_hover_text("Auto-rotate the head")
+                            .clicked()
+                        {
+                            cmd.topo_autorotate = true;
+                        }
+                        if tool(ui, icon::CROSSHAIR, "Recenter the head view").clicked() {
+                            cmd.topo_reset = true;
                         }
                     }
 

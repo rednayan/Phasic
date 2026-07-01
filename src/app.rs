@@ -9,9 +9,12 @@ mod document;
 mod edits;
 mod loader;
 mod panes;
+mod topo_view;
 mod view;
 
 pub(crate) use document::Document;
+pub(crate) use panes::Pane;
+pub(crate) use topo_view::{Band, Dim, ScalarMode, TopoView};
 pub(crate) use view::PlotView;
 
 /// Stable per-file identity; panes reference their document by this.
@@ -49,8 +52,9 @@ pub struct App {
     /// Open files (data layer), keyed by stable `DocId`.
     pub(crate) documents:   Vec<Document>,
     pub(crate) next_doc_id: DocId,
-    /// Tiling layout of plot panes; each pane is a `PlotView` onto a document.
-    pub(crate) tree:        egui_tiles::Tree<PlotView>,
+    /// Tiling layout of panes; each `Pane` is a signal plot or a topomap onto a
+    /// document.
+    pub(crate) tree:        egui_tiles::Tree<Pane>,
     /// The pane the toolbar / windows / keyboard act on (last interacted).
     pub(crate) focused:     Option<egui_tiles::TileId>,
     // ── Global UI state ───────────────────────────────────────────────────────
@@ -181,6 +185,8 @@ struct FocusInfo {
     filters_active:      bool,
     montage_active:      bool,
     preprocess_active:   bool,
+    topo_focused:        bool,
+    topo_spinning:       bool,
     uv_per_div:          f64,
     cache:               Option<Arc<PlotCache>>,
 }
@@ -251,7 +257,7 @@ impl App {
         }
         if !reprocessed.is_empty() {
             for tile in self.tree.tiles.tiles_mut() {
-                if let Tile::Pane(view) = tile {
+                if let Tile::Pane(Pane::Plot(view)) = tile {
                     if reprocessed.contains(&view.doc) {
                         // Keep the current cache on screen until the re-decode
                         // lands (avoids a blank flash); force a re-decode by
@@ -266,14 +272,14 @@ impl App {
         }
 
         for tile in self.tree.tiles.tiles_mut() {
-            if let Tile::Pane(view) = tile {
+            if let Tile::Pane(Pane::Plot(view)) = tile {
                 view.poll_window_decode(ctx);
             }
         }
         let visible = self.tree.active_tiles();
         let Self { tree, documents, .. } = self;
         for tid in visible {
-            if let Some(Tile::Pane(view)) = tree.tiles.get_mut(tid) {
+            if let Some(Tile::Pane(Pane::Plot(view))) = tree.tiles.get_mut(tid) {
                 let doc_id = view.doc;
                 if let Some(doc) = documents.iter_mut().find(|d| d.id == doc_id) {
                     if doc.source.is_some() {
@@ -289,13 +295,15 @@ impl App {
     // ── Focus accessors ───────────────────────────────────────────────────────
     fn focused_doc_id(&self) -> Option<DocId> {
         match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(v) => Some(v.doc),
+            Tile::Pane(p) => Some(p.doc()),
             _ => None,
         }
     }
+    /// The focused pane's plot view — `None` when no pane is focused or the
+    /// focused pane is a topomap (which has no viewport).
     fn focused_view(&self) -> Option<&PlotView> {
         match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(v) => Some(v),
+            Tile::Pane(p) => p.as_plot(),
             _ => None,
         }
     }
@@ -305,7 +313,19 @@ impl App {
     }
     fn focused_view_mut(&mut self) -> Option<&mut PlotView> {
         match self.tree.tiles.get_mut(self.focused?)? {
-            Tile::Pane(v) => Some(v),
+            Tile::Pane(p) => p.as_plot_mut(),
+            _ => None,
+        }
+    }
+    fn focused_topo(&self) -> Option<&TopoView> {
+        match self.tree.tiles.get(self.focused?)? {
+            Tile::Pane(Pane::Topo(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_topo_mut(&mut self) -> Option<&mut TopoView> {
+        match self.tree.tiles.get_mut(self.focused?)? {
+            Tile::Pane(Pane::Topo(v)) => Some(v),
             _ => None,
         }
     }
@@ -320,7 +340,7 @@ impl App {
         let mut seen: Vec<*const PlotCache> = Vec::new();
         let mut cache_bytes = 0usize;
         for tile in self.tree.tiles.tiles() {
-            if let Tile::Pane(view) = tile {
+            if let Tile::Pane(Pane::Plot(view)) = tile {
                 n_panes += 1;
                 if view.decode_rx.is_some() { n_pending += 1; }
                 if let Some(c) = &view.cache {
@@ -364,7 +384,7 @@ impl App {
         let tile = self.focused?;
         let Self { tree, documents, .. } = self;
         let view = match tree.tiles.get_mut(tile)? {
-            Tile::Pane(v) => v,
+            Tile::Pane(p) => p.as_plot_mut()?,
             _ => return None,
         };
         let doc_id = view.doc;
@@ -390,6 +410,10 @@ impl App {
             fi.preprocess_active =
                 doc.edits.preprocess.resample_hz.is_some() || doc.edits.preprocess.normalize;
         }
+        if let Some(t) = self.focused_topo() {
+            fi.topo_focused = true;
+            fi.topo_spinning = t.spin;
+        }
         fi
     }
 
@@ -406,6 +430,8 @@ impl App {
             filters_active:      fi.filters_active,
             montage_active:      fi.montage_active,
             preprocess_active:   fi.preprocess_active,
+            topo_focused:        fi.topo_focused,
+            topo_spinning:       fi.topo_spinning,
             dirty:               fi.dirty,
             saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
@@ -429,6 +455,18 @@ impl App {
         if cmd.toggle_filters { self.show_filters = !self.show_filters; }
         if cmd.toggle_montage { self.show_montage = !self.show_montage; }
         if cmd.toggle_preprocess { self.show_preprocess = !self.show_preprocess; }
+        if cmd.open_topomap {
+            if let Some(id) = self.focused_doc_id() { self.add_topo_pane(id); }
+        }
+        if cmd.topo_reset {
+            if let Some(t) = self.focused_topo_mut() {
+                t.cam = crate::ui::topo3d::Camera::default();
+                t.spin = false;
+            }
+        }
+        if cmd.topo_autorotate {
+            if let Some(t) = self.focused_topo_mut() { t.spin = !t.spin; }
+        }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -610,6 +648,7 @@ impl App {
             return;
         }
 
+        let topo_inputs = self.build_topo_inputs();
         {
             let Self { tree, documents, ann_pending_onset, crop_pending, focused, plot_mode, .. } = self;
             let mode = *plot_mode;
@@ -619,6 +658,7 @@ impl App {
                     mode,
                     pending_onset: ann_pending_onset,
                     crop_pending,
+                    topo: &topo_inputs,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -644,8 +684,10 @@ impl App {
 
     /// Focus an existing pane for `doc_id`, or open a new one if none exists.
     fn focus_or_open_doc(&mut self, doc_id: DocId) {
+        // Prefer an existing *plot* pane for this doc (a topomap pane is not what
+        // "open / focus this file" means).
         let pane = self.tree.tiles.iter().find_map(|(id, tile)| match tile {
-            Tile::Pane(v) if v.doc == doc_id => Some(*id),
+            Tile::Pane(Pane::Plot(v)) if v.doc == doc_id => Some(*id),
             _ => None,
         });
         if let Some(tid) = pane {
@@ -656,9 +698,76 @@ impl App {
         }
     }
 
-    /// Insert a new pane for `doc_id` into the tree and focus it.
+    /// Gather the per-frame value source for every topomap pane: for each document
+    /// shown by a topomap, a plot view of the same document supplies the cache
+    /// (best available resolution), sampled at its view-centre time.  Empty when
+    /// there are no topomap panes.
+    fn build_topo_inputs(&self) -> std::collections::HashMap<DocId, panes::TopoInput> {
+        let mut out = std::collections::HashMap::new();
+        let wanted: std::collections::HashSet<DocId> = self.tree.tiles.tiles()
+            .filter_map(|t| match t { Tile::Pane(Pane::Topo(v)) => Some(v.doc), _ => None })
+            .collect();
+        if wanted.is_empty() {
+            return out;
+        }
+        for tile in self.tree.tiles.tiles() {
+            if let Tile::Pane(Pane::Plot(v)) = tile {
+                if !wanted.contains(&v.doc) {
+                    continue;
+                }
+                if let Some(cache) = &v.cache {
+                    // Sample at the hovered time if the user is scrubbing this
+                    // plot, else the view centre.  A hovered view overrides a
+                    // previously-recorded (non-hovered) one for the same document.
+                    if v.hover_time.is_some() || !out.contains_key(&v.doc) {
+                        let t = v.hover_time
+                            .unwrap_or(v.view_x0 + v.view_width * 0.5)
+                            .clamp(0.0, cache.duration_s);
+                        out.insert(v.doc, panes::TopoInput { time: t, cache: cache.clone() });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Insert a new plot pane for `doc_id` into the tree and focus it.
     pub(crate) fn add_pane(&mut self, doc_id: DocId) {
-        let pane_id = self.tree.tiles.insert_pane(PlotView::new(doc_id));
+        self.insert_pane(Pane::Plot(PlotView::new(doc_id)));
+    }
+
+    /// Open a topomap for `doc_id` as a split to the *right* of the current
+    /// content (not a new tab), focusing an existing one instead of duplicating.
+    pub(crate) fn add_topo_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Topo(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self.tree.tiles.insert_pane(Pane::Topo(TopoView::new(doc_id)));
+        match self.tree.root {
+            // Wrap the current root and the topomap in a horizontal split.
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Insert `pane` into the tree (as a new tab of the root container, creating
+    /// the root if needed) and focus it.
+    fn insert_pane(&mut self, pane: Pane) {
+        let pane_id = self.tree.tiles.insert_pane(pane);
         match self.tree.root {
             Some(root) => {
                 if let Some(Tile::Container(c)) = self.tree.tiles.get_mut(root) {
