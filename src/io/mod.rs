@@ -132,6 +132,72 @@ impl ExportData {
         });
     }
 
+    /// Resample every channel to `fs_out` Hz (polyphase FIR, zero-phase — see
+    /// `dsp::resample`), updating the sample rate, sample count, and — for BDF —
+    /// the samples-per-record so each record keeps its original wall-clock
+    /// duration.  No-op when `fs_out` already matches (or either rate is
+    /// non-positive).  Run *before* cropping so resampling never crosses a crop
+    /// seam, and after any filter so the anti-alias low-pass composes correctly.
+    pub fn resample(&mut self, fs_out: f32) {
+        use rayon::prelude::*;
+        let fs_in = self.sfreq as f64;
+        let fs_out64 = fs_out as f64;
+        if fs_out <= 0.0 || fs_in <= 0.0 || (fs_in - fs_out64).abs() < 1e-6 {
+            return;
+        }
+        self.channels.par_iter_mut().for_each(|ch| {
+            let x: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
+            let y = crate::dsp::resample(&x, fs_in, fs_out64);
+            ch.samples = y.into_iter().map(|v| v as f32).collect();
+        });
+        // Preserve each record's duration by rescaling the per-record sample
+        // count to the new rate (BDF only; CSV carries no record granularity).
+        let rec_dur = if self.record_duration_s > 0.0 {
+            self.record_duration_s
+        } else if self.samples_per_record > 0 {
+            self.samples_per_record as f64 / fs_in
+        } else {
+            0.0
+        };
+        if rec_dur > 0.0 {
+            self.record_duration_s = rec_dur;
+            self.samples_per_record = (rec_dur * fs_out64).round().max(1.0) as usize;
+        }
+        self.sfreq = fs_out;
+        self.n_samples = self.channels.first().map_or(0, |c| c.samples.len());
+    }
+
+    /// Robust per-channel normalisation (scikit-learn's `RobustScaler`): subtract
+    /// the channel median and divide by its inter-quartile range (Q3−Q1), then
+    /// clamp to `[-clamp, clamp]`.  This is a *model-input* transform — it discards
+    /// physical units, so it is deliberately not part of the file-export pipeline.
+    /// Matches the DANCE preprocessing (`clamp = 16`).  A flat channel (IQR ≈ 0) is
+    /// only centred, not scaled, to avoid dividing by zero.
+    pub fn normalize_robust(&mut self, clamp: f32) {
+        use rayon::prelude::*;
+        self.channels.par_iter_mut().for_each(|ch| {
+            if ch.samples.is_empty() {
+                return;
+            }
+            let mut sorted = ch.samples.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median = percentile(&sorted, 0.5);
+            let iqr = percentile(&sorted, 0.75) - percentile(&sorted, 0.25);
+            let scale = if iqr.abs() > 1e-12 { iqr } else { 1.0 };
+            for v in ch.samples.iter_mut() {
+                *v = ((*v - median) / scale).clamp(-clamp, clamp);
+            }
+            // The channel is now unitless in [−clamp, clamp]: clear the physical
+            // unit and give it a matching BDF encoding so a re-encode neither
+            // clips nor wastes resolution.  Reuse the source digital range.
+            let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
+            ch.unit = String::new();
+            ch.bdf = Some(BdfEncoding {
+                phys_min: -(clamp as f64), phys_max: clamp as f64, dig_min: dmin, dig_max: dmax,
+            });
+        });
+    }
+
     /// Rebuild an `ExportData` with new per-channel samples but this one's
     /// channel metadata and timing.
     fn clone_meta(&self, samples: Vec<Vec<f32>>, n_samples: usize) -> ExportData {
@@ -170,6 +236,21 @@ fn montage_encoding(
     let (dig_min, dig_max) = dig?;
     let bound = if bound > 0.0 { bound } else { 1.0 };
     Some(BdfEncoding { phys_min: -bound, phys_max: bound, dig_min, dig_max })
+}
+
+/// Linear-interpolated percentile of an ascending-sorted slice (numpy's default
+/// method, which scikit-learn's `RobustScaler` uses), `q ∈ [0, 1]`.
+fn percentile(sorted: &[f32], q: f64) -> f32 {
+    match sorted.len() {
+        0 => 0.0,
+        1 => sorted[0],
+        n => {
+            let pos = q * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = pos.ceil() as usize;
+            sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64) as f32
+        }
+    }
 }
 
 /// A timestamped marker/event read from the file (BDF annotation channel or a
@@ -310,6 +391,60 @@ mod export_filter_tests {
         assert!((data.channels[0].samples[0] - (-1.0)).abs() < 1e-6);
         assert!((data.channels[1].samples[0] - 0.0).abs()    < 1e-6);
         assert!((data.channels[2].samples[0] - 1.0).abs()    < 1e-6);
+    }
+
+    /// `resample` updates the rate, sample count, and BDF record granularity,
+    /// keeping each record's wall-clock duration constant.
+    #[test]
+    fn resample_updates_rate_and_record_metadata() {
+        // 256 Hz, 1 s records (256 samples/record), 4 records = 1024 samples.
+        let mut data = ExportData {
+            channels: vec![export_channel("a", (0..1024).map(|i| (i % 7) as f32).collect(), None)],
+            sfreq: 256.0, samples_per_record: 256, record_duration_s: 1.0,
+            start: None, n_samples: 1024,
+        };
+        data.resample(128.0);
+        assert_eq!(data.sfreq, 128.0);
+        assert_eq!(data.n_samples, 512, "ceil(1024·1/2)");
+        assert_eq!(data.channels[0].samples.len(), 512);
+        // 1 s records now hold 128 samples; record duration is unchanged.
+        assert_eq!(data.samples_per_record, 128);
+        assert!((data.record_duration_s - 1.0).abs() < 1e-9);
+    }
+
+    /// `resample` to the same rate is a no-op.
+    #[test]
+    fn resample_same_rate_is_noop() {
+        let mut data = data_with(vec![1.0, 2.0, 3.0, 4.0]);
+        data.resample(256.0);
+        assert_eq!(data.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(data.n_samples, 4);
+    }
+
+    /// `normalize_robust` centres each channel on its median and scales by its
+    /// IQR: a 0..=100 ramp (median 50, IQR 50) maps 50→0, 100→1, 0→−1.
+    #[test]
+    fn normalize_robust_centres_and_scales() {
+        let ramp: Vec<f32> = (0..=100).map(|i| i as f32).collect();
+        let mut data = data_with(ramp);
+        data.normalize_robust(16.0);
+        let s = &data.channels[0].samples;
+        assert!(s[50].abs() < 1e-4, "median should map to 0: {}", s[50]);
+        assert!((s[100] - 1.0).abs() < 1e-4, "Q3 edge: {}", s[100]);
+        assert!((s[0] + 1.0).abs() < 1e-4, "Q1 edge: {}", s[0]);
+    }
+
+    /// `normalize_robust` clamps values beyond `±clamp` after scaling.
+    #[test]
+    fn normalize_robust_clamps_outliers() {
+        // A tight cluster (median 0, IQR 1) plus a huge outlier that must clamp.
+        let mut samples: Vec<f32> = (-2..=2).map(|i| i as f32).collect();
+        samples.push(10_000.0);
+        let mut data = data_with(samples);
+        data.normalize_robust(16.0);
+        let max = data.channels[0].samples.iter().cloned().fold(0.0f32, f32::max);
+        assert!(max <= 16.0 + 1e-6, "outlier not clamped: {max}");
+        assert!((max - 16.0).abs() < 1e-6, "outlier should hit the clamp: {max}");
     }
 
     /// A montage-derived BDF channel gets an encoding wide enough that its values

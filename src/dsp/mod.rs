@@ -9,6 +9,9 @@
 //! one arm in `FilterChain::design`.  Everything downstream (apply / warmup /
 //! decode / UI) is type-agnostic.
 
+mod resample;
+pub use resample::{resample, resample_poly};
+
 use std::f64::consts::PI;
 
 /// One filter's type and its parameters.  `order` is the Butterworth order

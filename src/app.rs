@@ -77,6 +77,10 @@ pub struct App {
     pub(crate) show_filters:   bool,
     /// Whether the montage panel is shown.
     pub(crate) show_montage:   bool,
+    /// Whether the preprocess panel is shown.
+    pub(crate) show_preprocess: bool,
+    /// Pending resample rate (Hz) in the preprocess panel's editor.
+    pub(crate) preprocess_rate_buf: f64,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
     pub(crate) filter_selected: Option<usize>,
     pub(crate) filter_buf_for:  Option<usize>,
@@ -136,6 +140,8 @@ impl Default for App {
             crop_end_buf:   0.0,
             show_filters:     false,
             show_montage:     false,
+            show_preprocess:  false,
+            preprocess_rate_buf: 128.0,
             montage_pair_a:   0,
             montage_pair_b:   1,
             filter_selected:  None,
@@ -174,6 +180,7 @@ struct FocusInfo {
     dirty:               bool,
     filters_active:      bool,
     montage_active:      bool,
+    preprocess_active:   bool,
     uv_per_div:          f64,
     cache:               Option<Arc<PlotCache>>,
 }
@@ -380,6 +387,8 @@ impl App {
             fi.dirty = doc.dirty;
             fi.filters_active = doc.edits.filters.iter().any(|f| f.enabled);
             fi.montage_active = doc.edits.montage.is_some();
+            fi.preprocess_active =
+                doc.edits.preprocess.resample_hz.is_some() || doc.edits.preprocess.normalize;
         }
         fi
     }
@@ -396,6 +405,7 @@ impl App {
             crop_mode:           self.plot_mode == PlotMode::Crop,
             filters_active:      fi.filters_active,
             montage_active:      fi.montage_active,
+            preprocess_active:   fi.preprocess_active,
             dirty:               fi.dirty,
             saving:              self.saving.is_some(),
             cache:               fi.cache.as_deref(),
@@ -418,6 +428,7 @@ impl App {
         if cmd.toggle_crops { self.show_crops = !self.show_crops; }
         if cmd.toggle_filters { self.show_filters = !self.show_filters; }
         if cmd.toggle_montage { self.show_montage = !self.show_montage; }
+        if cmd.toggle_preprocess { self.show_preprocess = !self.show_preprocess; }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -711,8 +722,9 @@ impl App {
         let show_crops   = self.show_crops && has_file;
         let show_filters = self.show_filters && has_file;
         let show_montage = self.show_montage && has_file;
+        let show_preprocess = self.show_preprocess && has_file;
         let show_ann     = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_filters || show_montage || show_ann) { return; }
+        if !(show_info || show_crops || show_filters || show_montage || show_preprocess || show_ann) { return; }
 
         // Reseed editor buffers when the selection changed (no-ops otherwise).
         if show_crops   { self.sync_crop_buffers(); }
@@ -760,6 +772,12 @@ impl App {
             .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
             .unwrap_or_default();
 
+        // Preprocess snapshot: the source rate + the committed resample/normalize.
+        let (pp_source_hz, pp_resample, pp_normalize) = self.focused_doc().map(|d| {
+            let hz = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
+            (hz, d.edits.preprocess.resample_hz, d.edits.preprocess.normalize)
+        }).unwrap_or((0.0, None, false));
+
         let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned.iter()
             .map(|(id, s, e, name)| crate::ui::crop::CropRow {
                 id: *id, start_s: *s, end_s: *e, name,
@@ -780,6 +798,7 @@ impl App {
                 filter_cutoff_buf, filter_low_buf, filter_high_buf,
                 filter_freq_buf, filter_q_buf, filter_order_buf,
                 montage_pair_a, montage_pair_b,
+                preprocess_rate_buf,
                 ann_onset_buf, ann_label_buf, ann_duration_buf,
                 ..
             } = self;
@@ -793,6 +812,9 @@ impl App {
                     filter_nyquist,
                     show_montage,     montage: crate::ui::montage::MontageView {
                         spec: montage_spec.as_ref(), channel_names: &montage_names,
+                    },
+                    show_preprocess,  preprocess: crate::ui::preprocess::PreprocessView {
+                        source_hz: pp_source_hz, resample_hz: pp_resample, normalize: pp_normalize,
                     },
                     show_annotations: show_ann, ann_rows: &ann_rows, ann_selected,
                 },
@@ -812,6 +834,9 @@ impl App {
                     montage: crate::ui::montage::MontageBuffers {
                         pair_a: montage_pair_a, pair_b: montage_pair_b,
                     },
+                    preprocess: crate::ui::preprocess::PreprocessBuffers {
+                        rate: preprocess_rate_buf,
+                    },
                     ann: crate::ui::annotations::EditBuffers {
                         onset: ann_onset_buf, label: ann_label_buf, duration: ann_duration_buf,
                     },
@@ -823,7 +848,24 @@ impl App {
         self.apply_crop_actions(res.crop, duration);
         self.apply_filter_actions(res.filter);
         self.apply_montage_actions(res.montage);
+        self.apply_preprocess_actions(res.preprocess);
         self.apply_annotation_actions(res.ann);
+    }
+
+    /// Apply the preprocess section's actions to the focused document (undoable).
+    /// These only affect the exported file, so no re-decode is triggered.
+    fn apply_preprocess_actions(&mut self, res: crate::ui::preprocess::PreprocessResult) {
+        let Some(doc) = self.focused_doc_mut() else { return };
+        if let Some(hz) = res.set_resample {
+            if doc.edits.preprocess.resample_hz != hz {
+                doc.commit(|e| e.set_resample(hz));
+            }
+        }
+        if let Some(on) = res.set_normalize {
+            if doc.edits.preprocess.normalize != on {
+                doc.commit(|e| e.set_normalize(on));
+            }
+        }
     }
 
     /// Apply the montage section's change to the focused document (undoable).  The

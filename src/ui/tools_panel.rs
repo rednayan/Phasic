@@ -8,7 +8,7 @@ use eframe::egui;
 use egui_phosphor::regular as icon;
 use crate::data::PlotCache;
 use super::theme;
-use super::{annotations, crop, filters, info, montage, FileInfo};
+use super::{annotations, crop, filters, info, montage, preprocess, FileInfo};
 
 /// Per-section expanded/collapsed (fold) state, owned by the app.  Independent of
 /// whether a section is *present* (that is the toolbar's `show_*` flags).
@@ -18,12 +18,13 @@ pub struct ToolSections {
     pub crops:       bool,
     pub filters:     bool,
     pub montage:     bool,
+    pub preprocess:  bool,
     pub annotations: bool,
 }
 
 impl Default for ToolSections {
     fn default() -> Self {
-        Self { info: true, crops: true, filters: true, montage: true, annotations: true }
+        Self { info: true, crops: true, filters: true, montage: true, preprocess: true, annotations: true }
     }
 }
 
@@ -48,6 +49,9 @@ pub struct PanelInput<'a> {
     pub show_montage:     bool,
     pub montage:          montage::MontageView<'a>,
 
+    pub show_preprocess:  bool,
+    pub preprocess:       preprocess::PreprocessView,
+
     pub show_annotations: bool,
     pub ann_rows:         &'a [annotations::AnnRow<'a>],
     pub ann_selected:     Option<u64>,
@@ -55,20 +59,22 @@ pub struct PanelInput<'a> {
 
 /// Mutable edit buffers the section editors write into, owned by the app.
 pub struct Buffers<'a> {
-    pub crop:    crop::CropBuffers<'a>,
-    pub filter:  filters::FilterBuffers<'a>,
-    pub montage: montage::MontageBuffers<'a>,
-    pub ann:     annotations::EditBuffers<'a>,
+    pub crop:       crop::CropBuffers<'a>,
+    pub filter:     filters::FilterBuffers<'a>,
+    pub montage:    montage::MontageBuffers<'a>,
+    pub preprocess: preprocess::PreprocessBuffers<'a>,
+    pub ann:        annotations::EditBuffers<'a>,
 }
 
 /// What the user did in the panel this frame — forwarded to the existing
 /// per-tool apply paths in the app.
 #[derive(Default)]
 pub struct PanelResult {
-    pub crop:    crop::CropResult,
-    pub filter:  filters::FiltersResult,
-    pub montage: montage::MontageResult,
-    pub ann:     annotations::AnnotationsResult,
+    pub crop:       crop::CropResult,
+    pub filter:     filters::FiltersResult,
+    pub montage:    montage::MontageResult,
+    pub preprocess: preprocess::PreprocessResult,
+    pub ann:        annotations::AnnotationsResult,
 }
 
 const HEADER_H:  f32 = 24.0;
@@ -90,10 +96,11 @@ pub fn show(
     // last one, which fills the remainder as a `CentralPanel` (so the dividers
     // sit between sections — exactly like the left inspector).  Order is fixed:
     // info, crops, annotations; `last_*` marks the final present section.
-    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_montage && !input.show_annotations;
-    let last_crops = input.show_crops && !input.show_filters && !input.show_montage && !input.show_annotations;
-    let last_filt  = input.show_filters && !input.show_montage && !input.show_annotations;
-    let last_mont  = input.show_montage && !input.show_annotations;
+    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_montage && !input.show_preprocess && !input.show_annotations;
+    let last_crops = input.show_crops && !input.show_filters && !input.show_montage && !input.show_preprocess && !input.show_annotations;
+    let last_filt  = input.show_filters && !input.show_montage && !input.show_preprocess && !input.show_annotations;
+    let last_mont  = input.show_montage && !input.show_preprocess && !input.show_annotations;
+    let last_prep  = input.show_preprocess && !input.show_annotations;
 
     egui::SidePanel::right("tools_panel")
         .resizable(true)
@@ -140,6 +147,12 @@ pub fn show(
                     res.montage = montage::body(ui, input.montage, bufs.montage);
                 });
                 if toggled { secs.montage = !secs.montage; }
+            }
+            if input.show_preprocess {
+                let toggled = section(ui, "ts_preprocess", "PREPROCESS", secs.preprocess, last_prep, |ui| {
+                    res.preprocess = preprocess::body(ui, input.preprocess, bufs.preprocess);
+                });
+                if toggled { secs.preprocess = !secs.preprocess; }
             }
             if input.show_annotations {
                 // Annotations is always last when present.

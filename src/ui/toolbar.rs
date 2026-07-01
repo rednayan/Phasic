@@ -34,6 +34,8 @@ pub struct ToolbarState<'a> {
     pub filters_active: bool,
     /// Whether the focused document has an active montage (button accent).
     pub montage_active: bool,
+    /// Whether the focused document has active preprocessing (button accent).
+    pub preprocess_active: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
@@ -159,6 +161,15 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             .clicked()
                         {
                             cmd.toggle_montage = true;
+                        }
+                        // Preprocess: resample / normalize (applied on export).
+                        if ui
+                            .add(egui::Button::new(format!("{}  Preprocess", icon::SLIDERS))
+                                .selected(s.preprocess_active))
+                            .on_hover_text("Resample / normalize the recording on export")
+                            .clicked()
+                        {
+                            cmd.toggle_preprocess = true;
                         }
                         if s.annotations_ready {
                             if ui

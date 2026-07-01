@@ -4,6 +4,7 @@ pub mod filters;
 pub mod info;
 pub mod montage;
 pub mod plot;
+pub mod preprocess;
 pub mod side_panel;
 pub mod theme;
 pub mod toolbar;
@@ -76,6 +77,8 @@ pub struct AppCmd {
     pub toggle_filters: bool,
     /// Toggle the montage panel.
     pub toggle_montage: bool,
+    /// Toggle the preprocess panel.
+    pub toggle_preprocess: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

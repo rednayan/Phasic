@@ -182,6 +182,7 @@ impl super::App {
         let default_name = doc.file_name.clone().unwrap_or_else(|| format!("export.{ext}"));
         let annotations = doc.edits.annotations_io();
         let filters = doc.edits.filters.clone();
+        let preprocess = doc.edits.preprocess;
         // Compile the montage now (needs the source channel names); when active it
         // owns the channel set, so the hide/reorder/rename projection is skipped.
         let montage = doc.edits.montage.as_ref()
@@ -215,6 +216,12 @@ impl super::App {
             if let Some(m) = &montage { data.apply_montage(m); }
             let chain = crate::dsp::FilterChain::design(&filters, source.sfreq());
             data.apply_filter(&chain);
+            // Preprocessing on the full signal (before crop/projection so it never
+            // crosses a seam): resample first — its anti-alias low-pass composes
+            // with the filter above — then robust-normalize, matching the DANCE
+            // minimal protocol.
+            if let Some(hz) = preprocess.resample_hz { data.resample(hz); }
+            if preprocess.normalize { data.normalize_robust(16.0); }
             if let Some(p) = proj { data = data.project_channels(&p); }
 
             let res: Result<(), String> = match mode {

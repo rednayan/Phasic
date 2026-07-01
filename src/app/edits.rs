@@ -48,6 +48,22 @@ pub(crate) struct Edits {
     /// Active montage (re-reference / re-combine channels); `None` = raw
     /// recorded channels.  When set, it owns the displayed channel set.
     pub montage:     Option<MontageSpec>,
+    /// Signal-level preprocessing (resample / normalize) applied to the full
+    /// recording at export time, after montage + filter.  Default = no-op.
+    pub preprocess:  Preprocess,
+}
+
+/// Whole-recording preprocessing applied at export (and, later, as model input).
+/// Order matches the DANCE minimal protocol: (montage → filter →) resample →
+/// normalize.  Unlike filters/montage this does not affect the on-screen decode;
+/// it is baked in only when the document is exported.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub(crate) struct Preprocess {
+    /// Resample the recording to this rate (Hz); `None` = keep the source rate.
+    pub resample_hz: Option<f32>,
+    /// Robust per-channel normalization (scikit-learn `RobustScaler`, clamp ±16).
+    /// Discards physical units — intended for model input.
+    pub normalize:   bool,
 }
 
 /// A named keep-region with a stable id (survives the start-order re-sort).
@@ -225,6 +241,18 @@ impl Edits {
     /// Replace filter `i`'s kind/parameters (keeps its enabled state).
     pub fn set_filter_kind(&mut self, i: usize, kind: FilterKind) {
         if let Some(f) = self.filters.get_mut(i) { f.kind = kind; }
+    }
+
+    // ── Preprocessing ─────────────────────────────────────────────────────────
+
+    /// Set (or clear) the export resample target rate in Hz.
+    pub fn set_resample(&mut self, hz: Option<f32>) {
+        self.preprocess.resample_hz = hz;
+    }
+
+    /// Enable/disable robust per-channel normalization on export.
+    pub fn set_normalize(&mut self, on: bool) {
+        self.preprocess.normalize = on;
     }
 
     /// Visible `(source_index, display_name)` pairs in display order.  Identity
