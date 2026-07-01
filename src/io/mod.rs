@@ -226,7 +226,9 @@ pub trait SignalSource: Send + Sync {
     /// `montage`, when present, re-derives the channels (linear combination of
     /// source channels) and `filter`, when present and non-empty, is applied
     /// (zero-phase) to the resulting channels before enveloping.  When both are
-    /// `None` the untouched fast path runs.
+    /// `None` the untouched fast path runs.  `fast`, when present, is the
+    /// common-reference plan for an Average/Reference `montage` and is used to
+    /// derive the channels in O(N) instead of the dense per-channel terms.
     fn decode_view(
         &self,
         t_start: f64,
@@ -235,6 +237,7 @@ pub trait SignalSource: Send + Sync {
         fixed_row_height: Option<f64>,
         montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
+        fast: Option<&crate::montage::CommonRef>,
     ) -> PlotCache;
 }
 

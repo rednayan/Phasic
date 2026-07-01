@@ -122,7 +122,8 @@ impl PlotView {
 
         if src.window_bytes(ws, we) <= super::SYNC_BYTES {
             let montage = doc.montage.as_deref().map(Vec::as_slice);
-            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, montage, doc.chain.as_deref());
+            let fast = doc.montage_fast.as_ref();
+            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, montage, doc.chain.as_deref(), fast);
             doc.row_height.get_or_insert(cache.row_height_uv);
             self.cache          = Some(Arc::new(cache));
             self.decoded_window = (ws, we);
@@ -144,9 +145,10 @@ impl PlotView {
             self.pending_window = Some((ws, we));
             let chain = doc.chain.clone();
             let montage = doc.montage.clone();
+            let fast = doc.montage_fast.clone();
             std::thread::spawn(move || {
                 let m = montage.as_deref().map(Vec::as_slice);
-                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, m, chain.as_deref());
+                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
                 let _ = tx.send((cache, ws, we));
             });
         }

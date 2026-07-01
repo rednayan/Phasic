@@ -300,11 +300,12 @@ impl Document {
         let dur = src.duration_s();
         let chain = self.chain.clone();
         let montage = self.montage.clone();
+        let fast = self.montage_fast.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.overview_rx = Some(rx);
         std::thread::spawn(move || {
             let m = montage.as_deref().map(Vec::as_slice);
-            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, m, chain.as_deref());
+            let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
             let _ = tx.send(cache);
         });
     }

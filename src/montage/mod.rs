@@ -85,6 +85,62 @@ fn nonzero_terms(weights: &[f64]) -> Vec<(usize, f64)> {
         .collect()
 }
 
+/// Fast-application plan for montages whose every output channel is
+/// `sourceᵢ − mean(refs)` — Average (refs = all channels) and Reference (refs =
+/// the chosen ones).  Lets the decode path compute the shared reference signal
+/// *once* (O(N·samples)) instead of re-summing it inside every output channel
+/// (O(N²·samples)), which the dense `MontageChannel` terms would otherwise
+/// incur.  Bipolar/arbitrary montages have no shared reference and fall back to
+/// `apply_channel`.
+#[derive(Clone)]
+pub struct CommonRef {
+    /// Output `k` takes its identity term from source channel `bases[k]`.
+    pub bases: Vec<usize>,
+    /// Source channels averaged into the shared reference; empty = no
+    /// subtraction (identity).
+    pub refs:  Vec<usize>,
+}
+
+impl MontageSpec {
+    /// The fast common-reference plan for this spec over `n` source channels, or
+    /// `None` for montages without a shared reference (Bipolar).  Produces the
+    /// same per-channel result as `compile` + `apply_channel`, in the same
+    /// channel order, so the two are interchangeable in the decode path.
+    pub fn common_ref(&self, n: usize) -> Option<CommonRef> {
+        match self {
+            MontageSpec::Average => {
+                Some(CommonRef { bases: (0..n).collect(), refs: (0..n).collect() })
+            }
+            MontageSpec::Reference { refs } => Some(CommonRef {
+                bases: (0..n).collect(),
+                refs:  refs.iter().copied().filter(|&r| r < n).collect(),
+            }),
+            MontageSpec::Bipolar { .. } => None,
+        }
+    }
+}
+
+/// Apply a `CommonRef` plan: compute the shared reference (mean of `refs`) once,
+/// then each output is `source[baseₖ] − reference`.  Parallel across outputs.
+pub fn apply_common(plan: &CommonRef, source: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    use rayon::prelude::*;
+    let len = source.first().map_or(0, |c| c.len());
+    let mut reference = vec![0.0; len];
+    if !plan.refs.is_empty() {
+        for &r in &plan.refs {
+            if let Some(buf) = source.get(r) {
+                for (acc, &x) in reference.iter_mut().zip(buf) { *acc += x; }
+            }
+        }
+        let inv = 1.0 / plan.refs.len() as f64;
+        for v in reference.iter_mut() { *v *= inv; }
+    }
+    plan.bases.par_iter().map(|&b| match source.get(b) {
+        Some(buf) => buf.iter().zip(&reference).map(|(&x, &r)| x - r).collect(),
+        None => vec![0.0; len],
+    }).collect()
+}
+
 /// Compute one derived channel's samples into `out` (length = source length),
 /// as the weighted sum of its source channels.  Used by the decode/export paths;
 /// callers parallelise across derived channels.
@@ -213,5 +269,38 @@ mod tests {
         // First pair has an out-of-range index ⇒ dropped; only (1,0) survives.
         assert_eq!(chans.len(), 1);
         assert_eq!(chans[0].name, "b-a");
+    }
+
+    /// The O(N) common-reference fast path must produce the same result as the
+    /// generic O(N²) compile + apply_channel path — within floating-point
+    /// rounding.  (Not bit-identical: the two sum the terms in a different order,
+    /// and f64 addition isn't associative, so results differ in the last ~1 ulp.)
+    /// This equivalence is what lets the decode path pick either.
+    #[test]
+    fn common_ref_matches_generic() {
+        let nm = names(&["a", "b", "c", "d"]);
+        let n = nm.len();
+        let source: Vec<Vec<f64>> = (0..n)
+            .map(|c| (0..32).map(|i| (i as f64 * 0.2 + c as f64).sin() + c as f64).collect())
+            .collect();
+
+        for spec in [
+            MontageSpec::Average,
+            MontageSpec::Reference { refs: vec![1, 3] },
+            MontageSpec::Reference { refs: vec![] },        // identity
+            MontageSpec::Reference { refs: vec![0, 9] },    // out-of-range filtered
+        ] {
+            let generic = apply(&spec.compile(&nm), &source);
+            let fast = apply_common(&spec.common_ref(n).unwrap(), &source);
+            assert_eq!(generic.len(), fast.len(), "channel count mismatch");
+            for (gc, fc) in generic.iter().zip(&fast) {
+                for (g, f) in gc.iter().zip(fc) {
+                    assert!((g - f).abs() < 1e-9, "{g} vs {f} exceeds tolerance");
+                }
+            }
+        }
+
+        // Bipolar has no common reference.
+        assert!(MontageSpec::Bipolar { pairs: vec![(0, 1)] }.common_ref(n).is_none());
     }
 }

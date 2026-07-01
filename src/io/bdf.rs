@@ -277,6 +277,7 @@ impl BdfReader {
         fixed_row_height: Option<f64>,
         montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
+        fast: Option<&crate::montage::CommonRef>,
     ) -> PlotCache {
         use rayon::prelude::*;
         // A montage and/or an active filter take the full-resolution processed
@@ -284,7 +285,7 @@ impl BdfReader {
         let filter = filter.filter(|f| !f.is_empty());
         if montage.is_some() || filter.is_some() {
             return self.decode_view_processed(
-                t_start, t_end, target_points, fixed_row_height, montage, filter);
+                t_start, t_end, target_points, fixed_row_height, montage, filter, fast);
         }
         let t0   = Instant::now();
         let meta = &self.meta;
@@ -425,6 +426,7 @@ impl BdfReader {
         fixed_row_height: Option<f64>,
         montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
+        fast: Option<&crate::montage::CommonRef>,
     ) -> PlotCache {
         use rayon::prelude::*;
         let t0   = Instant::now();
@@ -469,12 +471,19 @@ impl BdfReader {
         // across derived channels.  Names follow the montage when active.
         let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
             Some(m) => {
-                let ext_len = raw.first().map_or(0, |c| c.len());
-                let derived = m.par_iter().map(|ch| {
-                    let mut out = vec![0.0; ext_len];
-                    crate::montage::apply_channel(ch, &raw, &mut out);
-                    out
-                }).collect();
+                let derived = match fast {
+                    // O(N) shared-reference path for Average/Reference.
+                    Some(plan) => crate::montage::apply_common(plan, &raw),
+                    // Generic dense per-channel terms (Bipolar/arbitrary).
+                    None => {
+                        let ext_len = raw.first().map_or(0, |c| c.len());
+                        m.par_iter().map(|ch| {
+                            let mut out = vec![0.0; ext_len];
+                            crate::montage::apply_channel(ch, &raw, &mut out);
+                            out
+                        }).collect()
+                    }
+                };
                 (derived, m.iter().map(|c| c.name.clone()).collect())
             }
             None => (raw, meta.channel_names.clone()),
@@ -598,7 +607,8 @@ impl crate::io::SignalSource for BdfReader {
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
                    fixed_row_height: Option<f64>,
                    montage: Option<&[crate::montage::MontageChannel]>,
-                   filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
-        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, montage, filter)
+                   filter: Option<&crate::dsp::FilterChain>,
+                   fast: Option<&crate::montage::CommonRef>) -> PlotCache {
+        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, montage, filter, fast)
     }
 }

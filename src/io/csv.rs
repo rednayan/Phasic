@@ -124,6 +124,7 @@ impl CsvData {
         fixed_row_height: Option<f64>,
         montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
+        fast: Option<&crate::montage::CommonRef>,
     ) -> PlotCache {
         use rayon::prelude::*;
         let t0   = Instant::now();
@@ -151,12 +152,19 @@ impl CsvData {
         // Apply the montage (re-derive channels) before filtering.
         let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
             Some(m) => {
-                let ext_len = ext1 - ext0;
-                let derived = m.par_iter().map(|ch| {
-                    let mut out = vec![0.0; ext_len];
-                    crate::montage::apply_channel(ch, &raw, &mut out);
-                    out
-                }).collect();
+                let derived = match fast {
+                    // O(N) shared-reference path for Average/Reference.
+                    Some(plan) => crate::montage::apply_common(plan, &raw),
+                    // Generic dense per-channel terms (Bipolar/arbitrary).
+                    None => {
+                        let ext_len = ext1 - ext0;
+                        m.par_iter().map(|ch| {
+                            let mut out = vec![0.0; ext_len];
+                            crate::montage::apply_channel(ch, &raw, &mut out);
+                            out
+                        }).collect()
+                    }
+                };
                 (derived, m.iter().map(|c| c.name.clone()).collect())
             }
             None => (raw, self.channel_names.clone()),
@@ -225,11 +233,12 @@ impl crate::io::SignalSource for CsvData {
     fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
                    fixed_row_height: Option<f64>,
                    montage: Option<&[crate::montage::MontageChannel]>,
-                   filter: Option<&crate::dsp::FilterChain>) -> PlotCache {
+                   filter: Option<&crate::dsp::FilterChain>,
+                   fast: Option<&crate::montage::CommonRef>) -> PlotCache {
         let filter = filter.filter(|f| !f.is_empty());
         if montage.is_some() || filter.is_some() {
             return self.decode_view_processed(
-                t_start, t_end, target_points, fixed_row_height, montage, filter);
+                t_start, t_end, target_points, fixed_row_height, montage, filter, fast);
         }
         let t0 = Instant::now();
         let n_ch = self.channel_names.len();

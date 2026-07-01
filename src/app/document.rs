@@ -58,6 +58,10 @@ pub(crate) struct Document {
     pub(crate) montage:        Option<Arc<Vec<crate::montage::MontageChannel>>>,
     /// The montage spec `montage` was compiled from, for change-detection.
     pub(crate) montage_for:    Option<crate::montage::MontageSpec>,
+    /// O(N) common-reference fast-apply plan for Average/Reference montages
+    /// (`None` for Bipolar or no montage); decode prefers this over the dense
+    /// per-channel terms.  Rebuilt alongside `montage`.
+    pub(crate) montage_fast:   Option<crate::montage::CommonRef>,
 }
 
 impl Document {
@@ -89,6 +93,7 @@ impl Document {
             chain_for:        Vec::new(),
             montage:          None,
             montage_for:      None,
+            montage_fast:     None,
         }
     }
 
@@ -109,6 +114,8 @@ impl Document {
             self.montage_for = self.edits.montage.clone();
             self.montage = self.edits.montage.as_ref()
                 .map(|spec| Arc::new(spec.compile(names)));
+            self.montage_fast = self.edits.montage.as_ref()
+                .and_then(|spec| spec.common_ref(names.len()));
             changed = true;
         }
         changed

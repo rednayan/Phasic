@@ -41,11 +41,23 @@ pub fn assemble_cache(
         }
         if trace_uv.is_empty() { min_uv = 0.0; max_uv = 0.0; }
         let range = if need_range && !trace_uv.is_empty() {
+            // p2/p98 spread.  Only two order statistics are needed, so quickselect
+            // (O(n)) each rather than a full sort (O(n log n)) — the dominant cost
+            // of cache assembly.  A scratch copy is still required: the trace's own
+            // order is the plotted time axis and must not be disturbed.
+            let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
             let mut s = trace_uv.clone();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let m  = s.len();
-            let lo = s[(m as f64 * 0.02) as usize];
-            let hi = s[((m as f64 * 0.98) as usize).min(m - 1)];
+            let m    = s.len();
+            let lo_i = (m as f64 * 0.02) as usize;
+            let hi_i = ((m as f64 * 0.98) as usize).min(m - 1);
+            // Select p2; everything ≥ it lands in the upper partition `hi_side`,
+            // where p98 (hi_i > lo_i) then lives at offset hi_i - lo_i - 1.
+            let (_, &mut lo, hi_side) = s.select_nth_unstable_by(lo_i, cmp);
+            let hi = if hi_i > lo_i {
+                *hi_side.select_nth_unstable_by(hi_i - lo_i - 1, cmp).1
+            } else {
+                lo
+            };
             (hi - lo).abs()
         } else {
             0.0

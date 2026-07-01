@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use g_signals::data::{assemble_cache, envelope_minmax, processed_cache};
 use g_signals::dsp::{FilterChain, FilterKind, FilterSpec};
-use g_signals::montage::{apply_channel, MontageSpec};
+use g_signals::montage::{apply_channel, apply_common, MontageSpec};
 
 // ── Synthetic data ────────────────────────────────────────────────────────────
 
@@ -127,17 +127,19 @@ fn bench_filter(c: &mut Criterion) {
 // ── 3. Montage (Common Average Reference) ──────────────────────────────────────
 
 fn bench_montage(c: &mut Criterion) {
-    // CAR is the worst montage: every output channel sums all N inputs, so cost
-    // is O(N² · samples).  Use a shorter window so the bench iterates enough.
+    // CAR on a 5 s window.  Two impls, side by side:
+    //  - naive: dense per-channel terms, each output re-sums all N inputs →
+    //    O(N²·samples), parallel across outputs (the original decode path).
+    //  - fast:  CommonRef plan, shared mean computed once → O(N·samples).
     let n = (5.0 * SFREQ as f64) as usize;
     let source = gen_channels(N_CH, n);
     let derived = MontageSpec::Average.compile(&names(N_CH));
+    let plan = MontageSpec::Average.common_ref(N_CH).unwrap();
 
     let mut g = c.benchmark_group("montage");
     g.throughput(Throughput::Elements((N_CH * n) as u64));
-    g.bench_function("car_256ch_parallel", |b| {
+    g.bench_function("car_naive_256ch", |b| {
         b.iter(|| {
-            // Mirrors the decode path: parallel across derived channels.
             let out: Vec<Vec<f64>> = derived
                 .par_iter()
                 .map(|mc| {
@@ -148,6 +150,9 @@ fn bench_montage(c: &mut Criterion) {
                 .collect();
             black_box(out)
         })
+    });
+    g.bench_function("car_fast_256ch", |b| {
+        b.iter(|| black_box(apply_common(black_box(&plan), black_box(&source))))
     });
     g.finish();
 }
