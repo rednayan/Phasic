@@ -31,6 +31,13 @@ pub fn body(ui: &mut egui::Ui, info: Option<&FileInfo>, cache: Option<&PlotCache
                     kv(ui, "Duration", &format_duration(c.duration_s));
                 }
                 kv(ui, "File size", &format_bytes(info.size_bytes));
+                // BIDS `_eeg.json` fields, shown only when present.
+                if let Some(hz) = info.power_line_hz {
+                    kv(ui, "Power line", &format!("{hz:.0} Hz"));
+                }
+                if let Some(r) = info.reference.as_deref() {
+                    kv(ui, "Reference", r);
+                }
             });
 
         ui.add_space(theme::space::MD);

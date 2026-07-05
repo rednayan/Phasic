@@ -1,0 +1,293 @@
+//! Parsers for BIDS sidecar files: the TSV tables (`channels`, `events`,
+//! `electrodes`, `participants`) and the JSON metadata (`dataset_description`,
+//! `_eeg`, `coordsystem`).
+//!
+//! These consume the *paths* resolved by the inheritance principle in
+//! `mod.rs` and turn them into typed values the loader (Phase 5) layers onto a
+//! document.  Every parser is lenient: a missing file, missing column, or `n/a`
+//! cell yields an empty/`None` result rather than an error — a malformed sidecar
+//! should never stop a recording from opening.
+
+use std::collections::HashMap;
+use std::path::Path;
+use serde_json::Value;
+
+// ── channels.tsv ────────────────────────────────────────────────────────────
+
+/// One row of `channels.tsv`: the authoritative channel name, its type
+/// (`EEG`/`EOG`/`ECG`/…, uppercased per spec), and units (`uV`, `V`, …).
+/// `kind`/`units` are empty when the column is absent or `n/a`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelMeta {
+    pub name:  String,
+    pub kind:  String,
+    pub units: String,
+}
+
+/// Parse `channels.tsv` in file order (which matches the signal order in the
+/// recording).  Rows without a `name` are skipped.
+pub fn parse_channels(path: &Path) -> Vec<ChannelMeta> {
+    let Some(tsv) = Tsv::read(path) else { return Vec::new() };
+    let (name_i, type_i, unit_i) = (tsv.col("name"), tsv.col("type"), tsv.col("units"));
+    tsv.rows.iter().filter_map(|row| {
+        let name = cell(row, name_i)?;
+        if name.is_empty() { return None; }
+        Some(ChannelMeta {
+            name,
+            kind:  cell(row, type_i).unwrap_or_default(),
+            units: cell(row, unit_i).unwrap_or_default(),
+        })
+    }).collect()
+}
+
+// ── events.tsv ──────────────────────────────────────────────────────────────
+
+/// Parse `events.tsv` into annotations on the recording's own time axis.  Text
+/// prefers `trial_type`, then `value`, falling back to `"event"`.  A missing or
+/// `n/a` duration becomes 0.  Rows without a numeric `onset` are skipped.
+pub fn parse_events(path: &Path) -> Vec<crate::io::Annotation> {
+    let Some(tsv) = Tsv::read(path) else { return Vec::new() };
+    let onset_i = tsv.col("onset");
+    let dur_i   = tsv.col("duration");
+    let text_i  = tsv.col("trial_type").or_else(|| tsv.col("value"));
+    tsv.rows.iter().filter_map(|row| {
+        let onset = num(row, onset_i)?;
+        let text  = cell(row, text_i).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "event".to_string());
+        Some(crate::io::Annotation {
+            onset_s:    onset,
+            duration_s: num(row, dur_i).unwrap_or(0.0),
+            text,
+        })
+    }).collect()
+}
+
+// ── electrodes.tsv ──────────────────────────────────────────────────────────
+
+/// Parse `electrodes.tsv` into `(name, [x, y, z])` positions in the file's
+/// native units (see `coordsystem.json`).  The topomap normalises to a unit
+/// sphere, so the units are not applied here.  Electrodes missing any coordinate
+/// are skipped.
+pub fn parse_electrodes(path: &Path) -> Vec<(String, [f64; 3])> {
+    let Some(tsv) = Tsv::read(path) else { return Vec::new() };
+    let name_i = tsv.col("name");
+    let (xi, yi, zi) = (tsv.col("x"), tsv.col("y"), tsv.col("z"));
+    tsv.rows.iter().filter_map(|row| {
+        let name = cell(row, name_i).filter(|s| !s.is_empty())?;
+        Some((name, [num(row, xi)?, num(row, yi)?, num(row, zi)?]))
+    }).collect()
+}
+
+// ── participants.tsv ────────────────────────────────────────────────────────
+
+/// Parse `participants.tsv` into `participant_id` → (column → value), excluding
+/// the id column itself and `n/a` cells.  Used for browser labels / tooltips.
+pub fn parse_participants(path: &Path) -> HashMap<String, HashMap<String, String>> {
+    let Some(tsv) = Tsv::read(path) else { return HashMap::new() };
+    let Some(id_i) = tsv.col("participant_id") else { return HashMap::new() };
+    let mut out = HashMap::new();
+    for row in &tsv.rows {
+        let Some(id) = cell(row, Some(id_i)).filter(|s| !s.is_empty()) else { continue };
+        let mut cols = HashMap::new();
+        for (i, key) in tsv.header.iter().enumerate() {
+            if i == id_i { continue; }
+            if let Some(v) = cell(row, Some(i)).filter(|s| !s.is_empty()) {
+                cols.insert(key.clone(), v);
+            }
+        }
+        out.insert(id, cols);
+    }
+    out
+}
+
+// ── dataset_description.json ─────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DatasetDescription {
+    pub name:         Option<String>,
+    pub bids_version: Option<String>,
+}
+
+pub fn parse_dataset_description(path: &Path) -> DatasetDescription {
+    let v = read_json(path);
+    DatasetDescription {
+        name:         v.as_ref().and_then(|v| str_field(v, "Name")),
+        bids_version: v.as_ref().and_then(|v| str_field(v, "BIDSVersion")),
+    }
+}
+
+// ── _eeg.json ────────────────────────────────────────────────────────────────
+
+/// The `_eeg.json` fields we consume.  `PowerLineFrequency` is a number or the
+/// string `"n/a"`; the latter yields `None`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EegJson {
+    pub sampling_frequency:   Option<f64>,
+    pub power_line_frequency: Option<f64>,
+    pub eeg_reference:        Option<String>,
+    pub task_name:            Option<String>,
+}
+
+/// Parse and deep-merge a chain of `_eeg.json` files ordered least→most specific
+/// (as `mod.rs` produces them), so a nearer sidecar overrides a farther one.
+pub fn parse_eeg_json(paths: &[std::path::PathBuf]) -> EegJson {
+    let mut out = EegJson::default();
+    for p in paths {
+        let Some(v) = read_json(p) else { continue };
+        if let Some(x) = num_field(&v, "SamplingFrequency")   { out.sampling_frequency   = Some(x); }
+        if let Some(x) = num_field(&v, "PowerLineFrequency")  { out.power_line_frequency = Some(x); }
+        if let Some(x) = str_field(&v, "EEGReference")        { out.eeg_reference        = Some(x); }
+        if let Some(x) = str_field(&v, "TaskName")            { out.task_name            = Some(x); }
+    }
+    out
+}
+
+// ── coordsystem.json ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CoordSystem {
+    /// `EEGCoordinateUnits` — `"m"`, `"cm"`, `"mm"` (informational; the topomap
+    /// normalises regardless).
+    pub units:  Option<String>,
+    /// `EEGCoordinateSystem` — e.g. `"CapTrak"`, `"EEGLAB"`.
+    pub system: Option<String>,
+}
+
+pub fn parse_coordsystem(path: &Path) -> CoordSystem {
+    let v = read_json(path);
+    CoordSystem {
+        units:  v.as_ref().and_then(|v| str_field(v, "EEGCoordinateUnits")),
+        system: v.as_ref().and_then(|v| str_field(v, "EEGCoordinateSystem")),
+    }
+}
+
+// ── shared helpers ───────────────────────────────────────────────────────────
+
+/// A parsed TSV: a header row plus data rows, split on tabs.  Blank lines are
+/// dropped.  Cells are kept raw; callers `clean` them on read.
+struct Tsv {
+    header: Vec<String>,
+    rows:   Vec<Vec<String>>,
+}
+
+impl Tsv {
+    fn read(path: &Path) -> Option<Tsv> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+        let header: Vec<String> = lines.next()?
+            .split('\t').map(|s| s.trim().to_string()).collect();
+        let rows = lines
+            .map(|l| l.split('\t').map(|s| s.to_string()).collect())
+            .collect();
+        Some(Tsv { header, rows })
+    }
+
+    /// Column index by header name (case-insensitive).
+    fn col(&self, name: &str) -> Option<usize> {
+        self.header.iter().position(|h| h.eq_ignore_ascii_case(name))
+    }
+}
+
+/// A trimmed cell value, treating `n/a` (any case) and empty as absent.
+fn cell(row: &[String], idx: Option<usize>) -> Option<String> {
+    let s = idx.and_then(|i| row.get(i))?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("n/a") { None } else { Some(s.to_string()) }
+}
+
+/// A numeric cell, `None` for missing / `n/a` / unparsable.
+fn num(row: &[String], idx: Option<usize>) -> Option<f64> {
+    cell(row, idx)?.parse().ok()
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn num_field(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str, body: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir()
+            .join(format!("gsig_sidecar_{}_{name}", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn channels_names_types_units_and_na() {
+        let p = tmp("channels.tsv",
+            "name\ttype\tunits\nFp1\tEEG\tuV\nEOG1\tEOG\tuV\nTRIG\tTRIG\tn/a\n");
+        let ch = parse_channels(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(ch.len(), 3);
+        assert_eq!(ch[0], ChannelMeta { name: "Fp1".into(), kind: "EEG".into(), units: "uV".into() });
+        assert_eq!(ch[1].kind, "EOG");
+        assert_eq!(ch[2].units, "", "n/a units become empty");
+    }
+
+    #[test]
+    fn events_onset_duration_text_and_fallback() {
+        let p = tmp("events.tsv",
+            "onset\tduration\ttrial_type\n0.5\t0.2\tstim\n1.0\tn/a\t\n2.0\t0.1\ttarget\n");
+        let ev = parse_events(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(ev.len(), 3);
+        assert!((ev[0].onset_s - 0.5).abs() < 1e-9 && (ev[0].duration_s - 0.2).abs() < 1e-9);
+        assert_eq!(ev[0].text, "stim");
+        assert_eq!(ev[1].duration_s, 0.0, "n/a duration → 0");
+        assert_eq!(ev[1].text, "event", "empty trial_type → fallback");
+    }
+
+    #[test]
+    fn electrodes_xyz_skips_incomplete() {
+        let p = tmp("electrodes.tsv",
+            "name\tx\ty\tz\nFp1\t-0.03\t0.08\t0.01\nBad\tn/a\t0.0\t0.0\n");
+        let el = parse_electrodes(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(el.len(), 1, "electrode with n/a coord skipped");
+        assert_eq!(el[0].0, "Fp1");
+        assert!((el[0].1[1] - 0.08).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dataset_description_and_coordsystem_json() {
+        let p = tmp("dataset_description.json",
+            r#"{"Name": "My EEG Study", "BIDSVersion": "1.8.0"}"#);
+        let dd = parse_dataset_description(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(dd.name.as_deref(), Some("My EEG Study"));
+        assert_eq!(dd.bids_version.as_deref(), Some("1.8.0"));
+
+        let c = tmp("coordsystem.json",
+            r#"{"EEGCoordinateUnits": "mm", "EEGCoordinateSystem": "CapTrak"}"#);
+        let cs = parse_coordsystem(&c);
+        std::fs::remove_file(&c).ok();
+        assert_eq!(cs.units.as_deref(), Some("mm"));
+    }
+
+    #[test]
+    fn eeg_json_merges_nearest_wins_and_na_powerline() {
+        // Root: sfreq + powerline; nearest overrides sfreq and adds reference.
+        let root = tmp("root_eeg.json",
+            r#"{"SamplingFrequency": 500, "PowerLineFrequency": 60}"#);
+        let near = tmp("near_eeg.json",
+            r#"{"SamplingFrequency": 256, "EEGReference": "Cz", "PowerLineFrequency": "n/a"}"#);
+        let merged = parse_eeg_json(&[root.clone(), near.clone()]);
+        std::fs::remove_file(&root).ok();
+        std::fs::remove_file(&near).ok();
+        assert_eq!(merged.sampling_frequency, Some(256.0), "nearest wins");
+        assert_eq!(merged.eeg_reference.as_deref(), Some("Cz"));
+        // "n/a" string is not a number → the field stays whatever the last
+        // NUMERIC value set it to (the root's 60).
+        assert_eq!(merged.power_line_frequency, Some(60.0));
+    }
+}

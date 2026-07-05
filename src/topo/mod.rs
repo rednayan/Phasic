@@ -10,6 +10,6 @@ pub mod coords;
 pub mod interp;
 pub mod mesh;
 
-pub use coords::{canonical, lookup, place, Electrode, Placement};
+pub use coords::{canonical, lookup, match_key, place, place_measured, Electrode, Placement};
 pub use interp::{idw, idw3, Grid};
 pub use mesh::{from_obj, sphere, Mesh3};

@@ -150,6 +150,29 @@ impl Edits {
         }
     }
 
+    /// Seed the channel projection from BIDS `channels.tsv` metadata as the
+    /// document's baseline (not an undoable edit).  Each source channel is matched
+    /// to a sidecar row by name (case-insensitive); a match applies the sidecar's
+    /// display name and hides the channel when its `type` is a non-EEG modality
+    /// (EOG/ECG/EMG/trigger/…), giving a clean EEG-only default view.  Unmatched
+    /// channels keep their source name and stay visible.
+    pub fn seed_channels(
+        &mut self,
+        source_names: &[String],
+        meta:         &[crate::io::bids::sidecar::ChannelMeta],
+    ) {
+        self.channels = Some(source_names.iter().enumerate().map(|(src, name)| {
+            match meta.iter().find(|m| m.name.eq_ignore_ascii_case(name.trim())) {
+                Some(m) => {
+                    let visible = m.kind.is_empty() || m.kind.eq_ignore_ascii_case("EEG");
+                    let disp = if m.name.is_empty() { name.clone() } else { m.name.clone() };
+                    ChannelEdit { src, name: disp, visible }
+                }
+                None => ChannelEdit { src, name: name.clone(), visible: true },
+            }
+        }).collect());
+    }
+
     pub fn set_channel_name(&mut self, i: usize, name: String) {
         if let Some(c) = self.channels.as_mut().and_then(|c| c.get_mut(i)) { c.name = name; }
     }

@@ -1,6 +1,7 @@
 use crate::data::PlotCache;
 
 pub mod bdf;
+pub mod bids;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
 pub mod csv;
@@ -256,7 +257,7 @@ fn percentile(sorted: &[f32], q: f64) -> f32 {
 /// A timestamped marker/event read from the file (BDF annotation channel or a
 /// CSV `Marker.csv` sibling).  Onsets are seconds from the recording start, i.e.
 /// directly on the plot's time axis.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Annotation {
     pub onset_s:    f64,
     pub duration_s: f64,

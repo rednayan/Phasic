@@ -78,6 +78,12 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
                     cmd.open_file = true;
                 }
+                if ui.button(icon::FOLDERS)
+                    .on_hover_text("Open a BIDS dataset folder")
+                    .clicked()
+                {
+                    cmd.open_dataset = true;
+                }
                 if !s.recent.is_empty() {
                     ui.menu_button(icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
                         ui.label(egui::RichText::new("Recent files").color(theme::TEXT_FAINT).small());

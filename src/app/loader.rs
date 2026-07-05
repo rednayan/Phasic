@@ -64,7 +64,7 @@ impl super::App {
     pub(crate) fn open_file(&mut self) {
         let Some(paths) = rfd::FileDialog::new()
             .set_title("Open EEG files")
-            .add_filter("EEG files", &["bdf", "csv"])
+            .add_filter("EEG files", &["bdf", "edf", "csv"])
             .add_filter("All files", &["*"])
             .pick_files()
         else {
@@ -83,46 +83,175 @@ impl super::App {
         for path in paths {
             self.add_recent(&path);
             let file_name = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
+            let doc_path = path.clone();
             let (tx, rx) = std::sync::mpsc::channel::<Result<LoadMsg, String>>();
             std::thread::spawn(move || {
                 // Open/parse the source; the overview is built in the background
                 // afterwards so the first window can paint immediately (BDF opens
                 // in ~ms; CSV must finish its parallel parse first).
                 type Src = Box<dyn crate::io::SignalSource>;
-                let result: Result<Src, String> = match path.extension().and_then(|e| e.to_str()) {
-                    Some("bdf") => crate::io::bdf::BdfReader::open(&path)
+                let ext = path.extension().and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                let result: Result<Src, String> = match ext.as_deref() {
+                    // BDF and EDF share one reader (they differ only in sample width).
+                    Some("bdf") | Some("edf") => crate::io::bdf::BdfReader::open(&path)
                         .map(|r| Box::new(r) as Src)
                         .map_err(|e| e.to_string()),
                     Some("csv") => crate::io::csv::read_csv(&path)
                         .map(|d| Box::new(d) as Src)
                         .map_err(|e| e.to_string()),
-                    _ => Err("Unsupported file type. Please choose a .bdf or .csv file.".to_string()),
+                    _ => Err("Unsupported file type. Please choose a .bdf, .edf or .csv file.".to_string()),
                 };
                 let _ = tx.send(result.map(LoadMsg::Loaded));
             });
             let id = self.next_doc_id;
             self.next_doc_id += 1;
-            self.documents.push(Document::loading(id, file_name, rx));
+            self.documents.push(Document::loading(id, file_name, Some(doc_path), rx));
             self.add_pane(id); // creates + focuses a pane
             first_focus.get_or_insert(self.focused);
         }
         self.focused = first_focus.flatten();
         self.show_info = false;
+        self.sidebar_collapsed = false; // reveal the inspector so loading is visible
     }
 
-    /// Open any `.bdf` / `.csv` files dropped onto the window.
+    /// Handle files/folders dropped onto the window: a directory (or a dropped
+    /// `dataset_description.json`) opens as a BIDS dataset in the browser; loose
+    /// `.bdf`/`.edf`/`.csv` files open directly.
     pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter()
-                .filter_map(|f| f.path.clone())
-                .filter(|p| matches!(
-                    p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
-                    Some("bdf") | Some("csv"),
-                ))
-                .collect()
+            i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
         });
-        if !dropped.is_empty() {
-            self.open_paths(dropped);
+        let mut files = Vec::new();
+        for p in dropped {
+            if p.is_dir() {
+                self.open_dataset(&p);
+                continue;
+            }
+            match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+                Some("bdf") | Some("edf") | Some("csv") => files.push(p),
+                // Any file inside a BIDS tree (notably a dropped description) → dataset.
+                _ if p.file_name().and_then(|n| n.to_str()) == Some("dataset_description.json") => {
+                    self.open_dataset(&p);
+                }
+                _ => {}
+            }
+        }
+        if !files.is_empty() {
+            self.open_paths(files);
+        }
+    }
+
+    /// Open a BIDS dataset folder via the native folder picker.
+    pub(crate) fn open_dataset_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().set_title("Open a BIDS dataset folder").pick_folder() {
+            self.open_dataset(&dir);
+        }
+    }
+
+    /// Detect and register the BIDS dataset containing `path`, off-thread (a large
+    /// dataset walks many directories + resolves sidecars, which would otherwise
+    /// hitch the UI).  The result is picked up by `poll_datasets`; a folder that
+    /// isn't a BIDS dataset yields a toast rather than silently doing nothing.
+    pub(crate) fn open_dataset(&mut self, path: &Path) {
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::io::bids::detect(&path).ok_or_else(|| {
+                format!("Not a BIDS dataset (no dataset_description.json): {}",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("folder"))
+            });
+            let _ = tx.send(result);
+        });
+        self.dataset_loading.push(rx);
+        self.set_notice("Scanning dataset…".to_string());
+    }
+
+    /// Receive finished background dataset scans: register successes (deduped,
+    /// revealing the browser) and surface a folder-isn't-BIDS message as a toast.
+    pub(crate) fn poll_datasets(&mut self, ctx: &egui::Context) {
+        let mut i = 0;
+        while i < self.dataset_loading.len() {
+            match self.dataset_loading[i].try_recv() {
+                Ok(Ok(ds)) => {
+                    self.dataset_loading.remove(i);
+                    self.notice = None;
+                    if !self.datasets.iter().any(|d| d.root == ds.root) {
+                        self.datasets.push(ds);
+                    }
+                    self.sections.datasets = true;
+                    self.sidebar_collapsed = false; // reveal the browser
+                    self.show_info = false;
+                    ctx.request_repaint();
+                }
+                Ok(Err(msg)) => {
+                    self.dataset_loading.remove(i);
+                    self.set_notice(msg);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    i += 1;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.dataset_loading.remove(i);
+                }
+            }
+        }
+    }
+
+    /// Set the transient bottom toast message.
+    pub(crate) fn set_notice(&mut self, msg: String) {
+        self.notice = Some((msg, std::time::Instant::now()));
+    }
+
+    /// Draw the transient toast (auto-dismisses after a few seconds).
+    pub(crate) fn show_notice(&mut self, ctx: &egui::Context) {
+        // Keep "Scanning…" up while a scan is still in flight; otherwise expire
+        // after a few seconds.
+        let scanning = !self.dataset_loading.is_empty();
+        let expired = self.notice.as_ref()
+            .is_some_and(|(_, t)| !scanning && t.elapsed().as_secs_f32() > 5.0);
+        if expired {
+            self.notice = None;
+            return;
+        }
+        let Some((msg, _)) = self.notice.clone() else { return };
+        egui::Area::new(egui::Id::new("dataset_notice"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(msg);
+                });
+            });
+        ctx.request_repaint(); // animate toward expiry
+    }
+
+    /// Open a recording from a registered dataset as a document (focusing it if
+    /// already open).  Unsupported formats are ignored (the browser disables them).
+    pub(crate) fn open_recording(&mut self, dataset: usize, recording: usize) {
+        let Some((path, supported, sidecars)) = self.datasets.get(dataset)
+            .and_then(|d| d.recordings.get(recording))
+            .map(|r| (r.path.clone(), r.is_supported(), r.load_sidecars()))
+        else {
+            return;
+        };
+        if !supported {
+            return;
+        }
+        if let Some(id) = self.documents.iter()
+            .find(|d| d.path.as_deref() == Some(path.as_path()))
+            .map(|d| d.id)
+        {
+            self.focus_or_open_doc(id);
+            return;
+        }
+        self.open_paths(vec![path.clone()]);
+        // Attach the parsed sidecars to the just-created document; they apply once
+        // its source finishes loading (see `apply_sidecars`).
+        if let Some(doc) = self.documents.iter_mut().find(|d| d.path.as_deref() == Some(path.as_path())) {
+            doc.pending_sidecars = Some(sidecars);
         }
     }
 
@@ -178,8 +307,20 @@ impl super::App {
         let Some(doc) = self.focused_doc() else { return };
         let Some(source) = doc.source.clone() else { return };
         let id = doc.id;
-        let ext = if source.format() == "BDF" { "bdf" } else { "csv" };
-        let default_name = doc.file_name.clone().unwrap_or_else(|| format!("export.{ext}"));
+        // EDF sources export as BDF (24-bit re-encode — no EDF writer); CSV stays CSV.
+        let (fmt_label, ext) = match source.format() {
+            "BDF" | "EDF" => ("BDF", "bdf"),
+            _             => ("CSV", "csv"),
+        };
+        // Propose the source's name but with the export extension (an EDF source
+        // saves as `.bdf`, so its `.edf` name must not be offered verbatim — the
+        // writer dispatches on extension and rejects `.edf`).
+        let default_name = doc.file_name.as_deref()
+            .map(|n| {
+                let stem = Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or(n);
+                format!("{stem}.{ext}")
+            })
+            .unwrap_or_else(|| format!("export.{ext}"));
         let annotations = doc.edits.annotations_io();
         let filters = doc.edits.filters.clone();
         let preprocess = doc.edits.preprocess;
@@ -200,7 +341,7 @@ impl super::App {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Export to a new file")
             .set_file_name(&default_name)
-            .add_filter(source.format(), &[ext])
+            .add_filter(fmt_label, &[ext])
             .save_file()
         else {
             return;
@@ -380,8 +521,14 @@ impl Document {
                     format:     source.format(),
                     start_time: source.start_time(),
                     size_bytes: source.file_size(),
+                    power_line_hz: None,
+                    reference:     None,
                 });
                 self.source  = Some(Arc::from(source));
+                // Layer on any BIDS sidecars now that channel names are available.
+                if let Some(sc) = self.pending_sidecars.take() {
+                    self.apply_sidecars(sc);
+                }
                 self.loading = None;
                 ctx.request_repaint();
             }

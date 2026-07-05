@@ -1484,6 +1484,7 @@ dependencies = [
  "memmap2",
  "rayon",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]

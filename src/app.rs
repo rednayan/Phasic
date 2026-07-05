@@ -60,6 +60,15 @@ pub struct App {
     /// Open files (data layer), keyed by stable `DocId`.
     pub(crate) documents: Vec<Document>,
     pub(crate) next_doc_id: DocId,
+    /// Registered BIDS datasets shown in the left-panel browser (drop a folder).
+    pub(crate) datasets: Vec<crate::io::bids::Dataset>,
+    /// In-flight background dataset scans (the tree walk + sidecar resolution runs
+    /// off-thread so dropping a large dataset doesn't freeze the UI).  `Err` holds
+    /// a message for a folder that isn't a BIDS dataset.
+    pub(crate) dataset_loading: Vec<std::sync::mpsc::Receiver<Result<crate::io::bids::Dataset, String>>>,
+    /// A transient status message shown as a bottom toast for a few seconds
+    /// (e.g. "not a BIDS dataset").
+    pub(crate) notice: Option<(String, std::time::Instant)>,
     /// Tiling layout of panes; each `Pane` is a signal plot or a topomap onto a
     /// document.
     pub(crate) tree: egui_tiles::Tree<Pane>,
@@ -134,6 +143,9 @@ impl Default for App {
     fn default() -> Self {
         Self {
             documents: Vec::new(),
+            datasets: Vec::new(),
+            dataset_loading: Vec::new(),
+            notice: None,
             next_doc_id: 0,
             tree: egui_tiles::Tree::empty("plots"),
             focused: None,
@@ -214,7 +226,10 @@ impl eframe::App for App {
         let toolbar_cmd = self.show_toolbar(ctx);
         self.apply_toolbar_cmd(toolbar_cmd);
 
-        if !self.sidebar_collapsed {
+        // Show the inspector only when there is something to inspect (open files
+        // or a loaded dataset); it stays hidden on a fresh launch and reveals
+        // itself when the first file/folder is opened.
+        if !self.sidebar_collapsed && (!self.documents.is_empty() || !self.datasets.is_empty()) {
             self.show_inspector(ctx);
         }
 
@@ -226,6 +241,7 @@ impl eframe::App for App {
 
         self.handle_dropped_files(ctx);
         draw_drop_hint(ctx);
+        self.show_notice(ctx);
         self.show_windows(ctx);
         self.handle_keys(ctx);
 
@@ -244,6 +260,7 @@ impl App {
     /// detail window.
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_save(ctx);
+        self.poll_datasets(ctx);
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
@@ -499,6 +516,9 @@ impl App {
         if cmd.open_file {
             self.open_file();
         }
+        if cmd.open_dataset {
+            self.open_dataset_dialog();
+        }
         if let Some(idx) = cmd.open_recent {
             if let Some(path) = self.recent.get(idx).cloned() {
                 self.open_paths(vec![path]);
@@ -657,6 +677,42 @@ impl App {
             })
             .collect();
 
+        // Dataset browser rows (owned, so no `self` borrow is held during `show`).
+        // `(dataset_name, [(subject_label, rest_label, ext, supported, open)])`.
+        let ds_owned: Vec<(String, Vec<(String, String, String, bool, bool)>)> = self
+            .datasets
+            .iter()
+            .map(|ds| {
+                let recs = ds
+                    .recordings
+                    .iter()
+                    .map(|r| {
+                        let sub = r.entities.sub.as_deref()
+                            .map(|s| format!("sub-{s}"))
+                            .unwrap_or_else(|| "(no subject)".into());
+                        let open = self.documents.iter()
+                            .any(|d| d.path.as_deref() == Some(r.path.as_path()));
+                        (sub, rest_label(&r.entities), r.ext().to_string(), r.is_supported(), open)
+                    })
+                    .collect();
+                (ds.name.clone(), recs)
+            })
+            .collect();
+        let rec_views: Vec<Vec<side_panel::RecordingRow>> = ds_owned
+            .iter()
+            .map(|(_, recs)| {
+                recs.iter()
+                    .map(|(sub, label, ext, supported, open)| side_panel::RecordingRow {
+                        sub,
+                        label,
+                        ext,
+                        supported: *supported,
+                        open: *open,
+                    })
+                    .collect()
+            })
+            .collect();
+
         let res = {
             let files: Vec<side_panel::FileEntry> = file_rows
                 .iter()
@@ -666,6 +722,11 @@ impl App {
                     failed: *failed,
                     dirty: *dirty,
                 })
+                .collect();
+            let datasets: Vec<side_panel::DatasetView> = ds_owned
+                .iter()
+                .zip(&rec_views)
+                .map(|((name, _), rows)| side_panel::DatasetView { name, recordings: rows })
                 .collect();
             let channels: Vec<side_panel::ChannelRow> = chan_rows
                 .iter()
@@ -680,6 +741,7 @@ impl App {
                 active_file: active,
                 channels: &channels,
                 channel_edit: self.ch_edit_idx,
+                datasets: &datasets,
             };
             let mut bufs = side_panel::PanelBuffers {
                 ch_name: &mut self.ch_edit_buf,
@@ -689,6 +751,16 @@ impl App {
         };
         self.sections = sections;
         self.ch_edit_focus = false;
+
+        // ── Datasets ──────────────────────────────────────────────────────────
+        if let Some((di, ri)) = res.open_recording {
+            self.open_recording(di, ri);
+        }
+        if let Some(di) = res.dataset_close {
+            if di < self.datasets.len() {
+                self.datasets.remove(di);
+            }
+        }
 
         // ── Files ─────────────────────────────────────────────────────────────
         if let Some(i) = res.file_activate {
@@ -772,7 +844,7 @@ impl App {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new("Open a .bdf or .csv file to get started.")
+                        egui::RichText::new("Open a .bdf, .edf, or .csv file to get started.")
                             .size(crate::ui::theme::text::PLACEHOLDER)
                             .color(crate::ui::theme::TEXT_FAINT),
                     );
@@ -1505,6 +1577,19 @@ fn view_bounds(view: &PlotView) -> (f64, f64, usize) {
 }
 
 /// Dim the window and show a hint while files are dragged over it.
+/// A recording's non-subject entities as a browser row label, e.g.
+/// `ses-1  task-rest  run-2` (the subject is already the group header).  Empty
+/// when the recording carries only a subject.
+fn rest_label(e: &crate::io::bids::Entities) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in [("ses", &e.ses), ("task", &e.task), ("acq", &e.acq), ("run", &e.run)] {
+        if let Some(val) = v {
+            parts.push(format!("{k}-{val}"));
+        }
+    }
+    parts.join("  ")
+}
+
 fn draw_drop_hint(ctx: &egui::Context) {
     if ctx.input(|i| i.raw.hovered_files.is_empty()) {
         return;
@@ -1518,7 +1603,7 @@ fn draw_drop_hint(ctx: &egui::Context) {
     painter.text(
         screen.center(),
         egui::Align2::CENTER_CENTER,
-        "Drop .bdf / .csv files to open",
+        "Drop a BIDS dataset folder, or .bdf / .edf / .csv files",
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );

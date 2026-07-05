@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use crate::data::PlotCache;
 use super::edits::Edits;
@@ -27,6 +28,10 @@ pub(crate) struct Document {
     pub(crate) source:         Option<Arc<dyn crate::io::SignalSource>>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
     pub(crate) file_name:      Option<String>,
+    /// Full path the document was loaded from (used to detect an already-open
+    /// recording and to associate BIDS sidecars).  `None` for docs not backed by
+    /// a path.
+    pub(crate) path:           Option<PathBuf>,
     /// Static file metadata for the info panel; built when the source loads.
     pub(crate) info:           Option<crate::ui::FileInfo>,
     pub(crate) error:          Option<String>,
@@ -62,6 +67,14 @@ pub(crate) struct Document {
     /// (`None` for Bipolar or no montage); decode prefers this over the dense
     /// per-channel terms.  Rebuilt alongside `montage`.
     pub(crate) montage_fast:   Option<crate::montage::CommonRef>,
+    /// Measured electrode positions from a BIDS `electrodes.tsv`, keyed by
+    /// `topo::match_key`; when present the topomap prefers these over the
+    /// idealised 10-20 table.  `None` for non-BIDS files or datasets without
+    /// electrode coordinates.
+    pub(crate) electrodes:     Option<Arc<std::collections::HashMap<String, crate::topo::Electrode>>>,
+    /// Parsed BIDS sidecars awaiting application, set when opening a recording and
+    /// consumed once the source finishes loading (channel names arrive then).
+    pub(crate) pending_sidecars: Option<crate::io::bids::Sidecars>,
 }
 
 impl Document {
@@ -69,6 +82,7 @@ impl Document {
     pub(crate) fn loading(
         id:        super::DocId,
         file_name: Option<String>,
+        path:      Option<PathBuf>,
         rx:        std::sync::mpsc::Receiver<Result<LoadMsg, String>>,
     ) -> Self {
         Self {
@@ -79,6 +93,7 @@ impl Document {
             source:         None,
             loading:        Some(rx),
             file_name,
+            path,
             info:           None,
             error:          None,
             edits:            Edits::default(),
@@ -94,6 +109,36 @@ impl Document {
             montage:          None,
             montage_for:      None,
             montage_fast:     None,
+            electrodes:       None,
+            pending_sidecars: None,
+        }
+    }
+
+    /// Apply parsed BIDS sidecars once the source has loaded (its channel names
+    /// are needed to seed the channel projection).  Layers metadata as the
+    /// document's *baseline* — not an undoable edit, and it does not mark the
+    /// document dirty (opening a recording should read as unmodified).
+    pub(crate) fn apply_sidecars(&mut self, sc: crate::io::bids::Sidecars) {
+        let names: Vec<String> = self.source.as_ref()
+            .map(|s| s.channel_names().to_vec())
+            .unwrap_or_default();
+        // channels.tsv → authoritative display names + hide non-EEG channels.
+        if !sc.channels.is_empty() {
+            self.edits.seed_channels(&names, &sc.channels);
+        }
+        // events.tsv → annotations, replacing the embedded channel scan.
+        if let Some(events) = sc.events {
+            self.edits.seed_annotations(&events);
+            self.annotations_done = true;
+        }
+        // electrodes.tsv → measured positions for the topomap.
+        if !sc.electrodes.is_empty() {
+            self.electrodes = Some(Arc::new(crate::topo::place_measured(&sc.electrodes)));
+        }
+        // _eeg.json → info-panel fields (power line, reference).
+        if let Some(info) = self.info.as_mut() {
+            info.power_line_hz = sc.eeg.power_line_frequency;
+            info.reference     = sc.eeg.eeg_reference.clone();
         }
     }
 

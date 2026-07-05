@@ -28,6 +28,7 @@ egui_tiles = "0.10"
 # egui↔glow bridge for the 3D topomap's raw-GL paint callback (glow is the
 # renderer eframe already uses; this is the callback glue, not a 3D engine).
 egui_glow = "0.29"
+serde_json = "1.0.150"
 
 [dev-dependencies]
 criterion = "0.5"

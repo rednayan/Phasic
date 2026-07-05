@@ -27,6 +27,25 @@ pub struct Electrode {
 }
 
 impl Electrode {
+    /// Build an electrode from a measured 3D position (e.g. BIDS
+    /// `electrodes.tsv`), assuming RAS-like axes (`+x` right, `+y` front, `+z`
+    /// up).  The vector is normalised onto the unit sphere; the 2D disc position
+    /// is the same azimuthal-equidistant projection [`from_angles`] uses, so
+    /// measured and idealised electrodes render in one consistent frame.  The
+    /// input's native units and length are irrelevant (only its direction).
+    pub fn from_xyz(v: [f64; 3]) -> Self {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if len < 1e-9 {
+            return Electrode { pos3: [0.0, 0.0, 1.0], pos2: [0.0, 0.0] };
+        }
+        let (x, y, z) = ((v[0] / len) as f32, (v[1] / len) as f32, (v[2] / len) as f32);
+        let ecc = z.clamp(-1.0, 1.0).acos();        // polar angle from +z (Cz)
+        let r   = ecc.to_degrees() / 90.0;          // disc radius (1 at equator)
+        let s   = (1.0 - z * z).max(0.0).sqrt();     // sin(ecc)
+        let pos2 = if s < 1e-6 { [0.0, 0.0] } else { [r * x / s, r * y / s] };
+        Electrode { pos3: [x, y, z], pos2 }
+    }
+
     /// Build both coordinate forms from the `(ecc, az)` angles (degrees).
     fn from_angles(ecc_deg: f32, az_deg: f32) -> Self {
         let (ecc, az) = (ecc_deg.to_radians(), az_deg.to_radians());
@@ -74,6 +93,34 @@ pub fn lookup(name: &str) -> Option<Electrode> {
 pub fn canonical(name: &str) -> Option<&'static str> {
     let key = normalize(name);
     TABLE.iter().find(|(label, ..)| label.eq_ignore_ascii_case(&key)).map(|&(l, ..)| l)
+}
+
+/// The normalised key used to match a channel name to an electrode position
+/// (drops an `EEG ` prefix / `-REF` suffix, upper-cases, maps legacy names).
+/// Both [`place_measured`] and its lookups key off this so a measured montage
+/// resolves the same names the built-in registry does.
+pub fn match_key(name: &str) -> String {
+    normalize(name)
+}
+
+/// Resolve measured electrode positions (e.g. BIDS `electrodes.tsv`) into a
+/// `match_key → Electrode` map.  Positions are recentred on their centroid (so
+/// the head origin is the electrode cloud's centre) and projected onto the unit
+/// sphere, making the result independent of the file's units and absolute
+/// origin.  Used to override the idealised 10-20 table per dataset.
+pub fn place_measured(electrodes: &[(String, [f64; 3])]) -> std::collections::HashMap<String, Electrode> {
+    if electrodes.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let n = electrodes.len() as f64;
+    let mut c = [0.0f64; 3];
+    for (_, p) in electrodes {
+        for k in 0..3 { c[k] += p[k]; }
+    }
+    for k in 0..3 { c[k] /= n; }
+    electrodes.iter()
+        .map(|(name, p)| (match_key(name), Electrode::from_xyz([p[0] - c[0], p[1] - c[1], p[2] - c[2]])))
+        .collect()
 }
 
 /// Canonicalise a raw channel label to a bare electrode name:
@@ -191,5 +238,41 @@ mod tests {
         let p = place(&names);
         assert_eq!(p.placed.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2, 4]);
         assert_eq!(p.unplaced, vec![1, 3]);
+    }
+
+    #[test]
+    fn from_xyz_projects_axes() {
+        // Straight up (+z) → the disc centre / the pole.
+        let up = Electrode::from_xyz([0.0, 0.0, 2.0]);
+        assert!(up.pos2[0].abs() < 1e-6 && up.pos2[1].abs() < 1e-6, "up not centred");
+        assert!((up.pos3[2] - 1.0).abs() < 1e-6);
+        // Front (+y) and right (+x) sit on their axes at the equator (r = 1).
+        let front = Electrode::from_xyz([0.0, 1.0, 0.0]);
+        assert!(front.pos2[0].abs() < 1e-6 && (front.pos2[1] - 1.0).abs() < 1e-5);
+        let right = Electrode::from_xyz([3.0, 0.0, 0.0]);
+        assert!((right.pos2[0] - 1.0).abs() < 1e-5 && right.pos2[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn measured_placement_keys_and_orients() {
+        // A symmetric front/back/left/right/up set (centroid on the z-axis, so
+        // recentring keeps the left/right and front/back symmetry).
+        let els = [
+            ("Fpz", [0.0, 1.0, 0.2]), ("Oz", [0.0, -1.0, 0.2]),
+            ("T7", [-1.0, 0.0, 0.2]), ("T8", [1.0, 0.0, 0.2]),
+            ("Cz", [0.0, 0.0, 1.0]),
+        ].map(|(n, p)| (n.to_string(), p));
+        let map = place_measured(&els);
+        assert_eq!(map.len(), 5);
+        // Lookups go through the same normalisation as channel names.
+        let front = map.get(&match_key("EEG Fpz-REF")).expect("Fpz present");
+        let right = map.get(&match_key("T8")).expect("T8 present");
+        assert!(front.pos2[1] > 0.0, "Fpz should project toward +y");
+        assert!(right.pos2[0] > 0.0, "T8 should project toward +x");
+        // Cz (highest, on the z-axis) is nearer the centre than the rim electrodes.
+        let cz = map.get(&match_key("Cz")).unwrap();
+        let cz_r    = cz.pos2[0].hypot(cz.pos2[1]);
+        let front_r = front.pos2[0].hypot(front.pos2[1]);
+        assert!(cz_r < front_r, "Cz should sit nearer the disc centre than Fpz");
     }
 }

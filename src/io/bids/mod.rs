@@ -1,0 +1,399 @@
+//! BIDS dataset model: detection, filename-entity parsing, recording
+//! enumeration, and sidecar resolution via the BIDS *inheritance principle*.
+//!
+//! This layer is pure and dependency-free — no egui, no threads, no JSON
+//! parsing.  It answers "what recordings does this dataset contain, and which
+//! metadata files apply to each?" by resolving *paths* only; the sidecar
+//! *contents* are parsed in `sidecar.rs` (Phase 3).  See [`detect`].
+
+use std::path::{Path, PathBuf};
+
+pub mod sidecar;
+
+/// Raw-signal extensions that start an EEG recording (a browser entry point).
+/// BrainVision's `.vmrk`/`.eeg` and EEGLAB's `.fdt` are companion files, not
+/// entries, so they are deliberately excluded here.
+const ENTRY_EXTS: &[&str] = &["edf", "bdf", "vhdr", "set"];
+
+/// The subset of [`ENTRY_EXTS`] with a working reader today (Phase 1).  Other
+/// recordings are still listed but flagged unsupported until their readers land.
+const SUPPORTED_EXTS: &[&str] = &["edf", "bdf"];
+
+/// Top-level directories that are not part of the raw dataset; skipped when
+/// walking so we don't enumerate processed copies or stimuli as recordings.
+const SKIP_DIRS: &[&str] = &["derivatives", "sourcedata", "code", "stimuli"];
+
+/// Maximum directory depth walked below the dataset root (guards pathological
+/// trees; real BIDS recordings sit at `sub-*/[ses-*/]<datatype>/`).
+const MAX_DEPTH: usize = 6;
+
+/// The BIDS filename entities parsed from a file's name.  All are optional: a
+/// recording carries `sub`+`task`+`suffix`, but an inherited sidecar higher in
+/// the tree may specify only some (e.g. root-level `task-rest_eeg.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entities {
+    pub sub:    Option<String>,
+    pub ses:    Option<String>,
+    pub task:   Option<String>,
+    pub acq:    Option<String>,
+    pub run:    Option<String>,
+    /// The datatype suffix (`eeg`, `channels`, `events`, `electrodes`, …).
+    pub suffix: Option<String>,
+    /// File extension (`edf`, `tsv`, `json`, …; compound like `tsv.gz` kept whole).
+    pub ext:    Option<String>,
+}
+
+impl Entities {
+    /// Parse a BIDS filename into entities.  Splits on `_` into `key-value`
+    /// chunks; the final chunk without a `-` is the `suffix.ext`.  Unknown entity
+    /// keys (`space-`, `desc-`, …) are ignored — they don't affect which sidecar
+    /// applies to a recording in this layer.
+    pub fn parse(filename: &str) -> Self {
+        let mut e = Entities::default();
+        let tokens: Vec<&str> = filename.split('_').collect();
+        let last = tokens.len().saturating_sub(1);
+        for (i, tok) in tokens.iter().enumerate() {
+            match tok.split_once('-') {
+                Some((key, val)) => match key {
+                    "sub"  => e.sub  = Some(val.to_string()),
+                    "ses"  => e.ses  = Some(val.to_string()),
+                    "task" => e.task = Some(val.to_string()),
+                    "acq"  => e.acq  = Some(val.to_string()),
+                    "run"  => e.run  = Some(val.to_string()),
+                    _ => {}
+                },
+                // A chunk with no `-` is the trailing `suffix.ext` (splitting on
+                // the FIRST `.` keeps compound extensions like `tsv.gz` intact).
+                None if i == last => {
+                    let (suf, ext) = tok.split_once('.').unwrap_or((tok, ""));
+                    if !suf.is_empty() { e.suffix = Some(suf.to_string()); }
+                    if !ext.is_empty() { e.ext    = Some(ext.to_string()); }
+                }
+                None => {}
+            }
+        }
+        e
+    }
+
+    /// A compact human label, e.g. `sub-01  ses-1  task-rest  run-2`.
+    pub fn descriptor(&self) -> String {
+        let mut parts = Vec::new();
+        for (k, v) in [("sub", &self.sub), ("ses", &self.ses), ("task", &self.task),
+                       ("acq", &self.acq), ("run", &self.run)] {
+            if let Some(val) = v { parts.push(format!("{k}-{val}")); }
+        }
+        parts.join("  ")
+    }
+
+    /// Number of matching entities this file specifies (`sub`…`run`) — its
+    /// specificity for the inheritance principle: more specific wins.
+    fn specificity(&self) -> usize {
+        [&self.sub, &self.ses, &self.task, &self.acq, &self.run]
+            .iter().filter(|o| o.is_some()).count()
+    }
+
+    /// Whether this (candidate sidecar's) entities are a subset of `rec`'s and
+    /// every shared entity matches — the entity half of the inheritance rule.
+    /// An entity the candidate omits is a wildcard.
+    fn subset_of(&self, rec: &Entities) -> bool {
+        fn m(c: &Option<String>, r: &Option<String>) -> bool {
+            match c { None => true, Some(cv) => r.as_deref() == Some(cv.as_str()) }
+        }
+        m(&self.sub, &rec.sub) && m(&self.ses, &rec.ses) && m(&self.task, &rec.task)
+            && m(&self.acq, &rec.acq) && m(&self.run, &rec.run)
+    }
+}
+
+/// The metadata files that apply to one recording, already resolved through the
+/// inheritance principle.  TSV sidecars are single (nearest wins, no merge);
+/// `eeg_json` is an ordered list (least→most specific) for deep-merge in Phase 3.
+#[derive(Clone, Debug, Default)]
+pub struct SidecarPaths {
+    pub channels:    Option<PathBuf>,
+    pub events:      Option<PathBuf>,
+    pub electrodes:  Option<PathBuf>,
+    pub coordsystem: Option<PathBuf>,
+    pub eeg_json:    Vec<PathBuf>,
+}
+
+/// One EEG recording: its raw data file, parsed entities, and resolved sidecars.
+#[derive(Clone, Debug)]
+pub struct Recording {
+    pub path:     PathBuf,
+    pub entities: Entities,
+    pub sidecars: SidecarPaths,
+}
+
+impl Recording {
+    pub fn ext(&self) -> &str { self.entities.ext.as_deref().unwrap_or("") }
+    /// Whether a reader exists for this recording's format today.
+    pub fn is_supported(&self) -> bool { SUPPORTED_EXTS.contains(&self.ext()) }
+    pub fn file_name(&self) -> &str {
+        self.path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+    }
+
+    /// Parse every resolved sidecar into a typed bundle for enrichment.  Cheap
+    /// (KB-sized tables) so callers may run it inline; each parser is lenient, so
+    /// a missing or malformed sidecar simply yields an empty/`None` field.
+    pub fn load_sidecars(&self) -> Sidecars {
+        let s = &self.sidecars;
+        Sidecars {
+            channels:   s.channels.as_deref().map(sidecar::parse_channels).unwrap_or_default(),
+            events:     s.events.as_deref().map(sidecar::parse_events),
+            electrodes: s.electrodes.as_deref().map(sidecar::parse_electrodes).unwrap_or_default(),
+            eeg:        sidecar::parse_eeg_json(&s.eeg_json),
+        }
+    }
+}
+
+/// The parsed sidecar metadata for one recording, layered onto its document on
+/// open (channel names, events → annotations, electrode positions → topomap,
+/// `_eeg.json` fields).  `events` is `None` when the recording has no
+/// `events.tsv` (so the embedded annotation channel is used instead).
+#[derive(Clone, Debug, Default)]
+pub struct Sidecars {
+    pub channels:   Vec<sidecar::ChannelMeta>,
+    pub events:     Option<Vec<crate::io::Annotation>>,
+    pub electrodes: Vec<(String, [f64; 3])>,
+    pub eeg:        sidecar::EegJson,
+}
+
+/// A detected BIDS dataset and its recordings.
+#[derive(Clone, Debug)]
+pub struct Dataset {
+    pub root:         PathBuf,
+    /// Dataset display name — the root directory name for now; Phase 3 will read
+    /// `Name` from `dataset_description.json`.
+    pub name:         String,
+    pub description:  PathBuf,
+    pub participants: Option<PathBuf>,
+    pub recordings:   Vec<Recording>,
+}
+
+/// Detect the BIDS dataset that `path` belongs to.  `path` may be the dataset
+/// root, any directory inside it (e.g. a `sub-*` folder), or a file inside it —
+/// we walk up to the nearest ancestor containing `dataset_description.json`.
+/// Returns `None` if there is no such ancestor.
+pub fn detect(path: &Path) -> Option<Dataset> {
+    let root = find_root(path)?;
+    Some(build(root))
+}
+
+/// Walk up from `path` to the nearest directory holding `dataset_description.json`.
+fn find_root(path: &Path) -> Option<PathBuf> {
+    let start: &Path = if path.is_dir() { path } else { path.parent()? };
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        if dir.join("dataset_description.json").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// A file paired with its parsed entities (computed once during the walk).
+struct IndexedFile {
+    path:     PathBuf,
+    entities: Entities,
+}
+
+/// Build the dataset model from a confirmed root directory.
+fn build(root: PathBuf) -> Dataset {
+    let mut files = Vec::new();
+    collect_files(&root, &mut files, 0);
+
+    let indexed: Vec<IndexedFile> = files.into_iter().map(|path| {
+        let entities = path.file_name().and_then(|n| n.to_str())
+            .map(Entities::parse).unwrap_or_default();
+        IndexedFile { path, entities }
+    }).collect();
+
+    let mut recordings: Vec<Recording> = indexed.iter()
+        .filter(|f| f.entities.suffix.as_deref() == Some("eeg")
+                 && ENTRY_EXTS.contains(&f.entities.ext.as_deref().unwrap_or("")))
+        .map(|f| {
+            let dir = f.path.parent().unwrap_or(root.as_path());
+            Recording {
+                path:     f.path.clone(),
+                entities: f.entities.clone(),
+                sidecars: resolve_sidecars(&indexed, &f.entities, dir),
+            }
+        })
+        .collect();
+    // Stable order for the browser: by path groups sub-01 < sub-02, and sessions
+    // / runs sort naturally within a subject.
+    recordings.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // Prefer the dataset's declared `Name`; fall back to the root directory name.
+    let description = root.join("dataset_description.json");
+    let name = sidecar::parse_dataset_description(&description).name
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .unwrap_or_else(|| "BIDS dataset".to_string());
+    let participants = {
+        let p = root.join("participants.tsv");
+        p.is_file().then_some(p)
+    };
+    Dataset {
+        description,
+        participants,
+        name,
+        recordings,
+        root,
+    }
+}
+
+/// Recursively collect every file under `dir` (skipping non-raw and hidden
+/// subtrees), depth-bounded.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > MAX_DEPTH { return; }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') || SKIP_DIRS.contains(&name) { continue; }
+            collect_files(&p, out, depth + 1);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn resolve_sidecars(files: &[IndexedFile], rec: &Entities, rec_dir: &Path) -> SidecarPaths {
+    SidecarPaths {
+        channels:    resolve_one(files, rec, rec_dir, "channels",    "tsv"),
+        events:      resolve_one(files, rec, rec_dir, "events",      "tsv"),
+        electrodes:  resolve_one(files, rec, rec_dir, "electrodes",  "tsv"),
+        coordsystem: resolve_one(files, rec, rec_dir, "coordsystem", "json"),
+        eeg_json:    resolve_all(files, rec, rec_dir, "eeg",         "json"),
+    }
+}
+
+/// Every file of the given `suffix`/`ext` that applies to `rec` under the
+/// inheritance principle: its directory is an ancestor of (or equal to) the
+/// recording's, and its entities are a subset that matches.
+fn candidates<'a>(
+    files: &'a [IndexedFile], rec: &Entities, rec_dir: &Path, suffix: &str, ext: &str,
+) -> Vec<&'a IndexedFile> {
+    files.iter().filter(|f| {
+        f.entities.suffix.as_deref() == Some(suffix)
+            && f.entities.ext.as_deref() == Some(ext)
+            && f.entities.subset_of(rec)
+            && f.path.parent().is_some_and(|d| rec_dir.starts_with(d))
+    }).collect()
+}
+
+/// The single most-specific applicable file (nearest wins) — for TSV sidecars.
+fn resolve_one(
+    files: &[IndexedFile], rec: &Entities, rec_dir: &Path, suffix: &str, ext: &str,
+) -> Option<PathBuf> {
+    candidates(files, rec, rec_dir, suffix, ext).into_iter()
+        .max_by_key(|f| (f.entities.specificity(), f.path.components().count()))
+        .map(|f| f.path.clone())
+}
+
+/// All applicable files ordered least→most specific — for JSON sidecars that
+/// deep-merge (Phase 3 applies them in this order so the nearest one wins).
+fn resolve_all(
+    files: &[IndexedFile], rec: &Entities, rec_dir: &Path, suffix: &str, ext: &str,
+) -> Vec<PathBuf> {
+    let mut c = candidates(files, rec, rec_dir, suffix, ext);
+    c.sort_by_key(|f| (f.entities.specificity(), f.path.components().count()));
+    c.into_iter().map(|f| f.path.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_full_filename() {
+        let e = Entities::parse("sub-01_ses-02_task-rest_acq-hi_run-3_eeg.edf");
+        assert_eq!(e.sub.as_deref(),  Some("01"));
+        assert_eq!(e.ses.as_deref(),  Some("02"));
+        assert_eq!(e.task.as_deref(), Some("rest"));
+        assert_eq!(e.acq.as_deref(),  Some("hi"));
+        assert_eq!(e.run.as_deref(),  Some("3"));
+        assert_eq!(e.suffix.as_deref(), Some("eeg"));
+        assert_eq!(e.ext.as_deref(),    Some("edf"));
+    }
+
+    #[test]
+    fn parse_optionals_absent_and_sidecar_json() {
+        let e = Entities::parse("sub-05_task-oddball_eeg.json");
+        assert_eq!(e.sub.as_deref(),  Some("05"));
+        assert_eq!(e.task.as_deref(), Some("oddball"));
+        assert!(e.ses.is_none() && e.run.is_none() && e.acq.is_none());
+        assert_eq!(e.suffix.as_deref(), Some("eeg"));
+        assert_eq!(e.ext.as_deref(),    Some("json"));
+
+        // Root-level inherited sidecar with only a task entity.
+        let root = Entities::parse("task-rest_eeg.json");
+        assert!(root.sub.is_none());
+        assert_eq!(root.task.as_deref(), Some("rest"));
+        assert_eq!(root.specificity(), 1);
+    }
+
+    /// Build a throwaway BIDS tree on disk and return its root (caller removes it).
+    fn make_dataset() -> PathBuf {
+        let root = std::env::temp_dir()
+            .join(format!("gsig_bids_{}_{}", std::process::id(), "ds"));
+        let _ = std::fs::remove_dir_all(&root);
+        let w = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w("dataset_description.json", "{}");
+        w("participants.tsv", "participant_id\nsub-01\nsub-02\n");
+        // Root-level inherited sidecar.
+        w("task-rest_eeg.json", "{}");
+        // sub-01: flat, no session.
+        w("sub-01/eeg/sub-01_task-rest_eeg.edf", "x");
+        w("sub-01/eeg/sub-01_task-rest_channels.tsv", "x");
+        w("sub-01/eeg/sub-01_task-rest_events.tsv", "x");
+        // sub-02: with a session and an overriding eeg.json next to the data.
+        w("sub-02/ses-01/eeg/sub-02_ses-01_task-rest_eeg.edf", "x");
+        w("sub-02/ses-01/eeg/sub-02_ses-01_task-rest_eeg.json", "{}");
+        // A derivative copy that must NOT be enumerated as a recording.
+        w("derivatives/pipeline/sub-01/eeg/sub-01_task-rest_eeg.edf", "x");
+        root
+    }
+
+    #[test]
+    fn detect_enumerates_recordings_and_resolves_sidecars() {
+        let root = make_dataset();
+
+        // Detect from a nested data file, not just the root.
+        let nested = root.join("sub-01/eeg/sub-01_task-rest_eeg.edf");
+        let ds = detect(&nested).expect("detect dataset from a nested file");
+        assert_eq!(ds.root, root);
+        assert!(ds.participants.is_some());
+
+        // Two recordings — the derivatives copy is skipped.
+        assert_eq!(ds.recordings.len(), 2, "derivatives must be excluded");
+
+        let s1 = ds.recordings.iter()
+            .find(|r| r.entities.sub.as_deref() == Some("01")).unwrap();
+        assert!(s1.is_supported());
+        assert!(s1.sidecars.channels.as_ref().unwrap().ends_with("sub-01_task-rest_channels.tsv"));
+        assert!(s1.sidecars.events.is_some());
+        // sub-01 inherits only the root eeg.json.
+        assert_eq!(s1.sidecars.eeg_json.len(), 1);
+        assert!(s1.sidecars.eeg_json[0].ends_with("task-rest_eeg.json"));
+
+        let s2 = ds.recordings.iter()
+            .find(|r| r.entities.sub.as_deref() == Some("02")).unwrap();
+        assert_eq!(s2.entities.ses.as_deref(), Some("01"));
+        // sub-02 sees the root sidecar AND its own — ordered least→most specific.
+        assert_eq!(s2.sidecars.eeg_json.len(), 2);
+        assert!(s2.sidecars.eeg_json[0].ends_with("task-rest_eeg.json"), "root first");
+        assert!(s2.sidecars.eeg_json[1].ends_with("sub-02_ses-01_task-rest_eeg.json"), "own last");
+        // sub-02 has no channels.tsv anywhere applicable.
+        assert!(s2.sidecars.channels.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

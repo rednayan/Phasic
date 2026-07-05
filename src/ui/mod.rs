@@ -33,6 +33,10 @@ pub struct FileInfo {
     pub format:     &'static str,
     pub start_time: Option<String>,
     pub size_bytes: u64,
+    /// Power-line frequency from a BIDS `_eeg.json` (Hz), if known.
+    pub power_line_hz: Option<f64>,
+    /// EEG reference from a BIDS `_eeg.json`, if known.
+    pub reference:     Option<String>,
 }
 
 /// Per-frame channel layout for one pane, after the channel projection
@@ -58,6 +62,8 @@ pub struct ViewLayout {
 #[derive(Clone, Copy, Default)]
 pub struct AppCmd {
     pub open_file:    bool,
+    /// Open a BIDS dataset folder via the native folder picker.
+    pub open_dataset: bool,
     pub amp_multiply: Option<f64>,
     /// Absolute new value for view_x0 (from drag or h-scrollbar).
     pub new_view_x0:  Option<f64>,

@@ -23,6 +23,27 @@ pub struct ChannelRow<'a> {
     pub on_screen: bool,
 }
 
+/// One recording row in a dataset's browser tree.
+pub struct RecordingRow<'a> {
+    /// Subject label used for grouping, e.g. `sub-01`.
+    pub sub:       &'a str,
+    /// The rest of the entities as a label, e.g. `ses-1  task-rest  run-2`.
+    pub label:     &'a str,
+    /// File extension shown as a format tag (e.g. `edf`).
+    pub ext:       &'a str,
+    /// Whether a reader exists for this format (false ⇒ shown disabled).
+    pub supported: bool,
+    /// Whether this recording is already open as a document.
+    pub open:      bool,
+}
+
+/// One detected BIDS dataset in the Datasets section.
+pub struct DatasetView<'a> {
+    pub name:       &'a str,
+    /// Recordings, pre-sorted so same-subject rows are contiguous.
+    pub recordings: &'a [RecordingRow<'a>],
+}
+
 /// Inputs for the panel, derived from app state each frame.
 pub struct SidePanelData<'a> {
     pub files:        &'a [FileEntry<'a>],
@@ -32,6 +53,8 @@ pub struct SidePanelData<'a> {
     pub channels:     &'a [ChannelRow<'a>],
     /// Which channel row is currently being renamed inline.
     pub channel_edit: Option<usize>,
+    /// Detected BIDS datasets (the Datasets section is hidden when empty).
+    pub datasets:     &'a [DatasetView<'a>],
 }
 
 /// Mutable edit buffers the panel writes into, owned by the app.
@@ -44,12 +67,13 @@ pub struct PanelBuffers<'a> {
 /// Per-section expanded/collapsed state, owned by the app.
 #[derive(Clone, Copy)]
 pub struct Sections {
+    pub datasets: bool,
     pub files:    bool,
     pub channels: bool,
 }
 
 impl Default for Sections {
-    fn default() -> Self { Self { files: true, channels: true } }
+    fn default() -> Self { Self { datasets: true, files: true, channels: true } }
 }
 
 /// What the user did in the panel this frame.
@@ -71,6 +95,10 @@ pub struct SidePanelResult {
     pub channel_begin_rename:  Option<usize>,
     /// Commit a channel's new name.
     pub channel_commit_rename: Option<(usize, String)>,
+    /// Open a recording: `(dataset index, recording index)`.
+    pub open_recording: Option<(usize, usize)>,
+    /// Remove a dataset from the browser (by index).
+    pub dataset_close:  Option<usize>,
 }
 
 const HEADER_H: f32 = 24.0;
@@ -90,6 +118,35 @@ pub fn show(
         .min_width(160.0)
         .max_width(440.0)
         .show(ctx, |ui| {
+            // Span the full panel width and paint the backdrop first.  egui stores
+            // the *content* rect as the panel's width and paints the frame only out
+            // to it, so a long file/dataset name (or a width mismatch across the
+            // stacked sections) would leave the surplus showing the black window
+            // backdrop.  Mirrors the right tools panel's fix.
+            ui.set_min_width(ui.max_rect().width());
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANEL);
+
+            // Datasets — only when at least one is registered.  Sits above Files.
+            if !data.datasets.is_empty() {
+                let open = sections.datasets;
+                let panel = egui::TopBottomPanel::top("sec_datasets");
+                let panel = if open {
+                    panel.resizable(true).default_height(200.0).min_height(HEADER_H + ROW_H)
+                } else {
+                    panel.exact_height(HEADER_H).resizable(false)
+                };
+                let mut toggle = false;
+                panel
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        toggle = section_header(ui, "DATASETS", open);
+                        if open {
+                            datasets_body(ui, data, &mut res);
+                        }
+                    });
+                if toggle { sections.datasets = !sections.datasets; }
+            }
+
             // Files — a resizable section above the channels section.
             let files_open = sections.files;
             let panel = egui::TopBottomPanel::top("sec_files");
@@ -141,7 +198,121 @@ fn section_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     resp.clicked()
 }
 
+/// Shorten `s` to at most `max` characters, appending an ellipsis when clipped.
+/// A `CollapsingHeader` measures its *full* header text for sizing, so a long
+fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (di, ds) in data.datasets.iter().enumerate() {
+            // The dataset name is rendered with a *truncating Label*, not the
+            // CollapsingHeader's own text: a CollapsingHeader measures its full
+            // text for sizing and would push the whole SidePanel past its width
+            // (leaving an unpainted black strip and blocking resize).  A
+            // truncating Label fills-and-clips instead, so the name shrinks with
+            // the panel and the width stays user-controlled.  Hence a hand-rolled
+            // header via `CollapsingState`.
+            let id = ui.make_persistent_id(("bids_ds", di));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                .show_header(ui, |ui| {
+                    ui.label(icon::FOLDER);
+                    let resp = ui
+                        .add(egui::Label::new(egui::RichText::new(ds.name).strong()).truncate())
+                        .on_hover_text(ds.name);
+                    resp.context_menu(|ui| {
+                        if ui.button(format!("{}  Close dataset", icon::X)).clicked() {
+                            res.dataset_close = Some(di);
+                            ui.close_menu();
+                        }
+                    });
+                })
+                .body(|ui| {
+                    let recs = ds.recordings;
+                    // Explain an empty or entirely-unsupported dataset rather than
+                    // leaving a bare / all-greyed tree.  A wrapping label keeps the
+                    // note from driving the panel width.
+                    let note = |ui: &mut egui::Ui, text: &str| {
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(text).small().color(theme::TEXT_FAINT),
+                        ).wrap());
+                    };
+                    if recs.is_empty() {
+                        note(ui, "No EEG recordings found.");
+                        return;
+                    }
+                    if recs.iter().all(|r| !r.supported) {
+                        note(ui, "No EDF/BDF recordings — this dataset uses BrainVision / EEGLAB, which isn't supported yet.");
+                    }
+                    // Group contiguous same-subject recordings under a sub-header.
+                    let mut i = 0;
+                    while i < recs.len() {
+                        let sub   = recs[i].sub;
+                        let start = i;
+                        while i < recs.len() && recs[i].sub == sub { i += 1; }
+                        egui::CollapsingHeader::new(sub)
+                            .id_salt(("bids_sub", di, start))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for ri in start..i {
+                                    recording_row(ui, di, ri, &recs[ri], res);
+                                }
+                            });
+                    }
+                });
+        }
+    });
+}
+
+fn recording_row(
+    ui: &mut egui::Ui, di: usize, ri: usize, r: &RecordingRow<'_>, res: &mut SidePanelResult,
+) {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ROW_H),
+        if r.supported { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    if r.open {
+        ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
+    } else if r.supported && resp.hovered() {
+        ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+    }
+    let color = if !r.supported {
+        theme::TEXT_FAINT
+    } else if r.open {
+        theme::ACCENT
+    } else {
+        theme::TEXT
+    };
+    let label = if r.label.is_empty() { "eeg" } else { r.label };
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(theme::text::BODY),
+        color,
+    );
+    // Format tag, right-aligned and faint (e.g. `.edf`), so the file type is clear.
+    if !r.ext.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 6.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!(".{}", r.ext),
+            egui::FontId::proportional(theme::text::SMALL),
+            theme::TEXT_FAINT,
+        );
+    }
+    if r.supported {
+        let resp = resp.on_hover_text(
+            if r.open { "Already open — focus it" } else { "Open this recording" },
+        );
+        if resp.clicked() {
+            res.open_recording = Some((di, ri));
+        }
+    } else {
+        resp.on_hover_text("Unsupported format (BrainVision / EEGLAB) — reader coming soon");
+    }
+}
+
 fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (i, f) in data.files.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -196,6 +367,7 @@ fn channels_body(
     ch_focus: bool,
     res:      &mut SidePanelResult,
 ) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     if data.channels.is_empty() {
         ui.add_space(theme::space::SM);
         ui.label(egui::RichText::new("No file focused.").color(theme::TEXT_FAINT).small());

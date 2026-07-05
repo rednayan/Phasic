@@ -170,7 +170,12 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     let mut placed = Vec::new();
     let mut unplaced = 0usize;
     for (i, name) in cache.channel_names.iter().enumerate() {
-        let Some(e) = crate::topo::lookup(name) else { unplaced += 1; continue };
+        // Prefer the dataset's measured electrode positions (BIDS electrodes.tsv);
+        // fall back to the idealised 10-20 table for unmatched / non-BIDS names.
+        let e = doc.electrodes.as_ref()
+            .and_then(|m| m.get(&crate::topo::match_key(name)).copied())
+            .or_else(|| crate::topo::lookup(name));
+        let Some(e) = e else { unplaced += 1; continue };
         let value = match view.scalar {
             ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
             ScalarMode::Rms     => rms(&cache.traces[i]),

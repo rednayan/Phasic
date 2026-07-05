@@ -11,6 +11,20 @@ pub(crate) fn read_i24_le(b: &[u8]) -> i32 {
     if v & 0x80_0000 != 0 { (v | 0xFF00_0000) as i32 } else { v as i32 }
 }
 
+/// Signed 16-bit little-endian sample — the EDF analogue of `read_i24_le`.
+#[inline(always)]
+pub(crate) fn read_i16_le(b: &[u8]) -> i32 {
+    i16::from_le_bytes([b[0], b[1]]) as i32
+}
+
+/// Read one signed sample of the given byte width (3 = BDF i24, 2 = EDF i16).
+/// `bps` is constant for the whole decode, so the branch is perfectly predicted
+/// and both arms inline — no measurable cost over the specialised readers.
+#[inline(always)]
+pub(crate) fn read_sample(b: &[u8], bps: usize) -> i32 {
+    if bps == 3 { read_i24_le(b) } else { read_i16_le(b) }
+}
+
 /// Convert a bin's raw integer min/max to µV and push them in ascending order
 /// (gain may be negative, which swaps which raw extreme is the larger µV value).
 #[inline]
@@ -23,6 +37,9 @@ fn push_minmax(out: &mut Vec<f64>, raw_lo: i32, raw_hi: i32, gs: f64, os: f64) {
 fn ascii_str(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or("").trim()
 }
+
+/// Dev-log tag for the detected format (3 bytes/sample = BDF, else EDF).
+fn fmt_tag(bps: usize) -> &'static str { if bps == 2 { "EDF" } else { "BDF" } }
 
 fn parse_f64(bytes: &[u8])   -> f64   { ascii_str(bytes).parse().unwrap_or(0.0) }
 fn parse_usize(bytes: &[u8]) -> usize { ascii_str(bytes).parse().unwrap_or(0) }
@@ -84,6 +101,10 @@ pub(crate) struct BdfMeta {
     pub(crate) n_ch:          usize,
     pub(crate) n_per:         usize,
     pub(crate) rec_bytes:     usize,
+    /// Bytes per sample: 3 for BDF (i24), 2 for EDF (i16).  The two formats share
+    /// this reader — the header layout is identical ASCII; only the sample width
+    /// and the 8-byte version field differ.
+    pub(crate) bps:           usize,
     pub(crate) sfreq:         f32,
     pub(crate) header_bytes:  usize,
     pub(crate) start:         Option<String>,
@@ -121,6 +142,11 @@ fn parse_start(date: &str, time: &str) -> Option<String> {
 fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     let mut main = [0u8; 256];
     file.read_exact(&mut main).context("reading BDF main header")?;
+
+    // BDF's version field starts with the 0xFF byte then "BIOSEMI"; EDF's is the
+    // ASCII digit '0' padded with spaces.  This is the sole byte-level difference
+    // that decides the sample width (i24 vs i16).
+    let bps = if main[0] == 0xFF { 3 } else { 2 };
 
     let ns      = parse_usize(&main[252..256]);
     let rec_dur = parse_f64(&main[244..252]);
@@ -169,7 +195,7 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     }
 
     let rec_samples: usize = nsr.iter().sum();
-    let rec_bytes = rec_samples * 3;
+    let rec_bytes = rec_samples * bps;
 
     let gains: Vec<f64> = (0..ns)
         .map(|i| (pmax[i] - pmin[i]) / (dmax[i] - dmin[i]).max(1e-30))
@@ -191,15 +217,17 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     // within each record holds the TALs.
     let anno = (0..ns)
         .find(|&i| labels[i].contains("Annotations"))
-        .map(|i| (sample_starts[i] * 3, nsr[i] * 3));
+        .map(|i| (sample_starts[i] * bps, nsr[i] * bps));
 
     Ok(BdfMeta { channel_names, keep, gains, phys_offsets, scales,
-                 sample_starts, n_ch, n_per, rec_bytes, sfreq, header_bytes, start, anno,
+                 sample_starts, n_ch, n_per, rec_bytes, bps, sfreq, header_bytes, start, anno,
                  dims, phys_min: pmin, phys_max: pmax, dig_min: dmin, dig_max: dmax, rec_dur })
 }
 
-/// A memory-mapped BDF file that decodes data on demand for a given time window.
-/// Mmap is Send + Sync; BdfMeta fields are all Send — so BdfReader is Send.
+/// A memory-mapped BDF *or EDF* file that decodes data on demand for a given time
+/// window.  The two formats share this reader: their headers are byte-identical
+/// ASCII and differ only in sample width (i24 vs i16, `meta.bps`) and the version
+/// field.  Mmap is Send + Sync; BdfMeta fields are all Send — so BdfReader is Send.
 pub struct BdfReader {
     pub(crate) mmap: Mmap,
     pub(crate) meta: BdfMeta,
@@ -236,8 +264,8 @@ impl BdfReader {
         // Compute file duration from number of records and samples-per-record.
         let duration_s = n_records as f64 * meta.n_per as f64 / meta.sfreq as f64;
 
-        eprintln!("[BDF] opened {:.1}s ({} ch × {} records) in {:.0} ms",
-            duration_s, meta.n_ch, n_records,
+        eprintln!("[{}] opened {:.1}s ({} ch × {} records) in {:.0} ms",
+            fmt_tag(meta.bps), duration_s, meta.n_ch, n_records,
             t0.elapsed().as_secs_f64() * 1000.0);
 
         Ok(Self { mmap, meta, n_records, duration_s, file_size: file_bytes })
@@ -314,6 +342,7 @@ impl BdfReader {
         let t_base = rec_start as f64 * meta.n_per as f64 / meta.sfreq as f64;
         let inv_sf = 1.0 / meta.sfreq as f64;
         let n_ch   = meta.n_ch;
+        let bps    = meta.bps;
 
         // Per-channel physical-unit scale/offset (µV).
         let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
@@ -356,8 +385,8 @@ impl BdfReader {
                         let base = meta.sample_starts[si];
                         let (mut clo, mut chi, mut ccnt) = (lo[ch], hi[ch], cnt[ch]);
                         for j in j_start..j_end {
-                            let b   = (base + j) * 3;
-                            let raw = read_i24_le(&rec[b..b + 3]);
+                            let b   = (base + j) * bps;
+                            let raw = read_sample(&rec[b..b + bps], bps);
                             if raw < clo { clo = raw; }
                             if raw > chi { chi = raw; }
                             ccnt += 1;
@@ -396,8 +425,8 @@ impl BdfReader {
                 for rec_i in 0..n_recs {
                     let rec = &data[rec_i * meta.rec_bytes .. (rec_i + 1) * meta.rec_bytes];
                     for j in 0..meta.n_per {
-                        let b = (base + j) * 3;
-                        out.push(read_i24_le(&rec[b..b + 3]) as f64 * gs[ch] + os[ch]);
+                        let b = (base + j) * bps;
+                        out.push(read_sample(&rec[b..b + bps], bps) as f64 * gs[ch] + os[ch]);
                     }
                 }
                 out
@@ -406,8 +435,8 @@ impl BdfReader {
 
         let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
 
-        eprintln!("[BDF] view [{:.1}s, {:.1}s]: {} recs, {} pts/ch ({}) in {:.0}ms",
-            t_start, t_end, n_recs, timestamps.len(),
+        eprintln!("[{}] view [{:.1}s, {:.1}s]: {} recs, {} pts/ch ({}) in {:.0}ms",
+            fmt_tag(meta.bps), t_start, t_end, n_recs, timestamps.len(),
             if envelope { "envelope" } else { "raw" },
             t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -458,14 +487,15 @@ impl BdfReader {
         let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
 
         // Full-resolution µV per kept (source) channel over the extended window.
+        let bps = meta.bps;
         let raw: Vec<Vec<f64>> = meta.keep.par_iter().enumerate().map(|(ch, &si)| {
             let base = meta.sample_starts[si];
             let mut out = Vec::with_capacity(n_ext_recs * meta.n_per);
             for r in 0..n_ext_recs {
                 let rec = &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
                 for j in 0..meta.n_per {
-                    let b = (base + j) * 3;
-                    out.push(read_i24_le(&rec[b..b + 3]) as f64 * gs[ch] + os[ch]);
+                    let b = (base + j) * bps;
+                    out.push(read_sample(&rec[b..b + bps], bps) as f64 * gs[ch] + os[ch]);
                 }
             }
             out
@@ -498,8 +528,8 @@ impl BdfReader {
         let inv_sf = 1.0 / meta.sfreq as f64;
         let t_base = rec_start as f64 * meta.n_per as f64 * inv_sf;
 
-        eprintln!("[BDF] processed view [{:.1}s, {:.1}s]: {} recs (+{} warmup){} in {:.0}ms",
-            t_start, t_end, rec_end - rec_start, n_ext_recs - (rec_end - rec_start),
+        eprintln!("[{}] processed view [{:.1}s, {:.1}s]: {} recs (+{} warmup){} in {:.0}ms",
+            fmt_tag(meta.bps), t_start, t_end, rec_end - rec_start, n_ext_recs - (rec_end - rec_start),
             if montage.is_some() { " montaged" } else { "" },
             t0.elapsed().as_secs_f64() * 1000.0);
 
@@ -559,6 +589,7 @@ impl BdfReader {
         let m = &self.meta;
         let n_samples = self.n_records * m.n_per;
 
+        let bps = m.bps;
         let channels: Vec<crate::io::ExportChannel> = m.keep.par_iter().enumerate().map(|(ch, &si)| {
             let base   = m.sample_starts[si];
             let gain   = m.gains[si];
@@ -567,8 +598,8 @@ impl BdfReader {
             for r in 0..self.n_records {
                 let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
                 for j in 0..m.n_per {
-                    let b = (base + j) * 3;
-                    let dig = read_i24_le(&rec[b..b + 3]) as f64;
+                    let b = (base + j) * bps;
+                    let dig = read_sample(&rec[b..b + bps], bps) as f64;
                     samples.push((dig * gain + offset) as f32);
                 }
             }
@@ -600,7 +631,7 @@ impl crate::io::SignalSource for BdfReader {
     fn duration_s(&self) -> f64 { self.duration_s }
     fn sfreq(&self) -> f32 { self.meta.sfreq }
     fn channel_names(&self) -> &[String] { &self.meta.channel_names }
-    fn format(&self) -> &'static str { "BDF" }
+    fn format(&self) -> &'static str { if self.meta.bps == 2 { "EDF" } else { "BDF" } }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn file_size(&self) -> u64 { self.file_size }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
@@ -614,5 +645,152 @@ impl crate::io::SignalSource for BdfReader {
                    filter: Option<&crate::dsp::FilterChain>,
                    fast: Option<&crate::montage::CommonRef>) -> PlotCache {
         BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, montage, filter, fast)
+    }
+}
+
+#[cfg(test)]
+mod edf_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Append `s` as a fixed-`width` ASCII field, space-padded (EDF/BDF headers
+    /// are left-justified, space-filled).
+    fn field(buf: &mut Vec<u8>, s: &str, width: usize) {
+        let b = s.as_bytes();
+        let n = b.len().min(width);
+        buf.extend_from_slice(&b[..n]);
+        buf.extend(std::iter::repeat(b' ').take(width - n));
+    }
+
+    /// A minimal 2-channel, 1-record EDF (2 samples/record/channel).  Physical
+    /// range ±1000 µV over the full i16 digital range, so digital 0 ≈ 0 µV,
+    /// +32767 ≈ +1000 µV, −32768 ≈ −1000 µV.  ch0 "Fp1" = [0, 32767];
+    /// ch1 "Fp2" = [−32768, 0].
+    fn tiny_edf() -> Vec<u8> {
+        let ns = 2usize;
+        let mut buf = Vec::new();
+        // ── main header (256 B) ──
+        field(&mut buf, "0", 8);              // version — first byte '0' ⇒ EDF (i16)
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);       // startdate dd.mm.yy
+        field(&mut buf, "12.00.00", 8);       // starttime hh.mm.ss
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);         // reserved
+        field(&mut buf, "1", 8);              // number of data records
+        field(&mut buf, "1", 8);              // record duration (s)
+        field(&mut buf, &format!("{ns}"), 4); // number of signals
+        assert_eq!(buf.len(), 256);
+        // ── signal headers (256·ns), one block per field ──
+        field(&mut buf, "Fp1", 16); field(&mut buf, "Fp2", 16);      // labels
+        for _ in 0..ns { field(&mut buf, "", 80); }                  // transducer
+        field(&mut buf, "uV", 8);   field(&mut buf, "uV", 8);        // physical dim
+        field(&mut buf, "-1000", 8); field(&mut buf, "-1000", 8);    // physical min
+        field(&mut buf, "1000", 8);  field(&mut buf, "1000", 8);     // physical max
+        field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8);  // digital min
+        field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);   // digital max
+        for _ in 0..ns { field(&mut buf, "", 80); }                  // prefiltering
+        field(&mut buf, "2", 8); field(&mut buf, "2", 8);            // samples/record
+        for _ in 0..ns { field(&mut buf, "", 32); }                  // reserved
+        assert_eq!(buf.len(), 256 * (ns + 1));
+        // ── one data record: all of ch0's samples, then ch1's (i16 LE) ──
+        for v in [0i16, 32767]  { buf.extend_from_slice(&v.to_le_bytes()); }
+        for v in [-32768i16, 0] { buf.extend_from_slice(&v.to_le_bytes()); }
+        buf
+    }
+
+    /// The version byte selects the i16 sample width and the ASCII header parses
+    /// identically to BDF.
+    #[test]
+    fn edf_header_detects_i16_and_channels() {
+        let bytes = tiny_edf();
+        let meta = parse_header(&mut Cursor::new(&bytes)).expect("parse EDF header");
+        assert_eq!(meta.bps, 2, "EDF is 16-bit");
+        assert_eq!(meta.channel_names, vec!["Fp1".to_string(), "Fp2".to_string()]);
+        assert_eq!(meta.n_ch, 2);
+        assert_eq!(meta.sfreq, 2.0, "2 samples / 1 s record");
+        assert!(meta.anno.is_none());
+    }
+
+    /// A minimal EDF+ file: one data channel "Fp1" (2 samples/record) plus an
+    /// "EDF Annotations" channel (16 samples/record) carrying the timekeeping TAL
+    /// and one event `+0.5\x15 0.2\x14 event`.  Proves the EDF+ annotation path.
+    fn tiny_edf_plus() -> Vec<u8> {
+        let ns = 2usize; // Fp1 + EDF Annotations
+        let mut buf = Vec::new();
+        // ── main header ──
+        field(&mut buf, "0", 8);
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);
+        field(&mut buf, "12.00.00", 8);
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);
+        field(&mut buf, "1", 8);
+        field(&mut buf, "1", 8);
+        field(&mut buf, &format!("{ns}"), 4);
+        // ── signal headers ──
+        field(&mut buf, "Fp1", 16); field(&mut buf, "EDF Annotations", 16); // labels
+        for _ in 0..ns { field(&mut buf, "", 80); }                          // transducer
+        field(&mut buf, "uV", 8);   field(&mut buf, "", 8);                  // dim
+        field(&mut buf, "-1000", 8); field(&mut buf, "-1", 8);              // pmin
+        field(&mut buf, "1000", 8);  field(&mut buf, "1", 8);              // pmax
+        field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8);        // dmin
+        field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);         // dmax
+        for _ in 0..ns { field(&mut buf, "", 80); }                        // prefilter
+        field(&mut buf, "2", 8); field(&mut buf, "16", 8);                // samples/record
+        for _ in 0..ns { field(&mut buf, "", 32); }                       // reserved
+        // ── one data record: Fp1 (2×i16) then the annotation region (16×i16) ──
+        for v in [0i16, 100] { buf.extend_from_slice(&v.to_le_bytes()); }
+        let mut tal: Vec<u8> = Vec::new();
+        tal.extend_from_slice(b"+0");   tal.push(0x14); tal.push(0x14); tal.push(0x00); // timekeeping
+        tal.extend_from_slice(b"+0.5"); tal.push(0x15);
+        tal.extend_from_slice(b"0.2");  tal.push(0x14);
+        tal.extend_from_slice(b"event"); tal.push(0x14); tal.push(0x00);
+        tal.resize(32, 0x00); // 16 samples × 2 bytes, zero-padded
+        buf.extend_from_slice(&tal);
+        buf
+    }
+
+    /// EDF+ annotations parse through the shared TAL scanner (the annotation
+    /// channel is excluded from the signal set and its byte range honours i16
+    /// sample width).
+    #[test]
+    fn edf_plus_reads_annotations() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("gsig_edfplus_test_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf_plus()).unwrap();
+        let reader = BdfReader::open(&path).expect("open EDF+");
+        let anns = SignalSource::annotations(&reader);
+        let names = SignalSource::channel_names(&reader);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(names, &["Fp1".to_string()], "annotation channel excluded from signals");
+        assert_eq!(anns.len(), 1, "one non-timekeeping annotation");
+        assert!((anns[0].onset_s - 0.5).abs() < 1e-9, "onset = {}", anns[0].onset_s);
+        assert!((anns[0].duration_s - 0.2).abs() < 1e-9, "duration = {}", anns[0].duration_s);
+        assert_eq!(anns[0].text, "event");
+    }
+
+    /// A full open + decode reconstructs the physical µV values, and the source
+    /// reports itself as EDF.
+    #[test]
+    fn edf_decode_round_trips_physical_uv() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("gsig_edf_test_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf()).unwrap();
+        let reader = BdfReader::open(&path).expect("open EDF");
+        assert_eq!(SignalSource::format(&reader), "EDF");
+
+        let cache = reader.decode_view(0.0, 1.0, 10_000, None, None, None, None);
+        let _ = std::fs::remove_file(&path);
+
+        // `traces` are mean-subtracted (see cache.rs), so assert on the absolute
+        // per-channel min/max µV the cache preserves.  ch0 spans 0…+1000,
+        // ch1 spans −1000…0 (digital 0 maps to ~0 µV given the symmetric encoding).
+        assert!((cache.data_min_uv[0] - 0.0).abs()    < 0.1, "ch0 min = {}", cache.data_min_uv[0]);
+        assert!((cache.data_max_uv[0] - 1000.0).abs() < 0.1, "ch0 max = {}", cache.data_max_uv[0]);
+        assert!((cache.data_min_uv[1] + 1000.0).abs() < 0.1, "ch1 min = {}", cache.data_min_uv[1]);
+        assert!((cache.data_max_uv[1] - 0.0).abs()    < 0.1, "ch1 max = {}", cache.data_max_uv[1]);
     }
 }
