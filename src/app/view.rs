@@ -52,21 +52,27 @@ impl PlotView {
 }
 
 impl PlotView {
-    /// Receive a finished background window decode and swap it in.
-    pub(crate) fn poll_window_decode(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.decode_rx.as_ref() else { return };
+    /// Receive a finished background window decode and swap it in.  Returns the
+    /// landed cache's row height (if one arrived) so the caller can fix the
+    /// document's canonical vertical scale — needed when the *first* decode is
+    /// async (the sync path sets it inline; an async first paint can't).
+    pub(crate) fn poll_window_decode(&mut self, ctx: &egui::Context) -> Option<f64> {
+        let rx = self.decode_rx.as_ref()?;
         match rx.try_recv() {
             Ok((cache, ws, we)) => {
+                let row_h = cache.row_height_uv;
                 self.cache          = Some(Arc::new(cache));
                 self.decoded_window = (ws, we);
                 self.decode_rx      = None;
                 self.pending_window = None;
                 ctx.request_repaint();
+                Some(row_h)
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint(); None }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.decode_rx      = None;
                 self.pending_window = None;
+                None
             }
         }
     }
@@ -124,7 +130,18 @@ impl PlotView {
         // overview if it landed first) so baselines never shift between windows.
         let row_h = doc.row_height.or_else(|| doc.overview.as_deref().map(|o| o.row_height_uv));
 
-        if src.window_bytes(ws, we) <= super::SYNC_BYTES {
+        let small = src.window_bytes(ws, we) <= super::SYNC_BYTES;
+
+        // Decode synchronously on first paint (nothing on screen yet — the user
+        // is waiting for the plot, so block briefly and show it instantly) or
+        // when the window is small (a sub-frame decode).  Only larger windows
+        // while a cache is already up go async, keeping scrolling smooth.
+        //
+        // The trade: a *cold* first open of a big file blocks the render thread
+        // on first-touch page faults (can be seconds) instead of showing a live
+        // "Loading…".  That's accepted here in favour of instant paint on the
+        // common warm path; the once-per-file cold case is disk-bound anyway.
+        if small || self.cache.is_none() {
             let montage = doc.montage.as_deref().map(Vec::as_slice);
             let fast = doc.montage_fast.as_ref();
             let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, montage, doc.chain.as_deref(), fast);
@@ -133,28 +150,29 @@ impl PlotView {
             self.decoded_window = (ws, we);
             self.decode_rx      = None;
             self.pending_window = None;
-        } else {
-            // While the overview is still building, don't launch a competing
-            // near-full decode — just wait for it.  It covers wide views and
-            // lands within ~2 s; spawning here would only slow it down.
-            if doc.overview_rx.is_some() { return; }
-
-            // Keep the overview (if any) on screen while the larger window decodes.
-            if let Some(ov) = doc.overview.clone() {
-                self.cache          = Some(ov);
-                self.decoded_window = (0.0, dur);
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.decode_rx      = Some(rx); // drops old rx → cancels stale decode
-            self.pending_window = Some((ws, we));
-            let chain = doc.chain.clone();
-            let montage = doc.montage.clone();
-            let fast = doc.montage_fast.clone();
-            std::thread::spawn(move || {
-                let m = montage.as_deref().map(Vec::as_slice);
-                let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
-                let _ = tx.send((cache, ws, we));
-            });
+            return;
         }
+
+        // Async decode (a larger window while a cache is already on screen).
+        // A near-full window can defer to the overview while it builds — it
+        // covers wide views and lands soon, so don't spawn a competing decode.
+        if doc.overview_rx.is_some() { return; }
+
+        // Keep the overview (if any) on screen while the window decodes.
+        if let Some(ov) = doc.overview.clone() {
+            self.cache          = Some(ov);
+            self.decoded_window = (0.0, dur);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.decode_rx      = Some(rx); // drops old rx → cancels stale decode
+        self.pending_window = Some((ws, we));
+        let chain = doc.chain.clone();
+        let montage = doc.montage.clone();
+        let fast = doc.montage_fast.clone();
+        std::thread::spawn(move || {
+            let m = montage.as_deref().map(Vec::as_slice);
+            let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
+            let _ = tx.send((cache, ws, we));
+        });
     }
 }

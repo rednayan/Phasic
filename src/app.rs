@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use eframe::egui;
-use egui_tiles::Tile;
 use crate::data::PlotCache;
 use crate::ui::side_panel;
 use crate::ui::{AppCmd, PlotMode, N_VISIBLE};
+use eframe::egui;
+use egui_tiles::Tile;
+use std::sync::Arc;
 
 mod document;
 mod edits;
@@ -23,10 +23,18 @@ pub(crate) type DocId = u64;
 /// Each rendered view targets ~this many plot points per channel (min/max
 /// envelope, so ~half this many time bins).
 const TARGET_POINTS: usize = 10_000;
-/// Windows whose raw data is at most this many bytes decode synchronously
-/// (well under a frame).  Larger windows decode on a background thread while
-/// the overview stays on screen.
-const SYNC_BYTES: usize = 48 << 20; // 48 MiB
+/// Windows whose raw data is at most this many bytes decode synchronously.
+/// Larger windows decode on a background thread while the overview / previous
+/// cache stays on screen.
+///
+/// This trades two things off: a *higher* value keeps more windows sync, so
+/// detail is instant and never lags a fast pan — but a decode heavier than a
+/// frame hitches the UI.  A *lower* value keeps scrolling at a steady frame
+/// rate but lets detail lag/coarsen for a frame while the async decode lands.
+/// (At ~2 MiB — roughly one frame of decode — scrolling held 55–60 fps; at the
+/// old 48 MiB normal scrolls blocked the render thread at ~45 fps.)  24 MiB
+/// leans toward instant detail at the cost of some scroll smoothness.
+const SYNC_BYTES: usize = 4 << 20;
 
 /// Storage key for the persisted recent-files list (newline-separated paths).
 const RECENT_KEY: &str = "recent_files";
@@ -50,53 +58,53 @@ pub(crate) enum ExportMode {
 
 pub struct App {
     /// Open files (data layer), keyed by stable `DocId`.
-    pub(crate) documents:   Vec<Document>,
+    pub(crate) documents: Vec<Document>,
     pub(crate) next_doc_id: DocId,
     /// Tiling layout of panes; each `Pane` is a signal plot or a topomap onto a
     /// document.
-    pub(crate) tree:        egui_tiles::Tree<Pane>,
+    pub(crate) tree: egui_tiles::Tree<Pane>,
     /// The pane the toolbar / windows / keyboard act on (last interacted).
-    pub(crate) focused:     Option<egui_tiles::TileId>,
+    pub(crate) focused: Option<egui_tiles::TileId>,
     // ── Global UI state ───────────────────────────────────────────────────────
-    pub(crate) show_info:   bool,
+    pub(crate) show_info: bool,
     pub(crate) show_annotations: bool,
     /// Whether the left inspector panel is hidden (persisted).
     pub(crate) sidebar_collapsed: bool,
     /// Per-section expand/collapse state of the left inspector.
-    pub(crate) sections:    side_panel::Sections,
+    pub(crate) sections: side_panel::Sections,
     /// Per-section fold state of the right tools panel.
     pub(crate) tool_sections: crate::ui::tools_panel::ToolSections,
     /// Channel inline-rename state (display index + buffer + one-shot focus).
-    pub(crate) ch_edit_idx:   Option<usize>,
-    pub(crate) ch_edit_buf:   String,
+    pub(crate) ch_edit_idx: Option<usize>,
+    pub(crate) ch_edit_buf: String,
     pub(crate) ch_edit_focus: bool,
     /// Whether the crop-regions window is open.
-    pub(crate) show_crops:     bool,
+    pub(crate) show_crops: bool,
     /// Crop-region inline-edit buffers (which region + name/start/end + focus).
-    pub(crate) crop_buf_id:    Option<u64>,
-    pub(crate) crop_name_buf:  String,
+    pub(crate) crop_buf_id: Option<u64>,
+    pub(crate) crop_name_buf: String,
     pub(crate) crop_start_buf: f64,
-    pub(crate) crop_end_buf:   f64,
+    pub(crate) crop_end_buf: f64,
     /// Whether the filters panel is shown.
-    pub(crate) show_filters:   bool,
+    pub(crate) show_filters: bool,
     /// Whether the montage panel is shown.
-    pub(crate) show_montage:   bool,
+    pub(crate) show_montage: bool,
     /// Whether the preprocess panel is shown.
     pub(crate) show_preprocess: bool,
     /// Pending resample rate (Hz) in the preprocess panel's editor.
     pub(crate) preprocess_rate_buf: f64,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
     pub(crate) filter_selected: Option<usize>,
-    pub(crate) filter_buf_for:  Option<usize>,
+    pub(crate) filter_buf_for: Option<usize>,
     /// Bipolar "add pair" combo selections (source channel indices).
-    pub(crate) montage_pair_a:    usize,
-    pub(crate) montage_pair_b:    usize,
+    pub(crate) montage_pair_a: usize,
+    pub(crate) montage_pair_b: usize,
     pub(crate) filter_cutoff_buf: f64,
-    pub(crate) filter_low_buf:    f64,
-    pub(crate) filter_high_buf:   f64,
-    pub(crate) filter_freq_buf:   f64,
-    pub(crate) filter_q_buf:      f64,
-    pub(crate) filter_order_buf:  u32,
+    pub(crate) filter_low_buf: f64,
+    pub(crate) filter_high_buf: f64,
+    pub(crate) filter_freq_buf: f64,
+    pub(crate) filter_q_buf: f64,
+    pub(crate) filter_order_buf: u32,
     /// What a plot-body drag does (pan / annotate / crop).
     pub(crate) plot_mode: crate::ui::PlotMode,
     /// Onset of an in-progress drag-to-create span, if any.
@@ -104,71 +112,71 @@ pub struct App {
     /// Anchor of an in-progress crop drag, if any.
     pub(crate) crop_pending: Option<f64>,
     /// Working buffers for the selected annotation's inline editor.
-    pub(crate) ann_buf_id:       Option<u64>,
-    pub(crate) ann_onset_buf:    f64,
-    pub(crate) ann_label_buf:    String,
+    pub(crate) ann_buf_id: Option<u64>,
+    pub(crate) ann_onset_buf: f64,
+    pub(crate) ann_label_buf: String,
     pub(crate) ann_duration_buf: f64,
     /// Recently-opened file paths, newest first (persisted across sessions).
-    pub(crate) recent:      Vec<std::path::PathBuf>,
+    pub(crate) recent: Vec<std::path::PathBuf>,
     /// Crop export mode: `true` = one file per region, `false` = concatenate
     /// kept regions into one file.  Chosen in the crop panel's export options.
     pub(crate) export_per_region: bool,
     /// In-flight export: (document being saved, result receiver).
-    pub(crate) saving:      Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    pub(crate) saving: Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
-    pub(crate) save_error:  Option<String>,
+    pub(crate) save_error: Option<String>,
     /// Developer performance overlay (only built with the `dev-profiler` feature).
     #[cfg(feature = "dev-profiler")]
-    pub(crate) profiler:    crate::profiler::ProfilerHud,
+    pub(crate) profiler: crate::profiler::ProfilerHud,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self {
-            documents:   Vec::new(),
+            documents: Vec::new(),
             next_doc_id: 0,
-            tree:        egui_tiles::Tree::empty("plots"),
-            focused:     None,
-            show_info:   false,
+            tree: egui_tiles::Tree::empty("plots"),
+            focused: None,
+            show_info: false,
             show_annotations: false,
             sidebar_collapsed: false,
-            sections:    side_panel::Sections::default(),
+            sections: side_panel::Sections::default(),
             tool_sections: crate::ui::tools_panel::ToolSections::default(),
-            ch_edit_idx:   None,
-            ch_edit_buf:   String::new(),
+            ch_edit_idx: None,
+            ch_edit_buf: String::new(),
             ch_edit_focus: false,
-            show_crops:     false,
-            crop_buf_id:    None,
-            crop_name_buf:  String::new(),
+            show_crops: false,
+            crop_buf_id: None,
+            crop_name_buf: String::new(),
             crop_start_buf: 0.0,
-            crop_end_buf:   0.0,
-            show_filters:     false,
-            show_montage:     false,
-            show_preprocess:  false,
+            crop_end_buf: 0.0,
+            show_filters: false,
+            show_montage: false,
+            show_preprocess: false,
             preprocess_rate_buf: 128.0,
-            montage_pair_a:   0,
-            montage_pair_b:   1,
-            filter_selected:  None,
-            filter_buf_for:   None,
+            montage_pair_a: 0,
+            montage_pair_b: 1,
+            filter_selected: None,
+            filter_buf_for: None,
             filter_cutoff_buf: 1.0,
-            filter_low_buf:    1.0,
-            filter_high_buf:   40.0,
-            filter_freq_buf:   50.0,
-            filter_q_buf:      30.0,
-            filter_order_buf:  2,
+            filter_low_buf: 1.0,
+            filter_high_buf: 40.0,
+            filter_freq_buf: 50.0,
+            filter_q_buf: 30.0,
+            filter_order_buf: 2,
             plot_mode: crate::ui::PlotMode::default(),
             ann_pending_onset: None,
             crop_pending: None,
-            ann_buf_id:       None,
-            ann_onset_buf:    0.0,
-            ann_label_buf:    String::new(),
+            ann_buf_id: None,
+            ann_onset_buf: 0.0,
+            ann_label_buf: String::new(),
             ann_duration_buf: 0.0,
-            recent:      Vec::new(),
+            recent: Vec::new(),
             export_per_region: false,
-            saving:      None,
-            save_error:  None,
+            saving: None,
+            save_error: None,
             #[cfg(feature = "dev-profiler")]
-            profiler:    crate::profiler::ProfilerHud::default(),
+            profiler: crate::profiler::ProfilerHud::default(),
         }
     }
 }
@@ -176,25 +184,28 @@ impl Default for App {
 /// Toolbar summary derived from the focused pane.
 #[derive(Default)]
 struct FocusInfo {
-    has_file:            bool,
-    annotations_ready:   bool,
+    has_file: bool,
+    annotations_ready: bool,
     annotations_loading: bool,
-    can_undo:            bool,
-    can_redo:            bool,
-    dirty:               bool,
-    filters_active:      bool,
-    montage_active:      bool,
-    preprocess_active:   bool,
-    topo_focused:        bool,
-    topo_spinning:       bool,
-    uv_per_div:          f64,
-    cache:               Option<Arc<PlotCache>>,
+    can_undo: bool,
+    can_redo: bool,
+    dirty: bool,
+    filters_active: bool,
+    montage_active: bool,
+    preprocess_active: bool,
+    topo_focused: bool,
+    topo_spinning: bool,
+    uv_per_div: f64,
+    cache: Option<Arc<PlotCache>>,
 }
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(RECENT_KEY, self.recent_blob());
-        storage.set_string(SIDEBAR_KEY, if self.sidebar_collapsed { "1" } else { "0" }.to_string());
+        storage.set_string(
+            SIDEBAR_KEY,
+            if self.sidebar_collapsed { "1" } else { "0" }.to_string(),
+        );
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -246,12 +257,17 @@ impl App {
         for doc in &mut self.documents {
             // Read sfreq + channel names first so the source borrow is released
             // before the &mut self call.
-            let Some((sf, names)) = doc.source.as_ref()
-                .map(|s| (s.sfreq(), s.channel_names().to_vec())) else { continue };
+            let Some((sf, names)) = doc
+                .source
+                .as_ref()
+                .map(|s| (s.sfreq(), s.channel_names().to_vec()))
+            else {
+                continue;
+            };
             if doc.sync_processing(sf, &names) {
-                doc.overview    = None;
+                doc.overview = None;
                 doc.overview_rx = None;
-                doc.row_height  = None;
+                doc.row_height = None;
                 reprocessed.push(doc.id);
             }
         }
@@ -263,7 +279,7 @@ impl App {
                         // lands (avoids a blank flash); force a re-decode by
                         // marking the decoded window stale.
                         view.decoded_window = (f64::INFINITY, f64::INFINITY);
-                        view.decode_rx      = None;
+                        view.decode_rx = None;
                         view.pending_window = None;
                     }
                 }
@@ -271,20 +287,46 @@ impl App {
             ctx.request_repaint();
         }
 
-        for tile in self.tree.tiles.tiles_mut() {
-            if let Tile::Pane(Pane::Plot(view)) = tile {
-                view.poll_window_decode(ctx);
+        {
+            // A landed decode reports its row height so we can fix the document's
+            // canonical vertical scale the first time — the sync path sets it
+            // inline, but an async first paint (cold load) can only do it here.
+            let Self {
+                tree, documents, ..
+            } = self;
+            for tile in tree.tiles.tiles_mut() {
+                if let Tile::Pane(Pane::Plot(view)) = tile {
+                    if let Some(row_h) = view.poll_window_decode(ctx) {
+                        if let Some(doc) = documents.iter_mut().find(|d| d.id == view.doc) {
+                            doc.row_height.get_or_insert(row_h);
+                        }
+                    }
+                }
             }
         }
         let visible = self.tree.active_tiles();
-        let Self { tree, documents, .. } = self;
+        let Self {
+            tree, documents, ..
+        } = self;
         for tid in visible {
             if let Some(Tile::Pane(Pane::Plot(view))) = tree.tiles.get_mut(tid) {
                 let doc_id = view.doc;
                 if let Some(doc) = documents.iter_mut().find(|d| d.id == doc_id) {
                     if doc.source.is_some() {
                         view.update_window(doc);
-                        doc.ensure_overview();
+                        // Defer the whole-file overview (a full-file read) until
+                        // the first detail window is on screen, so on a large
+                        // cold file the overview's big read doesn't starve the
+                        // initial visible decode (which is all the user needs to
+                        // see the plot).  Small files build eagerly — cheap, and
+                        // their initial view may itself be the near-full overview.
+                        let small_file = doc
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.window_bytes(0.0, s.duration_s()) <= SYNC_BYTES);
+                        if small_file || view.cache.is_some() {
+                            doc.ensure_overview();
+                        }
                         doc.ensure_annotations();
                     }
                 }
@@ -342,7 +384,9 @@ impl App {
         for tile in self.tree.tiles.tiles() {
             if let Tile::Pane(Pane::Plot(view)) = tile {
                 n_panes += 1;
-                if view.decode_rx.is_some() { n_pending += 1; }
+                if view.decode_rx.is_some() {
+                    n_pending += 1;
+                }
                 if let Some(c) = &view.cache {
                     let ptr = Arc::as_ptr(c);
                     if !seen.contains(&ptr) {
@@ -353,23 +397,25 @@ impl App {
             }
         }
         let focus = self.focused_view().map(|v| {
-            let (ch, pts) = v.cache.as_deref()
+            let (ch, pts) = v
+                .cache
+                .as_deref()
                 .map_or((0, 0), |c| (c.n_channels, c.timestamps.len()));
             let span = match v.decoded_window {
                 (ws, we) if ws.is_finite() && we.is_finite() => we - ws,
                 _ => 0.0,
             };
             crate::profiler::FocusStats {
-                channels:      ch,
-                points:        pts,
+                channels: ch,
+                points: pts,
                 window_span_s: span,
-                view_width_s:  v.view_width,
+                view_width_s: v.view_width,
             }
         });
         crate::profiler::Stats {
-            n_docs:      self.documents.len(),
+            n_docs: self.documents.len(),
             n_panes,
-            n_visible:   self.tree.active_tiles().len(),
+            n_visible: self.tree.active_tiles().len(),
             n_pending,
             cache_bytes,
             focus,
@@ -382,7 +428,9 @@ impl App {
     /// Both the focused document and its view, mutably (disjoint fields).
     fn focused_doc_view_mut(&mut self) -> Option<(&mut Document, &mut PlotView)> {
         let tile = self.focused?;
-        let Self { tree, documents, .. } = self;
+        let Self {
+            tree, documents, ..
+        } = self;
         let view = match tree.tiles.get_mut(tile)? {
             Tile::Pane(p) => p.as_plot_mut()?,
             _ => return None,
@@ -396,7 +444,11 @@ impl App {
     fn focus_info(&self) -> FocusInfo {
         let mut fi = FocusInfo::default();
         if let (Some(view), Some(doc)) = (self.focused_view(), self.focused_doc()) {
-            let row_h = view.cache.as_deref().map(|c| c.row_height_uv).unwrap_or(100.0);
+            let row_h = view
+                .cache
+                .as_deref()
+                .map(|c| c.row_height_uv)
+                .unwrap_or(100.0);
             fi.uv_per_div = row_h / view.amplitude;
             fi.cache = view.cache.clone();
             fi.has_file = doc.info.is_some();
@@ -419,44 +471,67 @@ impl App {
 
     fn show_toolbar(&self, ctx: &egui::Context) -> AppCmd {
         let fi = self.focus_info();
-        crate::ui::toolbar::show(ctx, &crate::ui::toolbar::ToolbarState {
-            has_file:            fi.has_file,
-            annotations_ready:   fi.annotations_ready,
-            annotations_loading: fi.annotations_loading,
-            can_undo:            fi.can_undo,
-            can_redo:            fi.can_redo,
-            annotate_mode:       self.plot_mode == PlotMode::Annotate,
-            crop_mode:           self.plot_mode == PlotMode::Crop,
-            filters_active:      fi.filters_active,
-            montage_active:      fi.montage_active,
-            preprocess_active:   fi.preprocess_active,
-            topo_focused:        fi.topo_focused,
-            topo_spinning:       fi.topo_spinning,
-            dirty:               fi.dirty,
-            saving:              self.saving.is_some(),
-            cache:               fi.cache.as_deref(),
-            uv_per_div:          fi.uv_per_div,
-            recent:              &self.recent,
-        })
+        crate::ui::toolbar::show(
+            ctx,
+            &crate::ui::toolbar::ToolbarState {
+                has_file: fi.has_file,
+                annotations_ready: fi.annotations_ready,
+                annotations_loading: fi.annotations_loading,
+                can_undo: fi.can_undo,
+                can_redo: fi.can_redo,
+                annotate_mode: self.plot_mode == PlotMode::Annotate,
+                crop_mode: self.plot_mode == PlotMode::Crop,
+                filters_active: fi.filters_active,
+                montage_active: fi.montage_active,
+                preprocess_active: fi.preprocess_active,
+                topo_focused: fi.topo_focused,
+                topo_spinning: fi.topo_spinning,
+                dirty: fi.dirty,
+                saving: self.saving.is_some(),
+                cache: fi.cache.as_deref(),
+                uv_per_div: fi.uv_per_div,
+                recent: &self.recent,
+            },
+        )
     }
 
     fn apply_toolbar_cmd(&mut self, cmd: AppCmd) {
-        if cmd.open_file { self.open_file(); }
+        if cmd.open_file {
+            self.open_file();
+        }
         if let Some(idx) = cmd.open_recent {
             if let Some(path) = self.recent.get(idx).cloned() {
                 self.open_paths(vec![path]);
             }
         }
-        if cmd.toggle_sidebar { self.sidebar_collapsed = !self.sidebar_collapsed; }
-        if cmd.save { self.request_export(); }
-        if cmd.toggle_info { self.show_info = !self.show_info; }
-        if cmd.toggle_annotations { self.show_annotations = !self.show_annotations; }
-        if cmd.toggle_crops { self.show_crops = !self.show_crops; }
-        if cmd.toggle_filters { self.show_filters = !self.show_filters; }
-        if cmd.toggle_montage { self.show_montage = !self.show_montage; }
-        if cmd.toggle_preprocess { self.show_preprocess = !self.show_preprocess; }
+        if cmd.toggle_sidebar {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+        if cmd.save {
+            self.request_export();
+        }
+        if cmd.toggle_info {
+            self.show_info = !self.show_info;
+        }
+        if cmd.toggle_annotations {
+            self.show_annotations = !self.show_annotations;
+        }
+        if cmd.toggle_crops {
+            self.show_crops = !self.show_crops;
+        }
+        if cmd.toggle_filters {
+            self.show_filters = !self.show_filters;
+        }
+        if cmd.toggle_montage {
+            self.show_montage = !self.show_montage;
+        }
+        if cmd.toggle_preprocess {
+            self.show_preprocess = !self.show_preprocess;
+        }
         if cmd.open_topomap {
-            if let Some(id) = self.focused_doc_id() { self.add_topo_pane(id); }
+            if let Some(id) = self.focused_doc_id() {
+                self.add_topo_pane(id);
+            }
         }
         if cmd.topo_reset {
             if let Some(t) = self.focused_topo_mut() {
@@ -465,7 +540,9 @@ impl App {
             }
         }
         if cmd.topo_autorotate {
-            if let Some(t) = self.focused_topo_mut() { t.spin = !t.spin; }
+            if let Some(t) = self.focused_topo_mut() {
+                t.spin = !t.spin;
+            }
         }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
@@ -485,25 +562,43 @@ impl App {
             self.ann_pending_onset = None;
             self.crop_pending = None;
         }
-        if cmd.undo || cmd.redo { self.ann_buf_id = None; }
-        if cmd.undo { if let Some(d) = self.focused_doc_mut() { d.undo(); } }
-        if cmd.redo { if let Some(d) = self.focused_doc_mut() { d.redo(); } }
+        if cmd.undo || cmd.redo {
+            self.ann_buf_id = None;
+        }
+        if cmd.undo {
+            if let Some(d) = self.focused_doc_mut() {
+                d.undo();
+            }
+        }
+        if cmd.redo {
+            if let Some(d) = self.focused_doc_mut() {
+                d.redo();
+            }
+        }
 
         if let Some(view) = self.focused_view_mut() {
             let (dur, min_view, max_scroll) = view_bounds(view);
-            if let Some(f) = cmd.amp_multiply { view.amplitude *= f; }
+            if let Some(f) = cmd.amp_multiply {
+                view.amplitude *= f;
+            }
             if let Some((factor, anchor)) = cmd.zoom {
                 let ax = view.view_x0 + anchor * view.view_width;
                 view.view_width = (view.view_width * factor).clamp(min_view, dur);
                 view.view_x0 = ax - anchor * view.view_width;
             }
-            if let Some(frac) = cmd.pan { view.view_x0 += frac * view.view_width; }
+            if let Some(frac) = cmd.pan {
+                view.view_x0 += frac * view.view_width;
+            }
             if let Some(step) = cmd.ch_step {
-                let new = (view.ch_scroll as i64 + step as i64).clamp(0, max_scroll as i64) as usize;
+                let new =
+                    (view.ch_scroll as i64 + step as i64).clamp(0, max_scroll as i64) as usize;
                 view.ch_scroll = new;
                 view.ch_scroll_f = new as f64;
             }
-            if cmd.fit_time { view.view_x0 = 0.0; view.view_width = dur; }
+            if cmd.fit_time {
+                view.view_x0 = 0.0;
+                view.view_width = dur;
+            }
         }
     }
 
@@ -513,12 +608,14 @@ impl App {
         // conflict with mutating `self.sections`.
         let mut sections = self.sections;
 
-        let active = self.focused_doc_id()
+        let active = self
+            .focused_doc_id()
             .and_then(|id| self.documents.iter().position(|d| d.id == id))
             .unwrap_or(usize::MAX);
 
         // Source channel names of the focused file (owned, for edit closures).
-        let src_names: Vec<String> = self.focused_view()
+        let src_names: Vec<String> = self
+            .focused_view()
             .and_then(|v| v.cache.as_deref())
             .map(|c| c.channel_names.clone())
             .unwrap_or_default();
@@ -526,34 +623,58 @@ impl App {
 
         // Build the channel-edit rows (name, visible, on_screen) in display order.
         // `on_screen` marks the visible rows currently scrolled into the plot.
-        let chan_rows: Vec<(String, bool, bool)> = self.focused_doc().map(|doc| {
-            let list: Vec<(String, bool)> = match &doc.edits.channels {
-                Some(c) => c.iter().map(|e| (e.name.clone(), e.visible)).collect(),
-                None => src_names.iter().map(|n| (n.clone(), true)).collect(),
-            };
-            let mut vis_k = 0usize;
-            list.into_iter().map(|(name, visible)| {
-                let on = visible && vis_k >= ch_scroll && vis_k < ch_scroll + N_VISIBLE;
-                if visible { vis_k += 1; }
-                (name, visible, on)
-            }).collect()
-        }).unwrap_or_default();
+        let chan_rows: Vec<(String, bool, bool)> = self
+            .focused_doc()
+            .map(|doc| {
+                let list: Vec<(String, bool)> = match &doc.edits.channels {
+                    Some(c) => c.iter().map(|e| (e.name.clone(), e.visible)).collect(),
+                    None => src_names.iter().map(|n| (n.clone(), true)).collect(),
+                };
+                let mut vis_k = 0usize;
+                list.into_iter()
+                    .map(|(name, visible)| {
+                        let on = visible && vis_k >= ch_scroll && vis_k < ch_scroll + N_VISIBLE;
+                        if visible {
+                            vis_k += 1;
+                        }
+                        (name, visible, on)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Owned file rows so no `self` borrow is held during `show`.
-        let file_rows: Vec<(String, bool, bool, bool)> = self.documents.iter().map(|d| (
-            d.file_name.clone().unwrap_or_else(|| "(unnamed)".into()),
-            d.loading.is_some(), d.error.is_some(), d.dirty,
-        )).collect();
+        let file_rows: Vec<(String, bool, bool, bool)> = self
+            .documents
+            .iter()
+            .map(|d| {
+                (
+                    d.file_name.clone().unwrap_or_else(|| "(unnamed)".into()),
+                    d.loading.is_some(),
+                    d.error.is_some(),
+                    d.dirty,
+                )
+            })
+            .collect();
 
         let res = {
-            let files: Vec<side_panel::FileEntry> = file_rows.iter()
+            let files: Vec<side_panel::FileEntry> = file_rows
+                .iter()
                 .map(|(name, loading, failed, dirty)| side_panel::FileEntry {
-                    name, loading: *loading, failed: *failed, dirty: *dirty,
-                }).collect();
-            let channels: Vec<side_panel::ChannelRow> = chan_rows.iter()
+                    name,
+                    loading: *loading,
+                    failed: *failed,
+                    dirty: *dirty,
+                })
+                .collect();
+            let channels: Vec<side_panel::ChannelRow> = chan_rows
+                .iter()
                 .map(|(name, visible, on_screen)| side_panel::ChannelRow {
-                    name, visible: *visible, on_screen: *on_screen,
-                }).collect();
+                    name,
+                    visible: *visible,
+                    on_screen: *on_screen,
+                })
+                .collect();
             let data = side_panel::SidePanelData {
                 files: &files,
                 active_file: active,
@@ -561,8 +682,8 @@ impl App {
                 channel_edit: self.ch_edit_idx,
             };
             let mut bufs = side_panel::PanelBuffers {
-                ch_name:    &mut self.ch_edit_buf,
-                ch_focus:   self.ch_edit_focus,
+                ch_name: &mut self.ch_edit_buf,
+                ch_focus: self.ch_edit_focus,
             };
             side_panel::show(ctx, &data, &mut sections, &mut bufs)
         };
@@ -591,17 +712,26 @@ impl App {
         // ── Channels (undoable; init the edit list on first change) ───────────
         if let Some(i) = res.channel_toggle {
             if let Some(doc) = self.focused_doc_mut() {
-                doc.commit(|e| { e.ensure_channels(&src_names); e.toggle_channel(i); });
+                doc.commit(|e| {
+                    e.ensure_channels(&src_names);
+                    e.toggle_channel(i);
+                });
             }
         }
         if let Some(visible) = res.channel_set_all {
             if let Some(doc) = self.focused_doc_mut() {
-                doc.commit(|e| { e.ensure_channels(&src_names); e.set_all_channels_visible(visible); });
+                doc.commit(|e| {
+                    e.ensure_channels(&src_names);
+                    e.set_all_channels_visible(visible);
+                });
             }
         }
         if let Some((from, to)) = res.channel_reorder {
             if let Some(doc) = self.focused_doc_mut() {
-                doc.commit(|e| { e.ensure_channels(&src_names); e.reorder_channel(from, to); });
+                doc.commit(|e| {
+                    e.ensure_channels(&src_names);
+                    e.reorder_channel(from, to);
+                });
             }
         }
         if let Some(i) = res.channel_jump {
@@ -618,15 +748,18 @@ impl App {
             }
         }
         if let Some(i) = res.channel_begin_rename {
-            self.ch_edit_idx   = Some(i);
-            self.ch_edit_buf   = chan_rows.get(i).map(|r| r.0.clone()).unwrap_or_default();
+            self.ch_edit_idx = Some(i);
+            self.ch_edit_buf = chan_rows.get(i).map(|r| r.0.clone()).unwrap_or_default();
             self.ch_edit_focus = true;
         }
         if let Some((i, name)) = res.channel_commit_rename {
             let changed = chan_rows.get(i).is_some_and(|r| r.0 != name);
             if changed {
                 if let Some(doc) = self.focused_doc_mut() {
-                    doc.commit(|e| { e.ensure_channels(&src_names); e.set_channel_name(i, name); });
+                    doc.commit(|e| {
+                        e.ensure_channels(&src_names);
+                        e.set_channel_name(i, name);
+                    });
                 }
             }
             self.ch_edit_idx = None;
@@ -650,7 +783,15 @@ impl App {
 
         let topo_inputs = self.build_topo_inputs();
         {
-            let Self { tree, documents, ann_pending_onset, crop_pending, focused, plot_mode, .. } = self;
+            let Self {
+                tree,
+                documents,
+                ann_pending_onset,
+                crop_pending,
+                focused,
+                plot_mode,
+                ..
+            } = self;
             let mode = *plot_mode;
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut behavior = panes::PaneBehavior {
@@ -677,7 +818,8 @@ impl App {
             visible.contains(&t) && matches!(self.tree.tiles.get(t), Some(Tile::Pane(_)))
         });
         if !ok {
-            self.focused = visible.into_iter()
+            self.focused = visible
+                .into_iter()
                 .find(|t| matches!(self.tree.tiles.get(*t), Some(Tile::Pane(_))));
         }
     }
@@ -704,8 +846,14 @@ impl App {
     /// there are no topomap panes.
     fn build_topo_inputs(&self) -> std::collections::HashMap<DocId, panes::TopoInput> {
         let mut out = std::collections::HashMap::new();
-        let wanted: std::collections::HashSet<DocId> = self.tree.tiles.tiles()
-            .filter_map(|t| match t { Tile::Pane(Pane::Topo(v)) => Some(v.doc), _ => None })
+        let wanted: std::collections::HashSet<DocId> = self
+            .tree
+            .tiles
+            .tiles()
+            .filter_map(|t| match t {
+                Tile::Pane(Pane::Topo(v)) => Some(v.doc),
+                _ => None,
+            })
             .collect();
         if wanted.is_empty() {
             return out;
@@ -720,10 +868,17 @@ impl App {
                     // plot, else the view centre.  A hovered view overrides a
                     // previously-recorded (non-hovered) one for the same document.
                     if v.hover_time.is_some() || !out.contains_key(&v.doc) {
-                        let t = v.hover_time
+                        let t = v
+                            .hover_time
                             .unwrap_or(v.view_x0 + v.view_width * 0.5)
                             .clamp(0.0, cache.duration_s);
-                        out.insert(v.doc, panes::TopoInput { time: t, cache: cache.clone() });
+                        out.insert(
+                            v.doc,
+                            panes::TopoInput {
+                                time: t,
+                                cache: cache.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -748,7 +903,10 @@ impl App {
             self.tree.make_active(|t, _| t == tid);
             return;
         }
-        let pane_id = self.tree.tiles.insert_pane(Pane::Topo(TopoView::new(doc_id)));
+        let pane_id = self
+            .tree
+            .tiles
+            .insert_pane(Pane::Topo(TopoView::new(doc_id)));
         match self.tree.root {
             // Wrap the current root and the topomap in a horizontal split.
             Some(root) => {
@@ -814,7 +972,9 @@ impl App {
                         ui.colored_label(crate::ui::theme::ERROR, e);
                     }
                 });
-            if !open { self.save_error = None; }
+            if !open {
+                self.save_error = None;
+            }
         }
     }
 
@@ -824,52 +984,88 @@ impl App {
     /// document borrows are released before the editor buffers (other `self`
     /// fields) are borrowed mutably for the panel call.
     fn show_tools_panel(&mut self, ctx: &egui::Context) {
-        let has_file  = self.focused_doc().is_some_and(|d| d.info.is_some());
-        let ann_ready = self.focused_doc().is_some_and(|d| d.annotations_done && d.info.is_some());
+        let has_file = self.focused_doc().is_some_and(|d| d.info.is_some());
+        let ann_ready = self
+            .focused_doc()
+            .is_some_and(|d| d.annotations_done && d.info.is_some());
 
-        let show_info    = self.show_info && has_file;
-        let show_crops   = self.show_crops && has_file;
+        let show_info = self.show_info && has_file;
+        let show_crops = self.show_crops && has_file;
         let show_filters = self.show_filters && has_file;
         let show_montage = self.show_montage && has_file;
         let show_preprocess = self.show_preprocess && has_file;
-        let show_ann     = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_filters || show_montage || show_preprocess || show_ann) { return; }
+        let show_ann = self.show_annotations && ann_ready;
+        if !(show_info || show_crops || show_filters || show_montage || show_preprocess || show_ann)
+        {
+            return;
+        }
 
         // Reseed editor buffers when the selection changed (no-ops otherwise).
-        if show_crops   { self.sync_crop_buffers(); }
-        if show_filters { self.sync_filter_buffers(); }
-        if show_ann     { self.sync_ann_buffers(); }
+        if show_crops {
+            self.sync_crop_buffers();
+        }
+        if show_filters {
+            self.sync_filter_buffers();
+        }
+        if show_ann {
+            self.sync_ann_buffers();
+        }
 
         // ── Owned snapshots (release &self borrows) ───────────────────────────
         let info: Option<crate::ui::FileInfo> = self.focused_doc().and_then(|d| d.info.clone());
         let info_cache: Option<Arc<PlotCache>> = {
             let view_cache = self.focused_view().and_then(|v| v.cache.clone());
-            self.focused_doc().and_then(|d| d.overview.clone()).or(view_cache)
+            self.focused_doc()
+                .and_then(|d| d.overview.clone())
+                .or(view_cache)
         };
-        let duration = self.focused_view().and_then(|v| v.cache.as_deref())
+        let duration = self
+            .focused_view()
+            .and_then(|v| v.cache.as_deref())
             .map_or(0.0, |c| c.duration_s);
 
-        let (crop_owned, crop_selected) = self.focused_doc().map(|doc| {
-            let rows: Vec<(u64, f64, f64, String)> = doc.edits.crops.iter()
-                .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
-                .collect();
-            (rows, doc.crop_selected)
-        }).unwrap_or_default();
+        let (crop_owned, crop_selected) = self
+            .focused_doc()
+            .map(|doc| {
+                let rows: Vec<(u64, f64, f64, String)> = doc
+                    .edits
+                    .crops
+                    .iter()
+                    .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
+                    .collect();
+                (rows, doc.crop_selected)
+            })
+            .unwrap_or_default();
 
-        let (ann_owned, ann_selected) = self.focused_doc().map(|doc| {
-            let rows: Vec<(u64, f64, f64, String)> = doc.edits.annotations.iter()
-                .map(|a| (a.id, a.onset_s, a.duration_s, a.text.clone()))
-                .collect();
-            (rows, doc.selected)
-        }).unwrap_or_default();
+        let (ann_owned, ann_selected) = self
+            .focused_doc()
+            .map(|doc| {
+                let rows: Vec<(u64, f64, f64, String)> = doc
+                    .edits
+                    .annotations
+                    .iter()
+                    .map(|a| (a.id, a.onset_s, a.duration_s, a.text.clone()))
+                    .collect();
+                (rows, doc.selected)
+            })
+            .unwrap_or_default();
 
-        let filter_rows: Vec<crate::ui::filters::FilterRow> = self.focused_doc()
-            .map(|d| d.edits.filters.iter()
-                .map(|f| crate::ui::filters::FilterRow { enabled: f.enabled, kind: f.kind })
-                .collect())
+        let filter_rows: Vec<crate::ui::filters::FilterRow> = self
+            .focused_doc()
+            .map(|d| {
+                d.edits
+                    .filters
+                    .iter()
+                    .map(|f| crate::ui::filters::FilterRow {
+                        enabled: f.enabled,
+                        kind: f.kind,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let filter_selected = self.filter_selected.filter(|&i| i < filter_rows.len());
-        let filter_nyquist = self.focused_doc()
+        let filter_nyquist = self
+            .focused_doc()
             .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
             .unwrap_or(0.0);
 
@@ -877,24 +1073,40 @@ impl App {
         // references index into (not the cache's, which may be montage names).
         let montage_spec: Option<crate::montage::MontageSpec> =
             self.focused_doc().and_then(|d| d.edits.montage.clone());
-        let montage_names: Vec<String> = self.focused_doc()
+        let montage_names: Vec<String> = self
+            .focused_doc()
             .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
             .unwrap_or_default();
 
         // Preprocess snapshot: the source rate + the committed resample/normalize.
-        let (pp_source_hz, pp_resample, pp_normalize) = self.focused_doc().map(|d| {
-            let hz = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
-            (hz, d.edits.preprocess.resample_hz, d.edits.preprocess.normalize)
-        }).unwrap_or((0.0, None, false));
+        let (pp_source_hz, pp_resample, pp_normalize) = self
+            .focused_doc()
+            .map(|d| {
+                let hz = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
+                (
+                    hz,
+                    d.edits.preprocess.resample_hz,
+                    d.edits.preprocess.normalize,
+                )
+            })
+            .unwrap_or((0.0, None, false));
 
-        let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned.iter()
+        let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned
+            .iter()
             .map(|(id, s, e, name)| crate::ui::crop::CropRow {
-                id: *id, start_s: *s, end_s: *e, name,
+                id: *id,
+                start_s: *s,
+                end_s: *e,
+                name,
             })
             .collect();
-        let ann_rows: Vec<crate::ui::annotations::AnnRow> = ann_owned.iter()
+        let ann_rows: Vec<crate::ui::annotations::AnnRow> = ann_owned
+            .iter()
             .map(|(id, onset, dur, text)| crate::ui::annotations::AnnRow {
-                id: *id, onset_s: *onset, duration_s: *dur, text,
+                id: *id,
+                onset_s: *onset,
+                duration_s: *dur,
+                text,
             })
             .collect();
 
@@ -903,51 +1115,79 @@ impl App {
         let res = {
             let Self {
                 tool_sections,
-                crop_name_buf, crop_start_buf, crop_end_buf,
-                filter_cutoff_buf, filter_low_buf, filter_high_buf,
-                filter_freq_buf, filter_q_buf, filter_order_buf,
-                montage_pair_a, montage_pair_b,
+                crop_name_buf,
+                crop_start_buf,
+                crop_end_buf,
+                filter_cutoff_buf,
+                filter_low_buf,
+                filter_high_buf,
+                filter_freq_buf,
+                filter_q_buf,
+                filter_order_buf,
+                montage_pair_a,
+                montage_pair_b,
                 preprocess_rate_buf,
-                ann_onset_buf, ann_label_buf, ann_duration_buf,
+                ann_onset_buf,
+                ann_label_buf,
+                ann_duration_buf,
                 ..
             } = self;
             crate::ui::tools_panel::show(
                 ctx,
                 crate::ui::tools_panel::PanelInput {
-                    show_info,        info: info.as_ref(), info_cache: info_cache.as_deref(),
-                    show_crops,       crop_rows: &crop_rows, crop_selected,
-                    crop_per_region: per_region, duration,
-                    show_filters,     filter_rows: &filter_rows, filter_selected,
+                    show_info,
+                    info: info.as_ref(),
+                    info_cache: info_cache.as_deref(),
+                    show_crops,
+                    crop_rows: &crop_rows,
+                    crop_selected,
+                    crop_per_region: per_region,
+                    duration,
+                    show_filters,
+                    filter_rows: &filter_rows,
+                    filter_selected,
                     filter_nyquist,
-                    show_montage,     montage: crate::ui::montage::MontageView {
-                        spec: montage_spec.as_ref(), channel_names: &montage_names,
+                    show_montage,
+                    montage: crate::ui::montage::MontageView {
+                        spec: montage_spec.as_ref(),
+                        channel_names: &montage_names,
                     },
-                    show_preprocess,  preprocess: crate::ui::preprocess::PreprocessView {
-                        source_hz: pp_source_hz, resample_hz: pp_resample, normalize: pp_normalize,
+                    show_preprocess,
+                    preprocess: crate::ui::preprocess::PreprocessView {
+                        source_hz: pp_source_hz,
+                        resample_hz: pp_resample,
+                        normalize: pp_normalize,
                     },
-                    show_annotations: show_ann, ann_rows: &ann_rows, ann_selected,
+                    show_annotations: show_ann,
+                    ann_rows: &ann_rows,
+                    ann_selected,
                 },
                 tool_sections,
                 crate::ui::tools_panel::Buffers {
                     crop: crate::ui::crop::CropBuffers {
-                        name: crop_name_buf, start: crop_start_buf, end: crop_end_buf,
+                        name: crop_name_buf,
+                        start: crop_start_buf,
+                        end: crop_end_buf,
                     },
                     filter: crate::ui::filters::FilterBuffers {
                         cutoff: filter_cutoff_buf,
-                        low:    filter_low_buf,
-                        high:   filter_high_buf,
-                        freq:   filter_freq_buf,
-                        q:      filter_q_buf,
-                        order:  filter_order_buf,
+                        low: filter_low_buf,
+                        high: filter_high_buf,
+                        freq: filter_freq_buf,
+                        q: filter_q_buf,
+                        order: filter_order_buf,
                     },
                     montage: crate::ui::montage::MontageBuffers {
-                        pair_a: montage_pair_a, pair_b: montage_pair_b,
+                        pair_a: montage_pair_a,
+                        pair_b: montage_pair_b,
                     },
                     preprocess: crate::ui::preprocess::PreprocessBuffers {
                         rate: preprocess_rate_buf,
                     },
                     ann: crate::ui::annotations::EditBuffers {
-                        onset: ann_onset_buf, label: ann_label_buf, duration: ann_duration_buf,
+                        onset: ann_onset_buf,
+                        label: ann_label_buf,
+                        duration: ann_duration_buf,
                     },
                 },
             )
@@ -964,7 +1204,9 @@ impl App {
     /// Apply the preprocess section's actions to the focused document (undoable).
     /// These only affect the exported file, so no re-decode is triggered.
     fn apply_preprocess_actions(&mut self, res: crate::ui::preprocess::PreprocessResult) {
-        let Some(doc) = self.focused_doc_mut() else { return };
+        let Some(doc) = self.focused_doc_mut() else {
+            return;
+        };
         if let Some(hz) = res.set_resample {
             if doc.edits.preprocess.resample_hz != hz {
                 doc.commit(|e| e.set_resample(hz));
@@ -993,32 +1235,47 @@ impl App {
     /// Reseed the crop editor buffers when the selected region changes.
     fn sync_crop_buffers(&mut self) {
         let selected = self.focused_doc().and_then(|d| d.crop_selected);
-        if selected == self.crop_buf_id { return; }
+        if selected == self.crop_buf_id {
+            return;
+        }
         self.crop_buf_id = selected;
-        let vals = selected.and_then(|id| self.focused_doc().and_then(|d| {
-            d.edits.crops.iter().find(|c| c.id == id)
-                .map(|c| (c.start_s, c.end_s, c.name.clone()))
-        }));
+        let vals = selected.and_then(|id| {
+            self.focused_doc().and_then(|d| {
+                d.edits
+                    .crops
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| (c.start_s, c.end_s, c.name.clone()))
+            })
+        });
         if let Some((s, e, name)) = vals {
             self.crop_start_buf = s;
-            self.crop_end_buf   = e;
-            self.crop_name_buf  = name;
+            self.crop_end_buf = e;
+            self.crop_name_buf = name;
         }
     }
 
     /// Apply the crop window's actions to the focused document (all undoable).
     fn apply_crop_actions(&mut self, res: crate::ui::crop::CropResult, duration: f64) {
         // Export-mode preference is app state, not a document edit.
-        if let Some(pr) = res.set_per_region { self.export_per_region = pr; }
-        let Some((doc, view)) = self.focused_doc_view_mut() else { return };
+        if let Some(pr) = res.set_per_region {
+            self.export_per_region = pr;
+        }
+        let Some((doc, view)) = self.focused_doc_view_mut() else {
+            return;
+        };
         if res.add {
             // New region spanning the current view.
             let (a, b) = (view.view_x0, view.view_x0 + view.view_width);
             let mut new_id = None;
             doc.commit(|e| new_id = e.add_crop(a, b, duration, "crop".to_string()));
-            if new_id.is_some() { doc.crop_selected = new_id; }
+            if new_id.is_some() {
+                doc.crop_selected = new_id;
+            }
         }
-        if let Some(id) = res.select { doc.crop_selected = Some(id); }
+        if let Some(id) = res.select {
+            doc.crop_selected = Some(id);
+        }
         if let Some((id, s)) = res.set_start {
             if doc.edits.crops.iter().any(|c| c.id == id && c.start_s != s) {
                 doc.commit(|e| e.set_crop_start(id, s, duration));
@@ -1036,7 +1293,9 @@ impl App {
         }
         if let Some(id) = res.delete {
             doc.commit(|e| e.delete_crop(id));
-            if doc.crop_selected == Some(id) { doc.crop_selected = None; }
+            if doc.crop_selected == Some(id) {
+                doc.crop_selected = None;
+            }
         }
         if let Some(start) = res.jump_to {
             view.view_x0 = start - view.view_width * 0.5;
@@ -1045,24 +1304,32 @@ impl App {
 
     /// Reseed the filter editor buffers when the selected filter changes.
     fn sync_filter_buffers(&mut self) {
-        if self.filter_selected == self.filter_buf_for { return; }
+        if self.filter_selected == self.filter_buf_for {
+            return;
+        }
         self.filter_buf_for = self.filter_selected;
-        let kind = self.filter_selected.and_then(|i| self.focused_doc()
-            .and_then(|d| d.edits.filters.get(i).map(|f| f.kind)));
+        let kind = self.filter_selected.and_then(|i| {
+            self.focused_doc()
+                .and_then(|d| d.edits.filters.get(i).map(|f| f.kind))
+        });
         match kind {
             Some(crate::dsp::FilterKind::HighPass { cutoff_hz, order })
             | Some(crate::dsp::FilterKind::LowPass { cutoff_hz, order }) => {
                 self.filter_cutoff_buf = cutoff_hz;
-                self.filter_order_buf  = order;
+                self.filter_order_buf = order;
             }
-            Some(crate::dsp::FilterKind::BandPass { low_hz, high_hz, order }) => {
-                self.filter_low_buf   = low_hz;
-                self.filter_high_buf  = high_hz;
+            Some(crate::dsp::FilterKind::BandPass {
+                low_hz,
+                high_hz,
+                order,
+            }) => {
+                self.filter_low_buf = low_hz;
+                self.filter_high_buf = high_hz;
                 self.filter_order_buf = order;
             }
             Some(crate::dsp::FilterKind::Notch { freq_hz, q }) => {
                 self.filter_freq_buf = freq_hz;
-                self.filter_q_buf    = q;
+                self.filter_q_buf = q;
             }
             None => {}
         }
@@ -1072,9 +1339,13 @@ impl App {
     /// Each commit changes `edits.filters`, which `poll_background` detects next
     /// frame to rebuild the chain and re-decode.
     fn apply_filter_actions(&mut self, res: crate::ui::filters::FiltersResult) {
-        if let Some(i) = res.select { self.filter_selected = Some(i); }
+        if let Some(i) = res.select {
+            self.filter_selected = Some(i);
+        }
 
-        let Some(doc) = self.focused_doc_mut() else { return };
+        let Some(doc) = self.focused_doc_mut() else {
+            return;
+        };
         let mut new_sel: Option<Option<usize>> = None;
 
         if let Some(kind) = res.add {
@@ -1093,28 +1364,39 @@ impl App {
             doc.commit(|e| e.delete_filter(i));
             new_sel = Some(None);
         }
-        if let Some(ns) = new_sel { self.filter_selected = ns; }
+        if let Some(ns) = new_sel {
+            self.filter_selected = ns;
+        }
     }
 
     /// Reseed the editor buffers whenever the selected annotation changes.
     fn sync_ann_buffers(&mut self) {
         let selected = self.focused_doc().and_then(|d| d.selected);
-        if selected == self.ann_buf_id { return; }
+        if selected == self.ann_buf_id {
+            return;
+        }
         self.ann_buf_id = selected;
-        let vals = selected.and_then(|id| self.focused_doc().and_then(|d| {
-            d.edits.annotations.iter().find(|a| a.id == id)
-                .map(|a| (a.onset_s, a.text.clone(), a.duration_s))
-        }));
+        let vals = selected.and_then(|id| {
+            self.focused_doc().and_then(|d| {
+                d.edits
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| (a.onset_s, a.text.clone(), a.duration_s))
+            })
+        });
         if let Some((onset, text, dur)) = vals {
-            self.ann_onset_buf    = onset;
-            self.ann_label_buf    = text;
+            self.ann_onset_buf = onset;
+            self.ann_label_buf = text;
             self.ann_duration_buf = dur;
         }
     }
 
     /// Apply the annotations window's emitted actions to the focused document.
     fn apply_annotation_actions(&mut self, res: crate::ui::annotations::AnnotationsResult) {
-        let Some((doc, view)) = self.focused_doc_view_mut() else { return };
+        let Some((doc, view)) = self.focused_doc_view_mut() else {
+            return;
+        };
 
         if res.add {
             let onset = view.view_x0;
@@ -1122,25 +1404,44 @@ impl App {
             doc.commit(|e| e.add_annotation(onset, "marker".to_string()));
             doc.selected = Some(new_id);
         }
-        if let Some(id) = res.select { doc.selected = Some(id); }
+        if let Some(id) = res.select {
+            doc.selected = Some(id);
+        }
         if let Some((id, onset)) = res.set_onset {
-            if doc.edits.annotations.iter().any(|a| a.id == id && a.onset_s != onset) {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.onset_s != onset)
+            {
                 doc.commit(|e| e.set_onset(id, onset));
             }
         }
         if let Some((id, text)) = res.set_text {
-            if doc.edits.annotations.iter().any(|a| a.id == id && a.text != text) {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.text != text)
+            {
                 doc.commit(|e| e.set_text(id, text));
             }
         }
         if let Some((id, dur)) = res.set_duration {
-            if doc.edits.annotations.iter().any(|a| a.id == id && a.duration_s != dur) {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.duration_s != dur)
+            {
                 doc.commit(|e| e.set_duration(id, dur));
             }
         }
         if let Some(id) = res.delete {
             doc.commit(|e| e.delete(id));
-            if doc.selected == Some(id) { doc.selected = None; }
+            if doc.selected == Some(id) {
+                doc.selected = None;
+            }
         }
         if let Some(onset) = res.jump_to {
             view.view_x0 = onset - view.view_width * 0.5;
@@ -1154,18 +1455,28 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::F12)) {
             self.profiler.toggle();
         }
-        if ctx.wants_keyboard_input() { return; }
-        let (amp_up, amp_down, delete, save) = ctx.input(|i| (
-            i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-            i.key_pressed(egui::Key::Minus),
-            i.key_pressed(egui::Key::Delete),
-            i.modifiers.command && i.key_pressed(egui::Key::S),
-        ));
-        if save { self.request_export(); }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (amp_up, amp_down, delete, save) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                i.key_pressed(egui::Key::Minus),
+                i.key_pressed(egui::Key::Delete),
+                i.modifiers.command && i.key_pressed(egui::Key::S),
+            )
+        });
+        if save {
+            self.request_export();
+        }
         let annotate = self.plot_mode == PlotMode::Annotate;
         if let Some(view) = self.focused_view_mut() {
-            if amp_up   { view.amplitude *= 1.25; }
-            if amp_down { view.amplitude /= 1.25; }
+            if amp_up {
+                view.amplitude *= 1.25;
+            }
+            if amp_down {
+                view.amplitude /= 1.25;
+            }
         }
         if annotate && delete {
             if let Some(doc) = self.focused_doc_mut() {
@@ -1180,10 +1491,16 @@ impl App {
 
 /// (duration, min_view, max_scroll) bounds for a view, from its current cache.
 fn view_bounds(view: &PlotView) -> (f64, f64, usize) {
-    let (dur, sfreq, n) = view.cache.as_deref()
+    let (dur, sfreq, n) = view
+        .cache
+        .as_deref()
         .map(|c| (c.duration_s, c.sfreq, c.n_channels))
         .unwrap_or((1.0, 1.0, 0));
-    let min_view = if sfreq > 0.0 { (20.0 / sfreq as f64).min(dur) } else { dur * 1e-4 };
+    let min_view = if sfreq > 0.0 {
+        (20.0 / sfreq as f64).min(dur)
+    } else {
+        dur * 1e-4
+    };
     (dur, min_view, n.saturating_sub(N_VISIBLE))
 }
 

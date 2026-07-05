@@ -222,6 +222,10 @@ impl BdfReader {
         let mmap = unsafe { Mmap::map(&file).context("mmapping BDF file")? };
         // The overview reads the whole file front-to-back; hint the kernel to
         // read ahead aggressively.  Best-effort — ignore if unsupported.
+        // (Measured: on a cold large file the initial detail decode is bound by
+        // first-touch page-fault latency, not readahead — a 190 KB read alone
+        // took ~3 s while a 1 GB sequential scan took ~0.7 s — so this hint does
+        // not affect first-paint time either way.)
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
 

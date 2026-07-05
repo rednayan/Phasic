@@ -37,3 +37,16 @@ criterion = "0.5"
 [[bench]]
 name = "kernels"
 harness = false
+
+# Phase 1 release tuning.  Thin LTO enables cross-crate inlining; a single
+# codegen unit lets the optimizer see the whole crate at once (better inlining /
+# vectorization) at the cost of slower, non-parallel compiles.  Applied to
+# `bench` too (it does NOT inherit from `release`) so the microbenchmarks build
+# with the same settings as the shipped binary and the measured delta is real.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

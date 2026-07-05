@@ -116,6 +116,13 @@ pub struct ProfilerHud {
     scratch:     Vec<f32>, // reused so the HUD's own percentile sort allocates nothing
     prev_count:  u64,
     prev_bytes:  u64,
+    // Once-per-second stderr log accumulators (so you needn't read the overlay
+    // live — redirect stderr to a file and scroll while it records).
+    last_log_t:     f64,
+    acc_frames:     u32,
+    acc_alloc:      u64,
+    acc_alloc_peak: u64,
+    acc_bytes:      u64,
 }
 
 impl Default for ProfilerHud {
@@ -126,6 +133,11 @@ impl Default for ProfilerHud {
             scratch:    Vec::with_capacity(SAMPLES),
             prev_count: 0,
             prev_bytes: 0,
+            last_log_t:     0.0,
+            acc_frames:     0,
+            acc_alloc:      0,
+            acc_alloc_peak: 0,
+            acc_bytes:      0,
         }
     }
 }
@@ -149,10 +161,35 @@ impl ProfilerHud {
         self.prev_bytes = bytes;
         let live = LIVE_BYTES.load(Ordering::Relaxed);
 
-        if !self.visible { return; }
-
         let (last_ms, mean_ms, p95_ms, max_ms) = self.frame_stats();
         let fps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
+
+        // Emit a summary line to stderr once per second, aggregating the frames
+        // since the last emit (so alloc/frame is a mean + peak, not one noisy
+        // sample).  Redirect with `2> profile.log` to record a scroll session.
+        self.acc_frames     += 1;
+        self.acc_alloc      += d_count;
+        self.acc_alloc_peak  = self.acc_alloc_peak.max(d_count);
+        self.acc_bytes      += d_bytes;
+        let now = ctx.input(|i| i.time);
+        if now - self.last_log_t >= 1.0 {
+            let f = self.acc_frames.max(1) as u64;
+            let (ch, pts) = stats.focus.as_ref().map_or((0, 0), |x| (x.channels, x.points));
+            eprintln!(
+                "[hud] fps={fps:.1} frame_ms mean={mean_ms:.2} p95={p95_ms:.2} max={max_ms:.2} \
+                 alloc/frame mean={} peak={} bytes/frame={} heap={} cache={} ch={ch} pts={pts}",
+                self.acc_alloc / f, self.acc_alloc_peak,
+                fmt_bytes((self.acc_bytes / f) as usize), fmt_bytes(live),
+                fmt_bytes(stats.cache_bytes),
+            );
+            self.last_log_t     = now;
+            self.acc_frames     = 0;
+            self.acc_alloc      = 0;
+            self.acc_alloc_peak = 0;
+            self.acc_bytes      = 0;
+        }
+
+        if !self.visible { return; }
 
         egui::Area::new(egui::Id::new("dev_profiler_hud"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 40.0))
@@ -165,7 +202,7 @@ impl ProfilerHud {
                         ui.set_width(232.0);
                         ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
 
-                        heading(ui, "▌ PROFILER  (F12)");
+                        heading(ui, "▌ PROFILER  (F12) · log→stderr 1/s");
                         row(ui, "fps",        &format!("{fps:6.1}"));
                         row(ui, "frame last", &format!("{last_ms:6.2} ms"));
                         row(ui, "frame mean", &format!("{mean_ms:6.2} ms"));
