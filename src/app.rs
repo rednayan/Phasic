@@ -211,16 +211,6 @@ struct FocusInfo {
     can_undo: bool,
     can_redo: bool,
     dirty: bool,
-    filters_active: bool,
-    montage_active: bool,
-    badchannels_active: bool,
-    preprocess_active: bool,
-    topo_focused: bool,
-    topo_spinning: bool,
-    spectrum_focused: bool,
-    spectrogram_focused: bool,
-    uv_per_div: f64,
-    cache: Option<Arc<PlotCache>>,
 }
 
 impl eframe::App for App {
@@ -428,43 +418,6 @@ impl App {
             _ => None,
         }
     }
-    fn focused_topo(&self) -> Option<&TopoView> {
-        match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(Pane::Topo(v)) => Some(v),
-            _ => None,
-        }
-    }
-    fn focused_topo_mut(&mut self) -> Option<&mut TopoView> {
-        match self.tree.tiles.get_mut(self.focused?)? {
-            Tile::Pane(Pane::Topo(v)) => Some(v),
-            _ => None,
-        }
-    }
-    fn focused_spectrum(&self) -> Option<&SpectrumView> {
-        match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(Pane::Spectrum(v)) => Some(v),
-            _ => None,
-        }
-    }
-    fn focused_spectrum_mut(&mut self) -> Option<&mut SpectrumView> {
-        match self.tree.tiles.get_mut(self.focused?)? {
-            Tile::Pane(Pane::Spectrum(v)) => Some(v),
-            _ => None,
-        }
-    }
-    fn focused_spectrogram(&self) -> Option<&SpectrogramView> {
-        match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(Pane::Spectrogram(v)) => Some(v),
-            _ => None,
-        }
-    }
-    fn focused_spectrogram_mut(&mut self) -> Option<&mut SpectrogramView> {
-        match self.tree.tiles.get_mut(self.focused?)? {
-            Tile::Pane(Pane::Spectrogram(v)) => Some(v),
-            _ => None,
-        }
-    }
-
     /// Gather the per-frame metrics for the developer overlay.  Cheap: counts
     /// panes/pending decodes and sums each *distinct* cache's footprint (panes
     /// can share an `Arc<PlotCache>`, so dedupe by pointer to avoid overcounting).
@@ -536,32 +489,14 @@ impl App {
     // ── Toolbar ───────────────────────────────────────────────────────────────
     fn focus_info(&self) -> FocusInfo {
         let mut fi = FocusInfo::default();
-        if let (Some(view), Some(doc)) = (self.focused_view(), self.focused_doc()) {
-            let row_h = view
-                .cache
-                .as_deref()
-                .map(|c| c.row_height_uv)
-                .unwrap_or(100.0);
-            fi.uv_per_div = row_h / view.amplitude;
-            fi.cache = view.cache.clone();
+        if let Some(doc) = self.focused_doc() {
             fi.has_file = doc.info.is_some();
             fi.annotations_ready = doc.annotations_done && doc.info.is_some();
             fi.annotations_loading = doc.annotations_rx.is_some();
             fi.can_undo = doc.can_undo();
             fi.can_redo = doc.can_redo();
             fi.dirty = doc.dirty;
-            fi.filters_active = doc.edits.filters.iter().any(|f| f.enabled);
-            fi.montage_active = doc.edits.montage.is_some();
-            fi.badchannels_active = doc.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
-            fi.preprocess_active =
-                doc.edits.preprocess.resample_hz.is_some() || doc.edits.preprocess.normalize;
         }
-        if let Some(t) = self.focused_topo() {
-            fi.topo_focused = true;
-            fi.topo_spinning = t.spin;
-        }
-        fi.spectrum_focused = self.focused_spectrum().is_some();
-        fi.spectrogram_focused = self.focused_spectrogram().is_some();
         fi
     }
 
@@ -577,18 +512,8 @@ impl App {
                 can_redo: fi.can_redo,
                 annotate_mode: self.plot_mode == PlotMode::Annotate,
                 crop_mode: self.plot_mode == PlotMode::Crop,
-                filters_active: fi.filters_active,
-                montage_active: fi.montage_active,
-                badchannels_active: fi.badchannels_active,
-                preprocess_active: fi.preprocess_active,
-                topo_focused: fi.topo_focused,
-                topo_spinning: fi.topo_spinning,
-                spectrum_focused: fi.spectrum_focused,
-                spectrogram_focused: fi.spectrogram_focused,
                 dirty: fi.dirty,
                 saving: self.saving.is_some(),
-                cache: fi.cache.as_deref(),
-                uv_per_div: fi.uv_per_div,
                 recent: &self.recent,
             },
         )
@@ -648,24 +573,6 @@ impl App {
                 self.add_spectrogram_pane(id);
             }
         }
-        if cmd.topo_reset {
-            if let Some(t) = self.focused_topo_mut() {
-                t.cam = crate::ui::topo3d::Camera::default();
-                t.spin = false;
-            }
-        }
-        if cmd.topo_autorotate {
-            if let Some(t) = self.focused_topo_mut() {
-                t.spin = !t.spin;
-            }
-        }
-        if let Some(nav) = cmd.analysis_nav {
-            if let Some(v) = self.focused_spectrum_mut() {
-                v.pending_nav = Some(nav);
-            } else if let Some(v) = self.focused_spectrogram_mut() {
-                v.pending_nav = Some(nav);
-            }
-        }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -698,33 +605,73 @@ impl App {
             }
         }
 
-        if let Some(view) = self.focused_view_mut() {
-            let (dur, min_view, max_scroll) = view_bounds(view);
-            if let Some(f) = cmd.amp_multiply {
-                view.amplitude *= f;
-            }
-            if let Some((factor, anchor)) = cmd.zoom {
-                let ax = view.view_x0 + anchor * view.view_width;
-                view.view_width = (view.view_width * factor).clamp(min_view, dur);
-                view.view_x0 = ax - anchor * view.view_width;
-            }
-            if let Some(frac) = cmd.pan {
-                view.view_x0 += frac * view.view_width;
-            }
-            if let Some(step) = cmd.ch_step {
-                let new =
-                    (view.ch_scroll as i64 + step as i64).clamp(0, max_scroll as i64) as usize;
-                view.ch_scroll = new;
-                view.ch_scroll_f = new as f64;
-            }
-            if cmd.fit_time {
-                view.view_x0 = 0.0;
-                view.view_width = dur;
-            }
-        }
     }
 
     // ── Left inspector panel ──────────────────────────────────────────────────
+    /// Build the Processing-section rows for the focused document: each feature's
+    /// applied state and a one-line status summary.  Empty when no file is
+    /// focused, which hides the section entirely.
+    fn processing_rows(&self) -> Vec<side_panel::ProcessingRow> {
+        use egui_phosphor::regular as icon;
+        use side_panel::{ProcessingRow, ProcessingTool};
+        let Some(doc) = self.focused_doc().filter(|d| d.info.is_some()) else {
+            return Vec::new();
+        };
+        let e = &doc.edits;
+
+        // Filters — the enabled filters' short labels, joined.
+        let filt: Vec<String> = e.filters.iter().filter(|f| f.enabled)
+            .map(|f| filter_label(f.kind)).collect();
+        let filters = ProcessingRow {
+            tool: ProcessingTool::Filters, icon: icon::WAVE_SINE, name: "Filters",
+            active: !filt.is_empty(),
+            summary: if filt.is_empty() { "Off".into() } else { filt.join(" · ") },
+        };
+
+        // Montage.
+        let (m_active, m_sum) = match &e.montage {
+            None => (false, "Off".to_string()),
+            Some(crate::montage::MontageSpec::Average) => (true, "CAR".into()),
+            Some(crate::montage::MontageSpec::Reference { refs }) =>
+                (true, format!("Re-ref ({})", refs.len())),
+            Some(crate::montage::MontageSpec::Bipolar { pairs }) =>
+                (true, format!("Bipolar ({})", pairs.len())),
+        };
+        let montage = ProcessingRow {
+            tool: ProcessingTool::Montage, icon: icon::ARROWS_MERGE, name: "Montage",
+            active: m_active, summary: m_sum,
+        };
+
+        // Bad channels (spline interpolation).
+        let n_bad = e.interp.as_ref().map_or(0, |s| s.bad.len());
+        let badchans = ProcessingRow {
+            tool: ProcessingTool::BadChannels, icon: icon::WRENCH, name: "Bad channels",
+            active: n_bad > 0,
+            summary: if n_bad == 0 { "Off".into() } else { format!("{n_bad} bad") },
+        };
+
+        // Preprocess (resample / normalize, applied on export).
+        let mut pp = Vec::new();
+        if let Some(hz) = e.preprocess.resample_hz { pp.push(format!("{} Hz", fmt_hz(hz as f64))); }
+        if e.preprocess.normalize { pp.push("normalized".to_string()); }
+        let preprocess = ProcessingRow {
+            tool: ProcessingTool::Preprocess, icon: icon::SLIDERS, name: "Preprocess",
+            active: !pp.is_empty(),
+            summary: if pp.is_empty() { "Off".into() } else { pp.join(" · ") },
+        };
+
+        // Crop regions (kept spans exported).
+        let n_crop = e.crops.len();
+        let crops = ProcessingRow {
+            tool: ProcessingTool::Crops, icon: icon::CROP, name: "Crop regions",
+            active: n_crop > 0,
+            summary: if n_crop == 0 { "Off".into() }
+                     else { format!("{n_crop} region{}", if n_crop == 1 { "" } else { "s" }) },
+        };
+
+        vec![filters, montage, badchans, preprocess, crops]
+    }
+
     fn show_inspector(&mut self, ctx: &egui::Context) {
         // Section state is Copy, passed by value so the data borrows below don't
         // conflict with mutating `self.sections`.
@@ -815,6 +762,9 @@ impl App {
             })
             .collect();
 
+        // Processing feature rows (owned; empty when no file is focused).
+        let processing = self.processing_rows();
+
         let res = {
             let files: Vec<side_panel::FileEntry> = file_rows
                 .iter()
@@ -844,6 +794,7 @@ impl App {
                 channels: &channels,
                 channel_edit: self.ch_edit_idx,
                 datasets: &datasets,
+                processing: &processing,
             };
             let mut bufs = side_panel::PanelBuffers {
                 ch_name: &mut self.ch_edit_buf,
@@ -853,6 +804,19 @@ impl App {
         };
         self.sections = sections;
         self.ch_edit_focus = false;
+
+        // ── Processing ────────────────────────────────────────────────────────
+        // A row click opens (or closes) that feature's editor dialog.
+        if let Some(tool) = res.toggle_processing {
+            use side_panel::ProcessingTool as P;
+            match tool {
+                P::Filters     => self.show_filters     = !self.show_filters,
+                P::Montage     => self.show_montage     = !self.show_montage,
+                P::BadChannels => self.show_badchannels = !self.show_badchannels,
+                P::Preprocess  => self.show_preprocess  = !self.show_preprocess,
+                P::Crops       => self.show_crops       = !self.show_crops,
+            }
+        }
 
         // ── Datasets ──────────────────────────────────────────────────────────
         if let Some((di, ri)) = res.open_recording {
@@ -1758,19 +1722,21 @@ impl App {
     }
 }
 
-/// (duration, min_view, max_scroll) bounds for a view, from its current cache.
-fn view_bounds(view: &PlotView) -> (f64, f64, usize) {
-    let (dur, sfreq, n) = view
-        .cache
-        .as_deref()
-        .map(|c| (c.duration_s, c.sfreq, c.n_channels))
-        .unwrap_or((1.0, 1.0, 0));
-    let min_view = if sfreq > 0.0 {
-        (20.0 / sfreq as f64).min(dur)
-    } else {
-        dur * 1e-4
-    };
-    (dur, min_view, n.saturating_sub(N_VISIBLE))
+/// A filter's short status label for the Processing section, e.g. `"HP 1 Hz"`.
+fn filter_label(kind: crate::dsp::FilterKind) -> String {
+    use crate::dsp::FilterKind::*;
+    match kind {
+        HighPass { cutoff_hz, .. } => format!("HP {} Hz", fmt_hz(cutoff_hz)),
+        LowPass  { cutoff_hz, .. } => format!("LP {} Hz", fmt_hz(cutoff_hz)),
+        BandPass { low_hz, high_hz, .. } =>
+            format!("BP {}–{} Hz", fmt_hz(low_hz), fmt_hz(high_hz)),
+        Notch    { freq_hz, .. } => format!("Notch {} Hz", fmt_hz(freq_hz)),
+    }
+}
+
+/// Format a frequency without a trailing `.0` for whole numbers.
+fn fmt_hz(x: f64) -> String {
+    if x.fract().abs() < 1e-9 { format!("{x:.0}") } else { format!("{x:.1}") }
 }
 
 /// Dim the window and show a hint while files are dragged over it.

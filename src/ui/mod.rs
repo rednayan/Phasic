@@ -4,6 +4,7 @@ pub mod crop;
 pub mod filters;
 pub mod info;
 pub mod montage;
+pub mod paneoverlay;
 pub mod plot;
 pub mod plotnav;
 pub mod preprocess;
@@ -75,12 +76,6 @@ pub struct AppCmd {
     pub zoom:         Option<(f64, f64)>,
     /// Channel scroll drag result: (new_scroll_index, new_scroll_f).
     pub ch_scroll:    Option<(usize, f64)>,
-    /// Relative time pan, as a fraction of the current view width (− left, + right).
-    pub pan:          Option<f64>,
-    /// Relative channel scroll step (− up, + down), in channels.
-    pub ch_step:      Option<i32>,
-    /// Reset the time view to the full recording.
-    pub fit_time:     bool,
     /// Time (s) under the pointer while hovering the plot body — drives the
     /// topomap's sample point.  `None` when the plot isn't hovered.
     pub hover_time:   Option<f64>,
@@ -102,13 +97,6 @@ pub struct AppCmd {
     pub open_spectrum: bool,
     /// Open a spectrogram pane for the focused document.
     pub open_spectrogram: bool,
-    /// Zoom / pan / fit the focused analysis pane — spectrum or spectrogram
-    /// (toolbar buttons).
-    pub analysis_nav: Option<plotnav::Nav>,
-    /// Reset the focused topomap's 3D camera to the default view.
-    pub topo_reset: bool,
-    /// Toggle the focused topomap's 3D auto-rotate.
-    pub topo_autorotate: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

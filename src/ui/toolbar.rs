@@ -1,18 +1,8 @@
 use std::path::PathBuf;
 use eframe::egui;
 use egui_phosphor::regular as icon;
-use crate::data::PlotCache;
-use crate::format::format_uv;
 use super::theme::{self, UiExt};
-use super::{AppCmd, N_VISIBLE};
-
-/// Time-zoom multipliers per button click (in shrinks the window, out grows it).
-const ZOOM_IN:  f64 = 0.8;
-const ZOOM_OUT: f64 = 1.0 / ZOOM_IN;
-/// Time pan per click, as a fraction of the visible window.
-const PAN_STEP: f64 = 0.25;
-/// Amplitude multiplier per click.
-const AMP_STEP: f64 = 1.25;
+use super::AppCmd;
 
 pub struct ToolbarState<'a> {
     /// Whether a file is loaded — gates the info button & view tools.
@@ -30,28 +20,10 @@ pub struct ToolbarState<'a> {
     pub annotate_mode: bool,
     /// Whether crop mode is active.
     pub crop_mode:  bool,
-    /// Whether the focused document has any enabled filters (button accent).
-    pub filters_active: bool,
-    /// Whether the focused document has an active montage (button accent).
-    pub montage_active: bool,
-    /// Whether the focused document has any channels flagged for interpolation.
-    pub badchannels_active: bool,
-    /// Whether the focused document has active preprocessing (button accent).
-    pub preprocess_active: bool,
-    /// Whether the focused pane is a topomap (shows the head-view controls).
-    pub topo_focused: bool,
-    /// Whether the focused topomap is auto-rotating (button accent).
-    pub topo_spinning: bool,
-    /// Whether the focused pane is a spectrum (shows the zoom/pan/fit controls).
-    pub spectrum_focused: bool,
-    /// Whether the focused pane is a spectrogram (shares the zoom/pan/fit controls).
-    pub spectrogram_focused: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
     pub saving:     bool,
-    pub cache:      Option<&'a PlotCache>,
-    pub uv_per_div: f64,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
 }
@@ -127,8 +99,9 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         }
                     }
 
-                    // Annotations + editing + edit history.  Added right-to-left,
-                    // so this reads left→right as: Annotations · edit · undo · redo.
+                    // Editing + processing + view-creation.  Added right-to-left,
+                    // so this reads left→right as:
+                    //   Annotations · edit-modes · Processing ▾ · Add-view ▾ · undo · redo
                     if s.has_file {
                         ui.separator();
                         if ui
@@ -145,80 +118,52 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         {
                             cmd.undo = true;
                         }
-                        // Crop: dialog button + mode toggle (drag to select).
+
+                        ui.separator();
+
+                        // Add-view menu: collapses the three pane-openers
+                        // (Topomap / Spectrum / Spectrogram) into one dropdown.
+                        ui.menu_button(format!("{}  View  {}", icon::PLUS, icon::CARET_DOWN), |ui| {
+                            if ui
+                                .button(format!("{}  Topomap", icon::CIRCLE_HALF))
+                                .on_hover_text("Scalp topomap of this file in a new pane")
+                                .clicked()
+                            {
+                                cmd.open_topomap = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(format!("{}  Spectrum", icon::CHART_LINE))
+                                .on_hover_text("Power-spectrum (PSD) view in a new pane")
+                                .clicked()
+                            {
+                                cmd.open_spectrum = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(format!("{}  Spectrogram", icon::WAVEFORM))
+                                .on_hover_text("Spectrogram (time × frequency) view in a new pane")
+                                .clicked()
+                            {
+                                cmd.open_spectrogram = true;
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Add an analysis view");
+
+                        ui.separator();
+
+                        // Crop mode — an on-plot interaction mode (drag to select).
+                        // The signal-processing *dialogs* (Filters / Montage / Bad
+                        // channels / Preprocess / Crop regions) now live as status
+                        // rows in the left inspector's Processing section.
                         if ui
                             .add(egui::Button::new(icon::CROP).selected(s.crop_mode))
                             .on_hover_text("Crop mode — drag on the plot to select a region to keep")
                             .clicked()
                         {
                             cmd.toggle_crop_mode = true;
-                        }
-                        if ui
-                            .button("Crop")
-                            .on_hover_text("View / edit crop regions")
-                            .clicked()
-                        {
-                            cmd.toggle_crops = true;
-                        }
-                        // Filters: dialog button with an "active" accent.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Filters", icon::WAVE_SINE))
-                                .selected(s.filters_active))
-                            .on_hover_text("View / edit signal filters (high-pass, …)")
-                            .clicked()
-                        {
-                            cmd.toggle_filters = true;
-                        }
-                        // Montage: re-reference / re-combine channels.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Montage", icon::ARROWS_MERGE))
-                                .selected(s.montage_active))
-                            .on_hover_text("Re-reference channels (average / re-reference)")
-                            .clicked()
-                        {
-                            cmd.toggle_montage = true;
-                        }
-                        // Bad channels: detect + spline-interpolate noisy/flat channels.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Bad chans", icon::WRENCH))
-                                .selected(s.badchannels_active))
-                            .on_hover_text("Detect and interpolate bad channels (spherical spline)")
-                            .clicked()
-                        {
-                            cmd.toggle_badchannels = true;
-                        }
-                        // Preprocess: resample / normalize (applied on export).
-                        if ui
-                            .add(egui::Button::new(format!("{}  Preprocess", icon::SLIDERS))
-                                .selected(s.preprocess_active))
-                            .on_hover_text("Resample / normalize the recording on export")
-                            .clicked()
-                        {
-                            cmd.toggle_preprocess = true;
-                        }
-                        // Topomap: open a scalp heat-map pane for this document.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Topomap", icon::CIRCLE_HALF)))
-                            .on_hover_text("Open a scalp topomap of this file in a new pane")
-                            .clicked()
-                        {
-                            cmd.open_topomap = true;
-                        }
-                        // Spectrum: open a Welch-PSD line-plot pane for this document.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Spectrum", icon::CHART_LINE)))
-                            .on_hover_text("Open a power-spectrum (PSD) view of this file in a new pane")
-                            .clicked()
-                        {
-                            cmd.open_spectrum = true;
-                        }
-                        // Spectrogram: open a time×frequency heat-map pane.
-                        if ui
-                            .add(egui::Button::new(format!("{}  Spectrogram", icon::WAVEFORM)))
-                            .on_hover_text("Open a spectrogram (time × frequency) view of this file in a new pane")
-                            .clicked()
-                        {
-                            cmd.open_spectrogram = true;
                         }
                         if s.annotations_ready {
                             if ui
@@ -245,95 +190,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         }
                     }
 
-                    // Topomap head-view controls — the view-tools area is empty
-                    // for a focused topomap, so these live here.
-                    if s.topo_focused {
-                        ui.separator();
-                        if ui
-                            .add(egui::Button::new(icon::ARROWS_CLOCKWISE).selected(s.topo_spinning))
-                            .on_hover_text("Auto-rotate the head")
-                            .clicked()
-                        {
-                            cmd.topo_autorotate = true;
-                        }
-                        if tool(ui, icon::CROSSHAIR, "Recenter the head view").clicked() {
-                            cmd.topo_reset = true;
-                        }
-                    }
-
-                    // Analysis-pane zoom / pan / fit controls (spectrum + spectrogram)
-                    // — like the topomap block, these live here because the view-tools
-                    // area is otherwise empty for a focused analysis pane.  Mouse
-                    // scroll/drag also work.
-                    if s.spectrum_focused || s.spectrogram_focused {
-                        use crate::ui::plotnav::Nav;
-                        // Pan tooltip differs by axis meaning (freq vs time).
-                        let (pan_hi, pan_lo) = if s.spectrogram_focused {
-                            ("Pan to later time  ·  drag plot", "Pan to earlier time  ·  drag plot")
-                        } else {
-                            ("Pan to higher frequencies  ·  drag plot", "Pan to lower frequencies  ·  drag plot")
-                        };
-                        ui.separator();
-                        if tool(ui, icon::ARROWS_OUT, "Fit both axes to the data  ·  double-click").clicked() {
-                            cmd.analysis_nav = Some(Nav::Reset);
-                        }
-                        if tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
-                            cmd.analysis_nav = Some(Nav::ZoomIn);
-                        }
-                        if tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
-                            cmd.analysis_nav = Some(Nav::ZoomOut);
-                        }
-                        if tool(ui, icon::CARET_RIGHT, pan_hi).clicked() {
-                            cmd.analysis_nav = Some(Nav::PanRight);
-                        }
-                        if tool(ui, icon::CARET_LEFT, pan_lo).clicked() {
-                            cmd.analysis_nav = Some(Nav::PanLeft);
-                        }
-                    }
-
-                    if let Some(cache) = s.cache {
-                        // Channels (only when they overflow the visible window).
-                        if cache.n_channels > N_VISIBLE {
-                            ui.separator();
-                            if tool(ui, icon::CARET_DOWN, "Scroll to later channels").clicked() {
-                                cmd.ch_step = Some(1);
-                            }
-                            if tool(ui, icon::CARET_UP, "Scroll to earlier channels").clicked() {
-                                cmd.ch_step = Some(-1);
-                            }
-                        }
-
-                        // Amplitude.
-                        ui.separator();
-                        if tool(ui, icon::PLUS, "Increase amplitude  ·  Shift+scroll up").clicked() {
-                            cmd.amp_multiply = Some(AMP_STEP);
-                        }
-                        ui.label(egui::RichText::new(format_uv(s.uv_per_div)).monospace());
-                        if tool(ui, icon::MINUS, "Decrease amplitude  ·  Shift+scroll down").clicked() {
-                            cmd.amp_multiply = Some(1.0 / AMP_STEP);
-                        }
-
-                        // Pan.
-                        ui.separator();
-                        if tool(ui, icon::CARET_RIGHT, "Pan right  ·  drag plot").clicked() {
-                            cmd.pan = Some(PAN_STEP);
-                        }
-                        if tool(ui, icon::CARET_LEFT, "Pan left  ·  drag plot").clicked() {
-                            cmd.pan = Some(-PAN_STEP);
-                        }
-
-                        // Zoom.
-                        ui.separator();
-                        if tool(ui, icon::ARROWS_OUT, "Fit the whole recording").clicked() {
-                            cmd.fit_time = true;
-                        }
-                        if tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
-                            cmd.zoom = Some((ZOOM_IN, 0.5));
-                        }
-                        if tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
-                            cmd.zoom = Some((ZOOM_OUT, 0.5));
-                        }
-                    }
+                    // Per-pane zoom / pan / amplitude / channel-scroll controls now
+                    // live as a floating overlay docked to each pane's own body
+                    // (see `ui::paneoverlay` + `app::panes`), acting on that pane
+                    // directly — so the toolbar no longer carries them.
                 });
             });
         });

@@ -44,6 +44,27 @@ pub struct DatasetView<'a> {
     pub recordings: &'a [RecordingRow<'a>],
 }
 
+/// A signal-processing feature, identifying which dialog a Processing row opens.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ProcessingTool {
+    Filters,
+    Montage,
+    BadChannels,
+    Preprocess,
+    Crops,
+}
+
+/// One row in the Processing section: a feature, its icon/name, whether it's
+/// currently applied to the focused file, and a one-line status summary
+/// (e.g. `"CAR"`, `"HP 1 Hz · Notch 50 Hz"`, or `"Off"` when inactive).
+pub struct ProcessingRow {
+    pub tool:    ProcessingTool,
+    pub icon:    &'static str,
+    pub name:    &'static str,
+    pub active:  bool,
+    pub summary: String,
+}
+
 /// Inputs for the panel, derived from app state each frame.
 pub struct SidePanelData<'a> {
     pub files:        &'a [FileEntry<'a>],
@@ -55,6 +76,9 @@ pub struct SidePanelData<'a> {
     pub channel_edit: Option<usize>,
     /// Detected BIDS datasets (the Datasets section is hidden when empty).
     pub datasets:     &'a [DatasetView<'a>],
+    /// Processing features + their status for the focused file (empty ⇒ the
+    /// Processing section is hidden, e.g. no file focused).
+    pub processing:   &'a [ProcessingRow],
 }
 
 /// Mutable edit buffers the panel writes into, owned by the app.
@@ -67,13 +91,16 @@ pub struct PanelBuffers<'a> {
 /// Per-section expanded/collapsed state, owned by the app.
 #[derive(Clone, Copy)]
 pub struct Sections {
-    pub datasets: bool,
-    pub files:    bool,
-    pub channels: bool,
+    pub datasets:   bool,
+    pub files:      bool,
+    pub processing: bool,
+    pub channels:   bool,
 }
 
 impl Default for Sections {
-    fn default() -> Self { Self { datasets: true, files: true, channels: true } }
+    fn default() -> Self {
+        Self { datasets: true, files: true, processing: true, channels: true }
+    }
 }
 
 /// What the user did in the panel this frame.
@@ -99,6 +126,8 @@ pub struct SidePanelResult {
     pub open_recording: Option<(usize, usize)>,
     /// Remove a dataset from the browser (by index).
     pub dataset_close:  Option<usize>,
+    /// Toggle (open / close) a processing feature's dialog.
+    pub toggle_processing: Option<ProcessingTool>,
 }
 
 const HEADER_H: f32 = 24.0;
@@ -165,6 +194,26 @@ pub fn show(
                     }
                 });
             if toggle_files { sections.files = !sections.files; }
+
+            // Processing — a fixed-height section of feature rows, above channels.
+            // Hidden entirely when no file is focused (nothing to process).
+            if !data.processing.is_empty() {
+                let open = sections.processing;
+                let rows_h = data.processing.len() as f32 * ROW_H;
+                let panel = egui::TopBottomPanel::top("sec_processing")
+                    .resizable(false)
+                    .exact_height(if open { HEADER_H + rows_h + theme::space::SM } else { HEADER_H });
+                let mut toggle = false;
+                panel
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        toggle = section_header(ui, "PROCESSING", open);
+                        if open {
+                            processing_body(ui, data, &mut res);
+                        }
+                    });
+                if toggle { sections.processing = !sections.processing; }
+            }
 
             // Channels — fills the remaining height.
             let ch_open = sections.channels;
@@ -358,6 +407,40 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
             });
         }
     });
+}
+
+/// Render the Processing feature rows: icon + name on the left, a live status
+/// summary on the right (accent when the feature is applied), each opening its
+/// editor dialog on click.
+fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
+    ui.add_space(theme::space::XS);
+    for row in data.processing {
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), ROW_H),
+            egui::Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+        }
+        let cy = rect.center().y;
+        ui.painter().text(
+            egui::pos2(rect.left() + 6.0, cy),
+            egui::Align2::LEFT_CENTER,
+            format!("{}  {}", row.icon, row.name),
+            egui::FontId::proportional(theme::text::BODY),
+            if row.active { theme::ACCENT } else { theme::TEXT },
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - 6.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            &row.summary,
+            egui::FontId::proportional(theme::text::SMALL),
+            if row.active { theme::ACCENT } else { theme::TEXT_FAINT },
+        );
+        if resp.on_hover_text(format!("Edit {}", row.name.to_lowercase())).clicked() {
+            res.toggle_processing = Some(row.tool);
+        }
+    }
 }
 
 fn channels_body(

@@ -6,11 +6,63 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use eframe::egui;
+use egui_phosphor::regular as icon;
 use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use super::{Band, Dim, Document, DocId, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+
+/// Time-zoom multipliers per button click (in shrinks the window, out grows it).
+const ZOOM_IN:  f64 = 0.8;
+const ZOOM_OUT: f64 = 1.0 / ZOOM_IN;
+/// Time pan per click, as a fraction of the visible window.
+const PAN_STEP:  f64 = 0.25;
+/// Amplitude multiplier per click.
+const AMP_STEP:  f64 = 1.25;
+
+/// Centre-anchored time zoom on a plot view (matches scroll-zoom's behaviour).
+fn zoom_view(view: &mut PlotView, factor: f64, dur: f64, min_view: f64) {
+    let anchor = 0.5;
+    let ax = view.view_x0 + anchor * view.view_width;
+    view.view_width = (view.view_width * factor).clamp(min_view, dur);
+    view.view_x0 = ax - anchor * view.view_width;
+}
+
+/// The floating zoom/pan/fit overlay shared by the analysis panes (spectrum +
+/// spectrogram).  Buttons queue a one-shot [`ui::plotnav::Nav`] on the view
+/// (`is_time` swaps the pan tooltips between the time and frequency axes).
+/// Returns whether a control was used (so the pane can take focus).
+fn analysis_nav_overlay(
+    ui:      &egui::Ui,
+    body:    egui::Rect,
+    id:      egui::Id,
+    pending: &mut Option<ui::plotnav::Nav>,
+    is_time: bool,
+) -> bool {
+    use ui::plotnav::Nav;
+    let (pan_hi, pan_lo) = if is_time {
+        ("Pan to later time  ·  drag plot", "Pan to earlier time  ·  drag plot")
+    } else {
+        ("Pan to higher frequencies  ·  drag plot", "Pan to lower frequencies  ·  drag plot")
+    };
+    ui::paneoverlay::bar(ui, body, id, |ui| {
+        let mut hit = false;
+        let mut set = |ui: &mut egui::Ui, ic, hint, nav| {
+            if ui::paneoverlay::tool(ui, ic, hint).clicked() {
+                *pending = Some(nav);
+                hit = true;
+            }
+        };
+        set(ui, icon::ARROWS_OUT, "Fit both axes to the data  ·  double-click", Nav::Reset);
+        set(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up", Nav::ZoomIn);
+        set(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down", Nav::ZoomOut);
+        ui.separator();
+        set(ui, icon::CARET_LEFT, pan_lo, Nav::PanLeft);
+        set(ui, icon::CARET_RIGHT, pan_hi, Nav::PanRight);
+        hit
+    })
+}
 
 /// The per-frame value source for an analysis pane (topomap or spectrum): a plot
 /// cache of the same document (best available resolution) and the query time to
@@ -281,7 +333,29 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     if resp.clicked() {
         view.selected = hit;
     }
-    resp.clicked() || resp.dragged()
+
+    // ── Floating head-view controls (3D only — the 2D disc has no camera) ─────
+    let mut nav_used = false;
+    if view.dim == Dim::D3 {
+        nav_used = ui::paneoverlay::bar(ui, rect, ui.id().with("toponav"), |ui| {
+            let mut hit = false;
+            if ui
+                .add(egui::Button::new(icon::ARROWS_CLOCKWISE).frame(false).selected(view.spin))
+                .on_hover_text("Auto-rotate the head")
+                .clicked()
+            {
+                view.spin = !view.spin;
+                hit = true;
+            }
+            if ui::paneoverlay::tool(ui, icon::CROSSHAIR, "Recenter the head view").clicked() {
+                view.cam = crate::ui::topo3d::Camera::default();
+                view.spin = false;
+                hit = true;
+            }
+            hit
+        });
+    }
+    resp.clicked() || resp.dragged() || nav_used
 }
 
 /// Draw the spectrum pane: a control bar (data scope / power scale / band shading
@@ -340,7 +414,7 @@ fn render_spectrum(
                     ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, &curves, nav)
+            finish_spectrum(ui, view, rect, &curves, nav)
         }
         // ── Current view: PSD of just the visible window (needs true samples) ──
         SpectrumScope::CurrentView => {
@@ -370,7 +444,7 @@ fn render_spectrum(
                     ch: *src, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, &curves, nav)
+            finish_spectrum(ui, view, rect, &curves, nav)
         }
     }
 }
@@ -381,7 +455,8 @@ fn render_spectrum(
 /// zoom/pan/legend/hover gestures itself.
 fn finish_spectrum(
     ui:     &mut egui::Ui,
-    view:   &SpectrumView,
+    view:   &mut SpectrumView,
+    rect:   egui::Rect,
     curves: &[ui::spectrum::Curve],
     nav:    Option<ui::plotnav::Nav>,
 ) -> bool {
@@ -394,7 +469,10 @@ fn finish_spectrum(
         Vec::new()
     };
     let resp = ui::spectrum::draw(ui, curves, &bands, view.log_y, view.fmax, nav);
-    resp.clicked() || resp.dragged()
+    // Floating zoom/pan/fit overlay (frequency axis).
+    let nav_used = analysis_nav_overlay(
+        ui, rect, ui.id().with("specnav"), &mut view.pending_nav, false);
+    resp.clicked() || resp.dragged() || nav_used
 }
 
 /// Draw the spectrogram pane: a control bar (channel / power scale / frequency
@@ -464,7 +542,10 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     let (vmin, vmax) = view.tex_range;
     let resp = ui::spectrogram::draw(
         ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav);
-    resp.clicked() || resp.dragged()
+    // Floating zoom/pan/fit overlay (time axis).
+    let nav_used = analysis_nav_overlay(
+        ui, rect, ui.id().with("spectronav"), &mut view.pending_nav, true);
+    resp.clicked() || resp.dragged() || nav_used
 }
 
 /// Draw a centred fallback message and return whether its area was clicked (so an
@@ -524,6 +605,9 @@ fn render_pane(
     pending_onset: &mut Option<f64>,
     crop_pending:  &mut Option<f64>,
 ) -> bool {
+    // Pane body rect — anchor for the floating nav overlay (drawn at the end).
+    let body = ui.max_rect();
+
     // ── Normalise viewport from the current cache ─────────────────────────────
     let (dur, row_height_uv, sfreq) = view.cache.as_deref()
         .map(|c| (c.duration_s, c.row_height_uv, c.sfreq))
@@ -665,5 +749,67 @@ fn render_pane(
         }
     }
 
-    cmd.focus_requested
+    // ── Floating nav overlay (zoom / pan / amplitude / channel-scroll) ────────
+    // Docked to this pane's own body, acting directly on this view.  Mutations
+    // land next frame (the viewport is re-clamped at the top of render_pane),
+    // exactly as the mouse gestures above.
+    let mut nav_used = false;
+    if view.cache.is_some() {
+        let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
+        nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
+            let mut hit = false;
+            if ui::paneoverlay::tool(ui, icon::ARROWS_OUT, "Fit the whole recording").clicked() {
+                view.view_x0 = 0.0;
+                view.view_width = dur;
+                hit = true;
+            }
+            if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
+                zoom_view(view, ZOOM_IN, dur, min_view);
+                hit = true;
+            }
+            if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
+                zoom_view(view, ZOOM_OUT, dur, min_view);
+                hit = true;
+            }
+            ui.separator();
+            if ui::paneoverlay::tool(ui, icon::CARET_LEFT, "Pan left  ·  drag plot").clicked() {
+                view.view_x0 -= PAN_STEP * view.view_width;
+                hit = true;
+            }
+            if ui::paneoverlay::tool(ui, icon::CARET_RIGHT, "Pan right  ·  drag plot").clicked() {
+                view.view_x0 += PAN_STEP * view.view_width;
+                hit = true;
+            }
+            ui.separator();
+            // No µV/div readout here — the plot paints its own (export-safe)
+            // scale label; the overlay is chrome and wouldn't be in a PNG export.
+            if ui::paneoverlay::tool(ui, icon::MINUS, "Decrease amplitude  ·  Shift+scroll down").clicked() {
+                view.amplitude /= AMP_STEP;
+                hit = true;
+            }
+            if ui::paneoverlay::tool(ui, icon::PLUS, "Increase amplitude  ·  Shift+scroll up").clicked() {
+                view.amplitude *= AMP_STEP;
+                hit = true;
+            }
+            // Channel-scroll only when the channels overflow the visible window.
+            if n_total > N_VISIBLE {
+                ui.separator();
+                if ui::paneoverlay::tool(ui, icon::CARET_UP, "Scroll to earlier channels").clicked() {
+                    let n = view.ch_scroll.saturating_sub(1);
+                    view.ch_scroll = n;
+                    view.ch_scroll_f = n as f64;
+                    hit = true;
+                }
+                if ui::paneoverlay::tool(ui, icon::CARET_DOWN, "Scroll to later channels").clicked() {
+                    let n = (view.ch_scroll + 1).min(max_scroll);
+                    view.ch_scroll = n;
+                    view.ch_scroll_f = n as f64;
+                    hit = true;
+                }
+            }
+            hit
+        });
+    }
+
+    cmd.focus_requested || nav_used
 }
