@@ -75,6 +75,22 @@ pub(crate) struct Document {
     /// Parsed BIDS sidecars awaiting application, set when opening a recording and
     /// consumed once the source finishes loading (channel names arrive then).
     pub(crate) pending_sidecars: Option<crate::io::bids::Sidecars>,
+    /// Cached whole-recording PSD (per displayed channel), built in the background
+    /// for spectrum panes in "Whole recording" scope.  `None` until first built or
+    /// while a rebuild is in flight.
+    pub(crate) spectrum:      Option<Arc<super::SpectrumData>>,
+    /// In-flight background whole-recording PSD build.
+    pub(crate) spectrum_rx:   Option<std::sync::mpsc::Receiver<super::SpectrumData>>,
+    /// The processing signature `spectrum` was built for; a mismatch triggers a
+    /// rebuild (covers filter / montage / channel-projection changes).
+    pub(crate) spectrum_for:  Option<super::SpectrumKey>,
+    /// Cached single-channel spectrogram grid, built in the background for a
+    /// spectrogram pane.  `None` until first built or while rebuilding.
+    pub(crate) spectrogram:     Option<Arc<super::SpectrogramData>>,
+    /// In-flight background spectrogram build.
+    pub(crate) spectrogram_rx:  Option<std::sync::mpsc::Receiver<super::SpectrogramData>>,
+    /// The signature `spectrogram` was built for (includes the selected channel).
+    pub(crate) spectrogram_for: Option<super::SpectrogramKey>,
 }
 
 impl Document {
@@ -111,6 +127,12 @@ impl Document {
             montage_fast:     None,
             electrodes:       None,
             pending_sidecars: None,
+            spectrum:         None,
+            spectrum_rx:      None,
+            spectrum_for:     None,
+            spectrogram:      None,
+            spectrogram_rx:   None,
+            spectrogram_for:  None,
         }
     }
 

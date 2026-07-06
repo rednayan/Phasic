@@ -4,8 +4,11 @@ pub mod filters;
 pub mod info;
 pub mod montage;
 pub mod plot;
+pub mod plotnav;
 pub mod preprocess;
 pub mod side_panel;
+pub mod spectrogram;
+pub mod spectrum;
 pub mod theme;
 pub mod toolbar;
 pub mod topo3d;
@@ -92,6 +95,13 @@ pub struct AppCmd {
     pub toggle_preprocess: bool,
     /// Open a scalp-topomap pane for the focused document.
     pub open_topomap: bool,
+    /// Open a PSD-spectrum pane for the focused document.
+    pub open_spectrum: bool,
+    /// Open a spectrogram pane for the focused document.
+    pub open_spectrogram: bool,
+    /// Zoom / pan / fit the focused analysis pane — spectrum or spectrogram
+    /// (toolbar buttons).
+    pub analysis_nav: Option<plotnav::Nav>,
     /// Reset the focused topomap's 3D camera to the default view.
     pub topo_reset: bool,
     /// Toggle the focused topomap's 3D auto-rotate.

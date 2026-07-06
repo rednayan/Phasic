@@ -9,11 +9,15 @@ mod document;
 mod edits;
 mod loader;
 mod panes;
+mod spectrogram_view;
+mod spectrum_view;
 mod topo_view;
 mod view;
 
 pub(crate) use document::Document;
 pub(crate) use panes::Pane;
+pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
+pub(crate) use spectrum_view::{SpectrumData, SpectrumKey, SpectrumScope, SpectrumView};
 pub(crate) use topo_view::{Band, Dim, ScalarMode, TopoView};
 pub(crate) use view::PlotView;
 
@@ -207,6 +211,8 @@ struct FocusInfo {
     preprocess_active: bool,
     topo_focused: bool,
     topo_spinning: bool,
+    spectrum_focused: bool,
+    spectrogram_focused: bool,
     uv_per_div: f64,
     cache: Option<Arc<PlotCache>>,
 }
@@ -261,10 +267,42 @@ impl App {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_save(ctx);
         self.poll_datasets(ctx);
+        // Documents whose spectrum pane (whole-recording scope) or topomap (an
+        // aggregate mode in whole-recording scope) need the background full-file
+        // PSD kept in sync with their processing.  Both read the same cache.
+        let want_spectrum: std::collections::HashSet<DocId> = self
+            .tree
+            .tiles
+            .tiles()
+            .filter_map(|t| match t {
+                Tile::Pane(Pane::Spectrum(v)) if v.scope == SpectrumScope::WholeRecording => Some(v.doc),
+                Tile::Pane(Pane::Topo(v))
+                    if v.scope == SpectrumScope::WholeRecording
+                        && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) => Some(v.doc),
+                _ => None,
+            })
+            .collect();
+        // Documents shown by a spectrogram pane need a background grid for that
+        // pane's selected channel (last writer wins if two panes disagree).
+        let mut want_spectrogram: std::collections::HashMap<DocId, usize> =
+            std::collections::HashMap::new();
+        for t in self.tree.tiles.tiles() {
+            if let Tile::Pane(Pane::Spectrogram(v)) = t {
+                want_spectrogram.insert(v.doc, v.channel);
+            }
+        }
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
+            doc.poll_spectrum(ctx);
+            doc.poll_spectrogram(ctx);
+            if want_spectrum.contains(&doc.id) {
+                doc.ensure_spectrum();
+            }
+            if let Some(&ch) = want_spectrogram.get(&doc.id) {
+                doc.ensure_spectrogram(ch);
+            }
         }
 
         // Rebuild filter chains / montages whose specs changed (commit / undo /
@@ -388,6 +426,30 @@ impl App {
             _ => None,
         }
     }
+    fn focused_spectrum(&self) -> Option<&SpectrumView> {
+        match self.tree.tiles.get(self.focused?)? {
+            Tile::Pane(Pane::Spectrum(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_spectrum_mut(&mut self) -> Option<&mut SpectrumView> {
+        match self.tree.tiles.get_mut(self.focused?)? {
+            Tile::Pane(Pane::Spectrum(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_spectrogram(&self) -> Option<&SpectrogramView> {
+        match self.tree.tiles.get(self.focused?)? {
+            Tile::Pane(Pane::Spectrogram(v)) => Some(v),
+            _ => None,
+        }
+    }
+    fn focused_spectrogram_mut(&mut self) -> Option<&mut SpectrogramView> {
+        match self.tree.tiles.get_mut(self.focused?)? {
+            Tile::Pane(Pane::Spectrogram(v)) => Some(v),
+            _ => None,
+        }
+    }
 
     /// Gather the per-frame metrics for the developer overlay.  Cheap: counts
     /// panes/pending decodes and sums each *distinct* cache's footprint (panes
@@ -483,6 +545,8 @@ impl App {
             fi.topo_focused = true;
             fi.topo_spinning = t.spin;
         }
+        fi.spectrum_focused = self.focused_spectrum().is_some();
+        fi.spectrogram_focused = self.focused_spectrogram().is_some();
         fi
     }
 
@@ -503,6 +567,8 @@ impl App {
                 preprocess_active: fi.preprocess_active,
                 topo_focused: fi.topo_focused,
                 topo_spinning: fi.topo_spinning,
+                spectrum_focused: fi.spectrum_focused,
+                spectrogram_focused: fi.spectrogram_focused,
                 dirty: fi.dirty,
                 saving: self.saving.is_some(),
                 cache: fi.cache.as_deref(),
@@ -553,6 +619,16 @@ impl App {
                 self.add_topo_pane(id);
             }
         }
+        if cmd.open_spectrum {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_spectrum_pane(id);
+            }
+        }
+        if cmd.open_spectrogram {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_spectrogram_pane(id);
+            }
+        }
         if cmd.topo_reset {
             if let Some(t) = self.focused_topo_mut() {
                 t.cam = crate::ui::topo3d::Camera::default();
@@ -562,6 +638,13 @@ impl App {
         if cmd.topo_autorotate {
             if let Some(t) = self.focused_topo_mut() {
                 t.spin = !t.spin;
+            }
+        }
+        if let Some(nav) = cmd.analysis_nav {
+            if let Some(v) = self.focused_spectrum_mut() {
+                v.pending_nav = Some(nav);
+            } else if let Some(v) = self.focused_spectrogram_mut() {
+                v.pending_nav = Some(nav);
             }
         }
         if cmd.toggle_edit_mode {
@@ -853,7 +936,7 @@ impl App {
             return;
         }
 
-        let topo_inputs = self.build_topo_inputs();
+        let analysis_inputs = self.build_analysis_inputs();
         {
             let Self {
                 tree,
@@ -871,7 +954,7 @@ impl App {
                     mode,
                     pending_onset: ann_pending_onset,
                     crop_pending,
-                    topo: &topo_inputs,
+                    analysis: &analysis_inputs,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -912,11 +995,11 @@ impl App {
         }
     }
 
-    /// Gather the per-frame value source for every topomap pane: for each document
-    /// shown by a topomap, a plot view of the same document supplies the cache
-    /// (best available resolution), sampled at its view-centre time.  Empty when
-    /// there are no topomap panes.
-    fn build_topo_inputs(&self) -> std::collections::HashMap<DocId, panes::TopoInput> {
+    /// Gather the per-frame value source for every analysis pane (topomap /
+    /// spectrum): for each document shown by one, a plot view of the same document
+    /// supplies the cache (best available resolution), sampled at its
+    /// hovered/centre time.  Empty when there are no analysis panes.
+    fn build_analysis_inputs(&self) -> std::collections::HashMap<DocId, panes::AnalysisInput> {
         let mut out = std::collections::HashMap::new();
         let wanted: std::collections::HashSet<DocId> = self
             .tree
@@ -924,6 +1007,7 @@ impl App {
             .tiles()
             .filter_map(|t| match t {
                 Tile::Pane(Pane::Topo(v)) => Some(v.doc),
+                Tile::Pane(Pane::Spectrum(v)) => Some(v.doc),
                 _ => None,
             })
             .collect();
@@ -946,7 +1030,7 @@ impl App {
                             .clamp(0.0, cache.duration_s);
                         out.insert(
                             v.doc,
-                            panes::TopoInput {
+                            panes::AnalysisInput {
                                 time: t,
                                 cache: cache.clone(),
                             },
@@ -981,6 +1065,67 @@ impl App {
             .insert_pane(Pane::Topo(TopoView::new(doc_id)));
         match self.tree.root {
             // Wrap the current root and the topomap in a horizontal split.
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Open a PSD-spectrum pane for `doc_id` as a split to the *right* of the
+    /// current content (not a new tab), focusing an existing one instead of
+    /// duplicating.  Mirrors `add_topo_pane`.
+    pub(crate) fn add_spectrum_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Spectrum(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self
+            .tree
+            .tiles
+            .insert_pane(Pane::Spectrum(SpectrumView::new(doc_id)));
+        match self.tree.root {
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Open a spectrogram pane for `doc_id` as a right-split, focusing an existing
+    /// one instead of duplicating.  Mirrors `add_spectrum_pane`.
+    pub(crate) fn add_spectrogram_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Spectrogram(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self
+            .tree
+            .tiles
+            .insert_pane(Pane::Spectrogram(SpectrogramView::new(doc_id)));
+        match self.tree.root {
             Some(root) => {
                 let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
                 self.tree.root = Some(new_root);

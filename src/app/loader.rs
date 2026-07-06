@@ -458,6 +458,270 @@ impl Document {
         });
     }
 
+    /// Display channel names in the order the analysis background uses them
+    /// (montage names with a montage, else the visible-channel projection, else
+    /// all source channels).  A spectrogram pane's channel index refers to this
+    /// list.
+    pub(crate) fn display_channel_names(&self) -> Vec<String> {
+        let src = self.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
+        if let Some(m) = &self.edits.montage {
+            m.compile(&src).into_iter().map(|c| c.name).collect()
+        } else if let Some(chs) = &self.edits.channels {
+            chs.iter().filter(|e| e.visible).map(|e| e.name.clone()).collect()
+        } else {
+            src
+        }
+    }
+
+    /// The processing signature that determines the whole-recording PSD (filters,
+    /// montage, and — when no montage — the visible-channel projection), matching
+    /// the export pipeline so the spectrum reflects what the plot shows.
+    fn spectrum_key(&self) -> super::SpectrumKey {
+        let montage = self.edits.montage.clone();
+        // A montage owns the channel set, so the hide/reorder/rename projection is
+        // skipped then (mirrors `do_export`).
+        let proj = if montage.is_some() {
+            None
+        } else {
+            self.edits.channels.as_ref().map(|c| {
+                c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
+            })
+        };
+        super::SpectrumKey { filters: self.edits.filters.clone(), montage, proj }
+    }
+
+    /// Ensure a fresh whole-recording PSD is built (or building) for the current
+    /// processing.  Cheap no-op when the cached spectrum already matches; otherwise
+    /// spawns a background build.  A PSD is an *average over segments*, so rather
+    /// than decode the whole file it samples up to `SPEC_BUDGET_S` seconds of data
+    /// as `decode_view` windows spread across the recording (the entire file when
+    /// it's short enough), applies the same montage + filter as the plot, Welch-
+    /// estimates each window, and averages — bounding cost regardless of file
+    /// length.  Called only for documents shown by a whole-recording spectrum pane.
+    pub(crate) fn ensure_spectrum(&mut self) {
+        let Some(src) = self.source.clone() else { return };
+        let key = self.spectrum_key();
+        // Already have — or are already building — the right one.
+        let building = self.spectrum_rx.is_some();
+        if self.spectrum_for.as_ref() == Some(&key) && (self.spectrum.is_some() || building) {
+            return;
+        }
+        self.spectrum_for = Some(key.clone());
+        self.spectrum = None; // drop the stale result so the pane shows "computing"
+
+        // Compile montage / filter fresh from the specs (don't depend on the
+        // document's cached chain/montage, which sync one frame later).
+        let names = src.channel_names().to_vec();
+        let montage = self.edits.montage.as_ref().map(|s| s.compile(&names));
+        let fast    = self.edits.montage.as_ref().and_then(|s| s.common_ref(names.len()));
+        let super::SpectrumKey { filters, proj, .. } = key;
+        let sfreq = src.sfreq();
+        let dur   = src.duration_s();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spectrum_rx = Some(rx);
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+
+            /// Total seconds of signal analyzed (spread across the file); more
+            /// than enough Welch segments for a smooth estimate.
+            const SPEC_BUDGET_S: f64 = 200.0;
+            /// Length of each spread window when the file exceeds the budget.
+            const SPEC_WINDOW_S: f64 = 25.0;
+
+            // Evenly-spaced analysis windows: the whole file when short, else N
+            // windows centred across it so the estimate is representative (not just
+            // the — often atypical — start).
+            let windows: Vec<(f64, f64)> = if dur <= SPEC_BUDGET_S {
+                vec![(0.0, dur)]
+            } else {
+                let n = (SPEC_BUDGET_S / SPEC_WINDOW_S).round().max(1.0) as usize;
+                (0..n).map(|i| {
+                    let c  = dur * (i as f64 + 0.5) / n as f64;
+                    let t0 = (c - SPEC_WINDOW_S * 0.5).max(0.0);
+                    ((t0).min(dur - SPEC_WINDOW_S).max(0.0), (t0 + SPEC_WINDOW_S).min(dur))
+                }).collect()
+            };
+            // Fix nperseg once (from the nominal window length) so every window's
+            // PSD shares a frequency grid and they can be averaged bin-for-bin.
+            let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
+            let nperseg   = crate::dsp::default_nperseg((nominal_s * sfreq as f64) as usize);
+            let chain     = crate::dsp::FilterChain::design(&filters, sfreq);
+            let m_slice   = montage.as_deref();
+
+            // Accumulate per-channel PSD sums across windows, then average.
+            let mut names_out: Vec<String> = Vec::new();
+            let mut sums:  Vec<Vec<f64>>   = Vec::new();
+            let mut freqs: Vec<f64>        = Vec::new();
+            let mut n_win = 0usize;
+
+            if nperseg > 0 {
+                for (t0, t1) in windows {
+                    let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                    if wsamp < nperseg { continue; }
+                    // Force a raw (non-enveloped) decode: bins ≥ raw samples.
+                    let target = wsamp * 2 + 16;
+                    let cache = src.decode_view(
+                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+
+                    // Display channels: the projection (no montage) or every decoded
+                    // (montage-derived) channel.
+                    let display: Vec<(usize, String)> = match &proj {
+                        Some(p) => p.clone(),
+                        None => cache.channel_names.iter().enumerate()
+                            .map(|(i, n)| (i, n.clone())).collect(),
+                    };
+                    let fs = sfreq as f64;
+                    let win: Vec<(String, crate::dsp::Psd)> = display.par_iter().map(|(ci, name)| {
+                        let psd = cache.traces.get(*ci)
+                            .map(|t| crate::dsp::welch(t, fs, nperseg, nperseg / 2))
+                            .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
+                        (name.clone(), psd)
+                    }).collect();
+
+                    if names_out.is_empty() {
+                        for (name, psd) in &win {
+                            names_out.push(name.clone());
+                            sums.push(psd.psd.clone());
+                        }
+                        if let Some((_, p)) = win.first() { freqs = p.freqs.clone(); }
+                    } else {
+                        for (acc, (_, psd)) in sums.iter_mut().zip(win.iter()) {
+                            if acc.len() == psd.psd.len() {
+                                for (a, b) in acc.iter_mut().zip(psd.psd.iter()) { *a += b; }
+                            }
+                        }
+                    }
+                    n_win += 1;
+                }
+            }
+
+            let inv = 1.0 / n_win.max(1) as f64;
+            let channels: Vec<(String, crate::dsp::Psd)> = names_out.into_iter().zip(sums)
+                .map(|(name, sum)| {
+                    let psd = sum.into_iter().map(|v| v * inv).collect();
+                    (name, crate::dsp::Psd { freqs: freqs.clone(), psd })
+                })
+                .collect();
+            let _ = tx.send(super::SpectrumData { channels });
+        });
+    }
+
+    /// Receive a finished whole-recording PSD build.
+    pub(crate) fn poll_spectrum(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.spectrum_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.spectrum = Some(Arc::new(data));
+                self.spectrum_rx = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.spectrum_rx = None; }
+        }
+    }
+
+    /// Ensure a fresh spectrogram grid is built (or building) for `channel` under
+    /// the current processing.  Cheap no-op when the cache already matches.  The
+    /// build samples `SPECTRO_COLS` short windows uniformly across the recording,
+    /// Welch-estimates each into one column, and stacks them — bounded cost
+    /// regardless of file length, and uniform in time so it renders as an image.
+    /// `channel` indexes the *displayed* channels (projection / montage order).
+    pub(crate) fn ensure_spectrogram(&mut self, channel: usize) {
+        let Some(src) = self.source.clone() else { return };
+        let super::SpectrumKey { filters, montage, proj } = self.spectrum_key();
+        let key = super::SpectrogramKey { channel, filters, montage, proj };
+        let building = self.spectrogram_rx.is_some();
+        if self.spectrogram_for.as_ref() == Some(&key) && (self.spectrogram.is_some() || building) {
+            return;
+        }
+        self.spectrogram_for = Some(key.clone());
+        self.spectrogram = None;
+
+        let names = src.channel_names().to_vec();
+        let montage_c = self.edits.montage.as_ref().map(|s| s.compile(&names));
+        let fast      = self.edits.montage.as_ref().and_then(|s| s.common_ref(names.len()));
+        let super::SpectrogramKey { channel, filters, proj, .. } = key;
+        let sfreq = src.sfreq();
+        let dur   = src.duration_s();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.spectrogram_rx = Some(rx);
+        std::thread::spawn(move || {
+            /// Number of time columns (image width); each is one short window's PSD.
+            const SPECTRO_COLS: usize = 500;
+            /// Nominal per-column window length (s) → sets the frequency resolution.
+            const WIN_S: f64 = 2.0;
+
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let m_slice = montage_c.as_deref();
+            let nperseg = crate::dsp::default_nperseg((WIN_S * sfreq as f64) as usize);
+            let half    = WIN_S * 0.5;
+
+            // Resolve the display channel to the decoded-trace index.  With a
+            // montage (proj is None) or no projection, the display index is the
+            // trace index; with a projection it maps through `proj`.
+            let trace_idx = match &proj {
+                Some(p) => p.get(channel).map(|(s, _)| *s),
+                None => Some(channel),
+            };
+            let _ = &names;
+
+            let mut cols:  Vec<Vec<f64>> = Vec::with_capacity(SPECTRO_COLS);
+            let mut freqs: Vec<f64> = Vec::new();
+
+            if nperseg > 0 && dur > 0.0 {
+                for i in 0..SPECTRO_COLS {
+                    // Uniform column centre; clamp the window inside the recording.
+                    let c  = dur * (i as f64 + 0.5) / SPECTRO_COLS as f64;
+                    let t0 = (c - half).clamp(0.0, (dur - WIN_S).max(0.0));
+                    let t1 = (t0 + WIN_S).min(dur);
+                    // Raw (non-enveloped) decode of this short window.
+                    let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                    let target = wsamp * 2 + 16;
+                    let cache = src.decode_view(
+                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                    let psd = trace_idx.and_then(|ti| cache.traces.get(ti))
+                        .filter(|t| t.len() >= nperseg)
+                        .map(|t| crate::dsp::welch(t, sfreq as f64, nperseg, nperseg / 2))
+                        .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
+                    if freqs.is_empty() && !psd.freqs.is_empty() {
+                        freqs = psd.freqs.clone();
+                    }
+                    cols.push(psd.psd);
+                }
+            }
+
+            // Flatten to a row-major grid, zero-filling any short/failed column so
+            // every row has the same width.
+            let n_freq = freqs.len();
+            let n_time = if n_freq == 0 { 0 } else { cols.len() };
+            let mut power = vec![0.0f32; n_time * n_freq];
+            for (t, col) in cols.iter().enumerate().take(n_time) {
+                for f in 0..n_freq {
+                    power[t * n_freq + f] = col.get(f).copied().unwrap_or(0.0) as f32;
+                }
+            }
+            let _ = tx.send(super::SpectrogramData {
+                freqs, power, n_time, n_freq, channel, duration_s: dur,
+            });
+        });
+    }
+
+    /// Receive a finished spectrogram build.
+    pub(crate) fn poll_spectrogram(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.spectrogram_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.spectrogram = Some(Arc::new(data));
+                self.spectrogram_rx = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.spectrogram_rx = None; }
+        }
+    }
+
     /// Parse the file's annotations once, off-thread (BDF scans the whole
     /// annotation channel; CSV returns its already-parsed markers).
     pub(crate) fn ensure_annotations(&mut self) {

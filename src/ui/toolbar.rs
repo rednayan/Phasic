@@ -40,6 +40,10 @@ pub struct ToolbarState<'a> {
     pub topo_focused: bool,
     /// Whether the focused topomap is auto-rotating (button accent).
     pub topo_spinning: bool,
+    /// Whether the focused pane is a spectrum (shows the zoom/pan/fit controls).
+    pub spectrum_focused: bool,
+    /// Whether the focused pane is a spectrogram (shares the zoom/pan/fit controls).
+    pub spectrogram_focused: bool,
     /// Whether the focused document has unsaved edits.
     pub dirty:      bool,
     /// Whether an export is currently running.
@@ -189,6 +193,22 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         {
                             cmd.open_topomap = true;
                         }
+                        // Spectrum: open a Welch-PSD line-plot pane for this document.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Spectrum", icon::CHART_LINE)))
+                            .on_hover_text("Open a power-spectrum (PSD) view of this file in a new pane")
+                            .clicked()
+                        {
+                            cmd.open_spectrum = true;
+                        }
+                        // Spectrogram: open a time×frequency heat-map pane.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Spectrogram", icon::WAVEFORM)))
+                            .on_hover_text("Open a spectrogram (time × frequency) view of this file in a new pane")
+                            .clicked()
+                        {
+                            cmd.open_spectrogram = true;
+                        }
                         if s.annotations_ready {
                             if ui
                                 .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.annotate_mode))
@@ -227,6 +247,36 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         }
                         if tool(ui, icon::CROSSHAIR, "Recenter the head view").clicked() {
                             cmd.topo_reset = true;
+                        }
+                    }
+
+                    // Analysis-pane zoom / pan / fit controls (spectrum + spectrogram)
+                    // — like the topomap block, these live here because the view-tools
+                    // area is otherwise empty for a focused analysis pane.  Mouse
+                    // scroll/drag also work.
+                    if s.spectrum_focused || s.spectrogram_focused {
+                        use crate::ui::plotnav::Nav;
+                        // Pan tooltip differs by axis meaning (freq vs time).
+                        let (pan_hi, pan_lo) = if s.spectrogram_focused {
+                            ("Pan to later time  ·  drag plot", "Pan to earlier time  ·  drag plot")
+                        } else {
+                            ("Pan to higher frequencies  ·  drag plot", "Pan to lower frequencies  ·  drag plot")
+                        };
+                        ui.separator();
+                        if tool(ui, icon::ARROWS_OUT, "Fit both axes to the data  ·  double-click").clicked() {
+                            cmd.analysis_nav = Some(Nav::Reset);
+                        }
+                        if tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
+                            cmd.analysis_nav = Some(Nav::ZoomIn);
+                        }
+                        if tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
+                            cmd.analysis_nav = Some(Nav::ZoomOut);
+                        }
+                        if tool(ui, icon::CARET_RIGHT, pan_hi).clicked() {
+                            cmd.analysis_nav = Some(Nav::PanRight);
+                        }
+                        if tool(ui, icon::CARET_LEFT, pan_lo).clicked() {
+                            cmd.analysis_nav = Some(Nav::PanLeft);
                         }
                     }
 

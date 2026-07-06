@@ -28,7 +28,11 @@ egui_tiles = "0.10"
 # egui↔glow bridge for the 3D topomap's raw-GL paint callback (glow is the
 # renderer eframe already uses; this is the callback glue, not a 3D engine).
 egui_glow = "0.29"
+# Interactive X/Y line chart for the PSD spectrum pane (zoom/pan/legend).
+egui_plot  = "0.29"
 serde_json = "1.0.150"
+# FFT backend for Welch PSD spectral analysis (src/dsp/spectrum.rs).
+rustfft    = "6"
 
 [dev-dependencies]
 criterion = "0.5"

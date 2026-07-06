@@ -67,6 +67,17 @@ impl Band {
             Band::Gamma => "γ 30–45 Hz",
         }
     }
+
+    /// Just the Greek symbol, for compact labels (e.g. spectrum band shading).
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Band::Delta => "δ",
+            Band::Theta => "θ",
+            Band::Alpha => "α",
+            Band::Beta  => "β",
+            Band::Gamma => "γ",
+        }
+    }
 }
 
 /// Whether the topomap renders the flattened 2D disc or the 3D head sphere.
@@ -84,6 +95,10 @@ pub(crate) struct TopoView {
     pub(crate) scalar:   ScalarMode,
     /// The band used when `scalar == Band`.
     pub(crate) band:     Band,
+    /// For the aggregate modes (RMS / Band): whether the scalar is taken over the
+    /// whole recording (stable, from the cached PSD) or the current plot window.
+    /// Ignored for `Instant` (always a cursor-time snapshot).
+    pub(crate) scope:    super::SpectrumScope,
     /// Selected electrode's channel index (into the cache), for the readout.
     pub(crate) selected: Option<usize>,
     /// 2D disc vs 3D head.
@@ -102,6 +117,7 @@ impl TopoView {
             doc,
             scalar:   ScalarMode::Instant,
             band:     Band::Alpha,
+            scope:    super::SpectrumScope::WholeRecording,
             selected: None,
             dim:      Dim::D3,
             cam:      crate::ui::topo3d::Camera::default(),

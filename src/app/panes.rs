@@ -6,37 +6,45 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use eframe::egui;
+use rayon::prelude::*;
 use crate::data::PlotCache;
-use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
-use super::{Band, Dim, Document, DocId, PlotView, ScalarMode, TopoView};
+use super::{Band, Dim, Document, DocId, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 
-/// The per-frame value source for a topomap pane: a plot cache of the same
-/// document and the query time to sample it at (the plot's view centre for now;
-/// B4 will make this follow the cursor).
-pub(crate) struct TopoInput {
+/// The per-frame value source for an analysis pane (topomap or spectrum): a plot
+/// cache of the same document (best available resolution) and the query time to
+/// sample it at (the plot's hovered/centre time; used by the topomap).
+pub(crate) struct AnalysisInput {
     pub time:  f64,
     pub cache: Arc<PlotCache>,
 }
 
-/// One tile in the plot area: either a signal plot or a scalp topomap.  Both
-/// target a `Document` by id; a topomap has no viewport, so viewport/decode logic
-/// filters to the `Plot` variant (`as_plot*`).
+/// One tile in the plot area: a signal plot, a scalp topomap, or a PSD spectrum.
+/// All target a `Document` by id; the analysis panes have no viewport, so
+/// viewport/decode logic filters to the `Plot` variant (`as_plot*`).
 pub(crate) enum Pane {
     Plot(PlotView),
     Topo(TopoView),
+    Spectrum(SpectrumView),
+    Spectrogram(SpectrogramView),
 }
 
 impl Pane {
-    /// The document this pane visualises (either variant carries one).
+    /// The document this pane visualises (every variant carries one).
     pub(crate) fn doc(&self) -> DocId {
-        match self { Pane::Plot(v) => v.doc, Pane::Topo(v) => v.doc }
+        match self {
+            Pane::Plot(v) => v.doc,
+            Pane::Topo(v) => v.doc,
+            Pane::Spectrum(v) => v.doc,
+            Pane::Spectrogram(v) => v.doc,
+        }
     }
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
-        match self { Pane::Plot(v) => Some(v), Pane::Topo(_) => None }
+        match self { Pane::Plot(v) => Some(v), _ => None }
     }
     pub(crate) fn as_plot_mut(&mut self) -> Option<&mut PlotView> {
-        match self { Pane::Plot(v) => Some(v), Pane::Topo(_) => None }
+        match self { Pane::Plot(v) => Some(v), _ => None }
     }
 }
 
@@ -46,8 +54,9 @@ pub(crate) struct PaneBehavior<'a> {
     pub pending_onset: &'a mut Option<f64>,
     /// Anchor of an in-progress crop drag (the live preview's fixed edge).
     pub crop_pending:  &'a mut Option<f64>,
-    /// Per-document value source for topomap panes (keyed by document id).
-    pub topo:          &'a HashMap<DocId, TopoInput>,
+    /// Per-document value source for analysis panes (topomap / spectrum), keyed
+    /// by document id.
+    pub analysis:      &'a HashMap<DocId, AnalysisInput>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -64,9 +73,24 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 .is_some_and(|doc|
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending)),
             Pane::Topo(view) => {
-                let input = self.topo.get(&view.doc);
+                let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
                     render_topo(ui, view, doc, input)
+                } else {
+                    false
+                }
+            }
+            Pane::Spectrum(view) => {
+                let input = self.analysis.get(&view.doc);
+                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
+                    render_spectrum(ui, view, doc, input)
+                } else {
+                    false
+                }
+            }
+            Pane::Spectrogram(view) => {
+                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
+                    render_spectrogram(ui, view, doc)
                 } else {
                     false
                 }
@@ -88,6 +112,9 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             }
             // Distinguish a topomap tab from its file's plot tab.
             Pane::Topo(_) => format!("◐ {name}").into(),
+            // Distinguish a spectrum tab likewise.
+            Pane::Spectrum(_) => format!("∿ {name}").into(),
+            Pane::Spectrogram(_) => format!("▦ {name}").into(),
         }
     }
 
@@ -117,7 +144,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
 /// channel to its 10-20 position, compute its scalar, and render the interpolated
 /// scalp map with contours + electrode selection.  Returns whether the map body
 /// was clicked (so the tile focuses).
-fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&TopoInput>) -> bool {
+fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>) -> bool {
     // ── Control bar: scalar mode, and the band when in band-power mode ─────────
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Show").small().color(theme::TEXT_MUTED));
@@ -137,6 +164,18 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
                     }
                 });
         }
+        // Scope (whole recording vs current window) — only meaningful for the
+        // aggregate modes; an instantaneous voltage is always a cursor snapshot.
+        if matches!(view.scalar, ScalarMode::Rms | ScalarMode::Band) {
+            egui::ComboBox::from_id_salt(ui.id().with("topo_scope"))
+                .selected_text(view.scope.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.scope, SpectrumScope::WholeRecording,
+                        SpectrumScope::WholeRecording.label());
+                    ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
+                        SpectrumScope::CurrentView.label());
+                });
+        }
         // 2D disc vs 3D head, right-aligned.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.selectable_value(&mut view.dim, Dim::D3, "3D");
@@ -153,37 +192,69 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
         note(ui, rect, "Topomap is unavailable for a bipolar montage");
         return resp.clicked();
     }
-    let Some(input) = input else {
-        note(ui, rect, "No decoded data yet — open this file in a plot pane");
-        return resp.clicked();
-    };
-    let cache = &input.cache;
-    // Band power needs the true samples; a min/max-enveloped (zoomed-out) cache
-    // can't give them, so ask the user to zoom in rather than show a wrong map.
-    if view.scalar == ScalarMode::Band && enveloped(cache) {
-        note(ui, rect, "Zoom in on the plot to compute band power");
-        return resp.clicked();
-    }
 
-    // One placed electrode per channel that maps to a standard position; the value
-    // is the chosen scalar.  Kept generic so both the 2D and 3D views can use it.
-    let mut placed = Vec::new();
-    let mut unplaced = 0usize;
-    for (i, name) in cache.channel_names.iter().enumerate() {
-        // Prefer the dataset's measured electrode positions (BIDS electrodes.tsv);
-        // fall back to the idealised 10-20 table for unmatched / non-BIDS names.
-        let e = doc.electrodes.as_ref()
+    // Resolve a channel name to a scalp position: prefer the dataset's measured
+    // electrodes (BIDS electrodes.tsv), else the idealised 10-20 table.
+    let resolve = |name: &str| {
+        doc.electrodes.as_ref()
             .and_then(|m| m.get(&crate::topo::match_key(name)).copied())
-            .or_else(|| crate::topo::lookup(name));
-        let Some(e) = e else { unplaced += 1; continue };
-        let value = match view.scalar {
-            ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
-            ScalarMode::Rms     => rms(&cache.traces[i]),
-            ScalarMode::Band    => band_power(&cache.traces[i], cache.sfreq, view.band),
+            .or_else(|| crate::topo::lookup(name))
+    };
+    let label_of = |name: &str| crate::topo::canonical(name).unwrap_or(name).to_string();
+
+    // Aggregate modes over the whole recording read the cached PSD (stable, and
+    // consistent with the spectrum pane); everything else reads the current window.
+    let whole = matches!(view.scalar, ScalarMode::Rms | ScalarMode::Band)
+        && view.scope == SpectrumScope::WholeRecording;
+
+    // One placed electrode per positioned channel, carrying the chosen scalar.
+    let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if whole {
+        let Some(spec) = doc.spectrum.as_ref() else {
+            note(ui, rect, "Computing whole-recording map…");
+            ui.ctx().request_repaint();
+            return resp.clicked();
         };
-        let label = crate::topo::canonical(name).unwrap_or(name).to_string();
-        placed.push((i, e, value, label));
-    }
+        let mut placed = Vec::new();
+        let mut unplaced = 0usize;
+        for (i, (name, psd)) in spec.channels.iter().enumerate() {
+            let Some(e) = resolve(name) else { unplaced += 1; continue };
+            // Amplitude (µV) so it shares the current-window scale: sqrt of the
+            // integrated power (whole band for RMS via Parseval, else the band).
+            let value = match view.scalar {
+                ScalarMode::Band => {
+                    let (lo, hi) = view.band.range();
+                    psd.band_power(lo, hi).max(0.0).sqrt() as f32
+                }
+                _ => psd.band_power(0.0, f64::INFINITY).max(0.0).sqrt() as f32,
+            };
+            placed.push((i, e, value, label_of(name)));
+        }
+        (placed, unplaced)
+    } else {
+        let Some(input) = input else {
+            note(ui, rect, "No decoded data yet — open this file in a plot pane");
+            return resp.clicked();
+        };
+        let cache = &input.cache;
+        // Band power needs true samples; a min/max-enveloped (zoomed-out) cache
+        // can't give them, so ask the user to zoom in rather than show a wrong map.
+        if view.scalar == ScalarMode::Band && enveloped(cache) {
+            note(ui, rect, "Zoom in on the plot to compute band power");
+            return resp.clicked();
+        }
+        let mut placed = Vec::new();
+        let mut unplaced = 0usize;
+        for (i, name) in cache.channel_names.iter().enumerate() {
+            let Some(e) = resolve(name) else { unplaced += 1; continue };
+            let value = match view.scalar {
+                ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
+                ScalarMode::Rms     => rms(&cache.traces[i]),
+                ScalarMode::Band    => band_power(&cache.traces[i], cache.sfreq, view.band),
+            };
+            placed.push((i, e, value, label_of(name)));
+        }
+        (placed, unplaced)
+    };
 
     let signed = view.scalar.signed();
     let hit = match view.dim {
@@ -213,7 +284,204 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     resp.clicked() || resp.dragged()
 }
 
-/// A centred muted message filling `rect` (topomap fallbacks).
+/// Draw the spectrum pane: a control bar (data scope / power scale / band shading
+/// / frequency range), then draw the PSD line-plot — either the stable
+/// whole-recording estimate (cached on the document) or the current view's window.
+/// Returns whether the body was interacted with (so the tile focuses).
+fn render_spectrum(
+    ui:    &mut egui::Ui,
+    view:  &mut SpectrumView,
+    doc:   &Document,
+    input: Option<&AnalysisInput>,
+) -> bool {
+    // ── Control bar (data/display options; zoom/pan/fit live in the toolbar) ──
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(ui.id().with("spec_scope"))
+            .selected_text(view.scope.label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut view.scope, SpectrumScope::WholeRecording,
+                    SpectrumScope::WholeRecording.label());
+                ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
+                    SpectrumScope::CurrentView.label());
+            });
+        ui.separator();
+        ui.label(egui::RichText::new("Power").small().color(theme::TEXT_MUTED));
+        ui.selectable_value(&mut view.log_y, true,  "dB");
+        ui.selectable_value(&mut view.log_y, false, "Linear");
+        ui.separator();
+        ui.checkbox(&mut view.show_bands, "Bands");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
+                .selected_text(format!("0–{:.0} Hz", view.fmax))
+                .show_ui(ui, |ui| {
+                    for f in SpectrumView::FMAX_CHOICES {
+                        ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
+                    }
+                });
+        });
+    });
+
+    // A one-shot toolbar zoom/pan/fit command, applied to the plot this frame.
+    let nav = view.pending_nav.take();
+    let rect = ui.available_rect_before_wrap();
+
+    match view.scope {
+        // ── Whole recording: the cached, background-built PSD ─────────────────
+        SpectrumScope::WholeRecording => {
+            let Some(spec) = doc.spectrum.as_ref() else {
+                ui.ctx().request_repaint();
+                return note_focus(ui, rect, "Computing whole-recording spectrum…");
+            };
+            if spec.channels.is_empty() {
+                return note_focus(ui, rect, "Recording too short for a spectrum");
+            }
+            let curves: Vec<ui::spectrum::Curve> = spec.channels.iter().enumerate()
+                .map(|(i, (name, psd))| ui::spectrum::Curve {
+                    ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
+                })
+                .collect();
+            finish_spectrum(ui, view, &curves, nav)
+        }
+        // ── Current view: PSD of just the visible window (needs true samples) ──
+        SpectrumScope::CurrentView => {
+            let Some(input) = input else {
+                return note_focus(ui, rect, "No decoded data yet — open this file in a plot pane");
+            };
+            let cache = &input.cache;
+            if enveloped(cache) {
+                return note_focus(ui, rect, "Zoom in on the plot to compute the spectrum");
+            }
+            let fs = cache.sfreq as f64;
+            let nperseg = dsp::default_nperseg(cache.traces.first().map_or(0, |t| t.len()));
+            if nperseg == 0 {
+                return note_focus(ui, rect, "Window too short for a spectrum — zoom in a little");
+            }
+            // Projected (visible / renamed) channels, mirroring the plot's channel
+            // map; one Welch PSD each, computed in parallel across channels.
+            let proj = doc.edits.channel_projection(&cache.channel_names);
+            let psds: Vec<(usize, String, Psd)> = proj.par_iter().map(|(src, name)| {
+                let psd = cache.traces.get(*src)
+                    .map(|t| dsp::welch(t, fs, nperseg, nperseg / 2))
+                    .unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() });
+                (*src, name.clone(), psd)
+            }).collect();
+            let curves: Vec<ui::spectrum::Curve> = psds.iter().enumerate()
+                .map(|(i, (src, name, psd))| ui::spectrum::Curve {
+                    ch: *src, label: name, color: ui::spectrum::curve_color(i), psd,
+                })
+                .collect();
+            finish_spectrum(ui, view, &curves, nav)
+        }
+    }
+}
+
+/// Shared tail for both scopes: build the band shading and draw the interactive
+/// plot, applying any one-shot button navigation.  Returns whether the plot was
+/// interacted with (so the tile focuses) — `egui_plot` owns the mouse
+/// zoom/pan/legend/hover gestures itself.
+fn finish_spectrum(
+    ui:     &mut egui::Ui,
+    view:   &SpectrumView,
+    curves: &[ui::spectrum::Curve],
+    nav:    Option<ui::plotnav::Nav>,
+) -> bool {
+    let bands: Vec<ui::spectrum::BandSpan> = if view.show_bands {
+        Band::ALL.iter().enumerate().map(|(i, b)| {
+            let (lo, hi) = b.range();
+            ui::spectrum::BandSpan { label: b.symbol(), lo, hi, color: band_tint(i) }
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let resp = ui::spectrum::draw(ui, curves, &bands, view.log_y, view.fmax, nav);
+    resp.clicked() || resp.dragged()
+}
+
+/// Draw the spectrogram pane: a control bar (channel / power scale / frequency
+/// range), then the cached time×frequency heat-map for the selected channel.  The
+/// grid itself is built in the background (`Document::ensure_spectrogram`); here we
+/// turn it into a texture (rebuilt only when the data or display options change)
+/// and draw it interactively.  Returns whether the body was interacted with.
+fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Document) -> bool {
+    let names = doc.display_channel_names();
+
+    // ── Control bar ───────────────────────────────────────────────────────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Channel").small().color(theme::TEXT_MUTED));
+        let cur = names.get(view.channel).cloned().unwrap_or_else(|| "—".into());
+        egui::ComboBox::from_id_salt(ui.id().with("spectro_ch"))
+            .selected_text(cur)
+            .show_ui(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut view.channel, i, n);
+                }
+            });
+        ui.separator();
+        ui.label(egui::RichText::new("Power").small().color(theme::TEXT_MUTED));
+        ui.selectable_value(&mut view.log, true,  "dB");
+        ui.selectable_value(&mut view.log, false, "Linear");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(ui.id().with("spectro_fmax"))
+                .selected_text(format!("0–{:.0} Hz", view.fmax))
+                .show_ui(ui, |ui| {
+                    for f in SpectrogramView::FMAX_CHOICES {
+                        ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
+                    }
+                });
+        });
+    });
+
+    let nav = view.pending_nav.take();
+    let rect = ui.available_rect_before_wrap();
+
+    // Data must exist and match the selected channel (a just-switched channel
+    // triggers a background rebuild; show progress until it lands).
+    let Some(data) = doc.spectrogram.as_ref().filter(|d| d.channel == view.channel) else {
+        ui.ctx().request_repaint();
+        return note_focus(ui, rect, "Computing spectrogram…");
+    };
+    if data.n_time == 0 || data.n_freq == 0 {
+        return note_focus(ui, rect, "Recording too short for a spectrogram");
+    }
+
+    // Rebuild the texture only when the grid or a colour-affecting option changes.
+    let sig = (
+        std::sync::Arc::as_ptr(data) as usize,
+        view.channel,
+        view.log,
+        view.fmax.to_bits(),
+    );
+    if view.tex_for != Some(sig) {
+        let (img, vmin, vmax) = ui::spectrogram::build_image(
+            &data.power, data.n_time, data.n_freq, &data.freqs, view.fmax, view.log);
+        view.texture = Some(ui.ctx().load_texture(
+            "spectrogram", img, egui::TextureOptions::LINEAR));
+        view.tex_for = Some(sig);
+        view.tex_range = (vmin, vmax);
+    }
+
+    let tex = view.texture.as_ref().expect("texture built above");
+    let (vmin, vmax) = view.tex_range;
+    let resp = ui::spectrogram::draw(
+        ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav);
+    resp.clicked() || resp.dragged()
+}
+
+/// Draw a centred fallback message and return whether its area was clicked (so an
+/// empty analysis pane can still take focus).
+fn note_focus(ui: &mut egui::Ui, rect: egui::Rect, msg: &str) -> bool {
+    let resp = ui.interact(rect, ui.id().with("spec_note"), egui::Sense::click());
+    note(ui, rect, msg);
+    resp.clicked()
+}
+
+/// A hair-faint alternating stripe tint for the shaded EEG bands.
+fn band_tint(i: usize) -> egui::Color32 {
+    let a = if i % 2 == 0 { 15 } else { 7 };
+    egui::Color32::from_rgba_unmultiplied(0x5A, 0x60, 0x68, a)
+}
+
+/// A centred muted message filling `rect` (analysis-pane fallbacks).
 fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg,
         egui::FontId::proportional(theme::text::BODY), theme::TEXT_MUTED);
@@ -225,17 +493,18 @@ fn rms(trace: &[f64]) -> f32 {
     (trace.iter().map(|v| v * v).sum::<f64>() / trace.len() as f64).sqrt() as f32
 }
 
-/// Band-limited RMS amplitude: zero-phase band-pass the trace to `band`, then take
-/// its RMS.  A crude but dependency-free power estimate that reuses the DSP layer.
+/// Band power as an amplitude (µV): integrate the channel's Welch PSD over
+/// `band` and take the square root, so it reads in the same µV units as `rms` for
+/// the topomap's colour scale / read-out — and agrees with the spectrum pane,
+/// which shares the same PSD estimator.
 fn band_power(trace: &[f64], sfreq: f32, band: Band) -> f32 {
-    let (low_hz, high_hz) = band.range();
-    let chain = FilterChain::design(
-        &[FilterSpec { kind: FilterKind::BandPass { low_hz, high_hz, order: 4 }, enabled: true }],
-        sfreq,
-    );
-    let mut buf = trace.to_vec();
-    chain.apply_zero_phase(&mut buf);
-    rms(&buf)
+    let nperseg = dsp::default_nperseg(trace.len());
+    if nperseg == 0 {
+        return 0.0;
+    }
+    let (lo, hi) = band.range();
+    let psd = dsp::welch(trace, sfreq as f64, nperseg, nperseg / 2);
+    (psd.band_power(lo, hi).max(0.0)).sqrt() as f32
 }
 
 /// Whether a cache is min/max-enveloped (zoomed out) rather than at true sample

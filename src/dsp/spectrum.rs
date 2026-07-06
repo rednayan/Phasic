@@ -1,0 +1,214 @@
+//! Welch power-spectral-density (PSD) estimation.
+//!
+//! Pure DSP, no UI/IO — like the rest of `dsp`, so it can be unit-tested in
+//! isolation.  Given a per-channel sample buffer it returns a one-sided PSD in
+//! µV²/Hz (assuming the input is µV), following the standard Welch method:
+//! split into overlapping Hann-windowed segments, periodogram each, average.
+//! The normalisation matches `scipy.signal.welch(..., scaling='density')`, so
+//! integrating the PSD over `[0, fs/2]` recovers the signal's mean square
+//! (Parseval) — the property the tests pin down.
+//!
+//! The FFT itself is delegated to `rustfft`; everything around it (windowing,
+//! detrending, scaling, one-sided folding, band integration) lives here.
+
+use rustfft::{num_complex::Complex, FftPlanner};
+
+/// A one-sided power spectral density: `psd[k]` (µV²/Hz) at frequency `freqs[k]`
+/// (Hz).  Length is `nperseg / 2 + 1`; `freqs` runs from 0 (DC) to the Nyquist
+/// frequency `fs / 2`.
+pub struct Psd {
+    pub freqs: Vec<f64>,
+    pub psd:   Vec<f64>,
+}
+
+impl Psd {
+    /// Integrate the PSD over `[lo, hi]` Hz (trapezoidally, with the band edges
+    /// linearly interpolated between bins) to get absolute band power in µV².
+    /// Clamps to the available frequency range; returns 0 for an empty PSD or an
+    /// empty/degenerate band.
+    pub fn band_power(&self, lo: f64, hi: f64) -> f64 {
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        if self.freqs.len() < 2 {
+            return 0.0;
+        }
+        let mut power = 0.0;
+        for i in 0..self.freqs.len() - 1 {
+            let (fa, fb) = (self.freqs[i], self.freqs[i + 1]);
+            // Clip this bin interval to the requested band.
+            let (a, b) = (fa.max(lo), fb.min(hi));
+            if b <= a || fb <= fa {
+                continue;
+            }
+            // Linearly interpolate the PSD at the clipped edges.
+            let (pa0, pb0) = (self.psd[i], self.psd[i + 1]);
+            let interp = |f: f64| pa0 + (pb0 - pa0) * (f - fa) / (fb - fa);
+            power += 0.5 * (interp(a) + interp(b)) * (b - a);
+        }
+        power
+    }
+}
+
+/// A sensible default segment length for a signal of `len` samples: the largest
+/// power of two that fits, capped at 1024 (enough frequency resolution without
+/// over-splitting) and floored at 8.  Returns 0 when `len < 8` (too short to
+/// estimate a spectrum) so callers can bail.  Shared by the spectrum pane and the
+/// band-power topomap so they segment identically.
+pub fn default_nperseg(len: usize) -> usize {
+    if len < 8 {
+        return 0;
+    }
+    let target = len.min(1024);
+    let mut n = 1;
+    while n * 2 <= target {
+        n *= 2;
+    }
+    n
+}
+
+/// Welch PSD of `signal` (µV) sampled at `fs` Hz, using Hann-windowed segments of
+/// `nperseg` samples overlapping by `noverlap`.  Each segment is mean-detrended
+/// before windowing.  Returns an empty PSD when the inputs are degenerate
+/// (`fs <= 0`, `nperseg < 2`, or the signal is shorter than one segment).
+pub fn welch(signal: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> Psd {
+    let n = nperseg;
+    if fs <= 0.0 || n < 2 || signal.len() < n {
+        return Psd { freqs: Vec::new(), psd: Vec::new() };
+    }
+
+    // Hann window and its power (∑w²) — the density normalisation divisor.
+    let window: Vec<f64> = (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos())
+        .collect();
+    let win_power: f64 = window.iter().map(|w| w * w).sum();
+    let scale = 1.0 / (fs * win_power);
+
+    // Segment hop.  A zero/over-long overlap degenerates to non-overlapping.
+    let step = n.saturating_sub(noverlap).max(1);
+
+    let n_bins = n / 2 + 1;
+    let mut acc = vec![0.0f64; n_bins];
+    let mut n_seg = 0usize;
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n);
+    let mut buf = vec![Complex { re: 0.0, im: 0.0 }; n];
+
+    let mut start = 0usize;
+    while start + n <= signal.len() {
+        let seg = &signal[start..start + n];
+        let mean = seg.iter().sum::<f64>() / n as f64;
+        for (b, (&x, &w)) in buf.iter_mut().zip(seg.iter().zip(window.iter())) {
+            *b = Complex { re: (x - mean) * w, im: 0.0 };
+        }
+        fft.process(&mut buf);
+
+        for (k, slot) in acc.iter_mut().enumerate() {
+            // One-sided: double every bin except DC and (for even n) Nyquist.
+            let one_sided = if k == 0 || (n % 2 == 0 && k == n / 2) { 1.0 } else { 2.0 };
+            *slot += buf[k].norm_sqr() * scale * one_sided;
+        }
+        n_seg += 1;
+        start += step;
+    }
+
+    let inv = 1.0 / n_seg.max(1) as f64;
+    let psd: Vec<f64> = acc.into_iter().map(|p| p * inv).collect();
+    let freqs: Vec<f64> = (0..n_bins).map(|k| k as f64 * fs / n as f64).collect();
+    Psd { freqs, psd }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    /// A pure sinusoid's PSD must peak at its own frequency.
+    #[test]
+    fn sinusoid_peaks_at_its_frequency() {
+        let fs = 256.0;
+        let n = 4096;
+        let f0 = 40.0; // 40 = 640 * 256/4096 → lands on a bin for nperseg=512
+        let sig: Vec<f64> = (0..n).map(|i| (2.0 * PI * f0 * i as f64 / fs).sin()).collect();
+
+        let p = welch(&sig, fs, 512, 256);
+        let (kmax, _) = p.psd.iter().enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert!((p.freqs[kmax] - f0).abs() < 1.0, "peak at {} Hz, want {f0}", p.freqs[kmax]);
+    }
+
+    /// Parseval: integrating the one-sided PSD over the whole band recovers the
+    /// signal's mean square (A²/2 for a unit sinusoid).  This is the load-bearing
+    /// check on the scaling / one-sided folding.
+    #[test]
+    fn integrated_psd_matches_mean_square() {
+        let fs = 256.0;
+        let n = 8192;
+        let f0 = 32.0; // on a 512-bin grid → minimal leakage
+        let amp = 3.0;
+        let sig: Vec<f64> = (0..n).map(|i| amp * (2.0 * PI * f0 * i as f64 / fs).sin()).collect();
+
+        let p = welch(&sig, fs, 512, 256);
+        let total = p.band_power(0.0, fs / 2.0);
+        let expected = amp * amp / 2.0; // mean square of A·sin
+        assert!((total - expected).abs() / expected < 0.05,
+            "integrated power {total}, want ≈ {expected}");
+    }
+
+    /// Band power localises: a 10 Hz tone puts nearly all its power in the alpha
+    /// band (8–13), almost none in beta (13–30).
+    #[test]
+    fn band_power_localises_to_the_tone() {
+        let fs = 256.0;
+        let n = 8192;
+        let sig: Vec<f64> = (0..n).map(|i| (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+
+        let p = welch(&sig, fs, 512, 256);
+        let alpha = p.band_power(8.0, 13.0);
+        let beta  = p.band_power(13.0, 30.0);
+        assert!(alpha > 20.0 * beta, "alpha {alpha} should dominate beta {beta}");
+    }
+
+    /// White-ish noise spreads power roughly flat, so no single narrow band holds
+    /// the lion's share — a sanity check that the estimator isn't concentrating.
+    #[test]
+    fn broadband_is_not_concentrated() {
+        let fs = 256.0;
+        let n = 16384;
+        // Deterministic pseudo-noise: sum of many incommensurate tones.
+        let sig: Vec<f64> = (0..n).map(|i| {
+            let t = i as f64 / fs;
+            (1..40).map(|k| (2.0 * PI * (k as f64 * 3.1 + 0.7) * t).sin()).sum::<f64>()
+        }).collect();
+
+        let p = welch(&sig, fs, 1024, 512);
+        let total = p.band_power(0.0, fs / 2.0);
+        let alpha = p.band_power(8.0, 13.0);
+        assert!(alpha < 0.5 * total, "no single band should hold most power");
+    }
+
+    #[test]
+    fn degenerate_inputs_are_empty() {
+        assert!(welch(&[], 256.0, 512, 256).psd.is_empty());
+        assert!(welch(&[1.0; 10], 0.0, 8, 4).psd.is_empty());   // fs <= 0
+        assert!(welch(&[1.0; 4], 256.0, 512, 256).psd.is_empty()); // shorter than a segment
+    }
+
+    #[test]
+    fn default_nperseg_is_power_of_two_within_bounds() {
+        assert_eq!(default_nperseg(3), 0);
+        assert_eq!(default_nperseg(8), 8);
+        assert_eq!(default_nperseg(1000), 512);
+        assert_eq!(default_nperseg(5000), 1024); // capped
+    }
+
+    #[test]
+    fn band_power_zero_outside_range() {
+        let fs = 256.0;
+        let n = 4096;
+        let sig: Vec<f64> = (0..n).map(|i| (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+        let p = welch(&sig, fs, 512, 256);
+        // A band entirely above the tone holds ~no power.
+        assert!(p.band_power(60.0, 100.0) < 1e-3);
+    }
+}
