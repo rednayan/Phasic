@@ -34,6 +34,8 @@ pub struct ToolbarState<'a> {
     pub filters_active: bool,
     /// Whether the focused document has an active montage (button accent).
     pub montage_active: bool,
+    /// Whether the focused document has any channels flagged for interpolation.
+    pub badchannels_active: bool,
     /// Whether the focused document has active preprocessing (button accent).
     pub preprocess_active: bool,
     /// Whether the focused pane is a topomap (shows the head-view controls).
@@ -175,6 +177,15 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             .clicked()
                         {
                             cmd.toggle_montage = true;
+                        }
+                        // Bad channels: detect + spline-interpolate noisy/flat channels.
+                        if ui
+                            .add(egui::Button::new(format!("{}  Bad chans", icon::WRENCH))
+                                .selected(s.badchannels_active))
+                            .on_hover_text("Detect and interpolate bad channels (spherical spline)")
+                            .clicked()
+                        {
+                            cmd.toggle_badchannels = true;
                         }
                         // Preprocess: resample / normalize (applied on export).
                         if ui

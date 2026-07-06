@@ -8,6 +8,7 @@ pub mod app;
 pub mod data;
 pub mod dsp;
 pub mod format;
+pub mod interp;
 pub mod io;
 pub mod montage;
 #[cfg(feature = "dev-profiler")]

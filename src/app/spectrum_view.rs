@@ -49,6 +49,9 @@ pub(crate) struct SpectrumData {
 pub(crate) struct SpectrumKey {
     pub(crate) filters: Vec<FilterSpec>,
     pub(crate) montage: Option<MontageSpec>,
+    /// Bad-channel interpolation spec; changes the reconstructed samples, so the
+    /// PSD must rebuild when it changes.
+    pub(crate) interp:  Option<crate::interp::InterpSpec>,
     /// The visible-channel projection `(source_index, display_name)`; `None` when
     /// a montage owns the channel set (matching the export pipeline).
     pub(crate) proj:    Option<Vec<(usize, String)>>,

@@ -328,6 +328,12 @@ impl super::App {
         // owns the channel set, so the hide/reorder/rename projection is skipped.
         let montage = doc.edits.montage.as_ref()
             .map(|spec| spec.compile(source.channel_names()));
+        // Bad-channel interpolation, compiled to a full N-channel plan applied
+        // before the montage (raw → interpolate → montage); channel-preserving.
+        let interp = doc.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+            let positions = crate::interp::positions_for(source.channel_names(), doc.electrodes.as_deref());
+            spec.compile(source.channel_names(), &positions)
+        });
         let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
             None
         } else {
@@ -350,10 +356,14 @@ impl super::App {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut data = source.export();
-            // Re-derive channels (montage) first, then filter — both before any
+            // Reconstruct bad channels first (spherical-spline interpolation),
+            // then re-derive channels (montage), then filter — all before any
             // crop/projection so processing never crosses a crop seam and matches
-            // the on-screen (zero-phase) view.  Montage and filter commute, so the
-            // order between them is immaterial; montage first is cheaper.
+            // the on-screen (zero-phase) view.  Interpolation is channel-preserving
+            // so the montage's source indices still line up.  Montage and filter
+            // commute, so the order between them is immaterial; montage first is
+            // cheaper.
+            if let Some(i) = &interp { data.apply_montage(i); }
             if let Some(m) = &montage { data.apply_montage(m); }
             let chain = crate::dsp::FilterChain::design(&filters, source.sfreq());
             data.apply_filter(&chain);
@@ -487,7 +497,8 @@ impl Document {
                 c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
             })
         };
-        super::SpectrumKey { filters: self.edits.filters.clone(), montage, proj }
+        let interp = self.edits.interp.clone().filter(|s| !s.is_empty());
+        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, proj }
     }
 
     /// Ensure a fresh whole-recording PSD is built (or building) for the current
@@ -509,11 +520,10 @@ impl Document {
         self.spectrum_for = Some(key.clone());
         self.spectrum = None; // drop the stale result so the pane shows "computing"
 
-        // Compile montage / filter fresh from the specs (don't depend on the
-        // document's cached chain/montage, which sync one frame later).
+        // Compile the montage ∘ interp plan / filter fresh from the specs (don't
+        // depend on the document's cached chain/montage, which sync one frame later).
         let names = src.channel_names().to_vec();
-        let montage = self.edits.montage.as_ref().map(|s| s.compile(&names));
-        let fast    = self.edits.montage.as_ref().and_then(|s| s.common_ref(names.len()));
+        let (montage, fast) = self.compile_channel_plan(&names);
         let super::SpectrumKey { filters, proj, .. } = key;
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -621,6 +631,83 @@ impl Document {
         }
     }
 
+    /// Ensure fresh bad-channel detection metrics are built (or building) for the
+    /// current filter chain.  Detection runs on the *source* channels (raw +
+    /// filters, no montage/interpolation) since badness is per physical electrode.
+    /// Like the spectrum, it samples a bounded stretch of the recording rather
+    /// than the whole file.  Called only while the bad-channel review UI is open.
+    pub(crate) fn ensure_badchan(&mut self) {
+        let Some(src) = self.source.clone() else { return };
+        let key = super::BadChanKey { filters: self.edits.filters.clone() };
+        let building = self.badchan_rx.is_some();
+        if self.badchan_for.as_ref() == Some(&key) && (self.badchan.is_some() || building) {
+            return;
+        }
+        self.badchan_for = Some(key.clone());
+        self.badchan = None;
+
+        let names     = src.channel_names().to_vec();
+        let positions = crate::interp::positions_for(&names, self.electrodes.as_deref());
+        let line_hz   = self.info.as_ref().and_then(|i| i.power_line_hz)
+            .unwrap_or(crate::interp::detect::DEFAULT_LINE_HZ);
+        let filters   = key.filters;
+        let sfreq     = src.sfreq();
+        let dur       = src.duration_s();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.badchan_rx = Some(rx);
+        std::thread::spawn(move || {
+            /// Total seconds of signal analyzed for detection (spread across file).
+            const BUDGET_S: f64 = 60.0;
+            /// Length of each spread window when the file exceeds the budget.
+            const WINDOW_S: f64 = 20.0;
+
+            let chain = crate::dsp::FilterChain::design(&filters, sfreq);
+            let windows: Vec<(f64, f64)> = if dur <= BUDGET_S {
+                vec![(0.0, dur)]
+            } else {
+                let n = (BUDGET_S / WINDOW_S).round().max(1.0) as usize;
+                (0..n).map(|i| {
+                    let c  = dur * (i as f64 + 0.5) / n as f64;
+                    let t0 = (c - WINDOW_S * 0.5).max(0.0).min(dur - WINDOW_S).max(0.0);
+                    (t0, (t0 + WINDOW_S).min(dur))
+                }).collect()
+            };
+
+            // Concatenate raw (non-enveloped) decoded samples per source channel;
+            // no montage/interp so metrics reflect each physical electrode.
+            let mut data: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+            for (t0, t1) in windows {
+                let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                if wsamp == 0 { continue; }
+                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw decode
+                let cache = src.decode_view(t0, t1, target, None, None, Some(&chain), None);
+                for (ci, trace) in cache.traces.iter().enumerate() {
+                    if let Some(buf) = data.get_mut(ci) { buf.extend_from_slice(trace); }
+                }
+            }
+
+            let metrics = crate::interp::detect::detect(&crate::interp::detect::DetectInput {
+                names: &names, data: &data, fs: sfreq as f64, positions: &positions, line_hz,
+            });
+            let _ = tx.send(super::BadChanData { metrics });
+        });
+    }
+
+    /// Receive a finished bad-channel detection pass.
+    pub(crate) fn poll_badchan(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.badchan_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.badchan = Some(Arc::new(data));
+                self.badchan_rx = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.badchan_rx = None; }
+        }
+    }
+
     /// Ensure a fresh spectrogram grid is built (or building) for `channel` under
     /// the current processing.  Cheap no-op when the cache already matches.  The
     /// build samples `SPECTRO_COLS` short windows uniformly across the recording,
@@ -629,8 +716,8 @@ impl Document {
     /// `channel` indexes the *displayed* channels (projection / montage order).
     pub(crate) fn ensure_spectrogram(&mut self, channel: usize) {
         let Some(src) = self.source.clone() else { return };
-        let super::SpectrumKey { filters, montage, proj } = self.spectrum_key();
-        let key = super::SpectrogramKey { channel, filters, montage, proj };
+        let super::SpectrumKey { filters, montage, interp, proj } = self.spectrum_key();
+        let key = super::SpectrogramKey { channel, filters, montage, interp, proj };
         let building = self.spectrogram_rx.is_some();
         if self.spectrogram_for.as_ref() == Some(&key) && (self.spectrogram.is_some() || building) {
             return;
@@ -639,8 +726,7 @@ impl Document {
         self.spectrogram = None;
 
         let names = src.channel_names().to_vec();
-        let montage_c = self.edits.montage.as_ref().map(|s| s.compile(&names));
-        let fast      = self.edits.montage.as_ref().and_then(|s| s.common_ref(names.len()));
+        let (montage_c, fast) = self.compile_channel_plan(&names);
         let super::SpectrogramKey { channel, filters, proj, .. } = key;
         let sfreq = src.sfreq();
         let dur   = src.duration_s();

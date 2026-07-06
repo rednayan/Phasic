@@ -64,9 +64,13 @@ pub(crate) struct Document {
     /// The montage spec `montage` was compiled from, for change-detection.
     pub(crate) montage_for:    Option<crate::montage::MontageSpec>,
     /// O(N) common-reference fast-apply plan for Average/Reference montages
-    /// (`None` for Bipolar or no montage); decode prefers this over the dense
-    /// per-channel terms.  Rebuilt alongside `montage`.
+    /// (`None` for Bipolar, no montage, or when interpolation is active — the
+    /// composed plan is no longer a simple common reference); decode prefers this
+    /// over the dense per-channel terms.  Rebuilt alongside `montage`.
     pub(crate) montage_fast:   Option<crate::montage::CommonRef>,
+    /// The interpolation spec the compiled `montage` plan was built with, for
+    /// change-detection (interp is composed into `montage` as `montage ∘ interp`).
+    pub(crate) interp_for:     Option<crate::interp::InterpSpec>,
     /// Measured electrode positions from a BIDS `electrodes.tsv`, keyed by
     /// `topo::match_key`; when present the topomap prefers these over the
     /// idealised 10-20 table.  `None` for non-BIDS files or datasets without
@@ -91,6 +95,13 @@ pub(crate) struct Document {
     pub(crate) spectrogram_rx:  Option<std::sync::mpsc::Receiver<super::SpectrogramData>>,
     /// The signature `spectrogram` was built for (includes the selected channel).
     pub(crate) spectrogram_for: Option<super::SpectrogramKey>,
+    /// Cached bad-channel detection metrics (per source channel), built in the
+    /// background for the bad-channel review UI.  `None` until first built.
+    pub(crate) badchan:      Option<Arc<super::BadChanData>>,
+    /// In-flight background detection pass.
+    pub(crate) badchan_rx:   Option<std::sync::mpsc::Receiver<super::BadChanData>>,
+    /// The signature `badchan` was built for (the filter chain).
+    pub(crate) badchan_for:  Option<super::BadChanKey>,
 }
 
 impl Document {
@@ -125,6 +136,7 @@ impl Document {
             montage:          None,
             montage_for:      None,
             montage_fast:     None,
+            interp_for:       None,
             electrodes:       None,
             pending_sidecars: None,
             spectrum:         None,
@@ -133,6 +145,9 @@ impl Document {
             spectrogram:      None,
             spectrogram_rx:   None,
             spectrogram_for:  None,
+            badchan:          None,
+            badchan_rx:       None,
+            badchan_for:      None,
         }
     }
 
@@ -177,15 +192,49 @@ impl Document {
             self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
             changed = true;
         }
-        if self.montage_for != self.edits.montage {
+        // The compiled `montage` plan folds in both the montage spec and the
+        // bad-channel interpolation spec as `montage ∘ interp` (raw → interpolate
+        // → montage), so a change to *either* rebuilds it.
+        if self.montage_for != self.edits.montage || self.interp_for != self.edits.interp {
             self.montage_for = self.edits.montage.clone();
-            self.montage = self.edits.montage.as_ref()
-                .map(|spec| Arc::new(spec.compile(names)));
-            self.montage_fast = self.edits.montage.as_ref()
-                .and_then(|spec| spec.common_ref(names.len()));
+            self.interp_for  = self.edits.interp.clone();
+            let (plan, fast) = self.compile_channel_plan(names);
+            self.montage = plan.map(Arc::new);
+            self.montage_fast = fast;
             changed = true;
         }
         changed
+    }
+
+    /// Compile the combined channel-derivation plan `montage ∘ interp` (raw →
+    /// spline-interpolate bad channels → montage) and its O(N) common-reference
+    /// fast path, from the current edit specs and electrode geometry.  Returns
+    /// `(None, None)` when neither op is active (decode's untouched fast path).
+    /// Shared by `sync_processing` (the plot) and the background spectrum /
+    /// spectrogram builders so every view derives channels identically.
+    pub(crate) fn compile_channel_plan(
+        &self,
+        names: &[String],
+    ) -> (Option<Vec<crate::montage::MontageChannel>>, Option<crate::montage::CommonRef>) {
+        let interp_active = self.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
+        let interp_plan = interp_active.then(|| {
+            let positions = crate::interp::positions_for(names, self.electrodes.as_deref());
+            self.edits.interp.as_ref().unwrap().compile(names, &positions)
+        });
+        let montage_plan = self.edits.montage.as_ref().map(|spec| spec.compile(names));
+
+        let plan = match (montage_plan, interp_plan.as_ref()) {
+            (Some(m), Some(i)) => Some(crate::interp::compose(&m, i)),
+            (Some(m), None)    => Some(m),
+            (None, Some(i))    => Some(i.clone()),
+            (None, None)       => None,
+        };
+        // The O(N) common-reference fast path is only valid for a bare
+        // Average/Reference montage; composing with interp breaks it.
+        let fast = (!interp_active)
+            .then(|| self.edits.montage.as_ref().and_then(|spec| spec.common_ref(names.len())))
+            .flatten();
+        (plan, fast)
     }
 
     /// Cap on retained undo snapshots.

@@ -7,6 +7,7 @@
 use crate::io::Annotation;
 use crate::dsp::{FilterKind, FilterSpec};
 use crate::montage::MontageSpec;
+use crate::interp::InterpSpec;
 
 /// An editable annotation.  Carries a **stable `id`** so selection and drag
 /// survive the re-sort that keeps `Edits::annotations` ordered by onset.
@@ -48,6 +49,11 @@ pub(crate) struct Edits {
     /// Active montage (re-reference / re-combine channels); `None` = raw
     /// recorded channels.  When set, it owns the displayed channel set.
     pub montage:     Option<MontageSpec>,
+    /// Bad channels to reconstruct via spherical-spline interpolation; `None` =
+    /// no interpolation.  Unlike montage, interpolation is transparent to the
+    /// channel set (same count/order/names), so it is applied *before* the montage
+    /// (raw → interpolate → montage) and does not own the displayed channels.
+    pub interp:      Option<InterpSpec>,
     /// Signal-level preprocessing (resample / normalize) applied to the full
     /// recording at export time, after montage + filter.  Default = no-op.
     pub preprocess:  Preprocess,
@@ -264,6 +270,17 @@ impl Edits {
     /// Replace filter `i`'s kind/parameters (keeps its enabled state).
     pub fn set_filter_kind(&mut self, i: usize, kind: FilterKind) {
         if let Some(f) = self.filters.get_mut(i) { f.kind = kind; }
+    }
+
+    // ── Bad-channel interpolation ───────────────────────────────────────────
+
+    /// Replace the whole bad-channel set (from the review UI's toggles or an
+    /// applied auto-detection result).  Clears the spec back to `None` when empty
+    /// so the decode takes the untouched fast path.
+    pub fn set_bad_channels(&mut self, mut bad: Vec<usize>) {
+        bad.sort_unstable();
+        bad.dedup();
+        self.interp = if bad.is_empty() { None } else { Some(InterpSpec { bad }) };
     }
 
     // ── Preprocessing ─────────────────────────────────────────────────────────

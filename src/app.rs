@@ -5,6 +5,7 @@ use eframe::egui;
 use egui_tiles::Tile;
 use std::sync::Arc;
 
+mod badchan;
 mod document;
 mod edits;
 mod loader;
@@ -14,6 +15,7 @@ mod spectrum_view;
 mod topo_view;
 mod view;
 
+pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use document::Document;
 pub(crate) use panes::Pane;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
@@ -102,6 +104,8 @@ pub struct App {
     pub(crate) show_filters: bool,
     /// Whether the montage panel is shown.
     pub(crate) show_montage: bool,
+    /// Whether the bad-channel (detect + interpolate) panel is shown.
+    pub(crate) show_badchannels: bool,
     /// Whether the preprocess panel is shown.
     pub(crate) show_preprocess: bool,
     /// Pending resample rate (Hz) in the preprocess panel's editor.
@@ -168,6 +172,7 @@ impl Default for App {
             crop_end_buf: 0.0,
             show_filters: false,
             show_montage: false,
+            show_badchannels: false,
             show_preprocess: false,
             preprocess_rate_buf: 128.0,
             montage_pair_a: 0,
@@ -208,6 +213,7 @@ struct FocusInfo {
     dirty: bool,
     filters_active: bool,
     montage_active: bool,
+    badchannels_active: bool,
     preprocess_active: bool,
     topo_focused: bool,
     topo_spinning: bool,
@@ -291,17 +297,25 @@ impl App {
                 want_spectrogram.insert(v.doc, v.channel);
             }
         }
+        // The focused document needs background bad-channel detection while its
+        // review panel is open.
+        let want_badchan: Option<DocId> =
+            if self.show_badchannels { self.focused_doc_id() } else { None };
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
             doc.poll_spectrum(ctx);
             doc.poll_spectrogram(ctx);
+            doc.poll_badchan(ctx);
             if want_spectrum.contains(&doc.id) {
                 doc.ensure_spectrum();
             }
             if let Some(&ch) = want_spectrogram.get(&doc.id) {
                 doc.ensure_spectrogram(ch);
+            }
+            if want_badchan == Some(doc.id) {
+                doc.ensure_badchan();
             }
         }
 
@@ -538,6 +552,7 @@ impl App {
             fi.dirty = doc.dirty;
             fi.filters_active = doc.edits.filters.iter().any(|f| f.enabled);
             fi.montage_active = doc.edits.montage.is_some();
+            fi.badchannels_active = doc.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
             fi.preprocess_active =
                 doc.edits.preprocess.resample_hz.is_some() || doc.edits.preprocess.normalize;
         }
@@ -564,6 +579,7 @@ impl App {
                 crop_mode: self.plot_mode == PlotMode::Crop,
                 filters_active: fi.filters_active,
                 montage_active: fi.montage_active,
+                badchannels_active: fi.badchannels_active,
                 preprocess_active: fi.preprocess_active,
                 topo_focused: fi.topo_focused,
                 topo_spinning: fi.topo_spinning,
@@ -610,6 +626,9 @@ impl App {
         }
         if cmd.toggle_montage {
             self.show_montage = !self.show_montage;
+        }
+        if cmd.toggle_badchannels {
+            self.show_badchannels = !self.show_badchannels;
         }
         if cmd.toggle_preprocess {
             self.show_preprocess = !self.show_preprocess;
@@ -1210,9 +1229,10 @@ impl App {
         let show_crops = self.show_crops && has_file;
         let show_filters = self.show_filters && has_file;
         let show_montage = self.show_montage && has_file;
+        let show_badchannels = self.show_badchannels && has_file;
         let show_preprocess = self.show_preprocess && has_file;
         let show_ann = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_filters || show_montage || show_preprocess || show_ann)
+        if !(show_info || show_crops || show_filters || show_montage || show_badchannels || show_preprocess || show_ann)
         {
             return;
         }
@@ -1295,6 +1315,15 @@ impl App {
             .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
             .unwrap_or_default();
 
+        // Bad-channel snapshot: the cached detection metrics (Arc-cloned so it
+        // outlives the render borrow) + the source indices currently flagged bad.
+        let badchan_data: Option<Arc<BadChanData>> =
+            self.focused_doc().and_then(|d| d.badchan.clone());
+        let bad_channels: Vec<usize> = self
+            .focused_doc()
+            .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))
+            .unwrap_or_default();
+
         // Preprocess snapshot: the source rate + the committed resample/normalize.
         let (pp_source_hz, pp_resample, pp_normalize) = self
             .focused_doc()
@@ -1369,6 +1398,12 @@ impl App {
                         spec: montage_spec.as_ref(),
                         channel_names: &montage_names,
                     },
+                    show_badchannels,
+                    badchannels: crate::ui::badchannels::BadChannelsView {
+                        metrics: badchan_data.as_deref().map(|d| d.metrics.as_slice()),
+                        bad: &bad_channels,
+                        channel_names: &montage_names,
+                    },
                     show_preprocess,
                     preprocess: crate::ui::preprocess::PreprocessView {
                         source_hz: pp_source_hz,
@@ -1414,6 +1449,7 @@ impl App {
         self.apply_crop_actions(res.crop, duration);
         self.apply_filter_actions(res.filter);
         self.apply_montage_actions(res.montage);
+        self.apply_badchannels_actions(res.badchannels);
         self.apply_preprocess_actions(res.preprocess);
         self.apply_annotation_actions(res.ann);
     }
@@ -1445,6 +1481,22 @@ impl App {
                 if doc.edits.montage != new {
                     doc.commit(|e| e.montage = new);
                 }
+            }
+        }
+    }
+
+    /// Apply the bad-channel section's chosen set to the focused document
+    /// (undoable).  The committed `edits.interp` change is folded into the decode
+    /// plan by `sync_processing` next frame (spline-interpolating the flagged
+    /// channels).  Commits only on a real change so it doesn't spam undo history.
+    fn apply_badchannels_actions(&mut self, res: crate::ui::badchannels::BadChannelsResult) {
+        let Some(mut bad) = res.set else { return };
+        bad.sort_unstable();
+        bad.dedup();
+        if let Some(doc) = self.focused_doc_mut() {
+            let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
+            if cur != bad {
+                doc.commit(|e| e.set_bad_channels(bad));
             }
         }
     }

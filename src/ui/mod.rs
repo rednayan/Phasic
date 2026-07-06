@@ -1,4 +1,5 @@
 pub mod annotations;
+pub mod badchannels;
 pub mod crop;
 pub mod filters;
 pub mod info;
@@ -91,6 +92,8 @@ pub struct AppCmd {
     pub toggle_filters: bool,
     /// Toggle the montage panel.
     pub toggle_montage: bool,
+    /// Toggle the bad-channel (detect + interpolate) panel.
+    pub toggle_badchannels: bool,
     /// Toggle the preprocess panel.
     pub toggle_preprocess: bool,
     /// Open a scalp-topomap pane for the focused document.

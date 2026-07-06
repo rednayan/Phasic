@@ -35,6 +35,7 @@ pub(crate) struct SpectrogramKey {
     pub(crate) channel: usize,
     pub(crate) filters: Vec<FilterSpec>,
     pub(crate) montage: Option<MontageSpec>,
+    pub(crate) interp:  Option<crate::interp::InterpSpec>,
     pub(crate) proj:    Option<Vec<(usize, String)>>,
 }
 
