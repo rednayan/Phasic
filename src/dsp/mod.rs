@@ -15,6 +15,8 @@ pub use resample::{resample, resample_poly};
 pub mod spectrum;
 pub use spectrum::{default_nperseg, welch, Psd};
 
+pub mod epoch;
+
 use std::f64::consts::PI;
 
 /// One filter's type and its parameters.  `order` is the Butterworth order

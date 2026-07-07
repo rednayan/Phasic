@@ -808,6 +808,108 @@ impl Document {
         }
     }
 
+    /// Ensure a fresh ERP is built (or building) for `event` under the current
+    /// processing + epoch window.  Cheap no-op when the cache already matches.
+    /// Slices a peri-event window `[onset+pre, onset+post]` out of the recording
+    /// for every matching event onset (skipping any that fall outside the file),
+    /// samples each onto the shared grid, and hands them to `dsp::epoch::average`
+    /// for baseline correction + averaging.  Unlike the spectrum/spectrogram this
+    /// depends on the events, so its key includes the matching onsets — editing
+    /// an annotation rebuilds it.
+    pub(crate) fn ensure_erp(
+        &mut self,
+        event:    &str,
+        pre_s:    f64,
+        post_s:   f64,
+        baseline: Option<(f64, f64)>,
+    ) {
+        let Some(src) = self.source.clone() else { return };
+        let super::SpectrumKey { filters, montage, interp, proj } = self.spectrum_key();
+        // Onsets of every event whose label matches (annotations are the source
+        // of truth, so edits flow through the key).
+        let onsets: Vec<f64> = self.edits.annotations.iter()
+            .filter(|a| a.text == event)
+            .map(|a| a.onset_s)
+            .collect();
+        let key = super::ErpKey {
+            event: event.to_string(), onsets, pre_s, post_s, baseline,
+            filters, montage, interp, proj,
+        };
+        let building = self.erp_rx.is_some();
+        if self.erp_for.as_ref() == Some(&key) && (self.erp.is_some() || building) {
+            return;
+        }
+        self.erp_for = Some(key.clone());
+        self.erp = None;
+
+        let names = src.channel_names().to_vec();
+        let (montage_c, fast) = self.compile_channel_plan(&names);
+        let super::ErpKey { event, onsets, pre_s, post_s, baseline, filters, proj, .. } = key;
+        let sfreq = src.sfreq();
+        let dur   = src.duration_s();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.erp_rx = Some(rx);
+        std::thread::spawn(move || {
+            use crate::dsp::epoch;
+
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let m_slice = montage_c.as_deref();
+            let times   = epoch::grid(pre_s, post_s, sfreq as f64);
+            let bl_idx  = baseline.map(|(lo, hi)| epoch::baseline_indices(&times, lo, hi));
+
+            // One epoch per in-bounds onset: decode the peri-event window (raw,
+            // non-enveloped) and sample each display channel onto the shared grid.
+            let mut epochs:     Vec<Vec<Vec<f64>>> = Vec::new();
+            let mut disp_names: Vec<String>        = Vec::new();
+            let mut n_dropped = 0usize;
+
+            for &onset in &onsets {
+                let (t0, t1) = (onset + pre_s, onset + post_s);
+                if t0 < 0.0 || t1 > dur {
+                    n_dropped += 1; // window runs off the start/end of the file
+                    continue;
+                }
+                let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw decode
+                let cache  = src.decode_view(
+                    t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+
+                // Display channels: the projection (no montage) or every decoded
+                // (montage-derived) channel.
+                let display: Vec<(usize, String)> = match &proj {
+                    Some(p) => p.clone(),
+                    None => cache.channel_names.iter().enumerate()
+                        .map(|(i, n)| (i, n.clone())).collect(),
+                };
+                if disp_names.is_empty() {
+                    disp_names = display.iter().map(|(_, n)| n.clone()).collect();
+                }
+                let epoch_ch: Vec<Vec<f64>> = display.iter().map(|(ci, _)| {
+                    times.iter().map(|&tr| cache.value_at(*ci, onset + tr).unwrap_or(0.0)).collect()
+                }).collect();
+                epochs.push(epoch_ch);
+            }
+
+            let erp = epoch::average(times, &disp_names, &epochs, bl_idx);
+            let _ = tx.send(super::ErpData { erp, event, n_dropped });
+        });
+    }
+
+    /// Receive a finished ERP build.
+    pub(crate) fn poll_erp(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.erp_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.erp = Some(Arc::new(data));
+                self.erp_rx = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.erp_rx = None; }
+        }
+    }
+
     /// Parse the file's annotations once, off-thread (BDF scans the whole
     /// annotation channel; CSV returns its already-parsed markers).
     pub(crate) fn ensure_annotations(&mut self) {

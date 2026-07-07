@@ -148,6 +148,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_spectrogram = true;
                                 ui.close_menu();
                             }
+                            if ui
+                                .button(format!("{}  ERP", icon::PULSE))
+                                .on_hover_text("Event-related potential: average epochs time-locked to an event")
+                                .clicked()
+                            {
+                                cmd.open_erp = true;
+                                ui.close_menu();
+                            }
                         })
                         .response
                         .on_hover_text("Add an analysis view");

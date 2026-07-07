@@ -8,6 +8,7 @@ use std::sync::Arc;
 mod badchan;
 mod document;
 mod edits;
+mod erp_view;
 mod loader;
 mod panes;
 mod spectrogram_view;
@@ -17,6 +18,7 @@ mod view;
 
 pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use document::Document;
+pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use panes::Pane;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
 pub(crate) use spectrum_view::{SpectrumData, SpectrumKey, SpectrumScope, SpectrumView};
@@ -287,6 +289,18 @@ impl App {
                 want_spectrogram.insert(v.doc, v.channel);
             }
         }
+        // Documents shown by an ERP pane need a background average for that pane's
+        // selected event + window (last writer wins if two panes disagree).  Skip
+        // panes whose event is not yet chosen (set on their first render).
+        let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>)> =
+            std::collections::HashMap::new();
+        for t in self.tree.tiles.tiles() {
+            if let Tile::Pane(Pane::Erp(v)) = t {
+                if let Some(event) = v.event.clone() {
+                    want_erp.insert(v.doc, (event, v.pre_s, v.post_s, v.baseline));
+                }
+            }
+        }
         // The focused document needs background bad-channel detection while its
         // review panel is open.
         let want_badchan: Option<DocId> =
@@ -298,6 +312,7 @@ impl App {
             doc.poll_spectrum(ctx);
             doc.poll_spectrogram(ctx);
             doc.poll_badchan(ctx);
+            doc.poll_erp(ctx);
             if want_spectrum.contains(&doc.id) {
                 doc.ensure_spectrum();
             }
@@ -306,6 +321,9 @@ impl App {
             }
             if want_badchan == Some(doc.id) {
                 doc.ensure_badchan();
+            }
+            if let Some((event, pre, post, bl)) = want_erp.get(&doc.id) {
+                doc.ensure_erp(event, *pre, *post, *bl);
             }
         }
 
@@ -571,6 +589,11 @@ impl App {
         if cmd.open_spectrogram {
             if let Some(id) = self.focused_doc_id() {
                 self.add_spectrogram_pane(id);
+            }
+        }
+        if cmd.open_erp {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_erp_pane(id);
             }
         }
         if cmd.toggle_edit_mode {
@@ -1108,6 +1131,33 @@ impl App {
             .tree
             .tiles
             .insert_pane(Pane::Spectrogram(SpectrogramView::new(doc_id)));
+        match self.tree.root {
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Open an ERP pane for `doc_id` as a right-split, focusing an existing one
+    /// instead of duplicating.  Mirrors `add_spectrogram_pane`.
+    pub(crate) fn add_erp_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Erp(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self.tree.tiles.insert_pane(Pane::Erp(ErpView::new(doc_id)));
         match self.tree.root {
             Some(root) => {
                 let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);

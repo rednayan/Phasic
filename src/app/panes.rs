@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
-use super::{Band, Dim, Document, DocId, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 
 /// Time-zoom multipliers per button click (in shrinks the window, out grows it).
 const ZOOM_IN:  f64 = 0.8;
@@ -80,6 +80,7 @@ pub(crate) enum Pane {
     Topo(TopoView),
     Spectrum(SpectrumView),
     Spectrogram(SpectrogramView),
+    Erp(ErpView),
 }
 
 impl Pane {
@@ -90,6 +91,7 @@ impl Pane {
             Pane::Topo(v) => v.doc,
             Pane::Spectrum(v) => v.doc,
             Pane::Spectrogram(v) => v.doc,
+            Pane::Erp(v) => v.doc,
         }
     }
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -147,6 +149,13 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     false
                 }
             }
+            Pane::Erp(view) => {
+                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
+                    render_erp(ui, view, doc)
+                } else {
+                    false
+                }
+            }
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -167,6 +176,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // Distinguish a spectrum tab likewise.
             Pane::Spectrum(_) => format!("∿ {name}").into(),
             Pane::Spectrogram(_) => format!("▦ {name}").into(),
+            // Distinguish an ERP tab likewise.
+            Pane::Erp(_) => format!("⎍ {name}").into(),
         }
     }
 
@@ -545,6 +556,119 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     // Floating zoom/pan/fit overlay (time axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("spectronav"), &mut view.pending_nav, true);
+    resp.clicked() || resp.dragged() || nav_used
+}
+
+/// Draw the ERP pane: a control bar (event / highlighted channel / GFP), then the
+/// averaged evoked-response butterfly for the selected event.  The averaging is
+/// done in the background (`Document::ensure_erp`) and cached on the document;
+/// here we pick the event, build the plot series, and draw interactively.
+/// Returns whether the body was interacted with (so the tile focuses).
+fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
+    // Distinct event labels with counts, most frequent first (the picker order).
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for a in &doc.edits.annotations {
+        *counts.entry(a.text.as_str()).or_default() += 1;
+    }
+    let rect0 = ui.available_rect_before_wrap();
+    if counts.is_empty() {
+        return note_focus(ui, rect0, "No events in this file to average");
+    }
+    let mut labels: Vec<(String, usize)> = counts.into_iter()
+        .map(|(k, v)| (k.to_string(), v)).collect();
+    labels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Default the selection to the most frequent event the first time round.
+    if view.event.is_none() {
+        view.event = labels.first().map(|(l, _)| l.clone());
+    }
+    let names = doc.display_channel_names();
+
+    // ── Control bar ─────────────────────────────────────────────────────────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Event").small().color(theme::TEXT_MUTED));
+        let cur = view.event.clone().unwrap_or_else(|| "—".into());
+        egui::ComboBox::from_id_salt(ui.id().with("erp_event"))
+            .selected_text(cur)
+            .show_ui(ui, |ui| {
+                for (l, c) in &labels {
+                    let sel = view.event.as_deref() == Some(l.as_str());
+                    if ui.selectable_label(sel, format!("{l}  ({c})")).clicked() {
+                        view.event = Some(l.clone());
+                    }
+                }
+            });
+        ui.separator();
+        ui.label(egui::RichText::new("Channel").small().color(theme::TEXT_MUTED));
+        let cur_ch = view.channel.and_then(|i| names.get(i).cloned())
+            .unwrap_or_else(|| "All".into());
+        egui::ComboBox::from_id_salt(ui.id().with("erp_ch"))
+            .selected_text(cur_ch)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut view.channel, None, "All");
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut view.channel, Some(i), n);
+                }
+            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.checkbox(&mut view.show_gfp, "GFP")
+                .on_hover_text("Global Field Power: spatial spread across channels");
+        });
+    });
+
+    let nav = view.pending_nav.take();
+    let rect = ui.available_rect_before_wrap();
+
+    // Data must exist and match the selected event (a just-switched event triggers
+    // a background rebuild; show progress until it lands).
+    let selected = view.event.clone().unwrap_or_default();
+    let Some(data) = doc.erp.as_ref().filter(|d| d.event == selected) else {
+        ui.ctx().request_repaint();
+        return note_focus(ui, rect, "Computing ERP…");
+    };
+    if data.erp.n_epochs == 0 || data.erp.channels.is_empty() {
+        return note_focus(ui, rect,
+            &format!("No “{selected}” epochs fit the recording"));
+    }
+
+    // Butterfly of channel means; highlight the selected channel (others dimmed).
+    let erp = &data.erp;
+    let traces: Vec<ui::erp::Trace> = erp.channels.iter().enumerate().map(|(i, c)| {
+        ui::erp::Trace { ch: i, label: &c.name, times: &erp.times, mean: &c.mean }
+    }).collect();
+    let gfp_vec;
+    let gfp = if view.show_gfp {
+        gfp_vec = erp.gfp();
+        Some((erp.times.as_slice(), gfp_vec.as_slice()))
+    } else {
+        None
+    };
+
+    let result = ui::erp::draw(ui, &traces, view.channel, view.baseline, gfp, nav);
+    // Clicking a trace is the in-plot twin of the channel dropdown — both drive
+    // the same `view.channel`.  Clicking the selected trace again clears it;
+    // clicking empty space clears it too.
+    if let Some(sel) = result.clicked {
+        view.channel = match sel {
+            Some(i) if view.channel == Some(i) => None,
+            s => s,
+        };
+    }
+    let resp = result.response;
+
+    // Epoch-count caption, top-left over the plot.
+    let cap = if data.n_dropped > 0 {
+        format!("n = {} epochs  ·  {} dropped", erp.n_epochs, data.n_dropped)
+    } else {
+        format!("n = {} epochs", erp.n_epochs)
+    };
+    ui.painter().text(
+        rect.left_top() + egui::vec2(48.0, 8.0),
+        egui::Align2::LEFT_TOP, cap,
+        egui::FontId::proportional(theme::text::SMALL), theme::TEXT_MUTED);
+
+    // Floating zoom/pan/fit overlay (time axis).
+    let nav_used = analysis_nav_overlay(
+        ui, rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
 }
 

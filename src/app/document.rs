@@ -102,6 +102,14 @@ pub(crate) struct Document {
     pub(crate) badchan_rx:   Option<std::sync::mpsc::Receiver<super::BadChanData>>,
     /// The signature `badchan` was built for (the filter chain).
     pub(crate) badchan_for:  Option<super::BadChanKey>,
+    /// Cached event-related potential (averaged over epochs of one event type),
+    /// built in the background for an ERP pane.  `None` until first built or
+    /// while a rebuild is in flight.
+    pub(crate) erp:      Option<Arc<super::ErpData>>,
+    /// In-flight background ERP build.
+    pub(crate) erp_rx:   Option<std::sync::mpsc::Receiver<super::ErpData>>,
+    /// The signature `erp` was built for (event + window + processing).
+    pub(crate) erp_for:  Option<super::ErpKey>,
 }
 
 impl Document {
@@ -148,6 +156,9 @@ impl Document {
             badchan:          None,
             badchan_rx:       None,
             badchan_for:      None,
+            erp:              None,
+            erp_rx:           None,
+            erp_for:          None,
         }
     }
 

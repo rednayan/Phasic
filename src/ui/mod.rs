@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod badchannels;
 pub mod crop;
+pub mod erp;
 pub mod filters;
 pub mod info;
 pub mod montage;
@@ -97,6 +98,8 @@ pub struct AppCmd {
     pub open_spectrum: bool,
     /// Open a spectrogram pane for the focused document.
     pub open_spectrogram: bool,
+    /// Open an ERP (event-related potential) pane for the focused document.
+    pub open_erp: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,
