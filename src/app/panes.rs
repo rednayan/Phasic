@@ -11,7 +11,13 @@ use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
-use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use crate::recipe::Recipe;
+
+/// A meta action from a recipe pane that acts on the focused document / a file
+/// dialog (rather than on the working recipe), bubbled up to `App` after the tree
+/// renders (it needs full `App` access the pane closure doesn't have).
+pub(crate) enum RecipeMeta { Extract, Apply, Save, Load }
 
 /// Time-zoom multipliers per button click (in shrinks the window, out grows it).
 const ZOOM_IN:  f64 = 0.8;
@@ -82,6 +88,7 @@ pub(crate) enum Pane {
     Spectrogram(SpectrogramView),
     Erp(ErpView),
     Ica(IcaView),
+    Recipe(RecipeView),
 }
 
 impl Pane {
@@ -94,6 +101,7 @@ impl Pane {
             Pane::Spectrogram(v) => v.doc,
             Pane::Erp(v) => v.doc,
             Pane::Ica(v) => v.doc,
+            Pane::Recipe(v) => v.doc,
         }
     }
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -113,6 +121,11 @@ pub(crate) struct PaneBehavior<'a> {
     /// Per-document value source for analysis panes (topomap / spectrum), keyed
     /// by document id.
     pub analysis:      &'a HashMap<DocId, AnalysisInput>,
+    /// The single working recipe (shared by every recipe pane).
+    pub recipe:        &'a mut Recipe,
+    /// Set by a recipe pane to a meta action (extract/apply/save/load) for `App` to
+    /// run after the tree renders.
+    pub recipe_meta:   &'a mut Option<(DocId, RecipeMeta)>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -162,6 +175,15 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // access to its document (like the plot).
             Pane::Ica(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc| render_ica(ui, view, doc)),
+            // The recipe is document-independent; the pane only needs its bound
+            // file's Nyquist to bound the filter fields.  Step edits mutate the
+            // shared recipe here; meta actions bubble up via `recipe_meta`.
+            Pane::Recipe(view) => {
+                let nyq = self.documents.iter().find(|d| d.id == view.doc)
+                    .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
+                    .unwrap_or(256.0);
+                render_recipe(ui, view, self.recipe, nyq, self.recipe_meta)
+            }
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -186,6 +208,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Erp(_) => format!("⎍ {name}").into(),
             // Distinguish an ICA review tab likewise.
             Pane::Ica(_) => format!("⧉ {name}").into(),
+            // Distinguish a recipe tab likewise.
+            Pane::Recipe(_) => format!("⚗ {name}").into(),
         }
     }
 
@@ -807,6 +831,67 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
         doc.commit(|e| e.set_ica_reject(model, rejected));
     }
 
+    interacted
+}
+
+/// Render the recipe pane: draw the editor against the shared working `recipe`,
+/// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
+/// up to `App` via `meta`.  Returns whether the pane was interacted with.
+fn render_recipe(
+    ui:      &mut egui::Ui,
+    view:    &mut RecipeView,
+    recipe:  &mut Recipe,
+    nyquist: f64,
+    meta:    &mut Option<(DocId, RecipeMeta)>,
+) -> bool {
+    use crate::ui::recipe::{self, RecipeBuffers, Canvas};
+    view.seed_always(recipe);
+    view.seed_filter(recipe);
+    view.seed_layout();
+
+    let res = recipe::body(ui, recipe, nyquist, RecipeBuffers {
+        name:          &mut view.name,
+        selected:      &mut view.selected,
+        cutoff:        &mut view.cutoff,
+        low:           &mut view.low,
+        high:          &mut view.high,
+        freq:          &mut view.freq,
+        q:             &mut view.q,
+        order:         &mut view.order,
+        asr_cutoff:    &mut view.asr_cutoff,
+        asr_calib_len: &mut view.asr_calib_len,
+        resample_rate: &mut view.resample_rate,
+    }, Canvas {
+        pan:      &mut view.pan,
+        zoom:     &mut view.zoom,
+        node_pos: &mut view.node_pos,
+        auto:     &mut view.auto,
+        row_h:    &mut view.row_h,
+    });
+
+    let mut interacted = false;
+    // ── Step edits mutate the shared recipe directly ──────────────────────────
+    if let Some(name) = res.set_name       { recipe.name = name; interacted = true; }
+    if let Some(s)    = res.set_asr         { recipe.asr = s; interacted = true; }
+    if let Some(b)    = res.set_badchan     { recipe.bad_channels.enabled = b; interacted = true; }
+    if let Some(m)    = res.set_montage     { recipe.montage = m; interacted = true; }
+    if let Some(kind) = res.filter_add {
+        recipe.add_filter(kind);
+        view.selected = Some(recipe.filters.len().saturating_sub(1));
+        interacted = true;
+    }
+    if let Some(i)    = res.filter_select   { view.selected = Some(i); interacted = true; }
+    if let Some(i)    = res.filter_toggle   { recipe.toggle_filter(i); interacted = true; }
+    if let Some((i, k)) = res.filter_set_kind { recipe.set_filter_kind(i, k); interacted = true; }
+    if let Some((from, to)) = res.filter_reorder { recipe.reorder_filter(from, to); view.selected = None; interacted = true; }
+    if let Some(i)    = res.filter_delete   { recipe.delete_filter(i); view.selected = None; interacted = true; }
+    if let Some(r)    = res.set_resample    { recipe.preprocess.resample_hz = r; interacted = true; }
+    if let Some(n)    = res.set_normalize   { recipe.preprocess.normalize = n; interacted = true; }
+    // ── Meta actions bubble up (they need full `App`) ─────────────────────────
+    if res.extract { *meta = Some((view.doc, RecipeMeta::Extract)); interacted = true; }
+    if res.apply   { *meta = Some((view.doc, RecipeMeta::Apply));   interacted = true; }
+    if res.save    { *meta = Some((view.doc, RecipeMeta::Save));    interacted = true; }
+    if res.load    { *meta = Some((view.doc, RecipeMeta::Load));    interacted = true; }
     interacted
 }
 

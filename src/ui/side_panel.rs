@@ -127,6 +127,8 @@ pub struct SidePanelResult {
     pub open_recording: Option<(usize, usize)>,
     /// Remove a dataset from the browser (by index).
     pub dataset_close:  Option<usize>,
+    /// Run the working recipe across every recording in this dataset (by index).
+    pub run_recipe_on:  Option<usize>,
     /// Toggle (open / close) a processing feature's dialog.
     pub toggle_processing: Option<ProcessingTool>,
 }
@@ -268,6 +270,10 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                         .add(egui::Label::new(egui::RichText::new(ds.name).strong()).truncate())
                         .on_hover_text(ds.name);
                     resp.context_menu(|ui| {
+                        if ui.button(format!("{}  Run recipe on dataset…", icon::FLASK)).clicked() {
+                            res.run_recipe_on = Some(di);
+                            ui.close_menu();
+                        }
                         if ui.button(format!("{}  Close dataset", icon::X)).clicked() {
                             res.dataset_close = Some(di);
                             ui.close_menu();

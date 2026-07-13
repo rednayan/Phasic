@@ -30,6 +30,7 @@ egui_tiles = "0.10"
 egui_glow = "0.29"
 # Interactive X/Y line chart for the PSD spectrum pane (zoom/pan/legend).
 egui_plot  = "0.29"
+serde      = { version = "1", features = ["derive"] }
 serde_json = "1.0.150"
 # FFT backend for Welch PSD spectral analysis (src/dsp/spectrum.rs).
 rustfft    = "6"

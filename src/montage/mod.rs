@@ -13,7 +13,7 @@
 
 /// How to derive displayed channels from the recorded ones.  `None` (on
 /// `Edits.montage`) means the raw recorded channels; a `Some` re-derives them.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MontageSpec {
     /// Common Average Reference: `chᵢ − mean(all channels)`.
     Average,

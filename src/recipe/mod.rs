@@ -1,0 +1,228 @@
+//! Pure recipe layer: a serializable, document-independent set of processing-step
+//! *intents* that can be extracted from one document's edits and replayed onto
+//! others.
+//!
+//! The whole point is that a recipe stores *parameters*, never fitted artifacts.
+//! `FilterSpec` / `MontageSpec` / `AsrSpec` / `Preprocess` are already pure intent
+//! and replay directly; bad channels are stored as the *intent* "auto-detect"
+//! (re-run `interp::detect::suggested_bad` per file), NOT the resolved indices in
+//! `Edits::interp`, which are file-specific.  ICA is deliberately excluded until an
+//! auto-classifier exists — its rejection is manual and it carries a per-file
+//! fitted `Arc<IcaModel>` that cannot be replayed onto another recording.
+//!
+//! No UI/IO — plain data + serde, unit-tested in isolation.  `from_edits` lifts a
+//! recipe out of an `Edits`; `apply_to` writes the portable specs back into one.
+//! The batch runner (a later slice) consumes the very same type.
+
+use serde::{Deserialize, Serialize};
+use crate::dsp::{FilterKind, FilterSpec};
+use crate::montage::MontageSpec;
+use crate::app::edits::{AsrSpec, Edits, Preprocess};
+
+/// Current recipe format version.  Bumped on a breaking layout change so a loader
+/// can migrate (or reject) an older `.json`.
+pub(crate) const RECIPE_VERSION: u32 = 1;
+
+/// The bad-channel step.  v1 is a single on/off intent: when enabled, detection is
+/// re-run per file and `interp::detect::suggested_bad` interpolated — the resolved
+/// indices are never stored (they mean nothing on a different channel layout).
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub(crate) struct BadChannelStep {
+    pub enabled: bool,
+}
+
+/// A reusable set of processing-step intents, in the app's canonical order.  Every
+/// field is portable across files: parameters, not fitted state.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Recipe {
+    /// Format version for forward/backward compatibility of saved recipes.
+    pub version:      u32,
+    /// User-facing label (free-form; shown in the pane, saved in the file).
+    pub name:         String,
+    /// Auto bad-channel detect + interpolate (re-fit per file).
+    pub bad_channels: BadChannelStep,
+    /// Re-reference; `None` = no montage step.
+    pub montage:      Option<MontageSpec>,
+    /// Ordered filter chain — each `FilterSpec` carries its own `enabled`.
+    pub filters:      Vec<FilterSpec>,
+    /// ASR cleaning (its `enabled` gates it); portable — recalibrates per file.
+    pub asr:          AsrSpec,
+    /// Resample / normalize; both off = no-op.
+    pub preprocess:   Preprocess,
+}
+
+impl Default for Recipe {
+    fn default() -> Self {
+        Recipe {
+            version:      RECIPE_VERSION,
+            name:         "Untitled recipe".to_string(),
+            bad_channels: BadChannelStep::default(),
+            montage:      None,
+            filters:      Vec::new(),
+            asr:          AsrSpec::default(),
+            preprocess:   Preprocess::default(),
+        }
+    }
+}
+
+impl Recipe {
+    /// Lift a recipe out of a document's edits, capturing *intent*: the portable
+    /// specs verbatim, and bad channels as the on/off intent (the specific indices
+    /// in `edits.interp` are file-specific and deliberately discarded).  The name
+    /// is the caller's to set — an extract keeps the current recipe name.
+    pub fn from_edits(edits: &Edits) -> Recipe {
+        Recipe {
+            version:      RECIPE_VERSION,
+            name:         Recipe::default().name,
+            bad_channels: BadChannelStep { enabled: edits.interp.is_some() },
+            montage:      edits.montage.clone(),
+            filters:      edits.filters.clone(),
+            asr:          edits.asr.unwrap_or_default(),
+            preprocess:   edits.preprocess,
+        }
+    }
+
+    /// Write the portable specs into `edits`, replacing filters / montage / ASR /
+    /// preprocess.  Deliberately does **not** touch `interp` (bad channels): those
+    /// need the file's samples, so the caller resolves them via detection — see
+    /// [`wants_auto_badchan`](Self::wants_auto_badchan).
+    pub fn apply_to(&self, edits: &mut Edits) {
+        edits.filters    = self.filters.clone();
+        edits.montage    = self.montage.clone();
+        edits.asr        = if self.asr.is_empty() { None } else { Some(self.asr) };
+        edits.preprocess = self.preprocess;
+    }
+
+    /// Whether applying this recipe should also kick off auto bad-channel detection
+    /// (the one step that can't be resolved without the file's data).
+    pub fn wants_auto_badchan(&self) -> bool {
+        self.bad_channels.enabled
+    }
+
+    // ── Filter-chain mutators (mirror the `Edits` filter methods) ──────────────
+
+    pub fn add_filter(&mut self, kind: FilterKind) {
+        self.filters.push(FilterSpec { kind, enabled: true });
+    }
+    pub fn delete_filter(&mut self, i: usize) {
+        if i < self.filters.len() { self.filters.remove(i); }
+    }
+    pub fn toggle_filter(&mut self, i: usize) {
+        if let Some(f) = self.filters.get_mut(i) { f.enabled = !f.enabled; }
+    }
+    pub fn set_filter_kind(&mut self, i: usize, kind: FilterKind) {
+        if let Some(f) = self.filters.get_mut(i) { f.kind = kind; }
+    }
+    /// Move filter `from` to insertion index `to` (in the pre-move list) — the same
+    /// index math as `Edits::reorder_channel`.
+    pub fn reorder_filter(&mut self, from: usize, to: usize) {
+        if from >= self.filters.len() { return; }
+        let insert = (if to > from { to - 1 } else { to }).min(self.filters.len() - 1);
+        if insert == from { return; }
+        let f = self.filters.remove(from);
+        self.filters.insert(insert, f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hp(cutoff_hz: f64) -> FilterKind { FilterKind::HighPass { cutoff_hz, order: 2 } }
+    fn lp(cutoff_hz: f64) -> FilterKind { FilterKind::LowPass  { cutoff_hz, order: 4 } }
+
+    #[test]
+    fn default_recipe_is_a_no_op() {
+        let r = Recipe::default();
+        assert!(!r.wants_auto_badchan());
+        let mut e = Edits::default();
+        e.add_annotation(1.0, "keep me".into());   // untouched by apply_to
+        r.apply_to(&mut e);
+        assert!(e.filters.is_empty());
+        assert!(e.montage.is_none());
+        assert!(e.asr.is_none());
+        assert!(e.preprocess == Preprocess::default());
+        assert!(e.interp.is_none());
+        assert_eq!(e.annotations.len(), 1);        // apply_to leaves per-file edits alone
+    }
+
+    #[test]
+    fn from_edits_captures_intent_not_indices() {
+        let mut e = Edits::default();
+        e.add_filter(hp(1.0));
+        e.add_filter(lp(40.0));
+        e.montage = Some(MontageSpec::Average);
+        e.asr = Some(AsrSpec { enabled: true, cutoff: 8.0, ..AsrSpec::default() });
+        e.preprocess = Preprocess { resample_hz: Some(128.0), normalize: true };
+        e.set_bad_channels(vec![3, 17]);            // file-specific indices
+
+        let r = Recipe::from_edits(&e);
+        assert_eq!(r.filters.len(), 2);
+        assert!(r.montage == Some(MontageSpec::Average));
+        assert!(r.asr.enabled && (r.asr.cutoff - 8.0).abs() < 1e-9);
+        assert_eq!(r.preprocess.resample_hz, Some(128.0));
+        assert!(r.preprocess.normalize);
+        // Bad channels captured as *intent* only — the [3, 17] indices are dropped.
+        assert!(r.wants_auto_badchan());
+    }
+
+    #[test]
+    fn apply_to_writes_portable_specs_but_not_interp() {
+        let mut r = Recipe::default();
+        r.add_filter(hp(0.5));
+        r.montage = Some(MontageSpec::Average);
+        r.asr = AsrSpec { enabled: true, ..AsrSpec::default() };
+        r.preprocess = Preprocess { resample_hz: Some(256.0), normalize: false };
+        r.bad_channels.enabled = true;
+
+        // A target document that already has a (file-specific) bad-channel set.
+        let mut e = Edits::default();
+        e.set_bad_channels(vec![5]);
+        r.apply_to(&mut e);
+
+        assert_eq!(e.filters.len(), 1);
+        assert!(e.montage == Some(MontageSpec::Average));
+        assert!(e.asr.is_some_and(|s| s.enabled));
+        assert_eq!(e.preprocess.resample_hz, Some(256.0));
+        // interp is left to the caller's detection pass, so the old set survives here.
+        assert_eq!(e.interp.as_ref().map(|s| s.bad.clone()), Some(vec![5]));
+    }
+
+    #[test]
+    fn disabled_asr_applies_as_none() {
+        let mut e = Edits::default();
+        e.asr = Some(AsrSpec { enabled: true, ..AsrSpec::default() });
+        Recipe::default().apply_to(&mut e);         // default recipe's ASR is disabled
+        assert!(e.asr.is_none());
+    }
+
+    #[test]
+    fn reorder_filter_moves_and_clamps() {
+        let mut r = Recipe::default();
+        r.add_filter(hp(1.0));   // idx 0
+        r.add_filter(lp(40.0));  // idx 1
+        r.add_filter(FilterKind::Notch { freq_hz: 50.0, q: 30.0 }); // idx 2
+
+        r.reorder_filter(0, 3);  // move first to the end
+        assert!(matches!(r.filters[2].kind, FilterKind::HighPass { .. }));
+        assert!(matches!(r.filters[0].kind, FilterKind::LowPass  { .. }));
+
+        r.reorder_filter(9, 0);  // out-of-range = no-op
+        assert!(matches!(r.filters[0].kind, FilterKind::LowPass  { .. }));
+    }
+
+    #[test]
+    fn json_round_trip_is_identity() {
+        let mut r = Recipe { name: "my pipeline".into(), ..Recipe::default() };
+        r.add_filter(hp(1.0));
+        r.add_filter(lp(35.0));
+        r.montage = Some(MontageSpec::Reference { refs: vec![0, 1] });
+        r.asr = AsrSpec { enabled: true, cutoff: 12.0, calib_len_s: 20.0, calib_start_s: Some(5.0) };
+        r.preprocess = Preprocess { resample_hz: Some(200.0), normalize: true };
+        r.bad_channels.enabled = true;
+
+        let json = serde_json::to_string_pretty(&r).unwrap();
+        let back: Recipe = serde_json::from_str(&json).unwrap();
+        assert!(r == back);
+    }
+}

@@ -1497,6 +1497,7 @@ dependencies = [
  "rayon",
  "rfd",
  "rustfft",
+ "serde",
  "serde_json",
 ]
 

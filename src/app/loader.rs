@@ -374,32 +374,19 @@ impl super::App {
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut data = source.export();
-            // Bake ASR cleaning first (it sits below everything): overwrite the raw
-            // samples with the materialized cleaned signal, matching the decode path.
-            if let Some(clean) = &asr_clean {
-                for (dst, src_ch) in data.channels.iter_mut().zip(&clean.channels) {
-                    if dst.samples.len() == src_ch.len() { dst.samples.clone_from(src_ch); }
-                }
-            }
-            // Reconstruct bad channels first (spherical-spline interpolation),
-            // then re-derive channels (montage), then filter — all before any
-            // crop/projection so processing never crosses a crop seam and matches
-            // the on-screen (zero-phase) view.  Interpolation is channel-preserving
-            // so the montage's source indices still line up.  Montage and filter
-            // commute, so the order between them is immaterial; montage first is
-            // cheaper.
-            if let Some(i) = &interp { data.apply_montage(i); }
-            if let Some(m) = &montage { data.apply_montage(m); }
-            let chain = crate::dsp::FilterChain::design(&filters, source.sfreq());
-            data.apply_filter(&chain);
-            // Preprocessing on the full signal (before crop/projection so it never
-            // crosses a seam): resample first — its anti-alias low-pass composes
-            // with the filter above — then robust-normalize, matching the DANCE
-            // minimal protocol.
-            if let Some(hz) = preprocess.resample_hz { data.resample(hz); }
-            if preprocess.normalize { data.normalize_robust(16.0); }
-            if let Some(p) = proj { data = data.project_channels(&p); }
+            // The whole-signal bake (ASR → interp → montage → filter → resample →
+            // normalize → projection) is the shared core in `io::bake`, so the batch
+            // runner produces byte-identical output.  The crop/mode tail stays here.
+            let data = crate::io::bake::bake(
+                &*source,
+                asr_clean.as_ref().map(|c| c.channels.as_slice()),
+                interp.as_deref(),
+                montage.as_deref(),
+                &filters,
+                preprocess.resample_hz,
+                preprocess.normalize,
+                proj.as_deref(),
+            );
 
             let res: Result<(), String> = match mode {
                 super::ExportMode::Single => {

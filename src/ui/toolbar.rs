@@ -164,6 +164,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_ica = true;
                                 ui.close_menu();
                             }
+                            if ui
+                                .button(format!("{}  Recipe", icon::FLASK))
+                                .on_hover_text("Edit a reusable processing recipe and apply it to files")
+                                .clicked()
+                            {
+                                cmd.open_recipe = true;
+                                ui.close_menu();
+                            }
                         })
                         .response
                         .on_hover_text("Add an analysis view");

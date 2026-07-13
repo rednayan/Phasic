@@ -1,5 +1,6 @@
 use crate::data::PlotCache;
 
+pub mod bake;
 pub mod bdf;
 pub mod bids;
 #[cfg(feature = "dev-profiler")]

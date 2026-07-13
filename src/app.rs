@@ -6,22 +6,26 @@ use egui_tiles::Tile;
 use std::sync::Arc;
 
 mod badchan;
+mod batch;
 mod document;
-mod edits;
+pub(crate) mod edits;
 mod erp_view;
 mod ica_view;
 mod loader;
 mod panes;
+mod recipe_view;
 mod spectrogram_view;
 mod spectrum_view;
 mod topo_view;
 mod view;
 
 pub(crate) use badchan::{BadChanData, BadChanKey};
+pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
 pub(crate) use panes::Pane;
+pub(crate) use recipe_view::RecipeView;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
 pub(crate) use spectrum_view::{SpectrumData, SpectrumKey, SpectrumScope, SpectrumView};
 pub(crate) use topo_view::{Band, Dim, ScalarMode, TopoView};
@@ -160,6 +164,14 @@ pub struct App {
     pub(crate) saving: Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
     pub(crate) save_error: Option<String>,
+    /// The single working processing recipe (a document-independent template
+    /// edited in the recipe pane, extracted from / applied to any file).
+    pub(crate) recipe: crate::recipe::Recipe,
+    /// A document awaiting auto bad-channel detection to finish so a just-applied
+    /// recipe can interpolate the suggested set (the one async apply step).
+    pub(crate) pending_badchan_apply: Option<DocId>,
+    /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
+    pub(crate) batch: Option<Batch>,
     /// Developer performance overlay (only built with the `dev-profiler` feature).
     #[cfg(feature = "dev-profiler")]
     pub(crate) profiler: crate::profiler::ProfilerHud,
@@ -220,6 +232,9 @@ impl Default for App {
             export_per_region: false,
             saving: None,
             save_error: None,
+            recipe: crate::recipe::Recipe::default(),
+            pending_badchan_apply: None,
+            batch: None,
             #[cfg(feature = "dev-profiler")]
             profiler: crate::profiler::ProfilerHud::default(),
         }
@@ -286,6 +301,7 @@ impl App {
     /// detail window.
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.poll_save(ctx);
+        self.poll_batch(ctx);
         self.poll_datasets(ctx);
         // Documents whose spectrum pane (whole-recording scope) or topomap (an
         // aggregate mode in whole-recording scope) need the background full-file
@@ -338,6 +354,10 @@ impl App {
         // review panel is open.
         let want_badchan: Option<DocId> =
             if self.show_badchannels { self.focused_doc_id() } else { None };
+        // A recipe apply that requested auto bad channels waits here for detection
+        // to land, then interpolates the suggested set (the one async apply step).
+        let pending_bc = self.pending_badchan_apply;
+        let mut clear_pending_bc = false;
         // Documents whose active decode source changed this frame (ASR built,
         // rebuilt, or toggled off) — their plot views must re-decode.
         let mut asr_dirty: Vec<DocId> = Vec::new();
@@ -361,8 +381,20 @@ impl App {
             if let Some(&ch) = want_spectrogram.get(&doc.id) {
                 doc.ensure_spectrogram(ch);
             }
-            if want_badchan == Some(doc.id) {
+            if want_badchan == Some(doc.id) || pending_bc == Some(doc.id) {
                 doc.ensure_badchan();
+            }
+            // Deferred recipe apply: once detection for this file's *current*
+            // filters has landed (a rebuild clears `badchan` until then), commit the
+            // suggested bad-channel set as a second undo step.
+            if pending_bc == Some(doc.id) {
+                if let Some(bad) = doc.badchan.as_ref()
+                    .map(|d| crate::interp::detect::suggested_bad(&d.metrics))
+                {
+                    let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
+                    if cur != bad { doc.commit(|e| e.set_bad_channels(bad)); }
+                    clear_pending_bc = true;
+                }
             }
             if let Some((event, pre, post, bl)) = want_erp.get(&doc.id) {
                 doc.ensure_erp(event, *pre, *post, *bl);
@@ -371,6 +403,7 @@ impl App {
                 doc.ensure_ica();
             }
         }
+        if clear_pending_bc { self.pending_badchan_apply = None; }
 
         // Rebuild filter chains / montages whose specs changed (commit / undo /
         // redo) and invalidate every decoded cache of the affected documents so
@@ -658,6 +691,11 @@ impl App {
                 self.add_ica_pane(id);
             }
         }
+        if cmd.open_recipe {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_recipe_pane(id);
+            }
+        }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -929,6 +967,9 @@ impl App {
                 self.datasets.remove(di);
             }
         }
+        if let Some(di) = res.run_recipe_on {
+            self.open_batch_dialog(di);
+        }
 
         // ── Files ─────────────────────────────────────────────────────────────
         if let Some(i) = res.file_activate {
@@ -1022,6 +1063,7 @@ impl App {
         }
 
         let analysis_inputs = self.build_analysis_inputs();
+        let mut recipe_meta: Option<(DocId, panes::RecipeMeta)> = None;
         {
             let Self {
                 tree,
@@ -1030,6 +1072,7 @@ impl App {
                 crop_pending,
                 focused,
                 plot_mode,
+                recipe,
                 ..
             } = self;
             let mode = *plot_mode;
@@ -1040,6 +1083,8 @@ impl App {
                     pending_onset: ann_pending_onset,
                     crop_pending,
                     analysis: &analysis_inputs,
+                    recipe,
+                    recipe_meta: &mut recipe_meta,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -1047,6 +1092,9 @@ impl App {
                     *focused = Some(nf);
                 }
             });
+        }
+        if let Some((doc_id, meta)) = recipe_meta {
+            self.handle_recipe_meta(doc_id, meta);
         }
         self.reconcile_focus();
     }
@@ -1278,6 +1326,167 @@ impl App {
         self.focused = Some(pane_id);
     }
 
+    /// Open a Recipe pane for `doc_id` as a right-split, focusing an existing one
+    /// instead of duplicating.  Mirrors `add_ica_pane`.  The recipe *data* is the
+    /// shared `self.recipe`; the pane is bound to `doc_id` only as its Extract /
+    /// Apply target.
+    pub(crate) fn add_recipe_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Recipe(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self.tree.tiles.insert_pane(Pane::Recipe(RecipeView::new(doc_id)));
+        match self.tree.root {
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Run a recipe pane's meta action after the tree has rendered (it needs full
+    /// `App` access the pane closure can't have): replace the recipe from a file's
+    /// edits, apply it to a file, or save / load it to `.json`.
+    fn handle_recipe_meta(&mut self, doc_id: DocId, meta: panes::RecipeMeta) {
+        use panes::RecipeMeta;
+        match meta {
+            RecipeMeta::Extract => {
+                if let Some(doc) = self.documents.iter().find(|d| d.id == doc_id) {
+                    let name = self.recipe.name.clone();
+                    self.recipe = crate::recipe::Recipe::from_edits(&doc.edits);
+                    self.recipe.name = name;      // an extract keeps the current name
+                    self.invalidate_recipe_panes();
+                }
+            }
+            RecipeMeta::Apply => {
+                // Clone the recipe so the commit closure doesn't borrow `self`.
+                let recipe = self.recipe.clone();
+                if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                    doc.commit(|e| recipe.apply_to(e));
+                }
+                // Bad channels can't be resolved without the file's data — defer to
+                // the background detector (applied in `poll_background`).
+                self.pending_badchan_apply = recipe.wants_auto_badchan().then_some(doc_id);
+            }
+            RecipeMeta::Save => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Recipe", &["json"])
+                    .set_file_name("recipe.json")
+                    .save_file()
+                {
+                    match serde_json::to_string_pretty(&self.recipe) {
+                        Ok(json) => if let Err(e) = std::fs::write(&path, json) {
+                            self.save_error = Some(format!("Could not write recipe: {e}"));
+                        },
+                        Err(e) => self.save_error = Some(format!("Could not serialize recipe: {e}")),
+                    }
+                }
+            }
+            RecipeMeta::Load => self.load_recipe_from_file(),
+        }
+    }
+
+    /// Pick a recipe `.json` and load it as the working recipe (shared by the recipe
+    /// pane's Load button and the batch dialog).  Errors surface in `save_error`.
+    fn load_recipe_from_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Recipe", &["json"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::from_str::<crate::recipe::Recipe>(&s).map_err(|e| e.to_string()))
+            {
+                Ok(r)  => { self.recipe = r; self.invalidate_recipe_panes(); }
+                Err(e) => self.save_error = Some(format!("Could not load recipe: {e}")),
+            }
+        }
+    }
+
+    /// Open the batch-run dialog for dataset `di` (config phase; Run spawns the job).
+    fn open_batch_dialog(&mut self, di: usize) {
+        let Some(ds) = self.datasets.get(di) else { return };
+        let (name, root) = (ds.name.clone(), ds.root.clone());
+        let pipeline_buf = batch::sanitize(&self.recipe.name);
+        self.batch = Some(Batch {
+            dataset_idx: di, dataset_name: name, root, pipeline_buf,
+            derivatives: true, flat_dir: None, job: None,
+        });
+    }
+
+    /// Spawn the batch worker for the configured dialog, snapshotting the recipe +
+    /// recordings into the thread (both `Clone`/`Send`).
+    fn start_batch(&mut self) {
+        let (idx, derivatives, flat_dir, pipeline_raw) = match &self.batch {
+            Some(b) if b.job.is_none() => (b.dataset_idx, b.derivatives, b.flat_dir.clone(), b.pipeline_buf.clone()),
+            _ => return,
+        };
+        let layout = if derivatives {
+            OutputLayout::Derivatives
+        } else {
+            match flat_dir { Some(d) => OutputLayout::Flat(d), None => return }
+        };
+        let Some(ds) = self.datasets.get(idx) else { self.batch = None; return };
+        let (recordings, root) = (ds.recordings.clone(), ds.root.clone());
+        let pipeline = batch::sanitize(&pipeline_raw);
+        let recipe = self.recipe.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || batch::run(recipe, recordings, root, layout, pipeline, tx));
+        if let Some(b) = self.batch.as_mut() {
+            b.job = Some(BatchJob { rx, total: 0, statuses: Vec::new(), done: false });
+        }
+    }
+
+    /// Drain the batch worker's progress channel into the dialog's job state; toast
+    /// a one-line summary once when it finishes.
+    fn poll_batch(&mut self, ctx: &egui::Context) {
+        let mut just_done = false;
+        if let Some(job) = self.batch.as_mut().and_then(|b| b.job.as_mut()) {
+            if job.done { return; }
+            loop {
+                match job.rx.try_recv() {
+                    Ok(BatchMsg::Started { total }) => job.total = total,
+                    Ok(BatchMsg::File { status }) => job.statuses.push(status),
+                    Ok(BatchMsg::Done) => { job.done = true; just_done = true; break; }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { job.done = true; just_done = true; break; }
+                }
+            }
+            if !job.done { ctx.request_repaint(); }
+        }
+        if just_done {
+            let summary = self.batch.as_ref().and_then(|b| b.job.as_ref()).map(|job| {
+                let ok = job.statuses.iter().filter(|s| s.result.is_ok()).count();
+                (ok, job.statuses.len() - ok)
+            });
+            if let Some((ok, bad)) = summary {
+                self.set_notice(format!("Batch: {ok} ok, {bad} failed"));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Force every recipe pane to reseed its edit buffers (after the recipe is
+    /// replaced wholesale by an extract or a load).
+    fn invalidate_recipe_panes(&mut self) {
+        for (_, tile) in self.tree.tiles.iter_mut() {
+            if let Tile::Pane(Pane::Recipe(v)) = tile {
+                v.invalidate();
+            }
+        }
+    }
+
     /// Insert `pane` into the tree (as a new tab of the root container, creating
     /// the root if needed) and focus it.
     fn insert_pane(&mut self, pane: Pane) {
@@ -1331,6 +1540,118 @@ impl App {
             if !open {
                 self.save_error = None;
             }
+        }
+
+        // Batch-run dialog (config → progress).
+        if self.batch.is_some() {
+            self.show_batch_window(ctx);
+        }
+    }
+
+    /// The "Run recipe on dataset" modal: a config phase (pick pipeline name +
+    /// output layout, Run) then a running/done phase (progress + per-file status).
+    fn show_batch_window(&mut self, ctx: &egui::Context) {
+        use crate::ui::theme;
+        let ok_color = egui::Color32::from_rgb(70, 170, 100);
+        let recipe_name = self.recipe.name.clone();
+        let mut open = true;
+        let (mut run, mut load, mut pick_folder, mut close) = (false, false, false, false);
+        if let Some(batch) = self.batch.as_mut() {
+            egui::Window::new("Run recipe on dataset")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(egui::RichText::new(&batch.dataset_name).strong());
+                    ui.separator();
+                    match &batch.job {
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.label("Recipe:");
+                                ui.label(egui::RichText::new(&recipe_name).italics());
+                                if ui.button("Load…").on_hover_text("Load a recipe .json to run").clicked() {
+                                    load = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Pipeline name:");
+                                ui.text_edit_singleline(&mut batch.pipeline_buf);
+                            });
+                            ui.add_space(theme::space::SM);
+                            ui.label("Output");
+                            ui.radio_value(&mut batch.derivatives, true, "BIDS derivatives tree");
+                            ui.radio_value(&mut batch.derivatives, false, "Flat folder");
+                            if !batch.derivatives {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Choose folder…").clicked() { pick_folder = true; }
+                                    let f = batch.flat_dir.as_ref()
+                                        .map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
+                                    ui.label(egui::RichText::new(f).small().color(theme::TEXT_MUTED));
+                                });
+                            }
+                            let pipeline = crate::app::batch::sanitize(&batch.pipeline_buf);
+                            let preview = if batch.derivatives {
+                                format!("{}/derivatives/{}/sub-*/…", batch.root.display(), pipeline)
+                            } else {
+                                batch.flat_dir.as_ref().map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "(choose a folder)".into())
+                            };
+                            ui.add_space(theme::space::XS);
+                            ui.label(egui::RichText::new(preview).small().color(theme::TEXT_MUTED));
+                            ui.add_space(theme::space::MD);
+                            ui.horizontal(|ui| {
+                                let ready = batch.derivatives || batch.flat_dir.is_some();
+                                if ui.add_enabled(ready, egui::Button::new("Run")).clicked() { run = true; }
+                                if ui.button("Cancel").clicked() { close = true; }
+                            });
+                        }
+                        Some(job) => {
+                            let done = job.statuses.len();
+                            ui.add_space(theme::space::XS);
+                            ui.label(format!("{done} / {} processed", job.total));
+                            let frac = if job.total == 0 { 0.0 } else { done as f32 / job.total as f32 };
+                            ui.add(egui::ProgressBar::new(frac).desired_width(360.0));
+                            ui.add_space(theme::space::XS);
+                            egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, false]).show(ui, |ui| {
+                                for s in &job.statuses {
+                                    ui.horizontal(|ui| {
+                                        match &s.result {
+                                            Ok(_)  => ui.colored_label(ok_color, "✓"),
+                                            Err(_) => ui.colored_label(theme::ERROR, "✗"),
+                                        };
+                                        ui.label(egui::RichText::new(&s.name).small());
+                                    });
+                                    if let Err(e) = &s.result {
+                                        ui.label(egui::RichText::new(format!("    {e}")).small().color(theme::ERROR));
+                                    }
+                                }
+                            });
+                            ui.add_space(theme::space::SM);
+                            if job.done {
+                                let ok = job.statuses.iter().filter(|s| s.result.is_ok()).count();
+                                let bad = job.statuses.len() - ok;
+                                ui.label(egui::RichText::new(format!("Done — {ok} ok, {bad} failed.")).strong());
+                                if ui.button("Close").clicked() { close = true; }
+                            } else {
+                                ui.label(egui::RichText::new("Processing…").color(theme::TEXT_MUTED));
+                            }
+                        }
+                    }
+                });
+        }
+        if !open { close = true; }
+        if load { self.load_recipe_from_file(); }
+        if pick_folder {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Batch output folder").pick_folder() {
+                if let Some(b) = self.batch.as_mut() { b.flat_dir = Some(dir); }
+            }
+        }
+        if run {
+            self.start_batch();
+        } else if close {
+            self.batch = None;
         }
     }
 

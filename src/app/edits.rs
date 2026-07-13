@@ -38,7 +38,7 @@ pub(crate) struct ChannelEdit {
 /// montage/ICA rejection, ASR is *time-varying* and cannot compile to a static
 /// channel plan: when enabled, a background job cleans the whole recording and the
 /// result is served as the document's decode source (see `Document::asr_source`).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AsrSpec {
     pub enabled:     bool,
     pub cutoff:      f64,
@@ -114,7 +114,7 @@ pub(crate) struct Edits {
 /// Order matches the DANCE minimal protocol: (montage → filter →) resample →
 /// normalize.  Unlike filters/montage this does not affect the on-screen decode;
 /// it is baked in only when the document is exported.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preprocess {
     /// Resample the recording to this rate (Hz); `None` = keep the source rate.
     pub resample_hz: Option<f32>,

@@ -1,0 +1,364 @@
+//! Headless batch runner: apply a [`Recipe`] to every EEG recording in a BIDS
+//! dataset and write processed derivatives — the "define once, run over everything"
+//! payoff of the recipe abstraction.
+//!
+//! Everything here is UI-free and runs on a worker thread.  Per file it re-does the
+//! same work the interactive app does, but without a `Document`: open the source,
+//! apply the sidecars + recipe to a fresh `Edits`, **re-fit** the per-file steps
+//! (bad-channel detection, ASR calibration) against *this* recording, compile the
+//! channel plans, bake via the shared [`crate::io::bake::bake`], and write.  A
+//! recipe stores intent, so nothing fitted is carried between files.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+use crate::io::bids::{Entities, Recording};
+use crate::io::SignalSource;
+use crate::recipe::Recipe;
+use crate::app::edits::Edits;
+use crate::interp::detect::{self, DetectInput};
+
+/// Where a batch run writes its outputs.
+#[derive(Clone)]
+pub(crate) enum OutputLayout {
+    /// A BIDS derivatives tree: `<root>/derivatives/<pipeline>/sub-XX/[ses-YY/]eeg/…`.
+    Derivatives,
+    /// A single flat folder the user picked (files named from the source stem).
+    Flat(PathBuf),
+}
+
+/// One recording's outcome.
+pub(crate) struct FileStatus {
+    /// The recording's file name (for the progress list).
+    pub name:   String,
+    /// The written output path, or an error message.
+    pub result: Result<PathBuf, String>,
+}
+
+/// Progress messages from the worker thread to the UI.
+pub(crate) enum BatchMsg {
+    Started { total: usize },
+    File    { status: FileStatus },
+    Done,
+}
+
+/// The batch dialog + run state on `App`: a config phase (`job` is `None`) then a
+/// running/done phase (`job` is `Some`).
+pub(crate) struct Batch {
+    /// Index into `App.datasets` (revalidated at run time).
+    pub dataset_idx:  usize,
+    pub dataset_name: String,
+    /// The dataset root (derivatives are written under `root/derivatives/…`).
+    pub root:         PathBuf,
+    /// Pipeline / `desc-` label being edited in the dialog.
+    pub pipeline_buf: String,
+    /// `true` = write a BIDS derivatives tree; `false` = a flat folder (`flat_dir`).
+    pub derivatives:  bool,
+    pub flat_dir:     Option<PathBuf>,
+    /// The in-flight job, once Run is pressed.
+    pub job:          Option<BatchJob>,
+}
+
+/// A running (or finished) batch job: the progress channel + accumulated results.
+pub(crate) struct BatchJob {
+    pub rx:       std::sync::mpsc::Receiver<BatchMsg>,
+    pub total:    usize,
+    pub statuses: Vec<FileStatus>,
+    pub done:     bool,
+}
+
+/// Run `recipe` over `recordings`, writing provenance then one output per supported
+/// recording, reporting progress over `tx`.  Recordings are independent (each opens
+/// its own source and writes its own file), so they process in **parallel** over
+/// rayon's pool; `File` messages therefore arrive in completion order, not input
+/// order.  A dropped receiver (dialog closed / cancelled) trips a shared flag so
+/// not-yet-started recordings skip their work.
+pub(crate) fn run(
+    recipe:     Recipe,
+    recordings: Vec<Recording>,
+    root:       PathBuf,
+    layout:     OutputLayout,
+    pipeline:   String,
+    tx:         Sender<BatchMsg>,
+) {
+    let supported: Vec<Recording> = recordings.into_iter().filter(|r| r.is_supported()).collect();
+    let _ = tx.send(BatchMsg::Started { total: supported.len() });
+    // Best-effort provenance; a failure here still lets the files process.
+    let _ = write_provenance(&root, &layout, &pipeline, &recipe);
+
+    let cancelled = AtomicBool::new(false);
+    // `for_each_with` hands each worker its own `Sender` clone (mpsc `Sender` is not
+    // `Sync`); the shared `&cancelled`/`&recipe`/… refs are all `Sync`.
+    supported.par_iter().for_each_with(tx.clone(), |tx, rec| {
+        if cancelled.load(Ordering::Relaxed) { return; }
+        let status = process_recording(&recipe, rec, &root, &layout, &pipeline);
+        if tx.send(BatchMsg::File { status }).is_err() {
+            cancelled.store(true, Ordering::Relaxed);   // receiver gone → stop early
+        }
+    });
+    let _ = tx.send(BatchMsg::Done);
+}
+
+/// Process one recording end-to-end, returning its status (never panics — errors
+/// are captured per file so one bad recording doesn't sink the run).
+fn process_recording(
+    recipe:   &Recipe,
+    rec:      &Recording,
+    root:     &Path,
+    layout:   &OutputLayout,
+    pipeline: &str,
+) -> FileStatus {
+    let name = rec.file_name().to_string();
+    let result = process_inner(recipe, rec, root, layout, pipeline);
+    FileStatus { name, result }
+}
+
+fn process_inner(
+    recipe:   &Recipe,
+    rec:      &Recording,
+    root:     &Path,
+    layout:   &OutputLayout,
+    pipeline: &str,
+) -> Result<PathBuf, String> {
+    // 1. Open the source (BIDS EEG entry formats are edf/bdf; both use BdfReader).
+    let source: Arc<dyn SignalSource> = match rec.ext() {
+        "bdf" | "edf" => Arc::new(crate::io::bdf::BdfReader::open(&rec.path).map_err(|e| e.to_string())?),
+        other         => return Err(format!("unsupported format .{other}")),
+    };
+    let sc = rec.load_sidecars();
+    let names = source.channel_names().to_vec();
+
+    // 2. Build the edits: sidecar channel projection + events, then the recipe.
+    let mut edits = Edits::default();
+    if !sc.channels.is_empty() { edits.seed_channels(&names, &sc.channels); }
+    if let Some(events) = &sc.events { edits.seed_annotations(events); }
+    recipe.apply_to(&mut edits);
+
+    // 3. Electrode positions (measured sidecar → 10-20 fallback) + line frequency.
+    let electrodes = (!sc.electrodes.is_empty())
+        .then(|| crate::topo::place_measured(&sc.electrodes));
+    let line_hz = sc.eeg.power_line_frequency.unwrap_or(detect::DEFAULT_LINE_HZ);
+
+    // 4. Bad channels: re-detect on THIS file (intent, not stored indices).
+    if recipe.wants_auto_badchan() {
+        let bad = resolve_bad_channels(&*source, &edits.filters, &names, electrodes.as_ref(), line_hz);
+        edits.set_bad_channels(bad);
+    }
+
+    // 5. Compile the channel-derivation plans (mirrors do_export's non-ICA branch).
+    let montage_plan = edits.montage.as_ref().map(|spec| spec.compile(&names));
+    let interp_plan = edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+        let positions = crate::interp::positions_for(&names, electrodes.as_ref());
+        spec.compile(&names, &positions)
+    });
+    let proj: Option<Vec<(usize, String)>> = if montage_plan.is_some() {
+        None
+    } else {
+        edits.channels.as_ref().map(|c|
+            c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+    };
+
+    // 6. ASR: re-calibrate + clean on THIS file, if enabled.
+    let asr = resolve_asr(&source, &edits);
+
+    // 7. Bake (shared with the interactive export) → write.
+    let data = crate::io::bake::bake(
+        &*source,
+        asr.as_deref(),
+        interp_plan.as_deref(),
+        montage_plan.as_deref(),
+        &edits.filters,
+        edits.preprocess.resample_hz,
+        edits.preprocess.normalize,
+        proj.as_deref(),
+    );
+    let out = output_path(root, layout, rec, pipeline);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    crate::io::writer::write(&out, &data, &edits.annotations_io()).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Re-run bad-channel detection on the source, replicating `Document::ensure_badchan`'s
+/// windowed sampling (so batch flags the same channels the review panel would).
+fn resolve_bad_channels(
+    source:     &dyn SignalSource,
+    filters:    &[crate::dsp::FilterSpec],
+    names:      &[String],
+    electrodes: Option<&std::collections::HashMap<String, crate::topo::Electrode>>,
+    line_hz:    f64,
+) -> Vec<usize> {
+    const BUDGET_S: f64 = 60.0;   // total seconds analyzed
+    const WINDOW_S: f64 = 20.0;   // each spread window
+    let sfreq = source.sfreq();
+    let dur   = source.duration_s();
+    let positions = crate::interp::positions_for(names, electrodes);
+    let chain = crate::dsp::FilterChain::design(filters, sfreq);
+
+    let windows: Vec<(f64, f64)> = if dur <= BUDGET_S {
+        vec![(0.0, dur)]
+    } else {
+        let n = (BUDGET_S / WINDOW_S).round().max(1.0) as usize;
+        (0..n).map(|i| {
+            let c  = dur * (i as f64 + 0.5) / n as f64;
+            let t0 = (c - WINDOW_S * 0.5).max(0.0).min(dur - WINDOW_S).max(0.0);
+            (t0, (t0 + WINDOW_S).min(dur))
+        }).collect()
+    };
+
+    let mut data: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+    for (t0, t1) in windows {
+        let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
+        let target = wsamp * 2 + 16;   // ≥ raw count ⇒ a raw (non-enveloped) decode
+        let cache  = source.decode_view(t0, t1, target, None, None, Some(&chain), None);
+        for (ci, trace) in cache.traces.iter().enumerate() {
+            if ci < data.len() { data[ci].extend_from_slice(trace); }
+        }
+    }
+    let metrics = detect::detect(&DetectInput {
+        names, data: &data, fs: sfreq as f64, positions: &positions, line_hz,
+    });
+    detect::suggested_bad(&metrics)
+}
+
+/// Re-calibrate + clean ASR on the source, replicating `Document::ensure_asr`.
+/// Returns the cleaned per-channel samples (source order), or `None` when ASR is
+/// disabled.
+fn resolve_asr(source: &Arc<dyn SignalSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
+    let spec = edits.asr.filter(|s| s.enabled)?;
+    let fs    = source.sfreq() as f64;
+    let dur   = source.duration_s();
+    let total = source.n_samples();
+    let n     = source.channel_names().len();
+    let (cal_start, cal_end) = spec.calib_range(dur);
+    let a = ((cal_start * fs) as usize).min(total);
+    let b = ((cal_end   * fs) as usize).clamp(a, total);
+    let cal: Vec<Vec<f64>> = source.read_raw(a, b).into_iter()
+        .map(|row| row.into_iter().map(|v| v as f64).collect()).collect();
+    let channels = match crate::asr::calibrate(&cal, fs, spec.cutoff) {
+        Some(state) => {
+            let reader = source.clone();
+            crate::asr::clean_streaming(&state, n, total, fs, crate::asr::AsrParams::default(),
+                move |i0, i1| reader.read_raw(i0, i1), None)
+        }
+        None => source.read_raw(0, total),   // degenerate calibration ⇒ passthrough
+    };
+    Some(channels)
+}
+
+// ── Output paths + provenance ────────────────────────────────────────────────
+
+/// The output path for one recording under `layout`.  Always `.bdf` (the only
+/// writer besides CSV; EDF sources re-encode to BDF).
+fn output_path(root: &Path, layout: &OutputLayout, rec: &Recording, pipeline: &str) -> PathBuf {
+    match layout {
+        OutputLayout::Derivatives => {
+            let e = &rec.entities;
+            let mut dir = root.join("derivatives").join(pipeline);
+            if let Some(sub) = &e.sub { dir.push(format!("sub-{sub}")); }
+            if let Some(ses) = &e.ses { dir.push(format!("ses-{ses}")); }
+            dir.push("eeg");
+            dir.join(format!("{}_desc-{pipeline}_eeg.bdf", entity_stem(e)))
+        }
+        OutputLayout::Flat(folder) => {
+            let stem = Path::new(rec.file_name()).file_stem()
+                .and_then(|s| s.to_str()).unwrap_or("recording");
+            folder.join(format!("{stem}_desc-{pipeline}.bdf"))
+        }
+    }
+}
+
+/// Reassemble the `sub..run` entity chunks into a BIDS filename stem.
+fn entity_stem(e: &Entities) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in [("sub", &e.sub), ("ses", &e.ses), ("task", &e.task),
+                   ("acq", &e.acq), ("run", &e.run)] {
+        if let Some(val) = v { parts.push(format!("{k}-{val}")); }
+    }
+    if parts.is_empty() { parts.push("recording".to_string()); }
+    parts.join("_")
+}
+
+/// A BIDS-safe label (alphanumeric only) for the pipeline `desc-`/derivatives slug.
+pub(crate) fn sanitize(label: &str) -> String {
+    let s: String = label.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if s.is_empty() { "gsignals".to_string() } else { s }
+}
+
+/// Write the provenance: for a derivatives tree, a minimal `dataset_description.json`
+/// + the full `recipe.json`; for a flat folder, just `recipe.json`.
+fn write_provenance(root: &Path, layout: &OutputLayout, pipeline: &str, recipe: &Recipe) -> Result<(), String> {
+    let dir = match layout {
+        OutputLayout::Derivatives => root.join("derivatives").join(pipeline),
+        OutputLayout::Flat(folder) => folder.clone(),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if matches!(layout, OutputLayout::Derivatives) {
+        let dd = serde_json::json!({
+            "Name": pipeline,
+            "BIDSVersion": "1.8.0",
+            "DatasetType": "derivative",
+            "GeneratedBy": [{ "Name": "g-signals", "Description": "Reproducible processing recipe" }],
+        });
+        let json = serde_json::to_string_pretty(&dd).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("dataset_description.json"), json).map_err(|e| e.to_string())?;
+    }
+    let recipe_json = serde_json::to_string_pretty(recipe).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("recipe.json"), recipe_json).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::bids::SidecarPaths;
+
+    fn rec(entities: Entities, file: &str) -> Recording {
+        Recording { path: PathBuf::from(file), entities, sidecars: SidecarPaths::default() }
+    }
+
+    #[test]
+    fn derivatives_path_nests_by_subject_and_session() {
+        let e = Entities {
+            sub: Some("01".into()), ses: Some("test".into()),
+            task: Some("rest".into()), run: Some("2".into()),
+            suffix: Some("eeg".into()), ext: Some("bdf".into()), ..Entities::default()
+        };
+        let out = output_path(Path::new("/data/ds"), &OutputLayout::Derivatives,
+            &rec(e, "sub-01_ses-test_task-rest_run-2_eeg.bdf"), "clean");
+        assert_eq!(out, PathBuf::from(
+            "/data/ds/derivatives/clean/sub-01/ses-test/eeg/sub-01_ses-test_task-rest_run-2_desc-clean_eeg.bdf"));
+    }
+
+    #[test]
+    fn derivatives_path_without_session_or_task() {
+        let e = Entities { sub: Some("05".into()), suffix: Some("eeg".into()), ext: Some("edf".into()), ..Entities::default() };
+        let out = output_path(Path::new("/root"), &OutputLayout::Derivatives, &rec(e, "sub-05_eeg.edf"), "p1");
+        assert_eq!(out, PathBuf::from("/root/derivatives/p1/sub-05/eeg/sub-05_desc-p1_eeg.bdf"));
+    }
+
+    #[test]
+    fn flat_path_uses_source_stem_and_forces_bdf() {
+        let e = Entities { sub: Some("01".into()), ext: Some("edf".into()), ..Entities::default() };
+        let out = output_path(Path::new("/ignored"), &OutputLayout::Flat(PathBuf::from("/out")),
+            &rec(e, "sub-01_task-rest_eeg.edf"), "clean");
+        assert_eq!(out, PathBuf::from("/out/sub-01_task-rest_eeg_desc-clean.bdf"));
+    }
+
+    #[test]
+    fn sanitize_strips_delimiters_and_falls_back() {
+        assert_eq!(sanitize("My Recipe v2!"), "MyRecipev2");
+        assert_eq!(sanitize("___"), "gsignals");
+        assert_eq!(sanitize(""), "gsignals");
+    }
+
+    #[test]
+    fn entity_stem_falls_back_when_empty() {
+        assert_eq!(entity_stem(&Entities::default()), "recording");
+    }
+}

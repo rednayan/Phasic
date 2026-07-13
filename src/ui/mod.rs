@@ -13,6 +13,7 @@ pub mod paneoverlay;
 pub mod plot;
 pub mod plotnav;
 pub mod preprocess;
+pub mod recipe;
 pub mod scalp;
 pub mod side_panel;
 pub mod spectrogram;
@@ -108,6 +109,9 @@ pub struct AppCmd {
     /// Open an ICA (independent component analysis) review pane for the focused
     /// document.
     pub open_ica: bool,
+    /// Open a Recipe pane (edit + apply a reusable pipeline) for the focused
+    /// document.
+    pub open_recipe: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,
