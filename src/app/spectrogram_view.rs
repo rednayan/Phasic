@@ -36,6 +36,8 @@ pub(crate) struct SpectrogramKey {
     pub(crate) filters: Vec<FilterSpec>,
     pub(crate) montage: Option<MontageSpec>,
     pub(crate) interp:  Option<crate::interp::InterpSpec>,
+    /// ICA artifact-rejection spec; rebuilds the grid when the rejected set changes.
+    pub(crate) ica:     Option<crate::ica::IcaSpec>,
     pub(crate) proj:    Option<Vec<(usize, String)>>,
 }
 

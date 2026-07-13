@@ -10,8 +10,9 @@
 //! window, and optionally overlays the Global Field Power.
 
 use eframe::egui::{self, Color32};
-use egui_plot::{Corner, Legend, Line, Plot, PlotPoints, Polygon, VLine};
-use super::plotnav::{self, Nav};
+use egui_plot::{Polygon, VLine};
+use super::chart::{self, Chart};
+use super::plotnav::Nav;
 
 /// One channel's averaged ERP waveform.
 pub struct Trace<'a> {
@@ -50,14 +51,6 @@ pub fn draw(
     gfp:      Option<(&[f64], &[f64])>, // (times, gfp)
     nav:      Option<Nav>,
 ) -> DrawResult {
-    // Override the legend's hidden set with an empty one every frame: the legend
-    // stays a colour key (with native hover-highlight) but can no longer hide
-    // traces, which previously fought the dropdown/click channel selection.
-    let legend = Legend::default()
-        .position(Corner::RightTop)
-        .background_alpha(0.5)
-        .hidden_items(std::iter::empty::<String>());
-
     // Stable per-channel line ids so `hovered_plot_item` maps back to a channel.
     let line_base = ui.id().with("erp_line");
     let gfp_id = ui.id().with("erp_gfp");
@@ -77,16 +70,15 @@ pub fn draw(
     // Snapshot the baseline span (owned) so the closure doesn't borrow it.
     let base_span = baseline.map(|(lo, hi)| (lo.min(hi), lo.max(hi)));
 
-    let plot_response = Plot::new(ui.id().with("erp_plot"))
-        .legend(legend)
-        .x_axis_label("Time from event (s)")
-        .y_axis_label("Amplitude (µV)")
-        .include_y(-y_pad)
-        .include_y(y_pad)
-        .allow_zoom(true)
-        .allow_drag(true)
-        .allow_scroll(true)
-        .label_formatter(|name, p| {
+    // A colour-key legend (non-interactive): its click-to-hide is neutralised so it
+    // can't fight the dropdown/click channel selection.
+    let plot_response = Chart::new("erp_plot")
+        .legend_static()
+        .x_label("Time from event (s)")
+        .y_label("Amplitude (µV)")
+        .include_y(-y_pad, y_pad)
+        .nav(nav)
+        .tooltip(|name, p| {
             if name.is_empty() {
                 format!("{:.3} s\n{:.2} µV", p.x, p.y)
             } else {
@@ -94,11 +86,6 @@ pub fn draw(
             }
         })
         .show(ui, |pui| {
-            // ── One-shot button navigation (mouse gestures handled natively) ──
-            if let Some(nav) = nav {
-                plotnav::apply(pui, nav);
-            }
-
             // ── Baseline window shading (under the curves) ────────────────────
             if let Some((lo, hi)) = base_span {
                 let tint = Color32::from_rgba_unmultiplied(0x5A, 0x60, 0x68, 18);
@@ -118,25 +105,19 @@ pub fn draw(
                 if let Some(sel) = selected {
                     if sel != t.ch { continue; }
                 }
-                let pts: Vec<[f64; 2]> = t.times.iter().zip(t.mean.iter())
-                    .filter(|(_, v)| v.is_finite())
-                    .map(|(x, v)| [*x, *v])
-                    .collect();
-                if pts.len() < 2 { continue; }
+                let pts = t.times.iter().zip(t.mean.iter()).map(|(x, v)| [*x, *v]);
+                let Some(line) = chart::finite_line(pts) else { continue };
                 let width = if selected == Some(t.ch) { 1.8 } else { 1.2 };
-                pui.line(Line::new(PlotPoints::from(pts))
+                pui.line(line
                     .color(curve_color(t.ch)).width(width).name(t.label)
                     .id(line_base.with(t.ch)));
             }
 
             // ── Global Field Power overlay (bold, on top) ─────────────────────
             if let Some((times, g)) = gfp {
-                let pts: Vec<[f64; 2]> = times.iter().zip(g.iter())
-                    .filter(|(_, v)| v.is_finite())
-                    .map(|(x, v)| [*x, *v])
-                    .collect();
-                if pts.len() >= 2 {
-                    pui.line(Line::new(PlotPoints::from(pts))
+                let pts = times.iter().zip(g.iter()).map(|(x, v)| [*x, *v]);
+                if let Some(line) = chart::finite_line(pts) {
+                    pui.line(line
                         .color(super::theme::TEXT)
                         .width(2.2)
                         .name("GFP")

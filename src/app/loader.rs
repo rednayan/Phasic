@@ -324,21 +324,40 @@ impl super::App {
         let annotations = doc.edits.annotations_io();
         let filters = doc.edits.filters.clone();
         let preprocess = doc.edits.preprocess;
-        // Compile the montage now (needs the source channel names); when active it
-        // owns the channel set, so the hide/reorder/rename projection is skipped.
-        let montage = doc.edits.montage.as_ref()
-            .map(|spec| spec.compile(source.channel_names()));
-        // Bad-channel interpolation, compiled to a full N-channel plan applied
-        // before the montage (raw → interpolate → montage); channel-preserving.
-        let interp = doc.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
-            let positions = crate::interp::positions_for(source.channel_names(), doc.electrodes.as_deref());
-            spec.compile(source.channel_names(), &positions)
-        });
-        let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
-            None
+        // ASR-cleaned samples to bake in (below interp/montage/filter), if the
+        // materialized buffer is ready; matches what the on-screen overlay shows.
+        let asr_clean = doc.asr_clean.clone();
+        // Compile the channel-derivation plan(s) to bake.  With ICA cleaning
+        // active it owns the display channel set: fold the whole `ica ∘ montage ∘
+        // interp ∘ projection` into one composite plan (identical to the decode
+        // path's `compile_channel_plan`) and apply it as the montage, so the
+        // separate interp / montage / projection steps are subsumed.  Otherwise use
+        // the usual montage + interp + projection.
+        let ica_active = doc.edits.ica.as_ref().is_some_and(|s| !s.is_empty());
+        let (montage, interp, proj) = if ica_active {
+            let base = doc.compile_display_base(source.channel_names());
+            let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+            let ica_plan = doc.edits.ica.as_ref().unwrap().compile(&disp);
+            let composite = crate::interp::compose(&ica_plan, &base);
+            (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
         } else {
-            doc.edits.channels.as_ref().map(|c|
-                c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+            // Montage: when active it owns the channel set, so the hide/reorder/
+            // rename projection is skipped.
+            let montage = doc.edits.montage.as_ref()
+                .map(|spec| spec.compile(source.channel_names()));
+            // Bad-channel interpolation, compiled to a full N-channel plan applied
+            // before the montage (raw → interpolate → montage); channel-preserving.
+            let interp = doc.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+                let positions = crate::interp::positions_for(source.channel_names(), doc.electrodes.as_deref());
+                spec.compile(source.channel_names(), &positions)
+            });
+            let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
+                None
+            } else {
+                doc.edits.channels.as_ref().map(|c|
+                    c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+            };
+            (montage, interp, proj)
         };
         // Crop regions with names (for per-region filenames).
         let regions: Vec<(f64, f64, String)> = doc.edits.crops.iter()
@@ -356,6 +375,13 @@ impl super::App {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut data = source.export();
+            // Bake ASR cleaning first (it sits below everything): overwrite the raw
+            // samples with the materialized cleaned signal, matching the decode path.
+            if let Some(clean) = &asr_clean {
+                for (dst, src_ch) in data.channels.iter_mut().zip(&clean.channels) {
+                    if dst.samples.len() == src_ch.len() { dst.samples.clone_from(src_ch); }
+                }
+            }
             // Reconstruct bad channels first (spherical-spline interpolation),
             // then re-derive channels (montage), then filter — all before any
             // crop/projection so processing never crosses a crop seam and matches
@@ -449,7 +475,7 @@ impl Document {
     /// the canonical scale.  Runs once per file, on a background thread.
     pub(crate) fn ensure_overview(&mut self) {
         if self.overview.is_some() || self.overview_rx.is_some() { return; }
-        let Some(src) = self.source.clone() else { return };
+        let Some(src) = self.decode_source() else { return };
         // Reuse the canonical scale once a window has set it; otherwise let the
         // build derive its own (and adopt it in `poll_overview`).  Deriving here
         // lets the overview bootstrap even when `row_height` was just cleared by
@@ -459,12 +485,17 @@ impl Document {
         let chain = self.chain.clone();
         let montage = self.montage.clone();
         let fast = self.montage_fast.clone();
+        // While ASR is active `src` is the cleaned source; also decode the original
+        // (ASR-off) source so the full-zoom view can draw the dimmed ghost under it.
+        let orig = self.asr_source.is_some().then(|| self.source.clone()).flatten();
         let (tx, rx) = std::sync::mpsc::channel();
         self.overview_rx = Some(rx);
         std::thread::spawn(move || {
             let m = montage.as_deref().map(Vec::as_slice);
             let cache = src.decode_view(0.0, dur, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
-            let _ = tx.send(cache);
+            let ghost = orig.map(|o| o.decode_view(
+                0.0, dur, super::TARGET_POINTS, Some(cache.row_height_uv), m, chain.as_deref(), fast.as_ref()));
+            let _ = tx.send((cache, ghost));
         });
     }
 
@@ -488,17 +519,20 @@ impl Document {
     /// the export pipeline so the spectrum reflects what the plot shows.
     fn spectrum_key(&self) -> super::SpectrumKey {
         let montage = self.edits.montage.clone();
-        // A montage owns the channel set, so the hide/reorder/rename projection is
-        // skipped then (mirrors `do_export`).
-        let proj = if montage.is_some() {
+        let interp = self.edits.interp.clone().filter(|s| !s.is_empty());
+        let ica = self.edits.ica.clone().filter(|s| !s.is_empty());
+        // A montage — or active ICA cleaning — owns the channel set (the decode
+        // plan folds the projection in), so the hide/reorder/rename projection is
+        // skipped then and the builders index all decoded channels (mirrors
+        // `do_export` + `channel_projection`).
+        let proj = if montage.is_some() || ica.is_some() {
             None
         } else {
             self.edits.channels.as_ref().map(|c| {
                 c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
             })
         };
-        let interp = self.edits.interp.clone().filter(|s| !s.is_empty());
-        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, proj }
+        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, ica, proj }
     }
 
     /// Ensure a fresh whole-recording PSD is built (or building) for the current
@@ -510,7 +544,7 @@ impl Document {
     /// estimates each window, and averages — bounding cost regardless of file
     /// length.  Called only for documents shown by a whole-recording spectrum pane.
     pub(crate) fn ensure_spectrum(&mut self) {
-        let Some(src) = self.source.clone() else { return };
+        let Some(src) = self.decode_source() else { return };
         let key = self.spectrum_key();
         // Already have — or are already building — the right one.
         let building = self.spectrum_rx.is_some();
@@ -715,9 +749,9 @@ impl Document {
     /// regardless of file length, and uniform in time so it renders as an image.
     /// `channel` indexes the *displayed* channels (projection / montage order).
     pub(crate) fn ensure_spectrogram(&mut self, channel: usize) {
-        let Some(src) = self.source.clone() else { return };
-        let super::SpectrumKey { filters, montage, interp, proj } = self.spectrum_key();
-        let key = super::SpectrogramKey { channel, filters, montage, interp, proj };
+        let Some(src) = self.decode_source() else { return };
+        let super::SpectrumKey { filters, montage, interp, ica, proj } = self.spectrum_key();
+        let key = super::SpectrogramKey { channel, filters, montage, interp, ica, proj };
         let building = self.spectrogram_rx.is_some();
         if self.spectrogram_for.as_ref() == Some(&key) && (self.spectrogram.is_some() || building) {
             return;
@@ -823,8 +857,8 @@ impl Document {
         post_s:   f64,
         baseline: Option<(f64, f64)>,
     ) {
-        let Some(src) = self.source.clone() else { return };
-        let super::SpectrumKey { filters, montage, interp, proj } = self.spectrum_key();
+        let Some(src) = self.decode_source() else { return };
+        let super::SpectrumKey { filters, montage, interp, ica, proj } = self.spectrum_key();
         // Onsets of every event whose label matches (annotations are the source
         // of truth, so edits flow through the key).
         let onsets: Vec<f64> = self.edits.annotations.iter()
@@ -833,7 +867,7 @@ impl Document {
             .collect();
         let key = super::ErpKey {
             event: event.to_string(), onsets, pre_s, post_s, baseline,
-            filters, montage, interp, proj,
+            filters, montage, interp, ica, proj,
         };
         let building = self.erp_rx.is_some();
         if self.erp_for.as_ref() == Some(&key) && (self.erp.is_some() || building) {
@@ -910,6 +944,256 @@ impl Document {
         }
     }
 
+    /// The processing + fit signature that determines the ICA decomposition.
+    /// Reuses the same filter / montage / interp / projection as the spectrum, plus
+    /// the FastICA parameters (so it rebuilds when the processed data or the fit
+    /// settings change, but *not* when the rejected set changes — that needs no
+    /// refit).
+    fn ica_key(&self) -> super::IcaKey {
+        // The fit runs on the display base (montage ∘ interp ∘ projection), so the
+        // key captures that projection directly — independent of `edits.ica`, so
+        // rejecting components reuses the same decomposition (no refit).  Mirrors
+        // `compile_display_base`'s channel selection.
+        let montage = self.edits.montage.clone();
+        let interp  = self.edits.interp.clone().filter(|s| !s.is_empty());
+        let proj = if montage.is_some() {
+            None
+        } else {
+            self.edits.channels.as_ref().map(|c| {
+                c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
+            })
+        };
+        super::IcaKey {
+            filters: self.edits.filters.clone(), montage, interp, proj,
+            max_iter: crate::ica::fastica::IcaOpts::default().max_iter,
+            seed:     crate::ica::fastica::IcaOpts::default().seed,
+        }
+    }
+
+    /// Ensure a fresh ICA decomposition is built (or building) for the current
+    /// processing.  Cheap no-op when the cached fit already matches; otherwise
+    /// spawns a background FastICA on a bounded sample of the display channels
+    /// (same windowed sampling as `ensure_spectrum` — decode several spread
+    /// windows and concatenate them along time), then precomputes per-component
+    /// activation previews and spectra so the pane is pure-draw.  Called only
+    /// while an ICA review pane is open for this document.
+    pub(crate) fn ensure_ica(&mut self) {
+        let Some(src) = self.decode_source() else { return };
+        let key = self.ica_key();
+        let building = self.ica_rx.is_some();
+        if self.ica_key.as_ref() == Some(&key) && (self.ica.is_some() || building) {
+            return;
+        }
+        self.ica_key = Some(key.clone());
+        self.ica = None; // drop the stale result so the pane shows "computing"
+
+        // Base display plan (montage ∘ interp ∘ projection) — the channel set ICA
+        // is fit on; compiled fresh from the specs, WITHOUT ICA cleaning.
+        let names = src.channel_names().to_vec();
+        let base = self.compile_display_base(&names);
+        let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+        let filters = key.filters;
+        let sfreq = src.sfreq();
+        let dur   = src.duration_s();
+        let opts  = crate::ica::fastica::IcaOpts::default();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ica_rx = Some(rx);
+        std::thread::spawn(move || {
+            /// Total seconds of signal fed to the fit (spread across the file).
+            const ICA_BUDGET_S: f64 = 60.0;
+            /// Length of each spread window.
+            const ICA_WINDOW_S: f64 = 20.0;
+            /// Contiguous window (from the start) used for the activation preview.
+            const PREVIEW_S: f64 = 20.0;
+
+            let n = base.len();
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let m_slice = Some(base.as_slice());
+
+            let decode_window = |t0: f64, t1: f64| -> Vec<Vec<f64>> {
+                let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw (non-enveloped)
+                let cache  = src.decode_view(t0, t1, target, None, m_slice, Some(&chain), None);
+                (0..n).map(|ci| cache.traces.get(ci).cloned().unwrap_or_default()).collect()
+            };
+
+            // Fit matrix X (n × T): concatenate evenly-spread windows along time.
+            let windows: Vec<(f64, f64)> = if dur <= ICA_BUDGET_S {
+                vec![(0.0, dur)]
+            } else {
+                let cnt = (ICA_BUDGET_S / ICA_WINDOW_S).round().max(1.0) as usize;
+                (0..cnt).map(|i| {
+                    let c  = dur * (i as f64 + 0.5) / cnt as f64;
+                    let t0 = (c - ICA_WINDOW_S * 0.5).max(0.0).min((dur - ICA_WINDOW_S).max(0.0));
+                    (t0, (t0 + ICA_WINDOW_S).min(dur))
+                }).collect()
+            };
+            let mut x: Vec<Vec<f64>> = vec![Vec::new(); n];
+            for (t0, t1) in windows {
+                let w = decode_window(t0, t1);
+                for (ci, col) in w.into_iter().enumerate() {
+                    if let Some(row) = x.get_mut(ci) { row.extend(col); }
+                }
+            }
+
+            // Fit; on failure (too few channels / rank-deficient) send an empty
+            // model so the pane can report it instead of spinning.
+            let empty = super::IcaData {
+                model: std::sync::Arc::new(crate::ica::IcaModel {
+                    unmixing: Vec::new(), mixing: Vec::new(), mean: Vec::new(), names: Vec::new(),
+                }),
+                times: Vec::new(), activations: Vec::new(), spectra: Vec::new(), var_explained: Vec::new(),
+            };
+            let Some(f) = crate::ica::fastica::fit(&x, opts) else { let _ = tx.send(empty); return; };
+            let model = std::sync::Arc::new(crate::ica::IcaModel {
+                unmixing: f.unmixing, mixing: f.mixing, mean: f.mean, names: disp_names,
+            });
+
+            // Contiguous preview window → per-component activation (U·preview) and
+            // its Welch PSD.  Preview data is already ~centred, so apply the
+            // unmixing directly (no second mean subtraction).
+            let preview = decode_window(0.0, PREVIEW_S.min(dur));
+            let tp = preview.first().map_or(0, |r| r.len());
+            let times: Vec<f64> = (0..tp).map(|s| s as f64 / sfreq as f64).collect();
+            let nperseg = crate::dsp::default_nperseg(tp);
+            let activations: Vec<Vec<f64>> = (0..n).map(|i| {
+                let u = &model.unmixing[i];
+                (0..tp).map(|t| (0..n).map(|j| u[j] * preview[j][t]).sum()).collect()
+            }).collect();
+            let spectra: Vec<crate::dsp::Psd> = activations.iter().map(|a| {
+                if nperseg > 0 { crate::dsp::welch(a, sfreq as f64, nperseg, nperseg / 2) }
+                else { crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() } }
+            }).collect();
+
+            // Variance each component accounts for on the scalp ∝ ‖A[:,i]‖²
+            // (activations are unit-variance), normalised to a fraction.
+            let energy: Vec<f64> = (0..n).map(|i| {
+                (0..n).map(|ch| model.mixing[ch][i].powi(2)).sum()
+            }).collect();
+            let total: f64 = energy.iter().sum::<f64>().max(1e-12);
+            let var_explained: Vec<f64> = energy.iter().map(|e| e / total).collect();
+
+            let _ = tx.send(super::IcaData { model, times, activations, spectra, var_explained });
+        });
+    }
+
+    /// Receive a finished ICA decomposition.
+    pub(crate) fn poll_ica(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.ica_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(data) => {
+                self.ica = Some(Arc::new(data));
+                self.ica_rx = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.ica_rx = None; }
+        }
+    }
+
+    /// Ensure the ASR-cleaned signal is built (or building) whenever `edits.asr`
+    /// is enabled, mirroring `ensure_ica` but *not* pane-gated — ASR is the working
+    /// signal, so every view/export decodes through it.  ASR cleans the **original**
+    /// source's kept channels (it sits below montage/interp/filter), materializing a
+    /// cleaned buffer served as `asr_source`.  Returns `true` when the active source
+    /// changed (spec toggled/edited) so the caller can refresh plot views.
+    pub(crate) fn ensure_asr(&mut self) -> bool {
+        let Some(src) = self.source.clone() else { return false };
+        let want = self.edits.asr.filter(|s| !s.is_empty());
+        let building = self.asr_rx.is_some();
+        // Nothing to do: the current buffer/job already matches, or ASR is off.
+        if self.asr_for == want && (self.asr_clean.is_some() || building || want.is_none()) {
+            return false;
+        }
+
+        // Spec changed: revert to the original source and, if enabled, (re)build.
+        // Dropping `asr_rx` supersedes any in-flight job (result-discard, like ICA).
+        self.asr_for    = want;
+        self.asr_clean  = None;
+        self.asr_source = None;
+        self.asr_rx     = None;
+        self.invalidate_asr_dependents();
+
+        if let Some(spec) = want {
+            let sfreq  = src.sfreq();
+            let dur    = src.duration_s();
+            let cutoff = spec.cutoff;
+            let (cal_start, cal_end) = spec.calib_range(dur);
+            self.asr_progress.store(0, std::sync::atomic::Ordering::Relaxed);
+            let progress = self.asr_progress.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.asr_rx = Some(rx);
+            std::thread::spawn(move || {
+                let fs = sfreq as f64;
+                let names = src.channel_names().to_vec();
+                let n = names.len();
+                let total = src.n_samples();
+                // Calibrate on the clean reference window only (read just that slice) —
+                // calibrating on the whole recording would let its artifacts inflate
+                // the thresholds and suppress cleaning.
+                let a = ((cal_start * fs) as usize).min(total);
+                let b = ((cal_end * fs) as usize).clamp(a, total);
+                let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
+                    .map(|row| row.into_iter().map(|v| v as f64).collect())
+                    .collect();
+                // Stream the whole recording through ASR in chunks (peak memory stays
+                // ~1× the recording).  Degenerate calibration ⇒ passthrough.
+                let channels = match crate::asr::calibrate(&cal, fs, cutoff) {
+                    Some(state) => {
+                        let reader = src.clone();
+                        crate::asr::clean_streaming(
+                            &state, n, total, fs, crate::asr::AsrParams::default(),
+                            move |i0, i1| reader.read_raw(i0, i1), Some(&progress),
+                        )
+                    }
+                    None => src.read_raw(0, total),
+                };
+                let _ = tx.send(std::sync::Arc::new(crate::asr::AsrClean {
+                    channels, names, sfreq, duration_s: dur,
+                }));
+            });
+        }
+        true
+    }
+
+    /// Receive a finished ASR pass: wrap it as the in-memory decode source and drop
+    /// every cache decoded through `decode_source` so they rebuild on cleaned data.
+    /// Returns `true` on a landed buffer so the caller can refresh plot views.
+    pub(crate) fn poll_asr(&mut self, ctx: &egui::Context) -> bool {
+        let Some(rx) = self.asr_rx.as_ref() else { return false };
+        match rx.try_recv() {
+            Ok(clean) => {
+                self.asr_source = Some(Arc::new(crate::io::mem::MemSource::new(clean.clone())));
+                self.asr_clean  = Some(clean);
+                self.asr_rx     = None;
+                self.invalidate_asr_dependents();
+                ctx.request_repaint();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint(); false }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.asr_rx = None; false }
+        }
+    }
+
+    /// Drop every derived cache decoded through `decode_source` so it rebuilds
+    /// against the current (ASR or original) source.  Bad-channel detection is
+    /// intentionally excluded — it always runs on the original electrodes.
+    fn invalidate_asr_dependents(&mut self) {
+        self.overview      = None;
+        self.overview_orig = None;
+        self.overview_rx   = None;
+        self.row_height    = None;
+        self.spectrum      = None;
+        self.spectrum_rx   = None;
+        self.spectrogram   = None;
+        self.spectrogram_rx = None;
+        self.erp           = None;
+        self.erp_rx        = None;
+        self.ica           = None;
+        self.ica_rx        = None;
+    }
+
     /// Parse the file's annotations once, off-thread (BDF scans the whole
     /// annotation channel; CSV returns its already-parsed markers).
     pub(crate) fn ensure_annotations(&mut self) {
@@ -946,12 +1230,13 @@ impl Document {
     pub(crate) fn poll_overview(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.overview_rx.as_ref() else { return };
         match rx.try_recv() {
-            Ok(cache) => {
+            Ok((cache, ghost)) => {
                 // Adopt the overview's scale as canonical if no window has set
                 // one yet (e.g. right after a filter change at full zoom-out).
                 self.row_height.get_or_insert(cache.row_height_uv);
-                self.overview    = Some(Arc::new(cache));
-                self.overview_rx = None;
+                self.overview      = Some(Arc::new(cache));
+                self.overview_orig = ghost.map(Arc::new);
+                self.overview_rx   = None;
                 ctx.request_repaint();
             }
             // Keep polling until the background overview build lands.

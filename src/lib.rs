@@ -5,9 +5,11 @@
 //! target, not a binary).  `src/main.rs` is a thin shim that calls [`run`].
 
 pub mod app;
+pub mod asr;
 pub mod data;
 pub mod dsp;
 pub mod format;
+pub mod ica;
 pub mod interp;
 pub mod io;
 pub mod montage;

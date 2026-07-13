@@ -1,14 +1,19 @@
 pub mod annotations;
+pub mod asr;
 pub mod badchannels;
+pub mod chart;
 pub mod crop;
 pub mod erp;
 pub mod filters;
+pub mod ica;
 pub mod info;
+pub mod loading;
 pub mod montage;
 pub mod paneoverlay;
 pub mod plot;
 pub mod plotnav;
 pub mod preprocess;
+pub mod scalp;
 pub mod side_panel;
 pub mod spectrogram;
 pub mod spectrum;
@@ -100,6 +105,9 @@ pub struct AppCmd {
     pub open_spectrogram: bool,
     /// Open an ERP (event-related potential) pane for the focused document.
     pub open_erp: bool,
+    /// Open an ICA (independent component analysis) review pane for the focused
+    /// document.
+    pub open_ica: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

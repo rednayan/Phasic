@@ -3,6 +3,11 @@ use eframe::egui;
 use crate::data::PlotCache;
 use super::Document;
 
+/// A finished background window decode: the cleaned cache, an optional dimmed
+/// "original" (ASR-off) ghost cache for the same window, and the window `(start,
+/// end)` it covers.
+type WindowDecode = (PlotCache, Option<PlotCache>, f64, f64);
+
 /// A viewport onto a `Document`: its own zoom / pan / amplitude / channel scroll
 /// plus the detail-window decode pipeline that feeds it.  Multiple `PlotView`s
 /// can target the same document at different viewports (each decodes its own
@@ -12,10 +17,14 @@ pub(crate) struct PlotView {
     pub(crate) doc:            super::DocId,
     /// Cache currently drawn — an adaptively-decoded window or the shared overview.
     pub(crate) cache:          Option<Arc<PlotCache>>,
+    /// Dimmed "original" (ASR-off) cache for the same window, drawn under `cache`
+    /// when ASR cleaning is active; `None` when ASR is inactive or at full zoom-out
+    /// (no separate original overview exists).  Same window/montage/scale as `cache`.
+    pub(crate) ghost:          Option<Arc<PlotCache>>,
     /// Time window currently rendered in `cache` (its decoded extent).
     pub(crate) decoded_window: (f64, f64),
-    /// In-flight async window decode: (PlotCache, window_start, window_end).
-    pub(crate) decode_rx:      Option<std::sync::mpsc::Receiver<(PlotCache, f64, f64)>>,
+    /// In-flight async window decode.
+    pub(crate) decode_rx:      Option<std::sync::mpsc::Receiver<WindowDecode>>,
     /// Window the in-flight decode covers (avoids redundant spawns).
     pub(crate) pending_window: Option<(f64, f64)>,
     /// Whether the initial view width has been fitted to the file duration.
@@ -37,6 +46,7 @@ impl PlotView {
         Self {
             doc,
             cache:          None,
+            ghost:          None,
             decoded_window: (f64::INFINITY, f64::INFINITY),
             decode_rx:      None,
             pending_window: None,
@@ -59,9 +69,10 @@ impl PlotView {
     pub(crate) fn poll_window_decode(&mut self, ctx: &egui::Context) -> Option<f64> {
         let rx = self.decode_rx.as_ref()?;
         match rx.try_recv() {
-            Ok((cache, ws, we)) => {
+            Ok((cache, ghost, ws, we)) => {
                 let row_h = cache.row_height_uv;
                 self.cache          = Some(Arc::new(cache));
+                self.ghost          = ghost.map(Arc::new);
                 self.decoded_window = (ws, we);
                 self.decode_rx      = None;
                 self.pending_window = None;
@@ -82,7 +93,7 @@ impl PlotView {
     /// densely enough.  Shared document state (overview, canonical row scale) is
     /// read/updated through `doc`.
     pub(crate) fn update_window(&mut self, doc: &mut Document) {
-        let Some(src) = doc.source.clone() else { return };
+        let Some(src) = doc.decode_source() else { return };
         let dur = src.duration_s();
         if dur <= 0.0 { return; }
 
@@ -119,6 +130,8 @@ impl PlotView {
         if we - ws >= dur * 0.98 {
             if let Some(ov) = doc.overview.clone() {
                 self.cache          = Some(ov);
+                // Dimmed original overview under the cleaned one while ASR is active.
+                self.ghost          = doc.overview_orig.clone();
                 self.decoded_window = (0.0, dur);
                 self.decode_rx      = None;
                 self.pending_window = None;
@@ -145,7 +158,14 @@ impl PlotView {
             let montage = doc.montage.as_deref().map(Vec::as_slice);
             let fast = doc.montage_fast.as_ref();
             let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, montage, doc.chain.as_deref(), fast);
-            doc.row_height.get_or_insert(cache.row_height_uv);
+            let rh = cache.row_height_uv;
+            doc.row_height.get_or_insert(rh);
+            // Original (ASR-off) ghost for the same window/montage/scale, decoded
+            // from the file source only while ASR cleaning is active.
+            self.ghost = doc.asr_source.is_some().then(|| {
+                doc.source.as_ref().map(|orig| Arc::new(orig.decode_view(
+                    ws, we, super::TARGET_POINTS, Some(rh), montage, doc.chain.as_deref(), fast)))
+            }).flatten();
             self.cache          = Some(Arc::new(cache));
             self.decoded_window = (ws, we);
             self.decode_rx      = None;
@@ -161,6 +181,7 @@ impl PlotView {
         // Keep the overview (if any) on screen while the window decodes.
         if let Some(ov) = doc.overview.clone() {
             self.cache          = Some(ov);
+            self.ghost          = doc.overview_orig.clone(); // matches the overview window
             self.decoded_window = (0.0, dur);
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -169,10 +190,14 @@ impl PlotView {
         let chain = doc.chain.clone();
         let montage = doc.montage.clone();
         let fast = doc.montage_fast.clone();
+        // Decode the original too (for the dimmed ghost) only while ASR is active.
+        let orig = doc.asr_source.is_some().then(|| doc.source.clone()).flatten();
         std::thread::spawn(move || {
             let m = montage.as_deref().map(Vec::as_slice);
             let cache = src.decode_view(ws, we, super::TARGET_POINTS, row_h, m, chain.as_deref(), fast.as_ref());
-            let _ = tx.send((cache, ws, we));
+            let ghost = orig.map(|o| o.decode_view(
+                ws, we, super::TARGET_POINTS, Some(cache.row_height_uv), m, chain.as_deref(), fast.as_ref()));
+            let _ = tx.send((cache, ghost, ws, we));
         });
     }
 }

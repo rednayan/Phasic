@@ -289,36 +289,29 @@ impl BdfReader {
         (rec_start, rec_end)
     }
 
-    /// Decode the records overlapping [t_start, t_end] into render-ready traces,
-    /// downsampled to ~`target_points` per channel.
+    /// Untouched fast path (no montage / no filter): decode the records
+    /// overlapping [t_start, t_end] into render-ready traces, downsampled to
+    /// ~`target_points` per channel.
     ///
     /// When the window holds more raw samples than `target_points`, each output
     /// bin keeps BOTH the min and the max sample (a min/max envelope) so the
     /// trace preserves its true vertical extent instead of thinning out.  When
-    /// it holds fewer, every raw sample is kept (true detail).
+    /// it holds fewer, every raw sample is kept (true detail).  The min/max is
+    /// tracked in raw integer space (no per-sample float) — this fused decode is
+    /// why BDF keeps its own fast path rather than routing through `read_raw`.
     ///
     /// Reads only the window's bytes from the mmap and decodes channels in
     /// parallel.  `fixed_row_height` reuses the overview's vertical scale so the
     /// baseline spacing stays constant across pans/zooms; pass `None` (overview
     /// build) to derive it from the data.
-    pub fn decode_view(
+    fn decode_view_fast(
         &self,
         t_start: f64,
         t_end: f64,
         target_points: usize,
         fixed_row_height: Option<f64>,
-        montage: Option<&[crate::montage::MontageChannel]>,
-        filter: Option<&crate::dsp::FilterChain>,
-        fast: Option<&crate::montage::CommonRef>,
     ) -> PlotCache {
         use rayon::prelude::*;
-        // A montage and/or an active filter take the full-resolution processed
-        // path; otherwise the untouched integer envelope path runs.
-        let filter = filter.filter(|f| !f.is_empty());
-        if montage.is_some() || filter.is_some() {
-            return self.decode_view_processed(
-                t_start, t_end, target_points, fixed_row_height, montage, filter, fast);
-        }
         let t0   = Instant::now();
         let meta = &self.meta;
 
@@ -446,98 +439,6 @@ impl BdfReader {
         )
     }
 
-    /// Processed decode: read full-resolution µV for the window plus a record-
-    /// aligned warm-up margin each side (channel-parallel), apply the montage
-    /// (re-derive channels) and/or the zero-phase filter, then envelope.  Used
-    /// whenever a montage or non-empty filter is active; the integer fast path
-    /// above is untouched otherwise.
-    fn decode_view_processed(
-        &self,
-        t_start: f64,
-        t_end: f64,
-        target_points: usize,
-        fixed_row_height: Option<f64>,
-        montage: Option<&[crate::montage::MontageChannel]>,
-        filter: Option<&crate::dsp::FilterChain>,
-        fast: Option<&crate::montage::CommonRef>,
-    ) -> PlotCache {
-        use rayon::prelude::*;
-        let t0   = Instant::now();
-        let meta = &self.meta;
-
-        let (rec_start, rec_end) = self.record_range(t_start, t_end);
-        if rec_end == rec_start {
-            let rh = fixed_row_height.unwrap_or(100.0);
-            return crate::data::empty_cache(&meta.channel_names, meta.sfreq, self.duration_s, rh);
-        }
-
-        // Extend by the filter's warm-up margin, rounded out to whole records.
-        // (Montage is memoryless, so it needs no margin.)
-        let warmup = filter.map_or(0, |f| f.warmup_samples());
-        let warmup_recs = (warmup + meta.n_per - 1) / meta.n_per;
-        let ext_start   = rec_start.saturating_sub(warmup_recs);
-        let ext_end     = (rec_end + warmup_recs).min(self.n_records);
-        let n_ext_recs  = ext_end - ext_start;
-
-        let data_start = meta.header_bytes + ext_start * meta.rec_bytes;
-        let data_end   = meta.header_bytes + ext_end   * meta.rec_bytes;
-        let data       = &self.mmap[data_start..data_end];
-
-        let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
-        let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
-
-        // Full-resolution µV per kept (source) channel over the extended window.
-        let bps = meta.bps;
-        let raw: Vec<Vec<f64>> = meta.keep.par_iter().enumerate().map(|(ch, &si)| {
-            let base = meta.sample_starts[si];
-            let mut out = Vec::with_capacity(n_ext_recs * meta.n_per);
-            for r in 0..n_ext_recs {
-                let rec = &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
-                for j in 0..meta.n_per {
-                    let b = (base + j) * bps;
-                    out.push(read_sample(&rec[b..b + bps], bps) as f64 * gs[ch] + os[ch]);
-                }
-            }
-            out
-        }).collect();
-
-        // Apply the montage (re-derive channels) before filtering, parallel
-        // across derived channels.  Names follow the montage when active.
-        let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
-            Some(m) => {
-                let derived = match fast {
-                    // O(N) shared-reference path for Average/Reference.
-                    Some(plan) => crate::montage::apply_common(plan, &raw),
-                    // Generic dense per-channel terms (Bipolar/arbitrary).
-                    None => {
-                        let ext_len = raw.first().map_or(0, |c| c.len());
-                        m.par_iter().map(|ch| {
-                            let mut out = vec![0.0; ext_len];
-                            crate::montage::apply_channel(ch, &raw, &mut out);
-                            out
-                        }).collect()
-                    }
-                };
-                (derived, m.iter().map(|c| c.name.clone()).collect())
-            }
-            None => (raw, meta.channel_names.clone()),
-        };
-
-        let head   = (rec_start - ext_start) * meta.n_per;
-        let tail   = (ext_end - rec_end) * meta.n_per;
-        let inv_sf = 1.0 / meta.sfreq as f64;
-        let t_base = rec_start as f64 * meta.n_per as f64 * inv_sf;
-
-        eprintln!("[{}] processed view [{:.1}s, {:.1}s]: {} recs (+{} warmup){} in {:.0}ms",
-            fmt_tag(meta.bps), t_start, t_end, rec_end - rec_start, n_ext_recs - (rec_end - rec_start),
-            if montage.is_some() { " montaged" } else { "" },
-            t0.elapsed().as_secs_f64() * 1000.0);
-
-        crate::data::processed_cache(
-            &names, buffers, head, tail, filter,
-            target_points, t_base, inv_sf, meta.sfreq, self.duration_s, fixed_row_height,
-        )
-    }
 }
 
 impl BdfReader {
@@ -636,15 +537,41 @@ impl crate::io::SignalSource for BdfReader {
     fn file_size(&self) -> u64 { self.file_size }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
     fn export(&self) -> crate::io::ExportData { self.export_data() }
+
+    fn n_samples(&self) -> usize { self.n_records * self.meta.n_per }
+
+    fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+        use rayon::prelude::*;
+        let m = &self.meta;
+        let total = self.n_records * m.n_per;
+        let i0 = i0.min(total);
+        let i1 = i1.clamp(i0, total);
+        if i1 == i0 { return m.keep.iter().map(|_| Vec::new()).collect(); }
+        // Only the records spanning [i0, i1); slice to the exact range afterwards.
+        let rec0 = i0 / m.n_per;
+        let rec1 = i1.div_ceil(m.n_per).min(self.n_records);
+        let bps = m.bps;
+        m.keep.par_iter().map(|&si| {
+            let base   = m.sample_starts[si];
+            let gain   = m.gains[si];
+            let offset = m.phys_offsets[si];
+            let mut out = Vec::with_capacity((rec1 - rec0) * m.n_per);
+            for r in rec0..rec1 {
+                let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
+                for j in 0..m.n_per {
+                    let b = (base + j) * bps;
+                    out.push((read_sample(&rec[b..b + bps], bps) as f64 * gain + offset) as f32);
+                }
+            }
+            out[(i0 - rec0 * m.n_per)..(i1 - rec0 * m.n_per)].to_vec()
+        }).collect()
+    }
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
         BdfReader::window_bytes(self, t_start, t_end)
     }
-    fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
-                   fixed_row_height: Option<f64>,
-                   montage: Option<&[crate::montage::MontageChannel]>,
-                   filter: Option<&crate::dsp::FilterChain>,
-                   fast: Option<&crate::montage::CommonRef>) -> PlotCache {
-        BdfReader::decode_view(self, t_start, t_end, target_points, fixed_row_height, montage, filter, fast)
+    fn decode_view_fast(&self, t_start: f64, t_end: f64, target_points: usize,
+                        fixed_row_height: Option<f64>) -> PlotCache {
+        BdfReader::decode_view_fast(self, t_start, t_end, target_points, fixed_row_height)
     }
 }
 
@@ -792,5 +719,30 @@ mod edf_tests {
         assert!((cache.data_max_uv[0] - 1000.0).abs() < 0.1, "ch0 max = {}", cache.data_max_uv[0]);
         assert!((cache.data_min_uv[1] + 1000.0).abs() < 0.1, "ch1 min = {}", cache.data_min_uv[1]);
         assert!((cache.data_max_uv[1] - 0.0).abs()    < 0.1, "ch1 max = {}", cache.data_max_uv[1]);
+    }
+
+    /// `read_raw` returns exactly `export`'s samples for the requested range — the
+    /// invariant the streamed ASR path relies on.
+    #[test]
+    fn read_raw_matches_export() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("gsig_readraw_test_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf()).unwrap();
+        let reader = BdfReader::open(&path).expect("open EDF");
+        let export = reader.export();
+        let total = SignalSource::n_samples(&reader);
+        assert_eq!(total, export.n_samples);
+
+        // Whole range matches export verbatim.
+        let whole = reader.read_raw(0, total);
+        for (ch, exp) in export.channels.iter().enumerate() {
+            assert_eq!(whole[ch], exp.samples, "ch{ch} full range");
+        }
+        // A sub-range matches the corresponding export slice.
+        let sub = reader.read_raw(1, total);
+        for (ch, exp) in export.channels.iter().enumerate() {
+            assert_eq!(sub[ch], exp.samples[1..total], "ch{ch} sub-range");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

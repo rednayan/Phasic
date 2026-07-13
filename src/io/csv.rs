@@ -95,14 +95,6 @@ pub fn read_csv(path: &Path) -> Result<CsvData> {
 }
 
 impl CsvData {
-    /// Sample indices overlapping [t_start, t_end], clamped to the valid range.
-    fn sample_range(&self, t_start: f64, t_end: f64) -> (usize, usize) {
-        let sf = self.sfreq as f64;
-        let i0 = ((t_start * sf).floor() as usize).min(self.n_samples);
-        let i1 = (((t_end * sf).ceil() as usize) + 1).min(self.n_samples).max(i0);
-        (i0, i1)
-    }
-
     /// Parse one row's channel values (µV) into `buf`; missing/garbage → 0.0.
     #[inline]
     fn parse_row(&self, row: usize, buf: &mut [f32]) {
@@ -112,78 +104,6 @@ impl CsvData {
         for slot in buf.iter_mut() {
             *slot = it.next().map_or(0.0, |f| fast_float::parse(f.trim_ascii()).unwrap_or(0.0));
         }
-    }
-
-    /// Processed decode: read full-resolution µV for the window plus a warm-up
-    /// margin each side, apply the montage and/or zero-phase filter, then envelope.
-    fn decode_view_processed(
-        &self,
-        t_start: f64,
-        t_end: f64,
-        target_points: usize,
-        fixed_row_height: Option<f64>,
-        montage: Option<&[crate::montage::MontageChannel]>,
-        filter: Option<&crate::dsp::FilterChain>,
-        fast: Option<&crate::montage::CommonRef>,
-    ) -> PlotCache {
-        use rayon::prelude::*;
-        let t0   = Instant::now();
-        let n_ch = self.channel_names.len();
-        let (i0, i1) = self.sample_range(t_start, t_end);
-        if i1 == i0 {
-            let rh = fixed_row_height.unwrap_or(100.0);
-            return crate::data::empty_cache(&self.channel_names, self.sfreq, self.duration_s, rh);
-        }
-
-        // Montage is memoryless, so only the filter needs the warm-up margin.
-        let warmup = filter.map_or(0, |f| f.warmup_samples());
-        let ext0   = i0.saturating_sub(warmup);
-        let ext1   = (i1 + warmup).min(self.n_samples);
-
-        // Full-resolution µV per source channel over the extended window
-        // (sequential row parse fills all channels at once).
-        let mut raw: Vec<Vec<f64>> = (0..n_ch).map(|_| Vec::with_capacity(ext1 - ext0)).collect();
-        let mut buf = vec![0.0f32; n_ch];
-        for s in ext0..ext1 {
-            self.parse_row(s, &mut buf);
-            for ch in 0..n_ch { raw[ch].push(buf[ch] as f64); }
-        }
-
-        // Apply the montage (re-derive channels) before filtering.
-        let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
-            Some(m) => {
-                let derived = match fast {
-                    // O(N) shared-reference path for Average/Reference.
-                    Some(plan) => crate::montage::apply_common(plan, &raw),
-                    // Generic dense per-channel terms (Bipolar/arbitrary).
-                    None => {
-                        let ext_len = ext1 - ext0;
-                        m.par_iter().map(|ch| {
-                            let mut out = vec![0.0; ext_len];
-                            crate::montage::apply_channel(ch, &raw, &mut out);
-                            out
-                        }).collect()
-                    }
-                };
-                (derived, m.iter().map(|c| c.name.clone()).collect())
-            }
-            None => (raw, self.channel_names.clone()),
-        };
-
-        let head   = i0 - ext0;
-        let tail   = ext1 - i1;
-        let inv_sf = 1.0 / self.sfreq as f64;
-        let t_base = i0 as f64 * inv_sf;
-
-        eprintln!("[CSV] processed view [{:.1}s, {:.1}s]: {} samples (+{} warmup){} in {:.0}ms",
-            t_start, t_end, i1 - i0, (ext1 - ext0) - (i1 - i0),
-            if montage.is_some() { " montaged" } else { "" },
-            t0.elapsed().as_secs_f64() * 1000.0);
-
-        crate::data::processed_cache(
-            &names, buffers, head, tail, filter,
-            target_points, t_base, inv_sf, self.sfreq, self.duration_s, fixed_row_height,
-        )
     }
 
     /// Parse every row into per-channel sample vectors for export.
@@ -220,29 +140,38 @@ impl crate::io::SignalSource for CsvData {
     fn channel_names(&self) -> &[String] { &self.channel_names }
     fn format(&self) -> &'static str { "CSV" }
     fn export(&self) -> crate::io::ExportData { self.export_data() }
+
+    fn n_samples(&self) -> usize { self.n_samples }
+
+    fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+        let n_ch = self.channel_names.len();
+        let i0 = i0.min(self.n_samples);
+        let i1 = i1.clamp(i0, self.n_samples);
+        let mut out: Vec<Vec<f32>> = (0..n_ch).map(|_| Vec::with_capacity(i1 - i0)).collect();
+        let mut buf = vec![0.0f32; n_ch];
+        for row in i0..i1 {
+            self.parse_row(row, &mut buf);
+            for ch in 0..n_ch { out[ch].push(buf[ch]); }
+        }
+        out
+    }
     fn start_time(&self) -> Option<String> { None }
     fn file_size(&self) -> u64 { self.mmap.len() as u64 }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.annotations.clone() }
 
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
         // Actual bytes the window's rows occupy — the real parse cost.
-        let (i0, i1) = self.sample_range(t_start, t_end);
+        let (i0, i1) = crate::io::sample_range(self.sfreq, self.n_samples, t_start, t_end);
         self.line_starts[i1].saturating_sub(self.line_starts[i0])
     }
 
-    fn decode_view(&self, t_start: f64, t_end: f64, target_points: usize,
-                   fixed_row_height: Option<f64>,
-                   montage: Option<&[crate::montage::MontageChannel]>,
-                   filter: Option<&crate::dsp::FilterChain>,
-                   fast: Option<&crate::montage::CommonRef>) -> PlotCache {
-        let filter = filter.filter(|f| !f.is_empty());
-        if montage.is_some() || filter.is_some() {
-            return self.decode_view_processed(
-                t_start, t_end, target_points, fixed_row_height, montage, filter, fast);
-        }
+    /// Untouched fast path (no montage / no filter): parse rows in parallel,
+    /// enveloping each contiguous, bin-aligned slice front-to-back.
+    fn decode_view_fast(&self, t_start: f64, t_end: f64, target_points: usize,
+                        fixed_row_height: Option<f64>) -> PlotCache {
         let t0 = Instant::now();
         let n_ch = self.channel_names.len();
-        let (i0, i1) = self.sample_range(t_start, t_end);
+        let (i0, i1) = crate::io::sample_range(self.sfreq, self.n_samples, t_start, t_end);
         let n_raw = i1 - i0;
 
         if n_raw == 0 {

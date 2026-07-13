@@ -88,7 +88,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     if s.has_file {
                         ui.separator();
                         if s.saving {
-                            ui.add(egui::Spinner::new().size(14.0));
+                            super::loading::Busy::new("Exporting").inline(ui, 14.0, false);
                             ui.add_enabled(false, egui::Button::new(format!("{}  Export", icon::EXPORT)));
                         } else {
                             let label = egui::RichText::new(format!("{}  Export", icon::EXPORT));
@@ -156,6 +156,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_erp = true;
                                 ui.close_menu();
                             }
+                            if ui
+                                .button(format!("{}  ICA", icon::CIRCLES_THREE))
+                                .on_hover_text("Independent component analysis: review and reject artifact components")
+                                .clicked()
+                            {
+                                cmd.open_ica = true;
+                                ui.close_menu();
+                            }
                         })
                         .response
                         .on_hover_text("Add an analysis view");
@@ -194,7 +202,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 egui::Button::new(format!("{}  Annotations", icon::TAG)),
                             )
                             .on_hover_text("Loading annotations…");
-                            ui.add(egui::Spinner::new().size(14.0));
+                            super::loading::Busy::new("Loading annotations").inline(ui, 14.0, false);
                         }
                     }
 

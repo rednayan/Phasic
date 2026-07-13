@@ -8,6 +8,8 @@ use crate::io::Annotation;
 use crate::dsp::{FilterKind, FilterSpec};
 use crate::montage::MontageSpec;
 use crate::interp::InterpSpec;
+use crate::ica::{IcaModel, IcaSpec};
+use std::sync::Arc;
 
 /// An editable annotation.  Carries a **stable `id`** so selection and drag
 /// survive the re-sort that keeps `Edits::annotations` ordered by onset.
@@ -28,6 +30,45 @@ pub(crate) struct ChannelEdit {
     pub src:     usize,
     pub name:    String,
     pub visible: bool,
+}
+
+/// ASR (Artifact Subspace Reconstruction) cleaning parameters — an undoable edit.
+/// `enabled` gates the feature; `cutoff` is the burst-rejection threshold in
+/// standard deviations (EEGLAB default ~20; lower = more aggressive).  Unlike a
+/// montage/ICA rejection, ASR is *time-varying* and cannot compile to a static
+/// channel plan: when enabled, a background job cleans the whole recording and the
+/// result is served as the document's decode source (see `Document::asr_source`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct AsrSpec {
+    pub enabled:     bool,
+    pub cutoff:      f64,
+    /// Length (seconds) of the clean reference segment ASR calibrates on.
+    pub calib_len_s: f64,
+    /// Start (seconds) of the calibration segment; `None` = auto (20% into the
+    /// recording), which usually lands past the settling transient on clean data.
+    pub calib_start_s: Option<f64>,
+}
+
+impl AsrSpec {
+    /// No cleaning when disabled ⇒ decode takes the untouched original source.
+    pub fn is_empty(&self) -> bool { !self.enabled }
+
+    /// The calibration segment `[start, end)` in seconds for a recording of
+    /// `duration_s`, resolving the auto start (20% in) and clamping to the file so
+    /// `end > start`.  Shared by the background job and the plot's shaded band.
+    pub fn calib_range(&self, duration_s: f64) -> (f64, f64) {
+        let start = self.calib_start_s.unwrap_or(duration_s * 0.2).clamp(0.0, (duration_s - 1.0).max(0.0));
+        let end = (start + self.calib_len_s).min(duration_s).max((start + 1.0).min(duration_s));
+        (start, end)
+    }
+}
+
+impl Default for AsrSpec {
+    fn default() -> Self {
+        // Cutoff 5 = the reference's "standard" preset (visibly effective); 20 is
+        // conservative, 3 aggressive.  Calibrate on 30 s starting 20% into the file.
+        AsrSpec { enabled: false, cutoff: 5.0, calib_len_s: 30.0, calib_start_s: None }
+    }
 }
 
 /// The full set of edits layered over a document's read-only source.
@@ -54,6 +95,16 @@ pub(crate) struct Edits {
     /// channel set (same count/order/names), so it is applied *before* the montage
     /// (raw → interpolate → montage) and does not own the displayed channels.
     pub interp:      Option<InterpSpec>,
+    /// ICA artifact rejection: a fitted decomposition plus the components to
+    /// remove; `None` = no cleaning.  Like a montage, when set it owns the
+    /// displayed channel set (it is fit on, and composed over, the display
+    /// channels).  Channel-preserving — cleaning changes samples, not the set.
+    pub ica:         Option<IcaSpec>,
+    /// ASR artifact cleaning; `None` (or a disabled spec) = no cleaning.  Applied
+    /// *below* everything else (raw → ASR → interp → montage → filter → ICA) by
+    /// materializing a cleaned source, so it does not participate in the channel
+    /// plan and is transparent to the channel set (same count/order/names).
+    pub asr:         Option<AsrSpec>,
     /// Signal-level preprocessing (resample / normalize) applied to the full
     /// recording at export time, after montage + filter.  Default = no-op.
     pub preprocess:  Preprocess,
@@ -283,6 +334,29 @@ impl Edits {
         self.interp = if bad.is_empty() { None } else { Some(InterpSpec { bad }) };
     }
 
+    // ── ICA artifact rejection ────────────────────────────────────────────────
+
+    /// Set the rejected-component set for a fitted ICA `model`.  Clears the spec
+    /// back to `None` when nothing is rejected so the decode takes the untouched
+    /// fast path.
+    pub fn set_ica_reject(&mut self, model: Arc<IcaModel>, mut rejected: Vec<usize>) {
+        rejected.sort_unstable();
+        rejected.dedup();
+        self.ica = if rejected.is_empty() {
+            None
+        } else {
+            Some(IcaSpec { model, rejected })
+        };
+    }
+
+    // ── ASR artifact cleaning ─────────────────────────────────────────────────
+
+    /// Set the ASR spec (enable/disable + cutoff).  Stored even when disabled so the
+    /// chosen cutoff persists across toggles; the background job gates on `enabled`.
+    pub(crate) fn set_asr(&mut self, spec: AsrSpec) {
+        self.asr = Some(spec);
+    }
+
     // ── Preprocessing ─────────────────────────────────────────────────────────
 
     /// Set (or clear) the export resample target rate in Hz.
@@ -298,10 +372,11 @@ impl Edits {
     /// Visible `(source_index, display_name)` pairs in display order.  Identity
     /// over `source_names` when channels haven't been edited.
     pub fn channel_projection(&self, source_names: &[String]) -> Vec<(usize, String)> {
-        // A montage owns the channel set: `source_names` here are already the
-        // montage's derived channels, so project them through unchanged (the
-        // hide/reorder/rename projection is bypassed while a montage is active).
-        if self.montage.is_some() {
+        // A montage — or active ICA cleaning — owns the channel set: `source_names`
+        // here are already the derived/cleaned channels, so project them through
+        // unchanged (the hide/reorder/rename projection is folded into the decode
+        // plan in that case, so applying it again here would double it).
+        if self.montage.is_some() || self.ica.as_ref().is_some_and(|s| !s.is_empty()) {
             return source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect();
         }
         match &self.channels {

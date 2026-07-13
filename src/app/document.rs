@@ -19,8 +19,13 @@ pub(crate) struct Document {
     /// Whole-file min/max envelope, built in the background after load; used at
     /// full zoom-out and as the on-screen fallback while a window decodes.
     pub(crate) overview:       Option<Arc<PlotCache>>,
-    /// In-flight background overview build.
-    pub(crate) overview_rx:    Option<std::sync::mpsc::Receiver<PlotCache>>,
+    /// Original-signal (ASR-off) whole-file overview, built alongside `overview`
+    /// only while ASR cleaning is active; drawn dimmed under the cleaned overview
+    /// at full zoom-out.  `None` when ASR is off.
+    pub(crate) overview_orig:  Option<Arc<PlotCache>>,
+    /// In-flight background overview build: (cleaned overview, optional original
+    /// overview for the ASR ghost).
+    pub(crate) overview_rx:    Option<std::sync::mpsc::Receiver<(PlotCache, Option<PlotCache>)>>,
     /// Canonical vertical scale (µV per row), fixed by the first decoded window
     /// so baselines don't shift across views/windows of this file.
     pub(crate) row_height:     Option<f64>,
@@ -71,6 +76,10 @@ pub(crate) struct Document {
     /// The interpolation spec the compiled `montage` plan was built with, for
     /// change-detection (interp is composed into `montage` as `montage ∘ interp`).
     pub(crate) interp_for:     Option<crate::interp::InterpSpec>,
+    /// The ICA-rejection spec the compiled `montage` plan was built with, for
+    /// change-detection (ICA cleaning is composed as the outermost channel op,
+    /// `ica ∘ (montage ∘ interp)`).
+    pub(crate) ica_for:        Option<crate::ica::IcaSpec>,
     /// Measured electrode positions from a BIDS `electrodes.tsv`, keyed by
     /// `topo::match_key`; when present the topomap prefers these over the
     /// idealised 10-20 table.  `None` for non-BIDS files or datasets without
@@ -110,6 +119,30 @@ pub(crate) struct Document {
     pub(crate) erp_rx:   Option<std::sync::mpsc::Receiver<super::ErpData>>,
     /// The signature `erp` was built for (event + window + processing).
     pub(crate) erp_for:  Option<super::ErpKey>,
+    /// Cached ICA decomposition (unmixing/mixing + per-component maps, activation
+    /// previews, and spectra), built in the background for an ICA review pane.
+    /// `None` until first built or while a rebuild is in flight.
+    pub(crate) ica:      Option<Arc<super::IcaData>>,
+    /// In-flight background ICA fit.
+    pub(crate) ica_rx:   Option<std::sync::mpsc::Receiver<super::IcaData>>,
+    /// The signature `ica` was fit for (processing + fit parameters, *not* the
+    /// rejected set — rejection needs no refit).
+    pub(crate) ica_key:  Option<super::IcaKey>,
+    /// Materialized ASR-cleaned signal (whole recording), built in the background
+    /// when `edits.asr` is enabled.  `None` until built, while rebuilding, or when
+    /// ASR is off.
+    pub(crate) asr_clean:  Option<Arc<crate::asr::AsrClean>>,
+    /// The cleaned buffer wrapped as a read-only in-memory `SignalSource`, served
+    /// to every decode consumer in place of `source` while ASR is active.
+    pub(crate) asr_source: Option<Arc<dyn crate::io::SignalSource>>,
+    /// The ASR spec `asr_clean` was built for (change-detection); a mismatch
+    /// triggers a rebuild.  Handled by `ensure_asr`, kept out of `sync_processing`
+    /// so a montage/filter tweak doesn't re-run whole-file ASR.
+    pub(crate) asr_for:    Option<super::edits::AsrSpec>,
+    /// In-flight background ASR pass.
+    pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<Arc<crate::asr::AsrClean>>>,
+    /// Progress (0–100) of the in-flight ASR pass, updated from the worker thread.
+    pub(crate) asr_progress: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Document {
@@ -123,6 +156,7 @@ impl Document {
         Self {
             id,
             overview:       None,
+            overview_orig:  None,
             overview_rx:    None,
             row_height:     None,
             source:         None,
@@ -145,6 +179,7 @@ impl Document {
             montage_for:      None,
             montage_fast:     None,
             interp_for:       None,
+            ica_for:          None,
             electrodes:       None,
             pending_sidecars: None,
             spectrum:         None,
@@ -159,7 +194,22 @@ impl Document {
             erp:              None,
             erp_rx:           None,
             erp_for:          None,
+            ica:              None,
+            ica_rx:           None,
+            ica_key:          None,
+            asr_clean:        None,
+            asr_source:       None,
+            asr_for:          None,
+            asr_rx:           None,
+            asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    /// The source every decode consumer should read from: the ASR-cleaned in-memory
+    /// source when ASR is active, else the original file source.  Keeps the ASR
+    /// substitution in one place (raw → ASR sits *below* montage/filter/ICA).
+    pub(crate) fn decode_source(&self) -> Option<Arc<dyn crate::io::SignalSource>> {
+        self.asr_source.clone().or_else(|| self.source.clone())
     }
 
     /// Apply parsed BIDS sidecars once the source has loaded (its channel names
@@ -203,12 +253,17 @@ impl Document {
             self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
             changed = true;
         }
-        // The compiled `montage` plan folds in both the montage spec and the
-        // bad-channel interpolation spec as `montage ∘ interp` (raw → interpolate
-        // → montage), so a change to *either* rebuilds it.
-        if self.montage_for != self.edits.montage || self.interp_for != self.edits.interp {
+        // The compiled `montage` plan folds in the montage spec, the bad-channel
+        // interpolation spec, and the ICA-rejection spec as `ica ∘ montage ∘
+        // interp` (raw → interpolate → montage → clean), so a change to *any* of
+        // them rebuilds it.
+        if self.montage_for != self.edits.montage
+            || self.interp_for != self.edits.interp
+            || self.ica_for != self.edits.ica
+        {
             self.montage_for = self.edits.montage.clone();
             self.interp_for  = self.edits.interp.clone();
+            self.ica_for     = self.edits.ica.clone();
             let (plan, fast) = self.compile_channel_plan(names);
             self.montage = plan.map(Arc::new);
             self.montage_fast = fast;
@@ -240,12 +295,67 @@ impl Document {
             (None, Some(i))    => Some(i.clone()),
             (None, None)       => None,
         };
+
+        // ICA rejection is the outermost channel op: it owns the display channel
+        // set (like a montage) and back-projects the rejected components out,
+        // `ica ∘ (montage ∘ interp)`.  Compose it over the display-channel base so
+        // decode/export emit cleaned channels directly.
+        if self.edits.ica.as_ref().is_some_and(|s| !s.is_empty()) {
+            let base = self.compile_display_base(names);
+            let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+            let ica_plan = self.edits.ica.as_ref().unwrap().compile(&disp_names);
+            return (Some(crate::interp::compose(&ica_plan, &base)), None);
+        }
+
         // The O(N) common-reference fast path is only valid for a bare
         // Average/Reference montage; composing with interp breaks it.
         let fast = (!interp_active)
             .then(|| self.edits.montage.as_ref().and_then(|spec| spec.common_ref(names.len())))
             .flatten();
         (plan, fast)
+    }
+
+    /// The display-channel derivation plan **without** ICA cleaning: `montage ∘
+    /// interp` when a montage is active (it owns the channel set), otherwise the
+    /// channel projection (hide/reorder/rename) laid over the interpolated source
+    /// channels.  This is the exact channel set an ICA fit runs on and that ICA
+    /// rejection composes over, so the background fit (`ensure_ica`) and the
+    /// compiled cleaning plan derive channels identically.
+    pub(crate) fn compile_display_base(&self, names: &[String]) -> Vec<crate::montage::MontageChannel> {
+        use crate::montage::MontageChannel;
+        let interp_active = self.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
+        let interp_plan = interp_active.then(|| {
+            let positions = crate::interp::positions_for(names, self.electrodes.as_deref());
+            self.edits.interp.as_ref().unwrap().compile(names, &positions)
+        });
+        match &self.edits.montage {
+            Some(spec) => {
+                let m = spec.compile(names);
+                match &interp_plan {
+                    Some(i) => crate::interp::compose(&m, i),
+                    None    => m,
+                }
+            }
+            None => {
+                // Projection (visible channels in display order), as identity terms
+                // over the source channels — mirrors `Edits::channel_projection`
+                // but without the montage/ICA-owns-channels short-circuit.
+                let proj: Vec<(usize, String)> = match &self.edits.channels {
+                    Some(c) => c.iter()
+                        .filter(|e| e.visible && e.src < names.len())
+                        .map(|e| (e.src, e.name.clone()))
+                        .collect(),
+                    None => names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
+                };
+                let proj_plan: Vec<MontageChannel> = proj.into_iter()
+                    .map(|(src, name)| MontageChannel { name, terms: vec![(src, 1.0)] })
+                    .collect();
+                match &interp_plan {
+                    Some(i) => crate::interp::compose(&proj_plan, i),
+                    None    => proj_plan,
+                }
+            }
+        }
     }
 
     /// Cap on retained undo snapshots.

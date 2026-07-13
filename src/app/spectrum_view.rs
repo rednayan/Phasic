@@ -52,6 +52,9 @@ pub(crate) struct SpectrumKey {
     /// Bad-channel interpolation spec; changes the reconstructed samples, so the
     /// PSD must rebuild when it changes.
     pub(crate) interp:  Option<crate::interp::InterpSpec>,
+    /// ICA artifact-rejection spec; cleaning the signal changes the PSD, so it
+    /// must rebuild when the rejected set changes.
+    pub(crate) ica:     Option<crate::ica::IcaSpec>,
     /// The visible-channel projection `(source_index, display_name)`; `None` when
     /// a montage owns the channel set (matching the export pipeline).
     pub(crate) proj:    Option<Vec<(usize, String)>>,

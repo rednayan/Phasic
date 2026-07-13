@@ -9,6 +9,7 @@ mod badchan;
 mod document;
 mod edits;
 mod erp_view;
+mod ica_view;
 mod loader;
 mod panes;
 mod spectrogram_view;
@@ -19,6 +20,7 @@ mod view;
 pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
+pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
 pub(crate) use panes::Pane;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
 pub(crate) use spectrum_view::{SpectrumData, SpectrumKey, SpectrumScope, SpectrumView};
@@ -87,6 +89,10 @@ pub struct App {
     pub(crate) show_annotations: bool,
     /// Whether the left inspector panel is hidden (persisted).
     pub(crate) sidebar_collapsed: bool,
+    /// Whether the right tools panel is hidden.  Independent of the `show_*`
+    /// flags: the user can hide the panel with its ✕ while keeping their
+    /// processing steps selected, and any step click re-opens it.
+    pub(crate) tools_panel_collapsed: bool,
     /// Per-section expand/collapse state of the left inspector.
     pub(crate) sections: side_panel::Sections,
     /// Per-section fold state of the right tools panel.
@@ -110,6 +116,16 @@ pub struct App {
     pub(crate) show_badchannels: bool,
     /// Whether the preprocess panel is shown.
     pub(crate) show_preprocess: bool,
+    /// Whether the ASR cleaning panel is shown.
+    pub(crate) show_asr: bool,
+    /// Pending ASR cutoff (SD) in the ASR panel's editor.
+    pub(crate) asr_cutoff_buf: f64,
+    /// Pending ASR calibration-window length (s).
+    pub(crate) asr_calib_len_buf: f64,
+    /// Pending ASR manual calibration start (s), used when auto-start is off.
+    pub(crate) asr_calib_start_buf: f64,
+    /// Whether ASR auto-selects the calibration start (20% into the recording).
+    pub(crate) asr_calib_auto_buf: bool,
     /// Pending resample rate (Hz) in the preprocess panel's editor.
     pub(crate) preprocess_rate_buf: f64,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
@@ -162,6 +178,7 @@ impl Default for App {
             show_info: false,
             show_annotations: false,
             sidebar_collapsed: false,
+            tools_panel_collapsed: false,
             sections: side_panel::Sections::default(),
             tool_sections: crate::ui::tools_panel::ToolSections::default(),
             ch_edit_idx: None,
@@ -176,6 +193,11 @@ impl Default for App {
             show_montage: false,
             show_badchannels: false,
             show_preprocess: false,
+            show_asr: false,
+            asr_cutoff_buf: 5.0,
+            asr_calib_len_buf: 30.0,
+            asr_calib_start_buf: 0.0,
+            asr_calib_auto_buf: true,
             preprocess_rate_buf: 128.0,
             montage_pair_a: 0,
             montage_pair_b: 1,
@@ -301,10 +323,24 @@ impl App {
                 }
             }
         }
+        // Documents shown by an ICA review pane need a background decomposition
+        // kept in sync with their processing.
+        let want_ica: std::collections::HashSet<DocId> = self
+            .tree
+            .tiles
+            .tiles()
+            .filter_map(|t| match t {
+                Tile::Pane(Pane::Ica(v)) => Some(v.doc),
+                _ => None,
+            })
+            .collect();
         // The focused document needs background bad-channel detection while its
         // review panel is open.
         let want_badchan: Option<DocId> =
             if self.show_badchannels { self.focused_doc_id() } else { None };
+        // Documents whose active decode source changed this frame (ASR built,
+        // rebuilt, or toggled off) — their plot views must re-decode.
+        let mut asr_dirty: Vec<DocId> = Vec::new();
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
@@ -313,6 +349,12 @@ impl App {
             doc.poll_spectrogram(ctx);
             doc.poll_badchan(ctx);
             doc.poll_erp(ctx);
+            doc.poll_ica(ctx);
+            // ASR is the working signal (not pane-gated): keep the cleaned buffer in
+            // sync every frame, and invalidate on landing / rebuild / toggle-off.
+            let mut asr_changed = doc.poll_asr(ctx);
+            asr_changed |= doc.ensure_asr();
+            if asr_changed { asr_dirty.push(doc.id); }
             if want_spectrum.contains(&doc.id) {
                 doc.ensure_spectrum();
             }
@@ -324,6 +366,9 @@ impl App {
             }
             if let Some((event, pre, post, bl)) = want_erp.get(&doc.id) {
                 doc.ensure_erp(event, *pre, *post, *bl);
+            }
+            if want_ica.contains(&doc.id) {
+                doc.ensure_ica();
             }
         }
 
@@ -343,11 +388,15 @@ impl App {
             };
             if doc.sync_processing(sf, &names) {
                 doc.overview = None;
+                doc.overview_orig = None;
                 doc.overview_rx = None;
                 doc.row_height = None;
                 reprocessed.push(doc.id);
             }
         }
+        // ASR source changes invalidate the same way a reprocess does (their caches
+        // were already dropped in `poll_asr`/`ensure_asr`; here we re-decode views).
+        reprocessed.extend(asr_dirty);
         if !reprocessed.is_empty() {
             for tile in self.tree.tiles.tiles_mut() {
                 if let Tile::Pane(Pane::Plot(view)) = tile {
@@ -555,6 +604,14 @@ impl App {
         if cmd.save {
             self.request_export();
         }
+        // Explicitly toggling any section from the toolbar reveals the tools
+        // panel if it was hidden by its ✕.
+        if cmd.toggle_info || cmd.toggle_annotations || cmd.toggle_crops
+            || cmd.toggle_filters || cmd.toggle_montage || cmd.toggle_badchannels
+            || cmd.toggle_preprocess
+        {
+            self.tools_panel_collapsed = false;
+        }
         if cmd.toggle_info {
             self.show_info = !self.show_info;
         }
@@ -594,6 +651,11 @@ impl App {
         if cmd.open_erp {
             if let Some(id) = self.focused_doc_id() {
                 self.add_erp_pane(id);
+            }
+        }
+        if cmd.open_ica {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_ica_pane(id);
             }
         }
         if cmd.toggle_edit_mode {
@@ -673,6 +735,16 @@ impl App {
             summary: if n_bad == 0 { "Off".into() } else { format!("{n_bad} bad") },
         };
 
+        // ASR (artifact subspace reconstruction) — the working-signal cleaner.
+        let (asr_on, asr_sum) = match &e.asr {
+            Some(s) if s.enabled => (true, format!("cutoff {:.0}", s.cutoff)),
+            _ => (false, "Off".to_string()),
+        };
+        let asr = ProcessingRow {
+            tool: ProcessingTool::Asr, icon: icon::BROOM, name: "ASR clean",
+            active: asr_on, summary: asr_sum,
+        };
+
         // Preprocess (resample / normalize, applied on export).
         let mut pp = Vec::new();
         if let Some(hz) = e.preprocess.resample_hz { pp.push(format!("{} Hz", fmt_hz(hz as f64))); }
@@ -692,7 +764,7 @@ impl App {
                      else { format!("{n_crop} region{}", if n_crop == 1 { "" } else { "s" }) },
         };
 
-        vec![filters, montage, badchans, preprocess, crops]
+        vec![filters, montage, badchans, asr, preprocess, crops]
     }
 
     fn show_inspector(&mut self, ctx: &egui::Context) {
@@ -832,12 +904,19 @@ impl App {
         // A row click opens (or closes) that feature's editor dialog.
         if let Some(tool) = res.toggle_processing {
             use side_panel::ProcessingTool as P;
-            match tool {
-                P::Filters     => self.show_filters     = !self.show_filters,
-                P::Montage     => self.show_montage     = !self.show_montage,
-                P::BadChannels => self.show_badchannels = !self.show_badchannels,
-                P::Preprocess  => self.show_preprocess  = !self.show_preprocess,
-                P::Crops       => self.show_crops       = !self.show_crops,
+            // If the panel was hidden by its ✕, any step click just re-opens it
+            // with the previous selection intact (no toggle on the reveal click).
+            if self.tools_panel_collapsed {
+                self.tools_panel_collapsed = false;
+            } else {
+                match tool {
+                    P::Filters     => self.show_filters     = !self.show_filters,
+                    P::Montage     => self.show_montage     = !self.show_montage,
+                    P::BadChannels => self.show_badchannels = !self.show_badchannels,
+                    P::Asr         => self.show_asr         = !self.show_asr,
+                    P::Preprocess  => self.show_preprocess  = !self.show_preprocess,
+                    P::Crops       => self.show_crops       = !self.show_crops,
+                }
             }
         }
 
@@ -1172,6 +1251,33 @@ impl App {
         self.focused = Some(pane_id);
     }
 
+    /// Open an ICA review pane for `doc_id` as a right-split, focusing an existing
+    /// one instead of duplicating.  Mirrors `add_erp_pane`.
+    pub(crate) fn add_ica_pane(&mut self, doc_id: DocId) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Ica(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self.tree.tiles.insert_pane(Pane::Ica(IcaView::new(doc_id)));
+        match self.tree.root {
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
     /// Insert `pane` into the tree (as a new tab of the root container, creating
     /// the root if needed) and focus it.
     fn insert_pane(&mut self, pane: Pane) {
@@ -1244,10 +1350,16 @@ impl App {
         let show_filters = self.show_filters && has_file;
         let show_montage = self.show_montage && has_file;
         let show_badchannels = self.show_badchannels && has_file;
+        let show_asr = self.show_asr && has_file;
         let show_preprocess = self.show_preprocess && has_file;
         let show_ann = self.show_annotations && ann_ready;
-        if !(show_info || show_crops || show_filters || show_montage || show_badchannels || show_preprocess || show_ann)
+        if !(show_info || show_crops || show_filters || show_montage || show_badchannels || show_asr || show_preprocess || show_ann)
         {
+            return;
+        }
+        // Hidden by its ✕: keep the `show_*` selections but don't render the
+        // panel.  A processing-step click in the left inspector re-opens it.
+        if self.tools_panel_collapsed {
             return;
         }
 
@@ -1270,10 +1382,19 @@ impl App {
                 .and_then(|d| d.overview.clone())
                 .or(view_cache)
         };
+        // Prefer the focused plot view's cache, but fall back to the focused
+        // document's overview / source: a viewport-less pane (ICA, ASR, spectrum…)
+        // has no view cache, and a 0-length `duration` would invert the tools
+        // panel's duration-bounded ranges (e.g. ASR's `calib_len.clamp(5.0, dur)`).
         let duration = self
             .focused_view()
             .and_then(|v| v.cache.as_deref())
-            .map_or(0.0, |c| c.duration_s);
+            .map(|c| c.duration_s)
+            .or_else(|| self.focused_doc().and_then(|d| {
+                d.overview.as_ref().map(|c| c.duration_s)
+                    .or_else(|| d.source.as_ref().map(|s| s.duration_s()))
+            }))
+            .unwrap_or(0.0);
 
         let (crop_owned, crop_selected) = self
             .focused_doc()
@@ -1338,6 +1459,13 @@ impl App {
             .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))
             .unwrap_or_default();
 
+        // ASR snapshot: committed spec + whether a clean buffer is ready / building.
+        let asr_spec = self.focused_doc().map(|d| d.edits.asr.unwrap_or_default()).unwrap_or_default();
+        let (asr_computing, asr_active) = self
+            .focused_doc()
+            .map(|d| (d.asr_rx.is_some(), d.asr_source.is_some()))
+            .unwrap_or((false, false));
+
         // Preprocess snapshot: the source rate + the committed resample/normalize.
         let (pp_source_hz, pp_resample, pp_normalize) = self
             .focused_doc()
@@ -1386,6 +1514,10 @@ impl App {
                 filter_order_buf,
                 montage_pair_a,
                 montage_pair_b,
+                asr_cutoff_buf,
+                asr_calib_len_buf,
+                asr_calib_start_buf,
+                asr_calib_auto_buf,
                 preprocess_rate_buf,
                 ann_onset_buf,
                 ann_label_buf,
@@ -1418,6 +1550,16 @@ impl App {
                         bad: &bad_channels,
                         channel_names: &montage_names,
                     },
+                    show_asr,
+                    asr: crate::ui::asr::AsrView {
+                        enabled:       asr_spec.enabled,
+                        cutoff:        asr_spec.cutoff,
+                        calib_len_s:   asr_spec.calib_len_s,
+                        calib_start_s: asr_spec.calib_start_s,
+                        duration_s:    duration,
+                        computing:     asr_computing,
+                        active:        asr_active,
+                    },
                     show_preprocess,
                     preprocess: crate::ui::preprocess::PreprocessView {
                         source_hz: pp_source_hz,
@@ -1447,6 +1589,12 @@ impl App {
                         pair_a: montage_pair_a,
                         pair_b: montage_pair_b,
                     },
+                    asr: crate::ui::asr::AsrBuffers {
+                        cutoff:      asr_cutoff_buf,
+                        calib_len:   asr_calib_len_buf,
+                        calib_start: asr_calib_start_buf,
+                        calib_auto:  asr_calib_auto_buf,
+                    },
                     preprocess: crate::ui::preprocess::PreprocessBuffers {
                         rate: preprocess_rate_buf,
                     },
@@ -1464,8 +1612,12 @@ impl App {
         self.apply_filter_actions(res.filter);
         self.apply_montage_actions(res.montage);
         self.apply_badchannels_actions(res.badchannels);
+        self.apply_asr_actions(res.asr);
         self.apply_preprocess_actions(res.preprocess);
         self.apply_annotation_actions(res.ann);
+        if res.close_panel {
+            self.tools_panel_collapsed = true;
+        }
     }
 
     /// Apply the preprocess section's actions to the focused document (undoable).
@@ -1511,6 +1663,23 @@ impl App {
             let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
             if cur != bad {
                 doc.commit(|e| e.set_bad_channels(bad));
+            }
+        }
+    }
+
+    /// Apply the ASR section's actions (enable + cutoff) to the focused document as
+    /// an undoable commit; the background pass then (re)builds off the new spec.
+    fn apply_asr_actions(&mut self, res: crate::ui::asr::AsrResult) {
+        let Some(s) = res.set else { return };
+        let next = crate::app::edits::AsrSpec {
+            enabled:       s.enabled,
+            cutoff:        s.cutoff,
+            calib_len_s:   s.calib_len_s,
+            calib_start_s: s.calib_start_s,
+        };
+        if let Some(doc) = self.focused_doc_mut() {
+            if doc.edits.asr != Some(next) {
+                doc.commit(|e| e.set_asr(next));
             }
         }
     }

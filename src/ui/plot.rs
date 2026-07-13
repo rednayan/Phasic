@@ -22,6 +22,13 @@ pub struct PlotMarker<'a> {
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
     pub cache: &'a PlotCache,
+    /// Dimmed original (ASR-off) cache drawn under `cache` for comparison; `None`
+    /// when ASR is inactive.  Same window / scale / channel order as `cache`, so
+    /// its traces index by the same `vis_src` and use the same amp/offset mapping.
+    pub ghost: Option<&'a PlotCache>,
+    /// ASR calibration window `(start_s, end_s)` to shade behind the traces; `None`
+    /// when ASR is inactive.
+    pub calib_window: Option<(f64, f64)>,
     pub y_hi: f64,
     pub y_lo: f64,
     pub view_x0: f64,
@@ -84,19 +91,17 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
             AppCmd::default()
         }
         PlotContent::Idle { loading } => {
-            ui.centered_and_justified(|ui| {
-                let text = if loading {
-                    let n_dots = (ui.input(|i| i.time) * 2.0) as usize % 4;
-                    format!("Loading{}", ".".repeat(n_dots))
-                } else {
-                    "Open a .bdf or .csv file to get started.".to_string()
-                };
-                ui.label(
-                    egui::RichText::new(text)
-                        .size(theme::text::PLACEHOLDER)
-                        .color(theme::TEXT_FAINT),
-                );
-            });
+            if loading {
+                super::loading::Busy::new("Loading").centered(ui, ui.max_rect());
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        egui::RichText::new("Open a .bdf or .csv file to get started.")
+                            .size(theme::text::PLACEHOLDER)
+                            .color(theme::TEXT_FAINT),
+                    );
+                });
+            }
             AppCmd::default()
         }
         PlotContent::Ready(s) => draw_widget(ui, s),
@@ -202,6 +207,21 @@ fn draw_plot(
     let to_px_y =
         |y: f64| -> f32 { (plot_rect.top() as f64 + (y_hi - y) / (y_hi - y_lo) * ph) as f32 };
 
+    // ASR calibration window — a translucent band behind everything, marking the
+    // clean reference segment the model was learned from.
+    if let Some((cs, ce)) = s.calib_window {
+        let (l, r) = (plot_rect.left(), plot_rect.right());
+        let x_a = to_px_x(cs).clamp(l, r);
+        let x_b = to_px_x(ce).clamp(l, r);
+        if x_b > x_a {
+            painter.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x_a, plot_rect.top()), egui::pos2(x_b, plot_rect.bottom())),
+                0.0,
+                theme::CALIB_BAND,
+            );
+        }
+    }
+
     // Time grid + X-axis tick labels (target ~8 ticks; always in seconds).
     let raw_interval = (x1 - x0) / 8.0;
     let exp = raw_interval.log10().floor();
@@ -287,6 +307,24 @@ fn draw_plot(
     for k in 0..n_vis {
         let src = s.vis_src[k];
         let offset = s.vis_offset[k];
+
+        // Dimmed original ghost underneath (ASR cleaned-vs-original comparison).
+        if let Some(g) = s.ghost {
+            if let Some(gtrace) = g.traces.get(src) {
+                let gts = &g.timestamps;
+                let i0 = gts.partition_point(|&t| t < x0).saturating_sub(1);
+                let i1 = (gts.partition_point(|&t| t <= x1) + 1).min(gts.len());
+                let gpts: Vec<egui::Pos2> = gts[i0..i1]
+                    .iter()
+                    .zip(gtrace[i0..i1].iter())
+                    .map(|(&t, &v)| egui::pos2(to_px_x(t), to_px_y(v * amp + offset)))
+                    .collect();
+                if gpts.len() >= 2 {
+                    painter.add(egui::Shape::line(gpts, egui::Stroke::new(1.0, theme::GHOST)));
+                }
+            }
+        }
+
         let ts = &cache.timestamps;
         let trace = &cache.traces[src];
         let i_start = ts.partition_point(|&t| t < x0).saturating_sub(1);
@@ -297,10 +335,9 @@ fn draw_plot(
             .map(|(&t, &v)| egui::pos2(to_px_x(t), to_px_y(v * amp + offset)))
             .collect();
         if points.len() >= 2 {
-            painter.add(egui::Shape::line(
-                points,
-                egui::Stroke::new(1.5, theme::TRACE),
-            ));
+            // Cleaned trace pops in the ASR accent when a ghost is shown.
+            let color = if s.ghost.is_some() { theme::ASR_CLEAN } else { theme::TRACE };
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
         }
     }
 

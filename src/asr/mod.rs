@@ -1,0 +1,565 @@
+//! Pure ASR (Artifact Subspace Reconstruction) layer.
+//!
+//! No UI/IO dependencies — plain data + math, unit-tested in isolation, mirroring
+//! `src/ica` and `src/interp`.  ASR is a continuous artifact-cleaning method
+//! (Mullen et al. 2015 / EEGLAB `clean_rawdata`): it learns a covariance model
+//! from clean reference data ([`calibrate`]), then slides over the recording
+//! ([`process`]) and, in any window whose signal bursts into a statistically
+//! abnormal spatial subspace, replaces that subspace with its best linear estimate
+//! from the retained (clean) subspace.  This mirrors the reference implementation
+//! in `mentalab/explore-signals` (`asr.py`).
+//!
+//! Unlike a montage / ICA rejection, ASR is **time-varying** — its reconstruction
+//! matrix `R` changes every window — so it cannot be expressed as a static linear
+//! channel plan.  It is instead *materialized*: [`process`] returns cleaned
+//! full-rate samples, which the app wraps as an in-memory signal source.
+//!
+//! ## DC preservation
+//! Detection runs on a ~0.5 Hz high-pass of the data (artifacts live in the AC
+//! band, and ASR expects drift-free input), but the reconstruction is applied as a
+//! *correction* to the original samples: `clean = X + (R − I)·highpass(X)`.  In a
+//! clean window `R = I`, so the correction is zero and the output equals the input
+//! exactly — the per-channel baseline/DC is preserved and the dimmed-original
+//! overlay coincides with the cleaned trace everywhere except where an artifact was
+//! actually removed.
+
+pub mod linalg;
+
+use linalg::Mat;
+use rayon::prelude::*;
+use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+
+/// Detection high-pass corner (Hz) — removes drift so the covariance reflects the
+/// artifact-bearing AC band (matches the reference's 0.5 Hz).
+const HP_HZ: f64 = 0.5;
+/// Fraction of principal components ASR may reconstruct in any window (EEGLAB
+/// `maxdims` = 0.66): the lowest-variance components are always kept, capping how
+/// aggressively a single window can be rewritten.
+const MAXDIMS_FRAC: f64 = 0.66;
+
+/// Sliding-window parameters for [`process`].
+#[derive(Clone, Copy)]
+pub struct AsrParams {
+    /// Analysis/reconstruction window length in seconds (reference `ref_wndlen`).
+    pub window_s: f64,
+}
+
+impl Default for AsrParams {
+    fn default() -> Self { AsrParams { window_s: 0.5 } }
+}
+
+/// A completed calibration: the mixing matrix `M = sqrtm(robust cov)` and the
+/// eigenbasis threshold operator `T = diag(thresholds)·Vᵀ` (with `V` the
+/// eigenvectors of `M`).  Both `n×n` (`n` = channel count).
+pub struct AsrState {
+    pub mixing:    Mat,
+    pub threshold: Mat,
+}
+
+/// The materialized clean signal: cleaned samples (kept-channel order, µV, full
+/// rate), plus the channel `names`/`sfreq`/`duration_s` it was computed for (so a
+/// stale buffer can be detected against a changed channel set, like `IcaModel`).
+pub struct AsrClean {
+    pub channels:   Vec<Vec<f32>>,
+    pub names:      Vec<String>,
+    pub sfreq:      f32,
+    pub duration_s: f64,
+}
+
+/// High-pass every channel row (`HP_HZ`) with a zero-phase Butterworth, reusing the
+/// DSP filter chain.  ASR detection needs drift-free input.  Parallel over channels
+/// (each row is independent) — the whole-recording filtfilt is otherwise a serial
+/// bottleneck on long files.
+fn highpass_rows(rows: &[Vec<f64>], fs: f64) -> Vec<Vec<f64>> {
+    let chain = FilterChain::design(
+        &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: HP_HZ, order: 4 }, enabled: true }],
+        fs as f32,
+    );
+    rows.par_iter().map(|r| { let mut b = r.clone(); chain.apply_zero_phase(&mut b); b }).collect()
+}
+
+/// Mean-removed channel covariance over columns `[a, b)`, `C = Xc·Xcᵀ / (N−1)`.
+/// Symmetric `n×n`.
+fn covariance(x: &[Vec<f64>], a: usize, b: usize) -> Mat {
+    let n = x.len();
+    let len = b - a;
+    let denom = (len.max(2) - 1) as f64;
+    let mean: Vec<f64> = (0..n).map(|i| x[i][a..b].iter().sum::<f64>() / len as f64).collect();
+    let mut c = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in i..n {
+            let s: f64 = (a..b).map(|t| (x[i][t] - mean[i]) * (x[j][t] - mean[j])).sum();
+            let v = s / denom;
+            c[i][j] = v;
+            c[j][i] = v;
+        }
+    }
+    c
+}
+
+/// Inverse standard-normal CDF (probit) — Acklam's rational approximation, abs
+/// error < 1.15e-9.  Used to fit a Gaussian to the clean quantiles of a component's
+/// amplitude distribution.  (Constants are the canonical published coefficients.)
+#[allow(clippy::excessive_precision)]
+fn inv_normal_cdf(p: f64) -> f64 {
+    const A: [f64; 6] = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
+                          1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00];
+    const B: [f64; 5] = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
+                          6.680131188771972e+01, -1.328068155288572e+01];
+    const C: [f64; 6] = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00];
+    const D: [f64; 4] = [7.784695709041462e-03, 3.224671290700398e-01,
+                         2.445134137142996e+00, 3.754408661907416e+00];
+    let p = p.clamp(1e-9, 1.0 - 1e-9);
+    let plow = 0.02425;
+    if p < plow {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0]*q+C[1])*q+C[2])*q+C[3])*q+C[4])*q+C[5]) / ((((D[0]*q+D[1])*q+D[2])*q+D[3])*q+1.0)
+    } else if p <= 1.0 - plow {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0]*r+A[1])*r+A[2])*r+A[3])*r+A[4])*r+A[5])*q / (((((B[0]*r+B[1])*r+B[2])*r+B[3])*r+B[4])*r+1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0]*q+C[1])*q+C[2])*q+C[3])*q+C[4])*q+C[5]) / ((((D[0]*q+D[1])*q+D[2])*q+D[3])*q+1.0)
+    }
+}
+
+/// Estimate the mean and standard deviation of the **clean** part of an amplitude
+/// distribution, robust to the artifact-inflated upper tail — a simplification of
+/// EEGLAB's `fit_eeg_distribution`.  Fits `x ≈ mu + sig·Φ⁻¹(p)` by least squares to
+/// the lower-middle quantile band (10th–65th percentile), which excludes the
+/// artifacts, so the threshold `mu + cutoff·sig` reflects genuinely clean data.
+fn fit_clean_gaussian(mut v: Vec<f64>) -> (f64, f64) {
+    let m = v.len();
+    if m < 4 {
+        let mu = v.iter().sum::<f64>() / m.max(1) as f64;
+        let var = v.iter().map(|&x| (x - mu).powi(2)).sum::<f64>() / m.max(1) as f64;
+        return (mu, var.sqrt().max(1e-12));
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let lo = ((0.10 * m as f64) as usize).min(m - 2);
+    let hi = ((0.65 * m as f64) as usize).clamp(lo + 2, m);
+    let (mut sz, mut szz, mut sx, mut sxz) = (0.0, 0.0, 0.0, 0.0);
+    let cnt = (hi - lo) as f64;
+    for (off, &x) in v[lo..hi].iter().enumerate() {
+        let z = inv_normal_cdf(((lo + off) as f64 + 0.5) / m as f64);
+        sz += z; szz += z * z; sx += x; sxz += x * z;
+    }
+    let denom = cnt * szz - sz * sz;
+    let sig = if denom.abs() > 1e-12 { (cnt * sxz - sz * sx) / denom } else { 0.0 };
+    let mu = (sx - sig * sz) / cnt;
+    (mu, sig.abs().max(1e-12))
+}
+
+/// Robust covariance by the geometric median (Weiszfeld iteration) of per-block
+/// covariances — the reference's `_geometric_median_covariance`.  Blocks are
+/// `win`-length with 50% overlap; each is mean-removed.  Falls back to the whole
+/// span's covariance when the data is shorter than one block.
+fn geometric_median_cov(hp: &[Vec<f64>], win: usize) -> Mat {
+    let n = hp.len();
+    let t = hp[0].len();
+    let block = win.clamp(2, t.max(2));
+    let step = (block / 2).max(1);
+    let dim = n * n;
+
+    let mut blocks: Vec<Vec<f64>> = Vec::new();
+    let mut s = 0;
+    while s + block <= t {
+        let cov = covariance(hp, s, s + block);
+        blocks.push(cov.into_iter().flatten().collect());
+        s += step;
+    }
+    if blocks.is_empty() {
+        return covariance(hp, 0, t);
+    }
+
+    // Initialise at the arithmetic mean, then reweight by inverse distance.
+    let mut med: Vec<f64> = (0..dim)
+        .map(|k| blocks.iter().map(|b| b[k]).sum::<f64>() / blocks.len() as f64)
+        .collect();
+    for _ in 0..50 {
+        let mut wsum = 0.0;
+        let mut next = vec![0.0; dim];
+        for b in &blocks {
+            let dist = b.iter().zip(&med).map(|(&x, &m)| (x - m) * (x - m)).sum::<f64>().sqrt().max(1e-12);
+            let w = 1.0 / dist;
+            wsum += w;
+            for (nk, &bk) in next.iter_mut().zip(b) { *nk += w * bk; }
+        }
+        for nk in next.iter_mut() { *nk /= wsum; }
+        let delta = next.iter().zip(&med).map(|(&a, &b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+        med = next;
+        if delta < 1e-9 { break; }
+    }
+    (0..n).map(|i| (0..n).map(|j| med[i * n + j]).collect()).collect()
+}
+
+/// Calibrate on clean reference `cal` (row per channel, column per sample).
+/// Returns `None` for degenerate input (fewer than two channels, ragged rows, or
+/// fewer samples than channels).  `cutoff` is the burst-rejection threshold in
+/// standard deviations (reference default 20; lower = more aggressive).
+pub fn calibrate(cal: &[Vec<f64>], fs: f64, cutoff: f64) -> Option<AsrState> {
+    let n = cal.len();
+    if n < 2 { return None; }
+    let t = cal[0].len();
+    if t < n || cal.iter().any(|r| r.len() != t) { return None; }
+
+    let win = ((0.5 * fs) as usize).clamp(n, t);
+    let hp = highpass_rows(cal, fs);
+
+    // Baseline: M = sqrtm(robust covariance); eigenbasis of M for thresholding.
+    let cov = geometric_median_cov(&hp, win);
+    let mixing = linalg::sqrtm_sym(&cov);
+    let (_dm, vm) = linalg::jacobi_eigen(&mixing);
+    let vmt = linalg::transpose(&vm); // row j = eigenvector j
+
+    // Per-component threshold from the distribution of each component's windowed RMS
+    // amplitude: fit a Gaussian to the clean (lower) portion and set the threshold at
+    // mu + cutoff·sig (EEGLAB's fit_eeg_distribution, simplified).
+    let y = linalg::matmul(&vmt, &hp); // n×t, y[j][t] = ⟨vⱼ, x(t)⟩
+    let step = ((win as f64 * 0.34) as usize).max(1); // ~66% window overlap
+    let mut thresh = vec![0.0; n];
+    for (j, tj) in thresh.iter_mut().enumerate() {
+        let mut rms: Vec<f64> = Vec::new();
+        let mut s = 0;
+        while s + win <= t {
+            let acc: f64 = y[j][s..s + win].iter().map(|&v| v * v).sum();
+            rms.push((acc / win as f64).sqrt());
+            s += step;
+        }
+        if rms.is_empty() {
+            rms.push((y[j].iter().map(|&v| v * v).sum::<f64>() / t as f64).sqrt());
+        }
+        let (mu, sig) = fit_clean_gaussian(rms);
+        *tj = mu + cutoff * sig;
+    }
+    let threshold: Mat = (0..n).map(|j| (0..n).map(|k| thresh[j] * vmt[j][k]).collect()).collect();
+
+    Some(AsrState { mixing, threshold })
+}
+
+/// The reconstruction matrix `R` for one window `[a, b)` of the high-passed
+/// detection data.  A component (eigenvector of the window covariance) is *bad*
+/// when its energy `√λ` exceeds the calibrated threshold `‖T·Aᵢ‖`; bad components
+/// are dropped and reconstructed from the retained subspace via
+/// `R = M·pinv(H)·Aᵀ` where `H = diag(keep)·Aᵀ·M`.  A fully-clean window returns
+/// the identity.
+fn window_recon(hp: &[Vec<f64>], a: usize, b: usize, m: &[Vec<f64>], t_mat: &[Vec<f64>]) -> Mat {
+    let n = hp.len();
+    let cov = covariance(hp, a, b);
+    let (d, av) = linalg::jacobi_eigen(&cov); // A = av, columns are eigenvectors
+    let tv = linalg::matmul(t_mat, &av);      // T·A, column i ↔ component i
+
+    // Keep component i when its energy √λᵢ ≤ ‖(T·A)_i‖  ⇔  λᵢ ≤ ‖(T·A)_i‖².  Plus the
+    // `maxdims` cap: the lowest-variance components are always kept so no window can
+    // reconstruct more than a 0.66 fraction of the subspace.
+    let n_protect = n - ((MAXDIMS_FRAC * n as f64).round() as usize).min(n);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| d[a].partial_cmp(&d[b]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut keep = vec![false; n];
+    for (rank, &i) in order.iter().enumerate() {
+        let thr2: f64 = (0..n).map(|r| tv[r][i] * tv[r][i]).sum();
+        keep[i] = rank < n_protect || d[i].max(0.0) <= thr2;
+    }
+    if keep.iter().all(|&k| k) { return linalg::identity(n); }
+
+    // H = diag(keep)·(Aᵀ·M): zero the rows of the dropped components.
+    let avt = linalg::transpose(&av); // Aᵀ
+    let atm = linalg::matmul(&avt, m); // Aᵀ·M
+    let h: Mat = (0..n).map(|i| if keep[i] { atm[i].clone() } else { vec![0.0; n] }).collect();
+    // R = M · pinv(H) · Aᵀ.
+    let mp = linalg::matmul(m, &linalg::pinv(&h, 1e-8));
+    linalg::matmul(&mp, &avt)
+}
+
+/// Clean `data` (row per channel, column per sample) with a calibrated `state`.
+/// Slides a half-overlapped window; each window's reconstruction `R` is derived from
+/// the high-passed detection signal and applied as a **correction** to the original
+/// samples — `clean = X + (R − I)·highpass(X)` — so clean regions pass through
+/// untouched (preserving per-channel DC) and only artifact subspaces are replaced.
+///
+/// This whole-array `f64` path is the tested reference; production uses the
+/// memory-lean [`clean`], which streams the recording in `f32` chunks.  Both share
+/// [`chunk_correction`], so the reconstruction math is validated once here.
+pub fn process(state: &AsrState, data: &[Vec<f64>], fs: f64, p: AsrParams) -> Vec<Vec<f64>> {
+    let n = data.len();
+    if n == 0 { return Vec::new(); }
+    let t = data[0].len();
+    if t == 0 || data.iter().any(|r| r.len() != t) { return data.to_vec(); }
+
+    let mut win = ((p.window_s * fs) as usize).clamp(2, t);
+    if win % 2 == 1 { win = (win + 1).min(t); }
+    let hop = (win / 2).max(1);
+    let blend = (win / 4).max(1);
+    let hp = highpass_rows(data, fs);
+    let corr = chunk_correction(&hp, state, 0, t, t, win, hop, blend);
+
+    // `clean = X + correction`, so a clean window (R = I ⇒ correction 0) is untouched.
+    let mut out = data.to_vec();
+    for (i, ci) in corr.iter().enumerate() {
+        for (off, &c) in ci.iter().enumerate() { out[i][off] += c; }
+    }
+    out
+}
+
+/// Target processing-chunk length (seconds) for [`clean`].  Only a few chunks are
+/// resident at once, so peak memory is bounded independent of file length.
+const CHUNK_S: f64 = 30.0;
+/// Warmup margin (seconds) around each chunk so the chunk-local zero-phase high-pass
+/// has settled (and the tail has a full look-ahead window) before the kept region.
+const CHUNK_MARGIN_S: f64 = 1.0;
+
+/// Memory-lean whole-recording clean, used in production.  Streams the recording in
+/// fixed-size time chunks (processed `num_cpus` at a time), reading only a chunk plus
+/// margins at a time via `read(i0, i1)` (kept-channel `f32` samples for `[i0, i1)`) —
+/// so the full recording is never materialized: peak memory is ~1× the recording (the
+/// `f32` output) plus a few live chunks.  `total` = samples per channel, `n` =
+/// channels.  When given, `progress` is set to the percent (0–100) complete.
+///
+/// `read` must return exactly `n` channel rows, each of length `i1 − i0`.  It is
+/// called from worker threads, so it must be `Sync` (e.g. a closure over an
+/// `Arc<dyn SignalSource>` calling `read_raw`).
+pub fn clean_streaming(
+    state: &AsrState, n: usize, total: usize, fs: f64, p: AsrParams,
+    read: impl Fn(usize, usize) -> Vec<Vec<f32>> + Sync,
+    progress: Option<&std::sync::atomic::AtomicU32>,
+) -> Vec<Vec<f32>> {
+    use std::sync::atomic::Ordering;
+    if n == 0 || total == 0 { return vec![Vec::new(); n]; }
+    let t = total;
+
+    let mut win = ((p.window_s * fs) as usize).clamp(2, t);
+    if win % 2 == 1 { win = (win + 1).min(t); }
+    let hop = (win / 2).max(1);
+    let blend = (win / 4).max(1);
+    let margin = ((CHUNK_MARGIN_S * fs) as usize).max(win);
+    let chunk_len = ((CHUNK_S * fs) as usize).max(win * 2);
+
+    let mut out: Vec<Vec<f32>> = vec![vec![0.0; t]; n];
+    let ranges: Vec<(usize, usize)> = (0..t).step_by(chunk_len)
+        .map(|s| (s, (s + chunk_len).min(t)))
+        .collect();
+
+    // Process `num_cpus` chunks at a time; write each batch's results and drop them
+    // before the next batch so only a bounded number of chunks are ever resident.
+    let cores = rayon::current_num_threads().max(1);
+    let mut done = 0usize;
+    for batch in ranges.chunks(cores) {
+        let segs: Vec<(usize, Vec<Vec<f32>>)> = batch.par_iter().map(|&(start, end)| {
+            // Read the chunk + margins (the only per-chunk large allocation) as f64.
+            let rs = start.saturating_sub(margin);
+            let re = (end + win + margin).min(t);
+            let seg: Vec<Vec<f64>> = read(rs, re).into_iter()
+                .map(|row| row.into_iter().map(|v| v as f64).collect())
+                .collect();
+            let hp = highpass_rows(&seg, fs);
+            // Correction for [start, end) in this segment's local index space.
+            let (ls, le) = (start - rs, end - rs);
+            let proc_e = (le + win).min(re - rs);
+            let corr = chunk_correction(&hp, state, ls, le, proc_e, win, hop, blend);
+            let cleaned: Vec<Vec<f32>> = (0..n).map(|i| {
+                (0..(le - ls)).map(|o| (seg[i][ls + o] + corr[i][o]) as f32).collect()
+            }).collect();
+            (start, cleaned)
+        }).collect();
+        for (start, cleaned) in segs {
+            for (i, ci) in cleaned.iter().enumerate() {
+                out[i][start..start + ci.len()].copy_from_slice(ci);
+            }
+        }
+        done += batch.iter().map(|&(s, e)| e - s).sum::<usize>();
+        if let Some(pr) = progress { pr.store(((done * 100 / t) as u32).min(100), Ordering::Relaxed); }
+    }
+    out
+}
+
+/// In-memory convenience wrapper over [`clean_streaming`] — reads slices of an
+/// already-materialized recording.  Used by tests; production streams from the source.
+pub fn clean(state: &AsrState, data: &[Vec<f32>], fs: f64, p: AsrParams) -> Vec<Vec<f32>> {
+    let n = data.len();
+    let total = data.first().map_or(0, |r| r.len());
+    if n == 0 || total == 0 || data.iter().any(|r| r.len() != total) {
+        return data.to_vec();
+    }
+    clean_streaming(state, n, total, fs, p,
+        |i0, i1| data.iter().map(|r| r[i0..i1].to_vec()).collect(), None)
+}
+
+/// Compute the ASR correction `(R − I)·hp` for the samples `[start, keep_end)` of
+/// one chunk.  Windows slide from `start` (up to `proc_end`, a forward margin so the
+/// tail is covered by full windows), each applying its full correction with a
+/// raised-cosine crossfade over the first `blend` samples of the overlap with the
+/// previous window.  Returns `n × (keep_end − start)` corrections.
+#[allow(clippy::too_many_arguments)]
+fn chunk_correction(
+    hp: &[Vec<f64>], state: &AsrState,
+    start: usize, keep_end: usize, proc_end: usize,
+    win: usize, hop: usize, blend: usize,
+) -> Vec<Vec<f64>> {
+    let n = hp.len();
+    let keep_len = keep_end - start;
+    let mut corr = vec![vec![0.0; keep_len]; n];
+    let mut written = vec![false; keep_len];
+    let mut s = start;
+    while s < keep_end {
+        let e = (s + win).min(proc_end);
+        let r = window_recon(hp, s, e, &state.mixing, &state.threshold);
+        for off in 0..(e - s) {
+            let tt = s + off;
+            if tt >= keep_end { break; }
+            let local = tt - start;
+            let a = if written[local] && off < blend {
+                0.5 * (1.0 - (std::f64::consts::PI * off as f64 / blend as f64).cos()) // 0→1
+            } else {
+                1.0
+            };
+            for i in 0..n {
+                let cnew: f64 = (0..n).map(|j| r[i][j] * hp[j][tt]).sum::<f64>() - hp[i][tt];
+                corr[i][local] = (1.0 - a) * corr[i][local] + a * cnew;
+            }
+            written[local] = true;
+        }
+        s += hop;
+    }
+    corr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    /// Deterministic multi-channel "clean" data: sinusoids with a slow amplitude
+    /// modulation (so windowed statistics genuinely vary) plus a small
+    /// incommensurate wobble — like real EEG, fixed and RNG-free.
+    fn clean_data(n: usize, t: usize, fs: f64) -> Vec<Vec<f64>> {
+        (0..n).map(|c| {
+            (0..t).map(|i| {
+                let s = i as f64 / fs;
+                let amp = 1.0 + 0.4 * (2.0 * PI * 0.3 * s + c as f64).sin();
+                let base = (2.0 * PI * (6.0 + c as f64) * s).sin()
+                    + 0.5 * (2.0 * PI * (11.0 + 2.0 * c as f64) * s).sin();
+                amp * base + 0.2 * (i as f64 * 0.13 + c as f64 * 1.7).sin()
+            }).collect()
+        }).collect()
+    }
+
+    /// With a high cutoff nothing is flagged, so the correction is zero and process
+    /// reproduces the input essentially exactly (DC preserved).
+    #[test]
+    fn clean_data_passes_through() {
+        let (n, t, fs) = (4, 2000, 200.0);
+        let x = clean_data(n, t, fs);
+        let st = calibrate(&x, fs, 1000.0).unwrap();
+        let y = process(&st, &x, fs, AsrParams::default());
+        for c in 0..n {
+            for i in 0..t {
+                assert!((y[c][i] - x[c][i]).abs() < 1e-6, "ch{c}[{i}] {} vs {}", y[c][i], x[c][i]);
+            }
+        }
+    }
+
+    /// A per-channel DC offset survives cleaning untouched (the correction acts only
+    /// on the high-passed band).
+    #[test]
+    fn preserves_dc_offset() {
+        let (n, t, fs) = (4, 2000, 200.0);
+        let mut x = clean_data(n, t, fs);
+        for (c, row) in x.iter_mut().enumerate() {
+            let dc = 50.0 + 10.0 * c as f64;
+            for v in row.iter_mut() { *v += dc; }
+        }
+        let st = calibrate(&x, fs, 1000.0).unwrap();
+        let y = process(&st, &x, fs, AsrParams::default());
+        for c in 0..n {
+            let mean_in: f64 = x[c].iter().sum::<f64>() / t as f64;
+            let mean_out: f64 = y[c].iter().sum::<f64>() / t as f64;
+            assert!((mean_out - mean_in).abs() < 1e-3, "ch{c} DC drift: {mean_out} vs {mean_in}");
+        }
+    }
+
+    /// A large transient burst injected into one window is strongly attenuated,
+    /// while a clean control window elsewhere is left essentially untouched.
+    #[test]
+    fn attenuates_injected_burst() {
+        let (n, t, fs) = (4, 4000, 200.0);
+        let clean = clean_data(n, t, fs);
+        let st = calibrate(&clean, fs, 10.0).unwrap();
+
+        // Corrupt channel 0 with a big spike train over samples [2000, 2100).
+        let mut x = clean.clone();
+        let (bs, be) = (2000, 2100);
+        for i in bs..be {
+            x[0][i] += 15.0 * ((i - bs) as f64 * 0.7).sin();
+        }
+        let y = process(&st, &x, fs, AsrParams::default());
+
+        let peak = |v: &[f64], a: usize, b: usize| v[a..b].iter().fold(0.0f64, |m, &x| m.max(x.abs()));
+        let burst_in  = peak(&x[0], bs, be);
+        let burst_out = peak(&y[0], bs, be);
+        assert!(burst_out < 0.6 * burst_in, "burst not attenuated: {burst_out} vs {burst_in}");
+
+        // A clean control window stays close to the original (RMS within ~15%).
+        let (cs, ce) = (400, 900);
+        let rms = |v: &[f64]| (v[cs..ce].iter().map(|x| x * x).sum::<f64>() / (ce - cs) as f64).sqrt();
+        for c in 0..n {
+            let (ri, ro) = (rms(&x[c]), rms(&y[c]));
+            assert!((ro - ri).abs() < 0.15 * ri + 1e-6, "ch{c} control drift: {ro} vs {ri}");
+        }
+    }
+
+    /// The clean-Gaussian fit recovers the underlying mean/std from a distribution
+    /// whose upper tail is contaminated by artifacts — the property median+MAD lacks
+    /// and the reason ASR thresholds must be fit to the clean portion only.
+    #[test]
+    fn clean_fit_ignores_artifact_tail() {
+        // 900 "clean" samples ~N(10, 2) (deterministic via the probit), plus 100
+        // huge artifact values that must NOT inflate the estimated mean/std.
+        let mut v: Vec<f64> = (0..900).map(|i| {
+            10.0 + 2.0 * inv_normal_cdf((i as f64 + 0.5) / 900.0)
+        }).collect();
+        v.extend((0..100).map(|i| 500.0 + i as f64)); // artifact tail
+        let (mu, sig) = fit_clean_gaussian(v);
+        assert!((mu - 10.0).abs() < 0.6, "mu = {mu}");
+        assert!((sig - 2.0).abs() < 0.6, "sig = {sig}");
+    }
+
+    /// The memory-lean `f32` `clean` path agrees with `process`: a clean signal
+    /// passes through (within f32 precision) and an injected burst is attenuated —
+    /// exercising the chunked/streamed driver, including a chunk boundary crossed by
+    /// forcing a tiny chunk size via a long recording.
+    #[test]
+    fn clean_f32_matches_process() {
+        let (n, fs) = (4, 200.0);
+        // Long enough (>30 s at 200 Hz) that `clean` spans multiple chunks.
+        let t = 8000;
+        let clean_sig = clean_data(n, t, fs);
+        let f32sig: Vec<Vec<f32>> = clean_sig.iter().map(|r| r.iter().map(|&v| v as f32).collect()).collect();
+        let st = calibrate(&clean_sig, fs, 1000.0).unwrap();
+        let y = clean(&st, &f32sig, fs, AsrParams::default());
+        for c in 0..n {
+            for i in 0..t {
+                assert!((y[c][i] - f32sig[c][i]).abs() < 1e-2, "ch{c}[{i}] {} vs {}", y[c][i], f32sig[c][i]);
+            }
+        }
+
+        // Burst near a likely chunk boundary is attenuated.
+        let mut x = f32sig.clone();
+        let (bs, be) = (6000, 6100);
+        for i in bs..be { x[0][i] += 15.0 * ((i - bs) as f32 * 0.7).sin(); }
+        let st2 = calibrate(&clean_sig, fs, 10.0).unwrap();
+        let cleaned = clean(&st2, &x, fs, AsrParams::default());
+        let peak = |v: &[f32], a: usize, b: usize| v[a..b].iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(peak(&cleaned[0], bs, be) < 0.6 * peak(&x[0], bs, be), "burst not attenuated");
+    }
+
+    /// Degenerate calibration input is rejected rather than panicking.
+    #[test]
+    fn rejects_degenerate_input() {
+        let fs = 100.0;
+        assert!(calibrate(&[vec![1.0; 50]], fs, 20.0).is_none());          // 1 channel
+        assert!(calibrate(&[vec![1.0], vec![2.0]], fs, 20.0).is_none());   // T < n
+        assert!(calibrate(&[vec![1.0, 2.0], vec![3.0]], fs, 20.0).is_none()); // ragged
+    }
+}

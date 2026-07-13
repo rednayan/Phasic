@@ -50,6 +50,7 @@ pub enum ProcessingTool {
     Filters,
     Montage,
     BadChannels,
+    Asr,
     Preprocess,
     Crops,
 }
@@ -368,7 +369,7 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                 // Two trailing icon buttons: open-in-new-pane and close.
                 let btns_w = 44.0;
                 if f.loading {
-                    ui.add(egui::Spinner::new().size(12.0));
+                    super::loading::Busy::new("Loading").inline(ui, 12.0, false);
                 }
                 let name_w = (ui.available_width() - btns_w).max(10.0);
                 let (rect, resp) = ui.allocate_exact_size(

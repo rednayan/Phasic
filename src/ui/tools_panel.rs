@@ -8,7 +8,7 @@ use eframe::egui;
 use egui_phosphor::regular as icon;
 use crate::data::PlotCache;
 use super::theme;
-use super::{annotations, badchannels, crop, filters, info, montage, preprocess, FileInfo};
+use super::{annotations, asr, badchannels, crop, filters, info, montage, preprocess, FileInfo};
 
 /// Per-section expanded/collapsed (fold) state, owned by the app.  Independent of
 /// whether a section is *present* (that is the toolbar's `show_*` flags).
@@ -19,13 +19,14 @@ pub struct ToolSections {
     pub filters:     bool,
     pub montage:     bool,
     pub badchannels: bool,
+    pub asr:         bool,
     pub preprocess:  bool,
     pub annotations: bool,
 }
 
 impl Default for ToolSections {
     fn default() -> Self {
-        Self { info: true, crops: true, filters: true, montage: true, badchannels: true, preprocess: true, annotations: true }
+        Self { info: true, crops: true, filters: true, montage: true, badchannels: true, asr: true, preprocess: true, annotations: true }
     }
 }
 
@@ -53,6 +54,9 @@ pub struct PanelInput<'a> {
     pub show_badchannels: bool,
     pub badchannels:      badchannels::BadChannelsView<'a>,
 
+    pub show_asr:         bool,
+    pub asr:              asr::AsrView,
+
     pub show_preprocess:  bool,
     pub preprocess:       preprocess::PreprocessView,
 
@@ -66,6 +70,7 @@ pub struct Buffers<'a> {
     pub crop:       crop::CropBuffers<'a>,
     pub filter:     filters::FilterBuffers<'a>,
     pub montage:    montage::MontageBuffers<'a>,
+    pub asr:        asr::AsrBuffers<'a>,
     pub preprocess: preprocess::PreprocessBuffers<'a>,
     pub ann:        annotations::EditBuffers<'a>,
 }
@@ -74,10 +79,13 @@ pub struct Buffers<'a> {
 /// per-tool apply paths in the app.
 #[derive(Default)]
 pub struct PanelResult {
+    /// The panel's ✕ was clicked — hide the panel (selections are kept).
+    pub close_panel: bool,
     pub crop:        crop::CropResult,
     pub filter:      filters::FiltersResult,
     pub montage:     montage::MontageResult,
     pub badchannels: badchannels::BadChannelsResult,
+    pub asr:         asr::AsrResult,
     pub preprocess:  preprocess::PreprocessResult,
     pub ann:         annotations::AnnotationsResult,
 }
@@ -101,11 +109,12 @@ pub fn show(
     // last one, which fills the remainder as a `CentralPanel` (so the dividers
     // sit between sections — exactly like the left inspector).  Order is fixed:
     // info, crops, annotations; `last_*` marks the final present section.
-    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_preprocess && !input.show_annotations;
-    let last_crops = input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_preprocess && !input.show_annotations;
-    let last_filt  = input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_preprocess && !input.show_annotations;
-    let last_mont  = input.show_montage && !input.show_badchannels && !input.show_preprocess && !input.show_annotations;
-    let last_bad   = input.show_badchannels && !input.show_preprocess && !input.show_annotations;
+    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
+    let last_crops = input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
+    let last_filt  = input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
+    let last_mont  = input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
+    let last_bad   = input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
+    let last_asr   = input.show_asr && !input.show_preprocess && !input.show_annotations;
     let last_prep  = input.show_preprocess && !input.show_annotations;
 
     egui::SidePanel::right("tools_panel")
@@ -124,6 +133,22 @@ pub fn show(
             // surplus would show the (black) window backdrop.  Paint the whole
             // panel rect first; sections draw on top.
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANEL);
+            // Close bar: a trailing ✕ that hides the whole panel without
+            // touching which sections are selected (mirrors the left panel's
+            // close affordance).  Sits above the stacked sections.
+            egui::TopBottomPanel::top("ts_closebar")
+                .exact_height(HEADER_H)
+                .frame(egui::Frame::none())
+                .show_inside(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(icon::X).frame(false))
+                            .on_hover_text("Close panel")
+                            .clicked()
+                        {
+                            res.close_panel = true;
+                        }
+                    });
+                });
             if input.show_info {
                 let toggled = section(ui, "ts_info", "FILE INFORMATION", secs.info, last_info, |ui| {
                     info::body(ui, input.info, input.info_cache);
@@ -159,6 +184,12 @@ pub fn show(
                     res.badchannels = badchannels::body(ui, input.badchannels);
                 });
                 if toggled { secs.badchannels = !secs.badchannels; }
+            }
+            if input.show_asr {
+                let toggled = section(ui, "ts_asr", "ASR CLEANING", secs.asr, last_asr, |ui| {
+                    res.asr = asr::body(ui, input.asr, bufs.asr);
+                });
+                if toggled { secs.asr = !secs.asr; }
             }
             if input.show_preprocess {
                 let toggled = section(ui, "ts_preprocess", "PREPROCESS", secs.preprocess, last_prep, |ui| {

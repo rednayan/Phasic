@@ -145,9 +145,9 @@ pub fn show(
     let mut colors = Vec::with_capacity(scalars.len() * 3);
     for &s in &scalars {
         let c = if signed {
-            super::topomap::diverging(s / vmax)
+            super::chart::diverging(s / vmax)
         } else {
-            super::topomap::sequential((s / vmax).clamp(0.0, 1.0))
+            super::chart::sequential((s / vmax).clamp(0.0, 1.0))
         };
         colors.extend_from_slice(&[c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
     }

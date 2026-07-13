@@ -56,6 +56,17 @@ pub const WARN: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 // Kept beside the chrome tokens so waveforms stay visually coherent with the UI.
 /// Signal trace color.
 pub const TRACE: Color32 = ACCENT;
+/// ASR-cleaned trace color — a warm gold in the same jewel-tone family as the teal
+/// accent, drawn on top of the dimmed original so the cleaned signal reads as the
+/// emphasised layer.
+pub const ASR_CLEAN: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
+/// Dimmed "original" ghost trace drawn under the ASR-cleaned trace for comparison —
+/// the signal's own accent (teal) at ~70% opacity (premultiplied: ACCENT × α), so
+/// the original keeps its identity but sits subordinate to the cleaned trace.
+pub const GHOST: Color32 = Color32::from_rgba_premultiplied(0x09, 0x68, 0x5F, 0xB3);
+/// Translucent band marking the ASR calibration window (the clean reference segment
+/// the model was learned from), drawn behind the traces.
+pub const CALIB_BAND: Color32 = Color32::from_rgba_premultiplied(0x1A, 0x1C, 0x20, 0x1C);
 /// Vertical time gridlines.
 pub const GRID: Color32 = Color32::from_rgb(0xDA, 0xDD, 0xE2);
 /// Per-channel zero baseline.

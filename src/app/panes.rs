@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
-use super::{Band, Dim, Document, DocId, ErpView, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 
 /// Time-zoom multipliers per button click (in shrinks the window, out grows it).
 const ZOOM_IN:  f64 = 0.8;
@@ -81,6 +81,7 @@ pub(crate) enum Pane {
     Spectrum(SpectrumView),
     Spectrogram(SpectrogramView),
     Erp(ErpView),
+    Ica(IcaView),
 }
 
 impl Pane {
@@ -92,6 +93,7 @@ impl Pane {
             Pane::Spectrum(v) => v.doc,
             Pane::Spectrogram(v) => v.doc,
             Pane::Erp(v) => v.doc,
+            Pane::Ica(v) => v.doc,
         }
     }
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -156,6 +158,10 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     false
                 }
             }
+            // Rejecting components commits an edit, so this pane needs mutable
+            // access to its document (like the plot).
+            Pane::Ica(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
+                .is_some_and(|doc| render_ica(ui, view, doc)),
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -178,6 +184,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Spectrogram(_) => format!("▦ {name}").into(),
             // Distinguish an ERP tab likewise.
             Pane::Erp(_) => format!("⎍ {name}").into(),
+            // Distinguish an ICA review tab likewise.
+            Pane::Ica(_) => format!("⧉ {name}").into(),
         }
     }
 
@@ -273,8 +281,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     // One placed electrode per positioned channel, carrying the chosen scalar.
     let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if whole {
         let Some(spec) = doc.spectrum.as_ref() else {
-            note(ui, rect, "Computing whole-recording map…");
-            ui.ctx().request_repaint();
+            ui::loading::Busy::new("Computing whole-recording map").centered(ui, rect);
             return resp.clicked();
         };
         let mut placed = Vec::new();
@@ -414,8 +421,7 @@ fn render_spectrum(
         // ── Whole recording: the cached, background-built PSD ─────────────────
         SpectrumScope::WholeRecording => {
             let Some(spec) = doc.spectrum.as_ref() else {
-                ui.ctx().request_repaint();
-                return note_focus(ui, rect, "Computing whole-recording spectrum…");
+                return ui::loading::Busy::new("Computing whole-recording spectrum").centered_focus(ui, rect);
             };
             if spec.channels.is_empty() {
                 return note_focus(ui, rect, "Recording too short for a spectrum");
@@ -526,8 +532,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     // Data must exist and match the selected channel (a just-switched channel
     // triggers a background rebuild; show progress until it lands).
     let Some(data) = doc.spectrogram.as_ref().filter(|d| d.channel == view.channel) else {
-        ui.ctx().request_repaint();
-        return note_focus(ui, rect, "Computing spectrogram…");
+        return ui::loading::Busy::new("Computing spectrogram").centered_focus(ui, rect);
     };
     if data.n_time == 0 || data.n_freq == 0 {
         return note_focus(ui, rect, "Recording too short for a spectrogram");
@@ -622,8 +627,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     // a background rebuild; show progress until it lands).
     let selected = view.event.clone().unwrap_or_default();
     let Some(data) = doc.erp.as_ref().filter(|d| d.event == selected) else {
-        ui.ctx().request_repaint();
-        return note_focus(ui, rect, "Computing ERP…");
+        return ui::loading::Busy::new("Computing ERP").centered_focus(ui, rect);
     };
     if data.erp.n_epochs == 0 || data.erp.channels.is_empty() {
         return note_focus(ui, rect,
@@ -670,6 +674,140 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
+}
+
+/// Render an ICA review pane: a grid of component scalp maps (click to select),
+/// the selected component's activation + spectrum, and per-component reject
+/// toggles.  Rejecting components commits an `IcaSpec` into the document's edits,
+/// which cleans the signal everywhere via the shared channel-remap machinery.
+/// Returns whether the body was interacted with (so the tile focuses).
+fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool {
+    let rect0 = ui.available_rect_before_wrap();
+    // Need a finished decomposition (a spec change kicks off a background rebuild).
+    let Some(data) = doc.ica.clone() else {
+        return ui::loading::Busy::new("Computing ICA").centered_focus(ui, rect0);
+    };
+    let model = &data.model;
+    let n = model.n_components();
+    if n == 0 {
+        return note_focus(ui, rect0,
+            "ICA could not decompose this data (needs at least two channels)");
+    }
+
+    // Current rejected set — from the committed spec, but only if it's for *this*
+    // decomposition (a stale spec from an earlier fit doesn't apply).
+    let mut rejected: Vec<usize> = doc.edits.ica.as_ref()
+        .filter(|s| Arc::ptr_eq(&s.model, model))
+        .map(|s| s.rejected.clone())
+        .unwrap_or_default();
+
+    // Each channel's disc position (measured electrodes, else the 10-20 table),
+    // shared across every component map.
+    let positions: Vec<Option<[f32; 2]>> = model.names.iter().map(|name| {
+        doc.electrodes.as_ref()
+            .and_then(|m| m.get(&crate::topo::match_key(name)).copied())
+            .or_else(|| crate::topo::lookup(name))
+            .map(|e| e.pos2)
+    }).collect();
+    // Grid-wide symmetric colour scale so component maps are comparable.
+    let vmax = (0..n).flat_map(|c| model.map(c))
+        .fold(1e-6f64, |a, v| a.max(v.abs())) as f32;
+
+    let mut interacted = false;
+    let mut changed = false;
+
+    // ── Control bar ───────────────────────────────────────────────────────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{n} components")).small().color(theme::TEXT_MUTED));
+        ui.separator();
+        ui.label(egui::RichText::new(format!("{} rejected", rejected.len()))
+            .small().color(theme::TEXT_MUTED));
+        if ui.add_enabled(!rejected.is_empty(), egui::Button::new("Clear").small()).clicked() {
+            rejected.clear();
+            changed = true;
+            interacted = true;
+        }
+    });
+
+    // ── Component grid (scrollable), reserving the lower part for the detail. ──
+    const CELL: f32 = 92.0;
+    let detail_h = 190.0;
+    let avail = ui.available_rect_before_wrap();
+    let grid_h = (avail.height() - detail_h).max(CELL + 40.0);
+    let cols = ((avail.width() / CELL).floor() as usize).max(1);
+
+    egui::ScrollArea::vertical().max_height(grid_h).show(ui, |ui| {
+        for chunk in (0..n).collect::<Vec<_>>().chunks(cols) {
+            ui.horizontal(|ui| {
+                for &c in chunk {
+                    let markers: Vec<([f32; 2], f32)> = positions.iter().zip(model.map(c))
+                        .filter_map(|(p, v)| p.map(|pp| (pp, v as f32)))
+                        .collect();
+                    ui.vertical(|ui| {
+                        let (map_rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(CELL, CELL), egui::Sense::click());
+                        let painter = ui.painter_at(map_rect);
+                        if rejected.contains(&c) {
+                            painter.rect_filled(map_rect, 4.0,
+                                egui::Color32::from_rgba_unmultiplied(200, 60, 60, 32));
+                        }
+                        ui::ica::mini_map(&painter, map_rect, &markers, vmax);
+                        if view.selected == Some(c) {
+                            painter.rect_stroke(map_rect, 4.0, egui::Stroke::new(2.0, theme::ACCENT));
+                        }
+                        if resp.clicked() { view.selected = Some(c); interacted = true; }
+
+                        ui.horizontal(|ui| {
+                            let lbl = egui::RichText::new(format!("IC{c}"))
+                                .small().color(theme::TEXT_MUTED);
+                            ui.label(lbl);
+                            let mut rej = rejected.contains(&c);
+                            if ui.checkbox(&mut rej, "✕")
+                                .on_hover_text("Reject this component (remove it from the signal)")
+                                .changed()
+                            {
+                                if rej { rejected.push(c); } else { rejected.retain(|&x| x != c); }
+                                changed = true;
+                                interacted = true;
+                            }
+                        });
+                    });
+                }
+            });
+        }
+    });
+
+    // ── Selected-component detail: activation time course + spectrum. ─────────
+    ui.separator();
+    if let Some(c) = view.selected.filter(|&c| c < n) {
+        let color = ui::spectrum::curve_color(c);
+        let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
+        ui.label(egui::RichText::new(format!("IC{c}  ·  {pct:.1}% of scalp variance"))
+            .small().color(theme::TEXT_MUTED));
+        let act = data.activations.get(c).map(Vec::as_slice).unwrap_or(&[]);
+        let psd = data.spectra.get(c);
+        ui.columns(2, |cols| {
+            let r0 = ui::ica::draw_activation(&mut cols[0], &data.times, act, color);
+            if r0.clicked() || r0.dragged() { interacted = true; }
+            if let Some(p) = psd {
+                let r1 = ui::ica::draw_spectrum(&mut cols[1], &p.freqs, &p.psd, color);
+                if r1.clicked() || r1.dragged() { interacted = true; }
+            }
+        });
+    } else {
+        ui.label(egui::RichText::new("Select a component to see its time course and spectrum")
+            .small().color(theme::TEXT_FAINT));
+    }
+
+    // Commit a rejection change as one undoable edit (embeds this decomposition).
+    if changed {
+        rejected.sort_unstable();
+        rejected.dedup();
+        let model = model.clone();
+        doc.commit(|e| e.set_ica_reject(model, rejected));
+    }
+
+    interacted
 }
 
 /// Draw a centred fallback message and return whether its area was clicked (so an
@@ -786,6 +924,11 @@ fn render_pane(
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
                 cache,
+                ghost:         view.ghost.as_deref(),
+                // Shade the ASR calibration window only while the cleaned overlay is active.
+                calib_window:  doc.asr_source.as_ref()
+                    .and(doc.edits.asr.filter(|a| a.enabled))
+                    .map(|a| a.calib_range(dur)),
                 y_hi:          l.y_hi,
                 y_lo:          l.y_lo,
                 view_x0:       view.view_x0,
@@ -819,6 +962,23 @@ fn render_pane(
         };
         ui::plot::show_in(ui, content)
     };
+
+    // ── Computing-ASR indicator ───────────────────────────────────────────────
+    // ASR runs off-thread; surface a spinner so a long compute on a big file reads
+    // as "working", not frozen.  The current (pre-ASR) signal stays interactive.
+    if doc.asr_rx.is_some() {
+        let pct = doc.asr_progress.load(std::sync::atomic::Ordering::Relaxed).min(100);
+        egui::Area::new(egui::Id::new(("asr_computing", doc.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(body.center().x - 80.0, body.top() + 12.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui::loading::Busy::new("Computing ASR").with_progress(Some(pct)).inline(ui, 16.0, true);
+                    });
+                });
+            });
+    }
 
     // ── Apply viewport commands to this pane's view ───────────────────────────
     // Latch the hovered time (for a topomap of this file to sample); `None` clears

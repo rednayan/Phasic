@@ -1,0 +1,78 @@
+//! Renderers for the ICA review pane.
+//!
+//! Two surfaces: a compact **component scalp map** (`mini_map`) — the
+//! interpolated field of a component's mixing-matrix column, drawn small enough
+//! to tile into a grid — and the selected component's **activation** time course
+//! and **spectrum**, both interactive charts.  The map derives from the shared
+//! scalp painter (`ui::scalp`) and the two line charts from the shared line-chart
+//! builder (`ui::chart`), so they carry the same house style (zoom / drag /
+//! scroll, axis labels, hover read-out) as the spectrum / ERP panes.  Pure drawing
+//! — the caller resolves electrode positions (`crate::topo`) and supplies the
+//! component values.
+
+use eframe::egui::{self, Color32};
+use super::chart::{self, Chart};
+use super::{scalp, theme};
+
+/// Interpolation grid resolution for a compact map (coarser than the full
+/// topomap — these are thumbnails).
+const GRID: usize = 40;
+
+/// Draw a component's scalp map into `rect`: the interpolated field of the
+/// component's per-channel projection, clipped to a head disc, plus electrode
+/// dots and a nose.  `markers` are `(disc position, value)` per positioned
+/// channel; `vmax` sets the symmetric ± colour scale (pass a grid-wide maximum so
+/// components are visually comparable).  Diverging colours — an ICA map is a
+/// signed projection with no privileged zero side.
+pub fn mini_map(painter: &egui::Painter, rect: egui::Rect, markers: &[([f32; 2], f32)], vmax: f32) {
+    let r = rect.width().min(rect.height()) * 0.5 * 0.90;
+    let center = rect.center();
+
+    if markers.is_empty() {
+        scalp::empty_disc(painter, center, r);
+        return;
+    }
+    let vmax = vmax.max(1e-6);
+
+    scalp::field_mesh(painter, center, r, markers, GRID, |v| chart::diverging(v / vmax));
+    scalp::head_outline(painter, center, r, egui::Stroke::new(1.2, theme::TEXT), false);
+
+    // Electrode dots.
+    for &(p, _) in markers {
+        painter.circle_filled(scalp::to_screen(center, r, p), 1.2, theme::TEXT_MUTED);
+    }
+}
+
+/// Draw the selected component's activation time course (µV·arb, unit-variance)
+/// into an interactive plot.  Returns the plot response for pane focus.
+pub fn draw_activation(ui: &mut egui::Ui, times: &[f64], activation: &[f64], color: Color32) -> egui::Response {
+    // `finite_line` drops non-finite samples (e.g. from the zero-phase decode
+    // filter on a residual transient) and skips a <2-point series, so a stray NaN
+    // can't poison the plot bounds.
+    let pts = times.iter().zip(activation).map(|(&t, &v)| [t, v]);
+    Chart::new("ica_act")
+        .x_label("time (s)")
+        .y_label("amplitude (arb)")
+        .tooltip(|_, p| format!("{:.3} s\n{:.2}", p.x, p.y))
+        .show(ui, |pui| {
+            if let Some(line) = chart::finite_line(pts) {
+                pui.line(line.color(color).width(1.2));
+            }
+        }).response
+}
+
+/// Draw the selected component's Welch spectrum (log power) into an interactive
+/// plot.  Returns the plot response for pane focus.
+pub fn draw_spectrum(ui: &mut egui::Ui, freqs: &[f64], psd: &[f64], color: Color32) -> egui::Response {
+    // Log power (dB) — the same convention as the spectrum pane's default.
+    let pts = freqs.iter().zip(psd).map(|(&f, &p)| [f, 10.0 * (p.max(1e-20)).log10()]);
+    Chart::new("ica_psd")
+        .x_label("frequency (Hz)")
+        .y_label("power (dB)")
+        .tooltip(|_, p| format!("{:.1} Hz\n{:.2} dB", p.x, p.y))
+        .show(ui, |pui| {
+            if let Some(line) = chart::finite_line(pts) {
+                pui.line(line.color(color).width(1.2));
+            }
+        }).response
+}

@@ -1,0 +1,209 @@
+//! Pure ICA (independent component analysis) layer.
+//!
+//! No UI/IO dependencies — plain data + math, unit-tested in isolation, mirroring
+//! `src/interp` and `src/montage`.  FastICA (in [`fastica`]) decomposes the
+//! multichannel signal into independent components; a component is either kept or
+//! **rejected** (eye-blink / muscle / heart artifacts).
+//!
+//! Rejection is the undoable edit, carried by an [`IcaSpec`] in `Edits`.  Like a
+//! montage, it compiles into a list of [`crate::montage::MontageChannel`]s: the
+//! cleaned data is the original minus the back-projection of the rejected
+//! components,
+//!
+//! ```text
+//!   X_clean = X − Σ_{i∈reject} A[:,i]·W[i,:]·X = (I − Σ A[:,i] W[i,:]) · X
+//! ```
+//!
+//! which is a *linear channel remap* `R` (the reconstruction matrix), so it flows
+//! through the exact same decode/export machinery as a montage or an
+//! interpolation.  It is channel-preserving (same count/order/names — cleaning a
+//! channel changes only its samples), so it composes as the outermost op over a
+//! montage/interp plan.  The DC term is dropped (`R` acts on `X`, not `X−mean`);
+//! for artifact rejection the constant offset is immaterial and is removed by any
+//! high-pass filter anyway.
+
+pub mod fastica;
+
+use std::sync::Arc;
+use crate::montage::MontageChannel;
+
+/// A fitted decomposition: the unmixing `U` (`S = U·(X−mean)`), the mixing matrix
+/// `A = U⁻¹` (column `i` is component `i`'s scalp projection — its topomap), the
+/// per-channel `mean` removed at fit time, and the display-channel `names` it was
+/// fit on (used to guard a stale spec against a changed channel set).  All
+/// matrices are `n×n` with `n = names.len()`.
+pub struct IcaModel {
+    pub unmixing: Vec<Vec<f64>>,
+    pub mixing:   Vec<Vec<f64>>,
+    pub mean:     Vec<f64>,
+    pub names:    Vec<String>,
+}
+
+impl IcaModel {
+    pub fn n_channels(&self) -> usize { self.names.len() }
+    pub fn n_components(&self) -> usize { self.unmixing.len() }
+
+    /// Component `i`'s scalp map: column `i` of the mixing matrix (how the
+    /// component projects onto each channel).  Empty for an out-of-range index.
+    pub fn map(&self, i: usize) -> Vec<f64> {
+        if i >= self.n_components() { return Vec::new(); }
+        self.mixing.iter().map(|row| row[i]).collect()
+    }
+
+    /// Component `i`'s activation time course over `data` (row per channel):
+    /// `activationᵢ(t) = Σⱼ U[i][j]·(data[j][t] − mean[j])`.
+    pub fn activation(&self, i: usize, data: &[Vec<f64>]) -> Vec<f64> {
+        if i >= self.n_components() || data.len() < self.n_channels() { return Vec::new(); }
+        let t = data.first().map_or(0, |r| r.len());
+        let u = &self.unmixing[i];
+        (0..t).map(|col| {
+            (0..self.n_channels()).map(|j| u[j] * (data[j][col] - self.mean[j])).sum()
+        }).collect()
+    }
+}
+
+/// The rejection edit: a fitted model plus the set of component indices to remove.
+/// `None` on `Edits::ica` means no ICA cleaning; an empty `rejected` set compiles
+/// to the identity.  The model is `Arc`-shared so cloning the spec (undo/redo
+/// snapshots, change-detection) is O(1) rather than copying `n×n` matrices.
+#[derive(Clone)]
+pub struct IcaSpec {
+    pub model:    Arc<IcaModel>,
+    pub rejected: Vec<usize>,
+}
+
+/// Equality for change-detection: same underlying model (pointer identity — the
+/// background fit hands out one `Arc` per decomposition) and same rejected set.
+impl PartialEq for IcaSpec {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model) && self.rejected == other.rejected
+    }
+}
+
+impl IcaSpec {
+    /// No components rejected ⇒ the compiled plan is the identity (untouched
+    /// data), so callers can skip ICA entirely.
+    pub fn is_empty(&self) -> bool {
+        self.rejected.is_empty()
+    }
+
+    /// Compile into a full N-channel linear plan (same count/order/names as the
+    /// fit channels): the reconstruction `R = I − Σ_{i∈reject} A[:,i]·W[i,:]`,
+    /// with each row emitted as a [`MontageChannel`]'s weighted-sum terms.  A
+    /// `display_names` mismatch (the channel set changed since the fit) or an
+    /// empty rejected set yields the identity plan, so the op is always safe.
+    pub fn compile(&self, display_names: &[String]) -> Vec<MontageChannel> {
+        let n = self.model.n_channels();
+        let stale = display_names.len() != n
+            || display_names.iter().zip(&self.model.names).any(|(a, b)| a != b);
+        if self.rejected.is_empty() || stale {
+            return display_names.iter().enumerate()
+                .map(|(i, name)| MontageChannel { name: name.clone(), terms: vec![(i, 1.0)] })
+                .collect();
+        }
+
+        let a = &self.model.mixing;   // A[ch][comp]
+        let w = &self.model.unmixing; // W[comp][ch]
+        let rej: Vec<usize> = self.rejected.iter().copied().filter(|&i| i < n).collect();
+
+        (0..n).map(|row| {
+            // R[row][col] = δ − Σ_{i∈rej} A[row][i]·W[i][col].
+            let mut r: Vec<f64> = (0..n).map(|col| if row == col { 1.0 } else { 0.0 }).collect();
+            for &i in &rej {
+                let a_ri = a[row][i];
+                for (col, rc) in r.iter_mut().enumerate() { *rc -= a_ri * w[i][col]; }
+            }
+            let terms: Vec<(usize, f64)> = r.into_iter().enumerate()
+                .filter(|&(_, v)| v.abs() > 1e-12)
+                .collect();
+            MontageChannel { name: self.model.names[row].clone(), terms }
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::montage::apply;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A 3-channel model whose mixing is the exact inverse of its unmixing, so
+    /// `A·W = I` — the basis for the reconstruction identities below.
+    fn model_3ch() -> Arc<IcaModel> {
+        // W chosen invertible; A = W⁻¹ computed by hand via the solver's inverse.
+        let w = vec![
+            vec![0.6, 0.2, -0.1],
+            vec![-0.3, 0.8, 0.2],
+            vec![0.1, -0.2, 0.9],
+        ];
+        let a = fastica::tests_inverse(&w); // exposed for tests
+        Arc::new(IcaModel { unmixing: w, mixing: a, mean: vec![0.0; 3], names: names(&["A", "B", "C"]) })
+    }
+
+    /// No rejected components ⇒ identity plan (each channel maps to itself).
+    #[test]
+    fn empty_rejection_is_identity() {
+        let spec = IcaSpec { model: model_3ch(), rejected: vec![] };
+        let plan = spec.compile(&names(&["A", "B", "C"]));
+        for (i, ch) in plan.iter().enumerate() {
+            assert_eq!(ch.terms, vec![(i, 1.0)]);
+        }
+    }
+
+    /// A changed channel set (stale spec) also falls back to identity.
+    #[test]
+    fn stale_names_fall_back_to_identity() {
+        let spec = IcaSpec { model: model_3ch(), rejected: vec![0] };
+        let plan = spec.compile(&names(&["A", "B", "X"])); // C renamed → stale
+        for (i, ch) in plan.iter().enumerate() {
+            assert_eq!(ch.terms, vec![(i, 1.0)]);
+        }
+    }
+
+    /// Rejecting a component removes exactly that component's contribution from
+    /// the reconstruction: build data as a linear mix of known component
+    /// activations, then rejecting component `r` must zero out `r`'s activation
+    /// while leaving the others' back-projection intact.
+    #[test]
+    fn rejecting_removes_that_component() {
+        let model = model_3ch();
+        // Known component activations over time.
+        let t = 32;
+        let acts: Vec<Vec<f64>> = (0..3).map(|c| {
+            (0..t).map(|i| ((i as f64) * 0.3 + c as f64).sin() * (c as f64 + 1.0)).collect()
+        }).collect();
+        // Observed data X = A·S (mix the activations through the mixing matrix).
+        let source: Vec<Vec<f64>> = (0..3).map(|ch| {
+            (0..t).map(|i| (0..3).map(|c| model.mixing[ch][c] * acts[c][i]).sum()).collect()
+        }).collect();
+
+        // Reject component 1.
+        let spec = IcaSpec { model: model.clone(), rejected: vec![1] };
+        let plan = spec.compile(&names(&["A", "B", "C"]));
+        let cleaned = apply(&plan, &source);
+
+        // The cleaned data should equal A·S with component 1's activation zeroed.
+        let expect: Vec<Vec<f64>> = (0..3).map(|ch| {
+            (0..t).map(|i| (0..3).map(|c| {
+                if c == 1 { 0.0 } else { model.mixing[ch][c] * acts[c][i] }
+            }).sum()).collect()
+        }).collect();
+
+        for ch in 0..3 { for i in 0..t {
+            assert!((cleaned[ch][i] - expect[ch][i]).abs() < 1e-9,
+                "ch{ch}[{i}] = {} vs {}", cleaned[ch][i], expect[ch][i]);
+        }}
+    }
+
+    /// Compile preserves channel count, order, and names.
+    #[test]
+    fn compile_preserves_channels() {
+        let spec = IcaSpec { model: model_3ch(), rejected: vec![0] };
+        let plan = spec.compile(&names(&["A", "B", "C"]));
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+    }
+}

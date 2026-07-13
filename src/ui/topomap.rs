@@ -4,7 +4,7 @@
 //! and picks the scalar; interpolation, contouring, colour mapping, selection
 //! read-out, and hit-testing happen here.  Pure egui drawing, no new dependencies.
 
-use eframe::egui::{self, epaint};
+use eframe::egui;
 use super::theme;
 
 /// One positioned electrode plus its sampled value.
@@ -53,33 +53,16 @@ pub fn draw(
 
     // Colour scale: signed ⇒ symmetric ±vmax; magnitude ⇒ 0..vmax.
     let vmax = markers.iter().fold(1e-6f32, |m, mk| m.max(mk.value.abs()));
-    let color = |v: f32| if signed { diverging(v / vmax) } else { sequential((v / vmax).clamp(0.0, 1.0)) };
+    let color = |v: f32| if signed {
+        super::chart::diverging(v / vmax)
+    } else {
+        super::chart::sequential((v / vmax).clamp(0.0, 1.0))
+    };
 
     // ── Interpolated heat field, as one vertex-coloured mesh clipped to the disc.
+    //    Keep the returned grid to draw contours over the same field.
     let points: Vec<([f32; 2], f32)> = markers.iter().map(|m| (m.pos, m.value)).collect();
-    let grid = crate::topo::idw(&points, GRID, 2.0);
-    let mut mesh = epaint::Mesh::default();
-    let cell = (2.0 / GRID as f32) * r;
-    let half = cell * 0.5 + 0.6; // slight overlap hides inter-cell seams
-    for row in 0..GRID {
-        for col in 0..GRID {
-            let v = grid.values[row * GRID + col];
-            if !v.is_finite() {
-                continue;
-            }
-            let c = to_screen(cell_xy(row, col));
-            let vc = color(v);
-            let base = mesh.vertices.len() as u32;
-            for corner in [
-                egui::pos2(c.x - half, c.y - half), egui::pos2(c.x + half, c.y - half),
-                egui::pos2(c.x + half, c.y + half), egui::pos2(c.x - half, c.y + half),
-            ] {
-                mesh.vertices.push(epaint::Vertex { pos: corner, uv: epaint::WHITE_UV, color: vc });
-            }
-            mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+    let grid = super::scalp::field_mesh(&painter, center, r, &points, GRID, color);
 
     // ── Contour lines at evenly-spaced levels across the shown value domain.
     let (dom_lo, dom_hi) = if signed { (-vmax, vmax) } else { (0.0, vmax) };
@@ -92,20 +75,7 @@ pub fn draw(
     }
 
     // ── Head outline: disc, nose, ears.
-    let stroke = egui::Stroke::new(1.5, theme::TEXT);
-    painter.circle_stroke(center, r, stroke);
-    painter.add(egui::Shape::line(vec![
-        egui::pos2(center.x - 0.12 * r, center.y - 0.97 * r),
-        egui::pos2(center.x,            center.y - 1.13 * r),
-        egui::pos2(center.x + 0.12 * r, center.y - 0.97 * r),
-    ], stroke));
-    for sx in [-1.0f32, 1.0] {
-        painter.add(egui::Shape::line(vec![
-            egui::pos2(center.x + sx * 0.98 * r, center.y - 0.16 * r),
-            egui::pos2(center.x + sx * 1.09 * r, center.y),
-            egui::pos2(center.x + sx * 0.98 * r, center.y + 0.16 * r),
-        ], stroke));
-    }
+    super::scalp::head_outline(&painter, center, r, egui::Stroke::new(1.5, theme::TEXT), true);
 
     // ── Electrode markers (selected one ringed) + labels.
     for m in markers {
@@ -139,7 +109,7 @@ pub fn draw(
             egui::pos2(bar.left(), bar.bottom() - f1 * h),
             egui::pos2(bar.right(), bar.bottom() - f0 * h));
         let mid = (f0 + f1) * 0.5;
-        let col = if signed { diverging(2.0 * mid - 1.0) } else { sequential(mid) };
+        let col = if signed { super::chart::diverging(2.0 * mid - 1.0) } else { super::chart::sequential(mid) };
         painter.rect_filled(seg, 0.0, col);
     }
     painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::TEXT_FAINT));
@@ -204,28 +174,6 @@ fn contour_segments(grid: &crate::topo::Grid, level: f32) -> Vec<([f32; 2], [f32
     out
 }
 
-/// Diverging blue → white → red colour map for `t ∈ [−1, 1]`.
-pub(crate) fn diverging(t: f32) -> egui::Color32 {
-    let t = t.clamp(-1.0, 1.0);
-    let white = [245.0f32, 245.0, 245.0];
-    let (a, end) = if t < 0.0 { (-t, [56.0f32, 96.0, 205.0]) } else { (t, [205.0f32, 64.0, 60.0]) };
-    let mix = |i: usize| (white[i] + (end[i] - white[i]) * a) as u8;
-    egui::Color32::from_rgb(mix(0), mix(1), mix(2))
-}
-
-/// Sequential dark-blue → cyan → green → yellow → red map for `t ∈ [0, 1]`.
-pub(crate) fn sequential(t: f32) -> egui::Color32 {
-    const STOPS: [[f32; 3]; 5] = [
-        [30.0, 30.0, 90.0], [30.0, 120.0, 200.0], [30.0, 180.0, 120.0],
-        [230.0, 200.0, 40.0], [210.0, 50.0, 40.0],
-    ];
-    let t = t.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
-    let i = (t.floor() as usize).min(STOPS.len() - 2);
-    let f = t - i as f32;
-    let mix = |k: usize| (STOPS[i][k] + (STOPS[i + 1][k] - STOPS[i][k]) * f) as u8;
-    egui::Color32::from_rgb(mix(0), mix(1), mix(2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,13 +201,5 @@ mod tests {
     fn cell_xy_n(n: usize, row: usize, col: usize) -> [f32; 2] {
         let step = 2.0 / n as f32;
         [-1.0 + (col as f32 + 0.5) * step, 1.0 - (row as f32 + 0.5) * step]
-    }
-
-    #[test]
-    fn colormaps_span_their_ranges() {
-        // Diverging endpoints are distinctly blue and red; sequential ends differ.
-        assert!(diverging(-1.0).b() > diverging(-1.0).r(), "neg should be blue-ish");
-        assert!(diverging(1.0).r() > diverging(1.0).b(), "pos should be red-ish");
-        assert_ne!(sequential(0.0), sequential(1.0));
     }
 }

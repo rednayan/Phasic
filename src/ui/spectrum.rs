@@ -9,9 +9,10 @@
 //! EEG bands.
 
 use eframe::egui::{self, Color32};
-use egui_plot::{Corner, Legend, Line, Plot, PlotPoint, Polygon, Text};
+use egui_plot::{PlotPoint, Polygon, Text};
 use crate::dsp::Psd;
-use super::plotnav::{self, Nav};
+use super::chart::{self, Chart};
+use super::plotnav::Nav;
 
 /// One channel's spectrum plus how to draw and identify it.
 pub struct Curve<'a> {
@@ -92,7 +93,6 @@ pub fn draw(
     };
 
     let y_label = if log_y { "Power (dB µV²/Hz)" } else { "Power (µV²/Hz)" };
-    let legend = Legend::default().position(Corner::RightTop).background_alpha(0.5);
 
     // Snapshot band spans (owned) so the closure doesn't borrow `bands`.
     let band_rects: Vec<(f64, f64, &'static str, Color32)> = bands.iter()
@@ -102,18 +102,14 @@ pub fn draw(
         })
         .collect();
 
-    let plot_response = Plot::new(ui.id().with("psd_plot"))
-        .legend(legend)
-        .x_axis_label("Frequency (Hz)")
-        .y_axis_label(y_label)
-        .include_x(0.0)
-        .include_x(fmax)
-        .include_y(y_lo)
-        .include_y(y_hi)
-        .allow_zoom(true)
-        .allow_drag(true)
-        .allow_scroll(true)
-        .label_formatter(move |name, p| {
+    let plot_response = Chart::new("psd_plot")
+        .legend()
+        .x_label("Frequency (Hz)")
+        .y_label(y_label)
+        .include_x(0.0, fmax)
+        .include_y(y_lo, y_hi)
+        .nav(nav)
+        .tooltip(move |name, p| {
             // `p.y` is already in display units (dB or µV²/Hz).
             let unit = if log_y { "dB" } else { "µV²/Hz" };
             if name.is_empty() {
@@ -123,11 +119,6 @@ pub fn draw(
             }
         })
         .show(ui, |pui| {
-            // ── One-shot button navigation (mouse gestures handled natively) ──
-            if let Some(nav) = nav {
-                plotnav::apply(pui, nav);
-            }
-
             // ── Band shading (under the curves) ───────────────────────────────
             for (lo, hi, label, color) in &band_rects {
                 let poly = Polygon::new(vec![
@@ -144,12 +135,11 @@ pub fn draw(
 
             // ── One line per channel ──────────────────────────────────────────
             for c in curves {
-                let pts: Vec<[f64; 2]> = c.psd.freqs.iter().zip(c.psd.psd.iter())
+                let pts = c.psd.freqs.iter().zip(c.psd.psd.iter())
                     .filter(|(f, v)| **f <= fmax && v.is_finite())
-                    .map(|(f, v)| [*f, to_disp(*v)])
-                    .collect();
-                if pts.len() >= 2 {
-                    pui.line(Line::new(pts).color(c.color).width(1.2).name(c.label));
+                    .map(|(f, v)| [*f, to_disp(*v)]);
+                if let Some(line) = chart::finite_line(pts) {
+                    pui.line(line.color(c.color).width(1.2).name(c.label));
                 }
             }
         });

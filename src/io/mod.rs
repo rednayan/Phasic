@@ -5,6 +5,7 @@ pub mod bids;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
 pub mod csv;
+pub mod mem;
 pub mod writer;
 
 /// Per-channel signal data for export, in the source's native physical unit.
@@ -297,9 +298,30 @@ pub trait SignalSource: Send + Sync {
     /// every sample), so callers run it off the UI thread.
     fn export(&self) -> ExportData;
 
+    /// Total number of samples per channel.
+    fn n_samples(&self) -> usize;
+
+    /// Read kept-channel full-resolution samples for the half-open sample range
+    /// `[i0, i1)`, in the source's native physical unit (matching [`export`]).  One
+    /// `Vec` per kept channel, in source order.  Lets ASR stream over a big file in
+    /// chunks instead of materializing the whole recording.
+    fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>>;
+
     /// Approximate number of bytes a window touches — used to choose a
     /// synchronous vs background decode.
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize;
+
+    /// Untouched fast path: decode the window with no montage and no filter, using
+    /// the format's most direct route (BDF decodes integer envelopes straight from
+    /// the mmap, CSV parses rows in parallel, ASR slices RAM).  `montage`/`filter`
+    /// decodes go through the shared [`decode_processed`] path instead.
+    fn decode_view_fast(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        target_points: usize,
+        fixed_row_height: Option<f64>,
+    ) -> PlotCache;
 
     /// Decode the window [t_start, t_end] to ~`target_points` points per channel.
     /// Larger windows use a min/max envelope (two points per bin, preserving the
@@ -308,9 +330,15 @@ pub trait SignalSource: Send + Sync {
     /// `montage`, when present, re-derives the channels (linear combination of
     /// source channels) and `filter`, when present and non-empty, is applied
     /// (zero-phase) to the resulting channels before enveloping.  When both are
-    /// `None` the untouched fast path runs.  `fast`, when present, is the
-    /// common-reference plan for an Average/Reference `montage` and is used to
-    /// derive the channels in O(N) instead of the dense per-channel terms.
+    /// `None` the untouched [`decode_view_fast`](Self::decode_view_fast) path runs.
+    /// `fast`, when present, is the common-reference plan for an Average/Reference
+    /// `montage` and is used to derive the channels in O(N) instead of the dense
+    /// per-channel terms.
+    ///
+    /// The processed (montage/filter) path is format-independent — it reads raw
+    /// samples through [`read_raw`](Self::read_raw) — so it lives once in
+    /// [`decode_processed`]; only the fast path is per-format.
+    #[allow(clippy::too_many_arguments)]
     fn decode_view(
         &self,
         t_start: f64,
@@ -320,7 +348,210 @@ pub trait SignalSource: Send + Sync {
         montage: Option<&[crate::montage::MontageChannel]>,
         filter: Option<&crate::dsp::FilterChain>,
         fast: Option<&crate::montage::CommonRef>,
-    ) -> PlotCache;
+    ) -> PlotCache {
+        let filter = filter.filter(|f| !f.is_empty());
+        if montage.is_some() || filter.is_some() {
+            decode_processed(self, t_start, t_end, target_points, fixed_row_height, montage, filter, fast)
+        } else {
+            self.decode_view_fast(t_start, t_end, target_points, fixed_row_height)
+        }
+    }
+}
+
+/// Sample indices overlapping `[t_start, t_end]`, clamped to `[0, n_samples]`.
+/// The uniform-rate mapping shared by every source (the fast paths inline their
+/// own record-aligned variants where the storage needs it).
+pub(crate) fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f64) -> (usize, usize) {
+    let sf = sfreq as f64;
+    let i0 = ((t_start * sf).floor() as usize).min(n_samples);
+    let i1 = (((t_end * sf).ceil() as usize) + 1).min(n_samples).max(i0);
+    (i0, i1)
+}
+
+/// Shared processed decode: gather full-resolution µV for the window plus a filter
+/// warm-up margin each side (via [`SignalSource::read_raw`]), apply the montage
+/// and/or zero-phase filter, then envelope.  Format-independent — the only
+/// per-format input is `read_raw` — so BDF/CSV/ASR all funnel through here instead
+/// of each carrying its own copy.  `?Sized` so it also accepts `&dyn SignalSource`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_processed<S: SignalSource + ?Sized>(
+    src:              &S,
+    t_start:          f64,
+    t_end:            f64,
+    target_points:    usize,
+    fixed_row_height: Option<f64>,
+    montage:          Option<&[crate::montage::MontageChannel]>,
+    filter:           Option<&crate::dsp::FilterChain>,
+    fast:             Option<&crate::montage::CommonRef>,
+) -> PlotCache {
+    use rayon::prelude::*;
+    let names      = src.channel_names();
+    let sfreq      = src.sfreq();
+    let duration_s = src.duration_s();
+    let n          = src.n_samples();
+
+    let (i0, i1) = sample_range(sfreq, n, t_start, t_end);
+    if i1 == i0 {
+        let rh = fixed_row_height.unwrap_or(100.0);
+        return crate::data::empty_cache(names, sfreq, duration_s, rh);
+    }
+
+    // Montage is memoryless, so only the filter needs the warm-up margin.
+    let warmup = filter.map_or(0, |f| f.warmup_samples());
+    let ext0   = i0.saturating_sub(warmup);
+    let ext1   = (i1 + warmup).min(n);
+
+    // Full-resolution µV per source channel over the extended window.
+    let raw: Vec<Vec<f64>> = src.read_raw(ext0, ext1).into_iter()
+        .map(|c| c.into_iter().map(|v| v as f64).collect())
+        .collect();
+
+    // Apply the montage (re-derive channels) before filtering.
+    let (buffers, names): (Vec<Vec<f64>>, Vec<String>) = match montage {
+        Some(m) => {
+            let derived = match fast {
+                // O(N) shared-reference path for Average/Reference.
+                Some(plan) => crate::montage::apply_common(plan, &raw),
+                // Generic dense per-channel terms (Bipolar/arbitrary).
+                None => {
+                    let ext_len = raw.first().map_or(0, |c| c.len());
+                    m.par_iter().map(|ch| {
+                        let mut out = vec![0.0; ext_len];
+                        crate::montage::apply_channel(ch, &raw, &mut out);
+                        out
+                    }).collect()
+                }
+            };
+            (derived, m.iter().map(|c| c.name.clone()).collect())
+        }
+        None => (raw, names.to_vec()),
+    };
+
+    let head   = i0 - ext0;
+    let tail   = ext1 - i1;
+    let inv_sf = 1.0 / sfreq as f64;
+    let t_base = i0 as f64 * inv_sf;
+
+    crate::data::processed_cache(
+        &names, buffers, head, tail, filter,
+        target_points, t_base, inv_sf, sfreq, duration_s, fixed_row_height,
+    )
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::data::{assemble_cache, empty_cache};
+    use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+    use crate::montage::MontageSpec;
+
+    /// A minimal in-RAM `SignalSource` (columns = channels) that exercises the
+    /// shared `decode_processed`/`decode_view` path independently of any file
+    /// format — every format reaches the same code through `read_raw`.
+    struct MockSource {
+        names:    Vec<String>,
+        channels: Vec<Vec<f32>>, // [ch][sample]
+        sfreq:    f32,
+    }
+
+    impl MockSource {
+        fn n(&self) -> usize { self.channels.first().map_or(0, |c| c.len()) }
+    }
+
+    impl SignalSource for MockSource {
+        fn duration_s(&self) -> f64 { self.n() as f64 / self.sfreq as f64 }
+        fn sfreq(&self) -> f32 { self.sfreq }
+        fn channel_names(&self) -> &[String] { &self.names }
+        fn format(&self) -> &'static str { "MOCK" }
+        fn start_time(&self) -> Option<String> { None }
+        fn file_size(&self) -> u64 { 0 }
+        fn export(&self) -> ExportData { unimplemented!("mock has no export") }
+        fn n_samples(&self) -> usize { self.n() }
+
+        fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+            let n = self.n();
+            let i0 = i0.min(n);
+            let i1 = i1.clamp(i0, n);
+            self.channels.iter().map(|c| c[i0..i1].to_vec()).collect()
+        }
+        fn window_bytes(&self, _t0: f64, _t1: f64) -> usize { 0 }
+
+        fn decode_view_fast(&self, t_start: f64, t_end: f64, _target_points: usize,
+                            fixed_row_height: Option<f64>) -> PlotCache {
+            let (i0, i1) = sample_range(self.sfreq, self.n(), t_start, t_end);
+            if i1 == i0 {
+                return empty_cache(&self.names, self.sfreq, self.duration_s(), fixed_row_height.unwrap_or(100.0));
+            }
+            let inv_sf = 1.0 / self.sfreq as f64;
+            let traces: Vec<Vec<f64>> = self.channels.iter()
+                .map(|c| c[i0..i1].iter().map(|&v| v as f64).collect()).collect();
+            let ts = view_timestamps(i0 as f64 * inv_sf, inv_sf, i1 - i0, 1, false);
+            assemble_cache(&self.names, ts, traces, self.sfreq, self.duration_s(), fixed_row_height)
+        }
+    }
+
+    fn names(n: &[&str]) -> Vec<String> { n.iter().map(|s| s.to_string()).collect() }
+
+    /// A CAR (Average) montage through the shared processed path re-derives each
+    /// channel as `x − mean`: constants 1/2/3 (mean 2) become −1/0/+1.
+    #[test]
+    fn processed_average_montage_is_car() {
+        let src = MockSource {
+            names:    names(&["a", "b", "c"]),
+            channels: vec![vec![1.0; 8], vec![2.0; 8], vec![3.0; 8]],
+            sfreq:    100.0,
+        };
+        let m = MontageSpec::Average.compile(&src.names);
+        let cache = src.decode_view(0.0, 0.08, 10_000, None, Some(&m), None, None);
+        assert_eq!(cache.traces.len(), 3);
+        // The plotted traces are baseline-centred, but `data_{min,max}_uv` keep the
+        // true µV, so assert the CAR values there (constant ⇒ min == max).
+        for (ch, want) in [(-1.0), 0.0, 1.0].into_iter().enumerate() {
+            assert!((cache.data_min_uv[ch] - want).abs() < 1e-6, "ch{ch} min: {}", cache.data_min_uv[ch]);
+            assert!((cache.data_max_uv[ch] - want).abs() < 1e-6, "ch{ch} max: {}", cache.data_max_uv[ch]);
+        }
+    }
+
+    /// A zero-width window (past the end of the recording) returns a valid empty
+    /// cache that keeps the channel layout — even on the montage path.
+    #[test]
+    fn processed_empty_window_keeps_layout() {
+        let src = MockSource {
+            names:    names(&["a", "b", "c"]),
+            channels: vec![vec![0.0; 8], vec![0.0; 8], vec![0.0; 8]],
+            sfreq:    100.0,
+        };
+        let m = MontageSpec::Average.compile(&src.names);
+        let cache = src.decode_view(100.0, 100.0, 10_000, None, Some(&m), None, None);
+        assert_eq!(cache.traces.len(), 3);
+        assert!(cache.traces.iter().all(|t| t.is_empty()));
+        assert!(cache.timestamps.is_empty());
+    }
+
+    /// The filter warm-up margin is read then trimmed: a filtered sub-window of a
+    /// longer recording returns exactly the visible samples, not the extended
+    /// (warm-up-padded) span.
+    #[test]
+    fn processed_filter_trims_warmup() {
+        let n = 1000; // 10 s at 100 Hz
+        let ramp: Vec<f32> = (0..n).map(|i| (i % 13) as f32).collect();
+        let src = MockSource {
+            names:    names(&["a", "b"]),
+            channels: vec![ramp.clone(), ramp],
+            sfreq:    100.0,
+        };
+        let chain = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            100.0,
+        );
+        assert!(chain.warmup_samples() > 0, "test needs a real warm-up margin");
+        // Visible window [4 s, 6 s]: sample_range → floor(400)..=ceil(600)+1 = 201 samples.
+        let (i0, i1) = sample_range(100.0, n, 4.0, 6.0);
+        let cache = src.decode_view(4.0, 6.0, 10_000, None, Some(&MontageSpec::Average.compile(&src.names)),
+                                    Some(&chain), None);
+        assert_eq!(cache.timestamps.len(), i1 - i0, "warm-up margin leaked into the output");
+        assert!(cache.traces.iter().all(|t| t.len() == i1 - i0));
+    }
 }
 
 #[cfg(test)]

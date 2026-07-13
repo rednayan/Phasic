@@ -6,8 +6,9 @@
 //! overlaid in the corner.  Data-agnostic: takes raw grid slices, not app types.
 
 use eframe::egui::{self, Color32};
-use egui_plot::{Plot, PlotImage, PlotPoint};
-use super::plotnav::{self, Nav};
+use egui_plot::{PlotImage, PlotPoint};
+use super::chart::{self, Chart};
+use super::plotnav::Nav;
 
 /// Dynamic range (dB below the peak) mapped to the colour scale in log mode.
 const DYN_DB: f64 = 60.0;
@@ -56,7 +57,7 @@ pub fn build_image(
         for col in 0..w {
             let v = power[col * n_freq + bin];
             let t = ((disp(v) - vmin) / span).clamp(0.0, 1.0);
-            pixels[row * w + col] = super::topomap::sequential(t);
+            pixels[row * w + col] = chart::sequential(t);
         }
     }
     (egui::ColorImage { size: [w, h], pixels }, vmin, vmax)
@@ -79,21 +80,14 @@ pub fn draw(
     let dur = duration.max(1e-6);
     let fmax = fmax.max(1.0);
 
-    let resp = Plot::new(ui.id().with("spectrogram_plot"))
-        .x_axis_label("Time (s)")
-        .y_axis_label("Frequency (Hz)")
-        .include_x(0.0)
-        .include_x(dur)
-        .include_y(0.0)
-        .include_y(fmax)
-        .allow_zoom(true)
-        .allow_drag(true)
-        .allow_scroll(true)
-        .label_formatter(|_, p| format!("{:.1} s\n{:.1} Hz", p.x, p.y))
+    let resp = Chart::new("spectrogram_plot")
+        .x_label("Time (s)")
+        .y_label("Frequency (Hz)")
+        .include_x(0.0, dur)
+        .include_y(0.0, fmax)
+        .nav(nav)
+        .tooltip(|_, p| format!("{:.1} s\n{:.1} Hz", p.x, p.y))
         .show(ui, |pui| {
-            if let Some(nav) = nav {
-                plotnav::apply(pui, nav);
-            }
             // Image spans [0,dur] × [0,fmax]; centre + size in plot coords.
             let img = PlotImage::new(
                 texture.id(),
@@ -127,7 +121,7 @@ fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log
             egui::pos2(bar.left(), bar.bottom() - f1 * h),
             egui::pos2(bar.right(), bar.bottom() - f0 * h));
         // t=0 at the bottom (vmin) → 1 at the top (vmax).
-        painter.rect_filled(seg, 0.0, super::topomap::sequential((f0 + f1) * 0.5));
+        painter.rect_filled(seg, 0.0, chart::sequential((f0 + f1) * 0.5));
     }
     painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::TEXT_FAINT));
 
