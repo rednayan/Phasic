@@ -52,6 +52,10 @@ pub const ERROR: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x16, 0xA3, 0x4A);
 pub const WARN: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
 
+// ── Instrument-panel chrome ──────────────────────────────────────────────────
+/// A stage status LED that reads "off" — a neutral grey dot (no glow).
+pub const LED_OFF: Color32 = Color32::from_rgb(0xB4, 0xB9, 0xC0);
+
 // ── Plot / signal tokens ─────────────────────────────────────────────────────
 // Kept beside the chrome tokens so waveforms stay visually coherent with the UI.
 /// Signal trace color.
@@ -250,5 +254,207 @@ impl UiExt for egui::Ui {
                 .size(text::SMALL)
                 .color(TEXT_FAINT),
         )
+    }
+}
+
+// ── Instrument widgets ───────────────────────────────────────────────────────
+// The processing panels are dressed as lab-instrument "modules": a status LED per
+// stage, tick-marked sliders with a monospace meter readout, and segmented
+// switches for discrete choices.  All monochrome-teal; identity comes from the
+// per-stage glyph in the header, not colour.
+
+/// A processing stage's live state, surfaced as a header LED.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StageStatus {
+    /// Inert — the stage isn't changing the signal.
+    Off,
+    /// Active — the stage is shaping the signal.
+    On,
+    /// A background pass is in flight (ASR cleaning / bad-channel detection).
+    Busy,
+}
+
+impl StageStatus {
+    /// The LED colour for this state.
+    pub fn color(self) -> Color32 {
+        match self {
+            StageStatus::Off  => LED_OFF,
+            StageStatus::On   => ACCENT,
+            StageStatus::Busy => WARN,
+        }
+    }
+}
+
+/// Paint a stage status LED (a small dot with a soft glow when lit) at the
+/// current cursor; used in module headers.
+pub fn stage_led(ui: &mut egui::Ui, status: StageStatus) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let c = rect.center();
+    let col = status.color();
+    let p = ui.painter();
+    if status != StageStatus::Off {
+        p.circle_filled(c, 5.5, col.gamma_multiply(0.30)); // glow halo
+    }
+    p.circle_filled(c, 3.2, col);
+    p.circle_stroke(c, 3.2, egui::Stroke::new(1.0, col.gamma_multiply(0.6)));
+    resp
+}
+
+/// Fraction [0,1] of `value` within `range` (clamped, guards a zero span).
+fn slider_frac(value: f64, range: &std::ops::RangeInclusive<f64>) -> f32 {
+    let (lo, hi) = (*range.start(), *range.end());
+    if hi <= lo { return 0.0; }
+    (((value - lo) / (hi - lo)).clamp(0.0, 1.0)) as f32
+}
+
+/// Value at fraction `t` (clamped) within `range`.
+fn slider_value(t: f32, range: &std::ops::RangeInclusive<f64>) -> f64 {
+    let (lo, hi) = (*range.start(), *range.end());
+    lo + (t.clamp(0.0, 1.0) as f64) * (hi - lo)
+}
+
+/// Caption column width shared by all instrument rows, so labels + tracks align.
+pub const CAP_W: f32 = 78.0;
+
+/// The tick-marked track + accent fill + knob.  Click/drag sets the value; returns
+/// the response so the caller can commit on release.
+fn slider_track(ui: &mut egui::Ui, value: &mut f64, range: &std::ops::RangeInclusive<f64>) -> egui::Response {
+    let w = ui.available_width().max(48.0);
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click_and_drag());
+
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let nv = slider_value(t, range);
+        if (nv - *value).abs() > f64::EPSILON { *value = nv; resp.mark_changed(); }
+    }
+
+    let p = ui.painter();
+    let mid = rect.center().y;
+    let round = egui::Rounding::same(2.0);
+    let track = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(rect.right(), mid + 2.0));
+    p.rect_filled(track, round, SURFACE);
+    p.rect_stroke(track, round, egui::Stroke::new(BORDER_W, BORDER));
+
+    // Evenly-spaced ticks along the track.
+    const TICKS: usize = 8;
+    for i in 0..=TICKS {
+        let x = rect.left() + rect.width() * (i as f32 / TICKS as f32);
+        p.line_segment([egui::pos2(x, mid - 3.0), egui::pos2(x, mid + 3.0)], egui::Stroke::new(1.0, BORDER_STRONG));
+    }
+
+    // Accent fill up to the knob.
+    let t = slider_frac(*value, range);
+    let hx = rect.left() + rect.width() * t;
+    let fill = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(hx, mid + 2.0));
+    p.rect_filled(fill, round, ACCENT.gamma_multiply(0.45));
+
+    let knob = egui::pos2(hx, mid);
+    let ring = if resp.hovered() || resp.dragged() { ACCENT_HOVER } else { ACCENT };
+    p.circle_filled(knob, 5.5, SURFACE);
+    p.circle_stroke(knob, 5.5, egui::Stroke::new(2.0, ring));
+    resp
+}
+
+/// A full instrument row: `caption`, a tick slider, and a monospace "meter"
+/// readout that doubles as a `DragValue` for exact entry.  Mutates `value` in
+/// place; returns `true` when the edit should be committed (drag released / value
+/// typed / track clicked) — matching the panels' commit-on-release idiom.
+pub fn tick_slider(
+    ui:      &mut egui::Ui,
+    caption: &str,
+    value:   &mut f64,
+    range:   std::ops::RangeInclusive<f64>,
+    speed:   f64,
+    unit:    &str,
+) -> bool {
+    let mut committed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [CAP_W, CONTROL_H],
+            egui::Label::new(egui::RichText::new(caption).color(TEXT_MUTED).size(text::BODY)).truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Monospace meter readout on the right, editable as a DragValue.
+            let dv = ui.scope(|ui| {
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                ui.add(
+                    egui::DragValue::new(value)
+                        .range(range.clone())
+                        .speed(speed)
+                        .suffix(unit),
+                )
+            }).inner;
+            committed |= dv.drag_stopped() || dv.lost_focus();
+            // The slider fills the space between caption and readout.
+            let s = slider_track(ui, value, &range);
+            committed |= s.drag_stopped() || s.clicked();
+        });
+    });
+    committed
+}
+
+/// A segmented switch: adjacent buttons, one selected.  Returns the clicked index
+/// (if any) this frame.  Used for discrete choices (filter order, montage mode).
+pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, &lbl) in labels.iter().enumerate() {
+            let sel = i == selected;
+            let text = egui::RichText::new(lbl)
+                .color(if sel { ACCENT_ACTIVE } else { TEXT_MUTED });
+            let fill = if sel { ACCENT_WEAK } else { SURFACE };
+            let stroke = egui::Stroke::new(BORDER_W, if sel { ACCENT } else { BORDER });
+            let btn = egui::Button::new(text)
+                .fill(fill)
+                .stroke(stroke)
+                .rounding(0.0)
+                .min_size(egui::vec2(0.0, CONTROL_H - 2.0));
+            if ui.add(btn).clicked() { clicked = Some(i); }
+        }
+    });
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{slider_frac, slider_value};
+
+    #[test]
+    fn frac_maps_endpoints_and_midpoint() {
+        let r = 0.0..=40.0;
+        assert_eq!(slider_frac(0.0, &r), 0.0);
+        assert_eq!(slider_frac(40.0, &r), 1.0);
+        assert_eq!(slider_frac(20.0, &r), 0.5);
+    }
+
+    #[test]
+    fn frac_clamps_out_of_range() {
+        let r = 1.0..=10.0;
+        assert_eq!(slider_frac(-5.0, &r), 0.0);
+        assert_eq!(slider_frac(99.0, &r), 1.0);
+    }
+
+    #[test]
+    fn frac_handles_zero_span() {
+        let r = 5.0..=5.0;
+        assert_eq!(slider_frac(5.0, &r), 0.0); // no NaN / div-by-zero
+    }
+
+    #[test]
+    fn value_is_inverse_of_frac() {
+        // frac is f32 (pixel math), so the round-trip is exact only to f32 precision.
+        let r = 3.0..=50.0;
+        for &v in &[3.0, 10.0, 26.5, 50.0] {
+            let round_tripped = slider_value(slider_frac(v, &r), &r);
+            assert!((round_tripped - v).abs() < 1e-3, "{v} -> {round_tripped}");
+        }
+    }
+
+    #[test]
+    fn value_clamps_fraction() {
+        let r = 0.0..=100.0;
+        assert_eq!(slider_value(-1.0, &r), 0.0);
+        assert_eq!(slider_value(2.0, &r), 100.0);
     }
 }

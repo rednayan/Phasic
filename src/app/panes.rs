@@ -110,6 +110,36 @@ impl Pane {
     pub(crate) fn as_plot_mut(&mut self) -> Option<&mut PlotView> {
         match self { Pane::Plot(v) => Some(v), _ => None }
     }
+
+    /// The background computation this pane needs kept in sync for its document, if
+    /// any.  Encapsulates each pane's own gating (spectrum/topo only in
+    /// whole-recording scope, ERP only once its event is chosen, …) so the
+    /// background scheduler in `app.rs` never has to know pane-internal fields —
+    /// adding a pane or a data source touches this method, not that loop.
+    pub(crate) fn data_need(&self) -> Option<DataNeed> {
+        match self {
+            Pane::Spectrum(v) if v.scope == SpectrumScope::WholeRecording =>
+                Some(DataNeed::Spectrum(v.doc)),
+            // A topomap in an aggregate mode + whole-recording scope reads the same PSD.
+            Pane::Topo(v) if v.scope == SpectrumScope::WholeRecording
+                && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) =>
+                Some(DataNeed::Spectrum(v.doc)),
+            Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel)),
+            Pane::Erp(v) => v.event.clone().map(|e|
+                DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline)),
+            Pane::Ica(v) => Some(DataNeed::Ica(v.doc)),
+            _ => None,
+        }
+    }
+}
+
+/// A background computation an open pane depends on, collected each frame by the
+/// scheduler in `app.rs` and dispatched to the owning document's `ensure_*`.
+pub(crate) enum DataNeed {
+    Spectrum(DocId),
+    Spectrogram(DocId, usize),
+    Erp(DocId, String, f64, f64, Option<(f64, f64)>),
+    Ica(DocId),
 }
 
 pub(crate) struct PaneBehavior<'a> {
@@ -304,7 +334,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
 
     // One placed electrode per positioned channel, carrying the chosen scalar.
     let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if whole {
-        let Some(spec) = doc.spectrum.as_ref() else {
+        let Some(spec) = doc.spectrum.value.as_ref() else {
             ui::loading::Busy::new("Computing whole-recording map").centered(ui, rect);
             return resp.clicked();
         };
@@ -444,7 +474,7 @@ fn render_spectrum(
     match view.scope {
         // ── Whole recording: the cached, background-built PSD ─────────────────
         SpectrumScope::WholeRecording => {
-            let Some(spec) = doc.spectrum.as_ref() else {
+            let Some(spec) = doc.spectrum.value.as_ref() else {
                 return ui::loading::Busy::new("Computing whole-recording spectrum").centered_focus(ui, rect);
             };
             if spec.channels.is_empty() {
@@ -555,7 +585,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
 
     // Data must exist and match the selected channel (a just-switched channel
     // triggers a background rebuild; show progress until it lands).
-    let Some(data) = doc.spectrogram.as_ref().filter(|d| d.channel == view.channel) else {
+    let Some(data) = doc.spectrogram.value.as_ref().filter(|d| d.channel == view.channel) else {
         return ui::loading::Busy::new("Computing spectrogram").centered_focus(ui, rect);
     };
     if data.n_time == 0 || data.n_freq == 0 {
@@ -578,7 +608,9 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
         view.tex_range = (vmin, vmax);
     }
 
-    let tex = view.texture.as_ref().expect("texture built above");
+    let Some(tex) = view.texture.as_ref() else {
+        return note_focus(ui, rect, "Preparing spectrogram…");
+    };
     let (vmin, vmax) = view.tex_range;
     let resp = ui::spectrogram::draw(
         ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav);
@@ -650,7 +682,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     // Data must exist and match the selected event (a just-switched event triggers
     // a background rebuild; show progress until it lands).
     let selected = view.event.clone().unwrap_or_default();
-    let Some(data) = doc.erp.as_ref().filter(|d| d.event == selected) else {
+    let Some(data) = doc.erp.value.as_ref().filter(|d| d.event == selected) else {
         return ui::loading::Busy::new("Computing ERP").centered_focus(ui, rect);
     };
     if data.erp.n_epochs == 0 || data.erp.channels.is_empty() {
@@ -708,7 +740,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
 fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool {
     let rect0 = ui.available_rect_before_wrap();
     // Need a finished decomposition (a spec change kicks off a background rebuild).
-    let Some(data) = doc.ica.clone() else {
+    let Some(data) = doc.ica.value.clone() else {
         return ui::loading::Busy::new("Computing ICA").centered_focus(ui, rect0);
     };
     let model = &data.model;

@@ -85,7 +85,15 @@ pub fn body(ui: &mut egui::Ui, view: BadChannelsView<'_>) -> BadChannelsResult {
                             toggle(m.index, on);
                         }
                         if m.flags.any() {
-                            ui.colored_label(FLAG_COLOR, format!("⚑ {}", m.flags.reason()))
+                            egui::Frame::none()
+                                .fill(FLAG_COLOR.gamma_multiply(0.14))
+                                .stroke(egui::Stroke::new(1.0, FLAG_COLOR.gamma_multiply(0.5)))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(6.0, 1.0))
+                                .show(ui, |ui| {
+                                    ui.colored_label(FLAG_COLOR, format!("⚑ {}", m.flags.reason()));
+                                })
+                                .response
                                 .on_hover_text(metric_tooltip(m));
                         }
                     });

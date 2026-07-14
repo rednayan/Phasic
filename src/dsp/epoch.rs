@@ -208,4 +208,39 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert!((g[0] - 1.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn empty_epoch_list_yields_zero_erp() {
+        let times = grid(0.0, 0.04, 100.0);
+        let erp = average(times.clone(), &names(2), &[], None);
+        assert_eq!(erp.n_epochs, 0);
+        for ch in &erp.channels {
+            assert!(ch.mean.iter().all(|&m| m == 0.0), "no epochs ⇒ zero mean, not NaN");
+            assert!(ch.stderr.iter().all(|&e| e == 0.0));
+            assert_eq!(ch.mean.len(), times.len());
+        }
+    }
+
+    #[test]
+    fn single_epoch_has_zero_stderr_and_passes_through() {
+        let times = grid(0.0, 0.03, 100.0);
+        let epoch = vec![vec![7.0; times.len()]];
+        let erp = average(times, &names(1), &[epoch], None);
+        assert_eq!(erp.n_epochs, 1);
+        assert!(erp.channels[0].mean.iter().all(|&m| (m - 7.0).abs() < 1e-9));
+        // n < 2 ⇒ SEM is defined as 0 (not a divide-by-zero NaN).
+        assert!(erp.channels[0].stderr.iter().all(|&e| e == 0.0));
+    }
+
+    #[test]
+    fn mismatched_channel_count_epochs_are_skipped() {
+        let times = grid(0.0, 0.03, 100.0);
+        let epochs = vec![
+            vec![vec![2.0; times.len()], vec![2.0; times.len()]], // 2 ch — kept
+            vec![vec![9.0; times.len()]],                          // 1 ch — skipped
+        ];
+        let erp = average(times, &names(2), &epochs, None);
+        assert_eq!(erp.n_epochs, 1, "the wrong-shaped epoch is dropped");
+        assert!(erp.channels[0].mean.iter().all(|&m| (m - 2.0).abs() < 1e-9));
+    }
 }

@@ -48,9 +48,13 @@ impl Camera {
     }
 }
 
-/// Shared, lazily-initialised GL resources for a topomap pane.
-pub type GlCell = Arc<Mutex<Option<GlObjects>>>;
-pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(None)) }
+/// Shared, lazily-initialised GL resources for a topomap pane.  Tri-state so a
+/// failed GL init (broken driver / lost context) is cached as `Failed` — the 3D
+/// head just doesn't render, rather than crashing the whole app, and we don't retry
+/// (or log) every frame.
+pub enum GlState { Untried, Failed, Ready(GlObjects) }
+pub type GlCell = Arc<Mutex<GlState>>;
+pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(GlState::Untried)) }
 
 /// The head mesh, built once and shared across panes: the bundled OBJ aligned to
 /// the electrode frame, or a sphere if it fails to parse.
@@ -167,9 +171,17 @@ pub fn show(
     let cell = gl_cell.clone();
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
-        let mut guard = cell.lock().unwrap();
-        let objs = guard.get_or_insert_with(|| GlObjects::new(gl, &mesh));
-        objs.paint(gl, &colors, &mvp, &nrm, &info);
+        // Poison-tolerant: a prior panic elsewhere must not brick the 3D pane.
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, GlState::Untried) {
+            *guard = match GlObjects::new(gl, &mesh) {
+                Some(o) => GlState::Ready(o),
+                None    => GlState::Failed,
+            };
+        }
+        if let GlState::Ready(objs) = &*guard {
+            objs.paint(gl, &colors, &mvp, &nrm, &info);
+        }
     });
     ui.painter_at(rect).add(egui::PaintCallback { rect, callback: Arc::new(cb) });
 
@@ -264,26 +276,35 @@ void main() {
 "#;
 
 impl GlObjects {
-    fn new(gl: &glow::Context, mesh: &crate::topo::Mesh3) -> Self {
+    /// Build the GL resources, or `None` if any allocation/compile/link fails (a
+    /// broken or lost driver context) — the caller caches that as `Failed` and skips
+    /// the 3D render instead of panicking.
+    fn new(gl: &glow::Context, mesh: &crate::topo::Mesh3) -> Option<Self> {
         unsafe {
-            let program = gl.create_program().expect("create program");
+            let program = gl.create_program().ok()?;
             for (ty, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
-                let sh = gl.create_shader(ty).expect("create shader");
+                let sh = gl.create_shader(ty).ok()?;
                 gl.shader_source(sh, src);
                 gl.compile_shader(sh);
-                assert!(gl.get_shader_compile_status(sh), "shader: {}", gl.get_shader_info_log(sh));
+                if !gl.get_shader_compile_status(sh) {
+                    eprintln!("[topo3d] shader compile failed: {}", gl.get_shader_info_log(sh));
+                    return None;
+                }
                 gl.attach_shader(program, sh);
                 gl.delete_shader(sh);
             }
             gl.link_program(program);
-            assert!(gl.get_program_link_status(program), "link: {}", gl.get_program_info_log(program));
+            if !gl.get_program_link_status(program) {
+                eprintln!("[topo3d] program link failed: {}", gl.get_program_info_log(program));
+                return None;
+            }
 
-            let vao = gl.create_vertex_array().expect("vao");
+            let vao = gl.create_vertex_array().ok()?;
             gl.bind_vertex_array(Some(vao));
 
             // Positions (static, location 0).
             let pos_flat: Vec<f32> = mesh.pos.iter().flat_map(|p| *p).collect();
-            let pos_vbo = gl.create_buffer().expect("pos vbo");
+            let pos_vbo = gl.create_buffer().ok()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(pos_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&pos_flat), glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(0);
@@ -291,26 +312,26 @@ impl GlObjects {
 
             // Normals (static, location 1).
             let norm_flat: Vec<f32> = mesh.normal.iter().flat_map(|n| *n).collect();
-            let norm_vbo = gl.create_buffer().expect("norm vbo");
+            let norm_vbo = gl.create_buffer().ok()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(norm_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&norm_flat), glow::STATIC_DRAW);
             gl.enable_vertex_attrib_array(1);
             gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 0, 0);
 
             // Colours (dynamic, location 2) — allocate now, fill each frame.
-            let col_vbo = gl.create_buffer().expect("col vbo");
+            let col_vbo = gl.create_buffer().ok()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(col_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vec![0.0f32; mesh.pos.len() * 3]), glow::DYNAMIC_DRAW);
             gl.enable_vertex_attrib_array(2);
             gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, 0, 0);
 
             // Indices.
-            let ebo = gl.create_buffer().expect("ebo");
+            let ebo = gl.create_buffer().ok()?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&mesh.idx), glow::STATIC_DRAW);
 
             gl.bind_vertex_array(None);
-            GlObjects { program, vao, _pos_vbo: pos_vbo, _norm_vbo: norm_vbo, col_vbo, _ebo: ebo, n_indices: mesh.idx.len() as i32 }
+            Some(GlObjects { program, vao, _pos_vbo: pos_vbo, _norm_vbo: norm_vbo, col_vbo, _ebo: ebo, n_indices: mesh.idx.len() as i32 })
         }
     }
 

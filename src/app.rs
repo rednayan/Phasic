@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 mod badchan;
 mod batch;
+pub(crate) mod bg_cache;
 mod document;
 pub(crate) mod edits;
 mod erp_view;
@@ -58,7 +59,7 @@ const SIDEBAR_KEY: &str = "sidebar_collapsed";
 pub(crate) enum LoadMsg {
     /// An opened signal source (BDF or CSV).  The overview is built afterwards
     /// in the background so the first view paints immediately.
-    Loaded(Box<dyn crate::io::SignalSource>),
+    Loaded(Box<dyn crate::io::FiniteSource>),
 }
 
 /// How crop regions are written on export.
@@ -303,53 +304,26 @@ impl App {
         self.poll_save(ctx);
         self.poll_batch(ctx);
         self.poll_datasets(ctx);
-        // Documents whose spectrum pane (whole-recording scope) or topomap (an
-        // aggregate mode in whole-recording scope) need the background full-file
-        // PSD kept in sync with their processing.  Both read the same cache.
-        let want_spectrum: std::collections::HashSet<DocId> = self
-            .tree
-            .tiles
-            .tiles()
-            .filter_map(|t| match t {
-                Tile::Pane(Pane::Spectrum(v)) if v.scope == SpectrumScope::WholeRecording => Some(v.doc),
-                Tile::Pane(Pane::Topo(v))
-                    if v.scope == SpectrumScope::WholeRecording
-                        && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) => Some(v.doc),
-                _ => None,
-            })
-            .collect();
-        // Documents shown by a spectrogram pane need a background grid for that
-        // pane's selected channel (last writer wins if two panes disagree).
-        let mut want_spectrogram: std::collections::HashMap<DocId, usize> =
-            std::collections::HashMap::new();
-        for t in self.tree.tiles.tiles() {
-            if let Tile::Pane(Pane::Spectrogram(v)) = t {
-                want_spectrogram.insert(v.doc, v.channel);
-            }
-        }
-        // Documents shown by an ERP pane need a background average for that pane's
-        // selected event + window (last writer wins if two panes disagree).  Skip
-        // panes whose event is not yet chosen (set on their first render).
+        // Each open pane declares its background data need (`Pane::data_need`), so
+        // this scheduler stays agnostic of pane-internal fields.  Fold the needs into
+        // per-doc want-maps: sets for the pane-agnostic caches, last-writer-wins maps
+        // for the parameterised ones (spectrogram channel, ERP event/window).
+        use crate::app::panes::DataNeed;
+        let mut want_spectrum:    std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        let mut want_ica:         std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        let mut want_spectrogram: std::collections::HashMap<DocId, usize> = std::collections::HashMap::new();
         let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>)> =
             std::collections::HashMap::new();
         for t in self.tree.tiles.tiles() {
-            if let Tile::Pane(Pane::Erp(v)) = t {
-                if let Some(event) = v.event.clone() {
-                    want_erp.insert(v.doc, (event, v.pre_s, v.post_s, v.baseline));
-                }
+            let Tile::Pane(p) = t else { continue };
+            match p.data_need() {
+                Some(DataNeed::Spectrum(d))          => { want_spectrum.insert(d); }
+                Some(DataNeed::Ica(d))               => { want_ica.insert(d); }
+                Some(DataNeed::Spectrogram(d, ch))   => { want_spectrogram.insert(d, ch); }
+                Some(DataNeed::Erp(d, e, pre, post, bl)) => { want_erp.insert(d, (e, pre, post, bl)); }
+                None => {}
             }
         }
-        // Documents shown by an ICA review pane need a background decomposition
-        // kept in sync with their processing.
-        let want_ica: std::collections::HashSet<DocId> = self
-            .tree
-            .tiles
-            .tiles()
-            .filter_map(|t| match t {
-                Tile::Pane(Pane::Ica(v)) => Some(v.doc),
-                _ => None,
-            })
-            .collect();
         // The focused document needs background bad-channel detection while its
         // review panel is open.
         let want_badchan: Option<DocId> =
@@ -388,7 +362,7 @@ impl App {
             // filters has landed (a rebuild clears `badchan` until then), commit the
             // suggested bad-channel set as a second undo step.
             if pending_bc == Some(doc.id) {
-                if let Some(bad) = doc.badchan.as_ref()
+                if let Some(bad) = doc.badchan.value.as_ref()
                     .map(|d| crate::interp::detect::suggested_bad(&d.metrics))
                 {
                     let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
@@ -1182,9 +1156,13 @@ impl App {
 
     /// Open a topomap for `doc_id` as a split to the *right* of the current
     /// content (not a new tab), focusing an existing one instead of duplicating.
-    pub(crate) fn add_topo_pane(&mut self, doc_id: DocId) {
+    /// Focus the existing pane matching `is_match` for this doc, or insert
+    /// `make_pane` as a horizontal split to the *right* of the current content (a
+    /// fresh tab tree when the workspace is empty).  The shared body every
+    /// `add_*_pane` wraps, so "open or focus, never duplicate" lives in one place.
+    fn open_or_focus_pane(&mut self, is_match: impl Fn(&Pane) -> bool, make_pane: impl FnOnce() -> Pane) {
         let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Topo(v)) if v.doc == doc_id => Some(*id),
+            Tile::Pane(p) if is_match(p) => Some(*id),
             _ => None,
         });
         if let Some(tid) = existing {
@@ -1192,12 +1170,9 @@ impl App {
             self.tree.make_active(|t, _| t == tid);
             return;
         }
-        let pane_id = self
-            .tree
-            .tiles
-            .insert_pane(Pane::Topo(TopoView::new(doc_id)));
+        let pane_id = self.tree.tiles.insert_pane(make_pane());
         match self.tree.root {
-            // Wrap the current root and the topomap in a horizontal split.
+            // Wrap the current root and the new pane in a horizontal split.
             Some(root) => {
                 let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
                 self.tree.root = Some(new_root);
@@ -1209,121 +1184,40 @@ impl App {
         }
         self.tree.make_active(|t, _| t == pane_id);
         self.focused = Some(pane_id);
+    }
+
+    pub(crate) fn add_topo_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Topo(v) if v.doc == doc_id),
+                                || Pane::Topo(TopoView::new(doc_id)));
     }
 
     /// Open a PSD-spectrum pane for `doc_id` as a split to the *right* of the
     /// current content (not a new tab), focusing an existing one instead of
     /// duplicating.  Mirrors `add_topo_pane`.
     pub(crate) fn add_spectrum_pane(&mut self, doc_id: DocId) {
-        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Spectrum(v)) if v.doc == doc_id => Some(*id),
-            _ => None,
-        });
-        if let Some(tid) = existing {
-            self.focused = Some(tid);
-            self.tree.make_active(|t, _| t == tid);
-            return;
-        }
-        let pane_id = self
-            .tree
-            .tiles
-            .insert_pane(Pane::Spectrum(SpectrumView::new(doc_id)));
-        match self.tree.root {
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
-            }
-        }
-        self.tree.make_active(|t, _| t == pane_id);
-        self.focused = Some(pane_id);
+        self.open_or_focus_pane(|p| matches!(p, Pane::Spectrum(v) if v.doc == doc_id),
+                                || Pane::Spectrum(SpectrumView::new(doc_id)));
     }
 
     /// Open a spectrogram pane for `doc_id` as a right-split, focusing an existing
     /// one instead of duplicating.  Mirrors `add_spectrum_pane`.
     pub(crate) fn add_spectrogram_pane(&mut self, doc_id: DocId) {
-        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Spectrogram(v)) if v.doc == doc_id => Some(*id),
-            _ => None,
-        });
-        if let Some(tid) = existing {
-            self.focused = Some(tid);
-            self.tree.make_active(|t, _| t == tid);
-            return;
-        }
-        let pane_id = self
-            .tree
-            .tiles
-            .insert_pane(Pane::Spectrogram(SpectrogramView::new(doc_id)));
-        match self.tree.root {
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
-            }
-        }
-        self.tree.make_active(|t, _| t == pane_id);
-        self.focused = Some(pane_id);
+        self.open_or_focus_pane(|p| matches!(p, Pane::Spectrogram(v) if v.doc == doc_id),
+                                || Pane::Spectrogram(SpectrogramView::new(doc_id)));
     }
 
     /// Open an ERP pane for `doc_id` as a right-split, focusing an existing one
     /// instead of duplicating.  Mirrors `add_spectrogram_pane`.
     pub(crate) fn add_erp_pane(&mut self, doc_id: DocId) {
-        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Erp(v)) if v.doc == doc_id => Some(*id),
-            _ => None,
-        });
-        if let Some(tid) = existing {
-            self.focused = Some(tid);
-            self.tree.make_active(|t, _| t == tid);
-            return;
-        }
-        let pane_id = self.tree.tiles.insert_pane(Pane::Erp(ErpView::new(doc_id)));
-        match self.tree.root {
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
-            }
-        }
-        self.tree.make_active(|t, _| t == pane_id);
-        self.focused = Some(pane_id);
+        self.open_or_focus_pane(|p| matches!(p, Pane::Erp(v) if v.doc == doc_id),
+                                || Pane::Erp(ErpView::new(doc_id)));
     }
 
     /// Open an ICA review pane for `doc_id` as a right-split, focusing an existing
     /// one instead of duplicating.  Mirrors `add_erp_pane`.
     pub(crate) fn add_ica_pane(&mut self, doc_id: DocId) {
-        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Ica(v)) if v.doc == doc_id => Some(*id),
-            _ => None,
-        });
-        if let Some(tid) = existing {
-            self.focused = Some(tid);
-            self.tree.make_active(|t, _| t == tid);
-            return;
-        }
-        let pane_id = self.tree.tiles.insert_pane(Pane::Ica(IcaView::new(doc_id)));
-        match self.tree.root {
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
-            }
-        }
-        self.tree.make_active(|t, _| t == pane_id);
-        self.focused = Some(pane_id);
+        self.open_or_focus_pane(|p| matches!(p, Pane::Ica(v) if v.doc == doc_id),
+                                || Pane::Ica(IcaView::new(doc_id)));
     }
 
     /// Open a Recipe pane for `doc_id` as a right-split, focusing an existing one
@@ -1331,28 +1225,8 @@ impl App {
     /// shared `self.recipe`; the pane is bound to `doc_id` only as its Extract /
     /// Apply target.
     pub(crate) fn add_recipe_pane(&mut self, doc_id: DocId) {
-        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
-            Tile::Pane(Pane::Recipe(v)) if v.doc == doc_id => Some(*id),
-            _ => None,
-        });
-        if let Some(tid) = existing {
-            self.focused = Some(tid);
-            self.tree.make_active(|t, _| t == tid);
-            return;
-        }
-        let pane_id = self.tree.tiles.insert_pane(Pane::Recipe(RecipeView::new(doc_id)));
-        match self.tree.root {
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
-            }
-        }
-        self.tree.make_active(|t, _| t == pane_id);
-        self.focused = Some(pane_id);
+        self.open_or_focus_pane(|p| matches!(p, Pane::Recipe(v) if v.doc == doc_id),
+                                || Pane::Recipe(RecipeView::new(doc_id)));
     }
 
     /// Run a recipe pane's meta action after the tree has rendered (it needs full
@@ -1774,7 +1648,7 @@ impl App {
         // Bad-channel snapshot: the cached detection metrics (Arc-cloned so it
         // outlives the render borrow) + the source indices currently flagged bad.
         let badchan_data: Option<Arc<BadChanData>> =
-            self.focused_doc().and_then(|d| d.badchan.clone());
+            self.focused_doc().and_then(|d| d.badchan.value.clone());
         let bad_channels: Vec<usize> = self
             .focused_doc()
             .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))

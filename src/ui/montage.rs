@@ -34,24 +34,34 @@ pub struct MontageResult {
 pub fn body(ui: &mut egui::Ui, view: MontageView<'_>, bufs: MontageBuffers<'_>) -> MontageResult {
     let mut res = MontageResult::default();
 
-    let is_none = view.spec.is_none();
-    let is_avg  = matches!(view.spec, Some(MontageSpec::Average));
-    let is_ref  = matches!(view.spec, Some(MontageSpec::Reference { .. }));
-    let is_bip  = matches!(view.spec, Some(MontageSpec::Bipolar { .. }));
+    let is_ref = matches!(view.spec, Some(MontageSpec::Reference { .. }));
+    let is_bip = matches!(view.spec, Some(MontageSpec::Bipolar { .. }));
 
-    if ui.radio(is_none, "None — raw recorded channels").clicked() && !is_none {
-        res.set = Some(None);
+    // Reference mode as a segmented switch (None · CAR · Ref · Bipolar).
+    let sel = match view.spec {
+        None                                 => 0,
+        Some(MontageSpec::Average)           => 1,
+        Some(MontageSpec::Reference { .. })  => 2,
+        Some(MontageSpec::Bipolar { .. })    => 3,
+    };
+    if let Some(i) = theme::segmented(ui, &["None", "CAR", "Ref", "Bipolar"], sel) {
+        if i != sel {
+            // New refs/pairs start empty (identity until channels/pairs are picked).
+            res.set = Some(match i {
+                0 => None,
+                1 => Some(MontageSpec::Average),
+                2 => Some(MontageSpec::Reference { refs: Vec::new() }),
+                _ => Some(MontageSpec::Bipolar { pairs: Vec::new() }),
+            });
+        }
     }
-    if ui.radio(is_avg, "Average reference (CAR)").clicked() && !is_avg {
-        res.set = Some(Some(MontageSpec::Average));
-    }
-    if ui.radio(is_ref, "Reference to channel(s)").clicked() && !is_ref {
-        // Switch into reference mode with no refs yet (identity until picked).
-        res.set = Some(Some(MontageSpec::Reference { refs: Vec::new() }));
-    }
-    if ui.radio(is_bip, "Bipolar (custom pairs)").clicked() && !is_bip {
-        res.set = Some(Some(MontageSpec::Bipolar { pairs: Vec::new() }));
-    }
+    ui.add_space(theme::space::XS);
+    ui.faint_label(match sel {
+        0 => "Raw recorded channels — no re-referencing.",
+        1 => "Common average reference across all channels.",
+        2 => "Subtract the mean of chosen reference channels.",
+        _ => "Custom bipolar A−B channel pairs.",
+    });
 
     if is_bip {
         bipolar_editor(ui, &view, bufs, &mut res);

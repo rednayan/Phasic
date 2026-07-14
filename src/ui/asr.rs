@@ -59,7 +59,11 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
 
     // Reflect the committed values into the buffers when the user isn't editing, so
     // undo/redo and file switches are picked up without clobbering a live drag.
-    if ui.memory(|m| m.focused().is_none()) {
+    // The tick sliders are custom click-and-drag widgets that never take keyboard
+    // focus, so `is_using_pointer` (true mid-drag) is what actually protects a live
+    // drag — without it the buffer resets every frame and the meter only updates on
+    // release.
+    if ui.memory(|m| m.focused().is_none()) && !ui.ctx().is_using_pointer() {
         *bufs.cutoff = view.cutoff;
         *bufs.calib_len = view.calib_len_s;
         *bufs.calib_auto = view.calib_start_s.is_none();
@@ -73,83 +77,98 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         calib_start_s: if *bufs.calib_auto { None } else { Some(bufs.calib_start.clamp(0.0, dur)) },
     };
 
-    let mut enabled = view.enabled;
-    if ui.checkbox(&mut enabled, "Enable ASR cleaning").changed() {
-        res.set = Some(settings(&bufs, enabled));
-    }
-    ui.add_space(theme::space::SM);
-
-    // ── Cutoff ────────────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.muted_label("Cutoff (σ)");
-        let f = ui
-            .add_enabled(enabled, egui::DragValue::new(bufs.cutoff).range(3.0..=50.0).speed(0.2))
-            .on_hover_text("Burst-rejection threshold in standard deviations — lower removes more (3–5 aggressive, 20 conservative)");
-        if enabled && (f.drag_stopped() || (f.changed() && !f.dragged())) {
+    // Scrolls when the section is dragged shorter than its content, so the
+    // resizable panel honours the dragged height instead of growing to fit.
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut enabled = view.enabled;
+        if ui.checkbox(&mut enabled, "Enable ASR cleaning").changed() {
             res.set = Some(settings(&bufs, enabled));
         }
-    });
-    ui.muted_label("Lower = more aggressive cleaning");
-    ui.add_space(theme::space::SM);
-
-    // ── Calibration window ──────────────────────────────────────────────────────
-    ui.muted_label("Calibration window (clean reference)");
-    ui.horizontal(|ui| {
-        ui.muted_label("Length");
-        let f = ui.add_enabled(
-            enabled,
-            egui::DragValue::new(bufs.calib_len).range(calib_min..=dur).speed(1.0).suffix(" s"),
-        ).on_hover_text("Length of the clean segment ASR learns its baseline from");
-        if enabled && (f.drag_stopped() || (f.changed() && !f.dragged())) {
-            res.set = Some(settings(&bufs, enabled));
-        }
-    });
-    ui.horizontal(|ui| {
-        let mut auto = *bufs.calib_auto;
-        if ui.add_enabled(enabled, egui::Checkbox::new(&mut auto, "Auto start (20% in)"))
-            .on_hover_text("Start the calibration window 20% into the recording — usually past the settling transient")
-            .changed()
-        {
-            *bufs.calib_auto = auto;
-            res.set = Some(settings(&bufs, enabled));
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(enabled && !*bufs.calib_auto, |ui| {
-            ui.muted_label("Start");
-            let f = ui.add(
-                egui::DragValue::new(bufs.calib_start).range(0.0..=(dur - 1.0).max(0.0)).speed(1.0).suffix(" s"),
-            );
-            if f.drag_stopped() || (f.changed() && !f.dragged()) {
-                res.set = Some(settings(&bufs, enabled));
-            }
-        });
-    });
-
-    // Resolved window (mirrors AsrSpec::calib_range) so the user sees what's used.
-    let start = if *bufs.calib_auto { dur * 0.2 } else { *bufs.calib_start }.clamp(0.0, (dur - 1.0).max(0.0));
-    let end = (start + *bufs.calib_len).min(dur).max((start + 1.0).min(dur));
-    ui.muted_label(format!("→ calibrates on {start:.0}s – {end:.0}s ({:.0}s)", end - start));
-    ui.add_space(theme::space::SM);
-
-    // ── Status + legend ─────────────────────────────────────────────────────────
-    let status = if !view.enabled {
-        "Off"
-    } else if view.computing {
-        "Computing ASR…"
-    } else if view.active {
-        "Cleaned — overlay active"
-    } else {
-        "Enabled"
-    };
-    ui.muted_label(status);
-    ui.add_space(theme::space::XS);
-    ui.horizontal(|ui| {
-        ui.colored_label(theme::GHOST, "▬");
-        ui.muted_label("original");
         ui.add_space(theme::space::SM);
-        ui.colored_label(theme::ASR_CLEAN, "▬");
-        ui.muted_label("ASR-cleaned");
+
+        // ── Cutoff ──────────────────────────────────────────────────────────────
+        let commit = ui.add_enabled_ui(enabled, |ui| {
+            theme::tick_slider(ui, "Cutoff σ", &mut *bufs.cutoff, 3.0..=50.0, 0.2, " σ")
+        }).inner;
+        if enabled && commit {
+            res.set = Some(settings(&bufs, enabled));
+        }
+        ui.faint_label("Burst-rejection threshold — lower = more aggressive cleaning");
+        ui.add_space(theme::space::MD);
+
+        // ── Calibration reference (grouped sub-module) ─────────────────────────────
+        // A bordered "instrument sub-module" holding everything about the clean
+        // baseline window: how its start is chosen (Auto/Manual), its extent, and a
+        // monospace readout of the resolved segment ASR actually learns from.
+        let auto = *bufs.calib_auto;
+        egui::Frame::none()
+            .fill(theme::BG)
+            .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+            .rounding(theme::RADIUS)
+            .inner_margin(egui::Margin::same(theme::space::MD))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.muted_label("Calibration reference");
+                    ui.add_space(theme::space::SM);
+
+                    // Source: where the clean window starts — Auto (20% in, usually
+                    // past the settling transient) or a Manual start.
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [theme::CAP_W, theme::CONTROL_H],
+                            egui::Label::new(egui::RichText::new("Source").color(theme::TEXT_MUTED).size(theme::text::BODY)).truncate(),
+                        );
+                        if let Some(i) = theme::segmented(ui, &["Auto", "Manual"], if auto { 0 } else { 1 }) {
+                            *bufs.calib_auto = i == 0;
+                            res.set = Some(settings(&bufs, enabled));
+                        }
+                    });
+
+                    // Manual start (disabled under Auto), then the window length.
+                    let commit = ui.add_enabled_ui(enabled && !*bufs.calib_auto, |ui| {
+                        theme::tick_slider(ui, "Start", &mut *bufs.calib_start, 0.0..=(dur - 1.0).max(0.0), 1.0, " s")
+                    }).inner;
+                    if enabled && !*bufs.calib_auto && commit {
+                        res.set = Some(settings(&bufs, enabled));
+                    }
+                    let commit = theme::tick_slider(ui, "Length", &mut *bufs.calib_len, calib_min..=dur, 1.0, " s");
+                    if enabled && commit {
+                        res.set = Some(settings(&bufs, enabled));
+                    }
+
+                    // Resolved window (mirrors AsrSpec::calib_range) so the user sees
+                    // the exact segment used, as a monospace readout.
+                    ui.add_space(theme::space::XS);
+                    let start = if *bufs.calib_auto { dur * 0.2 } else { *bufs.calib_start }.clamp(0.0, (dur - 1.0).max(0.0));
+                    let end = (start + *bufs.calib_len).min(dur).max((start + 1.0).min(dur));
+                    ui.mono_faint(format!("▸ {start:.0}s–{end:.0}s  ·  {:.0}s window", end - start));
+                });
+            });
+        ui.add_space(theme::space::MD);
+
+        // ── Overlay state + legend ─────────────────────────────────────────────────
+        // The header LED already carries Off/On/Busy; only surface the states it
+        // can't distinguish — a cleaned buffer being served vs. still computing.
+        if view.enabled && view.computing {
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::WARN, "●");
+                ui.muted_label("Computing ASR…");
+            });
+        } else if view.enabled && view.active {
+            ui.horizontal(|ui| {
+                ui.colored_label(theme::ACCENT, "●");
+                ui.muted_label("Cleaned — overlay active");
+            });
+        }
+        ui.add_space(theme::space::XS);
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::GHOST, "▬");
+            ui.muted_label("original");
+            ui.add_space(theme::space::SM);
+            ui.colored_label(theme::ASR_CLEAN, "▬");
+            ui.muted_label("ASR-cleaned");
+        });
     });
 
     res

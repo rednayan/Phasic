@@ -7,7 +7,7 @@
 use eframe::egui;
 use egui_phosphor::regular as icon;
 use crate::data::PlotCache;
-use super::theme;
+use super::theme::{self, StageStatus};
 use super::{annotations, asr, badchannels, crop, filters, info, montage, preprocess, FileInfo};
 
 /// Per-section expanded/collapsed (fold) state, owned by the app.  Independent of
@@ -150,13 +150,13 @@ pub fn show(
                     });
                 });
             if input.show_info {
-                let toggled = section(ui, "ts_info", "FILE INFORMATION", secs.info, last_info, |ui| {
+                let toggled = section(ui, "ts_info", icon::INFO, "FILE INFO", secs.info, last_info, None, |ui| {
                     info::body(ui, input.info, input.info_cache);
                 });
                 if toggled { secs.info = !secs.info; }
             }
             if input.show_crops {
-                let toggled = section(ui, "ts_crops", "CROP REGIONS", secs.crops, last_crops, |ui| {
+                let toggled = section(ui, "ts_crops", icon::CROP, "CROP REGIONS", secs.crops, last_crops, None, |ui| {
                     res.crop = crop::body(
                         ui, input.crop_rows, input.crop_selected, input.duration,
                         input.crop_per_region, bufs.crop,
@@ -165,7 +165,8 @@ pub fn show(
                 if toggled { secs.crops = !secs.crops; }
             }
             if input.show_filters {
-                let toggled = section(ui, "ts_filters", "FILTERS", secs.filters, last_filt, |ui| {
+                let st = if input.filter_rows.iter().any(|r| r.enabled) { StageStatus::On } else { StageStatus::Off };
+                let toggled = section(ui, "ts_filters", icon::WAVE_SINE, "FILTERS", secs.filters, last_filt, Some(st), |ui| {
                     res.filter = filters::body(
                         ui, input.filter_rows, input.filter_selected,
                         input.filter_nyquist, bufs.filter,
@@ -174,32 +175,40 @@ pub fn show(
                 if toggled { secs.filters = !secs.filters; }
             }
             if input.show_montage {
-                let toggled = section(ui, "ts_montage", "MONTAGE", secs.montage, last_mont, |ui| {
+                let st = if input.montage.spec.is_some() { StageStatus::On } else { StageStatus::Off };
+                let toggled = section(ui, "ts_montage", icon::ARROWS_MERGE, "MONTAGE", secs.montage, last_mont, Some(st), |ui| {
                     res.montage = montage::body(ui, input.montage, bufs.montage);
                 });
                 if toggled { secs.montage = !secs.montage; }
             }
             if input.show_badchannels {
-                let toggled = section(ui, "ts_badchannels", "BAD CHANNELS", secs.badchannels, last_bad, |ui| {
+                let st = if input.badchannels.metrics.is_none() { StageStatus::Busy }
+                         else if !input.badchannels.bad.is_empty() { StageStatus::On }
+                         else { StageStatus::Off };
+                let toggled = section(ui, "ts_badchannels", icon::WRENCH, "BAD CHANNELS", secs.badchannels, last_bad, Some(st), |ui| {
                     res.badchannels = badchannels::body(ui, input.badchannels);
                 });
                 if toggled { secs.badchannels = !secs.badchannels; }
             }
             if input.show_asr {
-                let toggled = section(ui, "ts_asr", "ASR CLEANING", secs.asr, last_asr, |ui| {
+                let st = if input.asr.computing { StageStatus::Busy }
+                         else if input.asr.enabled { StageStatus::On }
+                         else { StageStatus::Off };
+                let toggled = section(ui, "ts_asr", icon::BROOM, "ASR CLEANING", secs.asr, last_asr, Some(st), |ui| {
                     res.asr = asr::body(ui, input.asr, bufs.asr);
                 });
                 if toggled { secs.asr = !secs.asr; }
             }
             if input.show_preprocess {
-                let toggled = section(ui, "ts_preprocess", "PREPROCESS", secs.preprocess, last_prep, |ui| {
+                let st = if input.preprocess.resample_hz.is_some() || input.preprocess.normalize { StageStatus::On } else { StageStatus::Off };
+                let toggled = section(ui, "ts_preprocess", icon::SLIDERS, "PREPROCESS", secs.preprocess, last_prep, Some(st), |ui| {
                     res.preprocess = preprocess::body(ui, input.preprocess, bufs.preprocess);
                 });
                 if toggled { secs.preprocess = !secs.preprocess; }
             }
             if input.show_annotations {
                 // Annotations is always last when present.
-                let toggled = section(ui, "ts_ann", "ANNOTATIONS", secs.annotations, true, |ui| {
+                let toggled = section(ui, "ts_ann", icon::TAG, "ANNOTATIONS", secs.annotations, true, None, |ui| {
                     res.ann = annotations::body(
                         ui, input.ann_rows, input.ann_selected, bufs.ann,
                     );
@@ -216,21 +225,27 @@ pub fn show(
 /// remaining height as a `CentralPanel`.  A collapsed section shrinks to just
 /// its header.  Returns whether the header was clicked (toggle deferred to the
 /// caller so the panel height stays consistent within the frame).
+#[allow(clippy::too_many_arguments)] // a section is genuinely (id, glyph, title, fold, last, status, body)
 fn section(
     ui:      &mut egui::Ui,
     id:      &str,
+    glyph:   &str,
     title:   &str,
     open:    bool,
     is_last: bool,
+    status:  Option<StageStatus>,
     body:    impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut toggled = false;
     let inner = |ui: &mut egui::Ui| {
-        toggled = section_header(ui, title, open);
+        toggled = module_header(ui, glyph, title, open, status);
         if open {
-            ui.add_space(theme::space::XS);
+            ui.add_space(theme::space::SM);
             // The body owns its own scrolling (and any pinned editor), so it is
-            // called directly rather than wrapped in a scroll area here.
+            // called directly rather than wrapped in a scroll area here.  It stays
+            // fully interactive even when the stage is Off — that's exactly when
+            // the user reaches for its controls to switch it on; the LED, not a
+            // disabled body, carries the on/off signal.
             body(ui);
         }
     };
@@ -252,17 +267,45 @@ fn section(
     toggled
 }
 
-/// A full-width clickable section header; returns whether it was clicked.
-fn section_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
+/// A full-width clickable section header, styled like the left inspector: a
+/// centered caret + stage glyph + title, sitting flat on the panel (no fill or
+/// divider), with a state LED at the right edge.  Returns whether it was clicked.
+fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, open: bool, status: Option<StageStatus>) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, HEADER_H), egui::Sense::click());
+
+    let font_t = egui::FontId::proportional(theme::text::SMALL);
+    let font_g = egui::FontId::proportional(theme::text::BODY);
     let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
-    let resp = ui.add_sized(
-        [ui.available_width(), HEADER_H],
-        egui::Button::new(
-            egui::RichText::new(format!("{caret}  {title}"))
-                .size(theme::text::SMALL)
-                .color(theme::TEXT_MUTED),
-        )
-        .frame(false),
-    );
+
+    // Measure so the caret + glyph + title read as one centered group.
+    let measure = |s: &str, f: &egui::FontId|
+        ui.fonts(|fo| fo.layout_no_wrap(s.to_owned(), f.clone(), theme::TEXT).size().x);
+    let (cw, gw, tw) = (measure(caret, &font_t), measure(glyph, &font_g), measure(title, &font_t));
+    const GAP: f32 = 6.0;
+
+    let cy = rect.center().y;
+    let mut x = rect.center().x - (cw + GAP + gw + GAP + tw) / 2.0;
+    // Subtle click affordance without a filled strip: the title brightens on hover.
+    let title_col = if resp.hovered() { theme::TEXT } else { theme::TEXT_MUTED };
+
+    let p = ui.painter();
+    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, caret, font_t.clone(), theme::TEXT_FAINT);
+    x += cw + GAP;
+    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font_g, theme::ACCENT);
+    x += gw + GAP;
+    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, title, font_t, title_col);
+
+    // State LED, right-aligned.
+    if let Some(s) = status {
+        let c = egui::pos2(rect.right() - theme::space::MD - 3.0, cy);
+        let col = s.color();
+        if s != StageStatus::Off {
+            p.circle_filled(c, 5.5, col.gamma_multiply(0.30));
+        }
+        p.circle_filled(c, 3.2, col);
+        p.circle_stroke(c, 3.2, egui::Stroke::new(1.0, col.gamma_multiply(0.6)));
+    }
+
     resp.clicked()
 }

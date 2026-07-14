@@ -37,28 +37,6 @@ impl crate::io::SignalSource for MemSource {
     fn channel_names(&self) -> &[String] { &self.data.names }
     fn format(&self) -> &'static str { "ASR" }
     fn start_time(&self) -> Option<String> { None }
-    fn file_size(&self) -> u64 { 0 }
-
-    /// Full-resolution cleaned samples (unitless/unencoded — the export pipeline
-    /// bakes ASR into the *original* source instead, so this is only a fallback).
-    fn export(&self) -> crate::io::ExportData {
-        let channels = self.data.names.iter().cloned().zip(self.data.channels.iter())
-            .map(|(name, samples)| crate::io::ExportChannel {
-                name,
-                unit: "uV".to_string(),
-                samples: samples.clone(),
-                bdf: None,
-            })
-            .collect();
-        crate::io::ExportData {
-            channels,
-            sfreq: self.data.sfreq,
-            samples_per_record: 0,
-            record_duration_s: 0.0,
-            start: None,
-            n_samples: self.n_samples(),
-        }
-    }
 
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
         let (i0, i1) = crate::io::sample_range(self.data.sfreq, self.n_samples(), t_start, t_end);
@@ -119,5 +97,30 @@ impl crate::io::SignalSource for MemSource {
             &self.data.names, timestamps, traces_uv,
             self.data.sfreq, self.data.duration_s, fixed_row_height,
         )
+    }
+}
+
+impl crate::io::FiniteSource for MemSource {
+    fn file_size(&self) -> u64 { 0 }
+
+    /// Full-resolution cleaned samples (unitless/unencoded — the export pipeline
+    /// bakes ASR into the *original* source instead, so this is only a fallback).
+    fn export(&self) -> crate::io::ExportData {
+        let channels = self.data.names.iter().cloned().zip(self.data.channels.iter())
+            .map(|(name, samples)| crate::io::ExportChannel {
+                name,
+                unit: "uV".to_string(),
+                samples: samples.clone(),
+                bdf: None,
+            })
+            .collect();
+        crate::io::ExportData {
+            channels,
+            sfreq: self.data.sfreq,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: None,
+            n_samples: self.n_samples(),
+        }
     }
 }

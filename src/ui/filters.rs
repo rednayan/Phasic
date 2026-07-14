@@ -74,21 +74,20 @@ pub fn body(
             });
     }
 
-    // Add picker + scrollable filter list, filling the remaining space.
+    // Add picker: the four filter types as response-curve buttons — all visible
+    // at once (no hidden menu), each drawn as its own frequency response so the
+    // shape, not a word, tells you what it does.
     ui.horizontal(|ui| {
-        ui.menu_button(format!("{}  Add filter", icon::PLUS), |ui| {
-            for (label, kind) in add_menu() {
-                if ui.button(label).clicked() {
-                    res.add = Some(kind);
-                    ui.close_menu();
-                }
-            }
-        });
+        ui.muted_label("Add filter");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let active = rows.iter().filter(|r| r.enabled).count();
-            ui.muted_label(format!("{} filters · {active} on", rows.len()));
+            ui.faint_label(format!("{} filters · {active} on", rows.len()));
         });
     });
+    ui.add_space(theme::space::XS);
+    if let Some(kind) = add_filter_buttons(ui) {
+        res.add = Some(kind);
+    }
     ui.add_space(theme::space::SM);
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -119,14 +118,89 @@ pub fn body(
     res
 }
 
-/// The "Add filter" menu entries and the default-parameterised kind each adds.
-fn add_menu() -> [(&'static str, FilterKind); 4] {
-    [
-        ("High-pass",        FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }),
-        ("Low-pass",         FilterKind::LowPass  { cutoff_hz: 40.0, order: 2 }),
-        ("Band-pass",        FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 2 }),
-        ("Notch (50/60 Hz)", FilterKind::Notch    { freq_hz: 50.0, q: 30.0 }),
-    ]
+/// The default-parameterised filter kind each add button creates.
+fn default_kind(i: usize) -> FilterKind {
+    match i {
+        0 => FilterKind::HighPass { cutoff_hz: 1.0,  order: 2 },
+        1 => FilterKind::LowPass  { cutoff_hz: 40.0, order: 2 },
+        2 => FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 2 },
+        _ => FilterKind::Notch    { freq_hz: 50.0, q: 30.0 },
+    }
+}
+
+/// The four filter types as a row of response-curve buttons; returns the kind to
+/// add when one is clicked.
+fn add_filter_buttons(ui: &mut egui::Ui) -> Option<FilterKind> {
+    const ITEMS: [(&str, &str); 4] = [
+        ("HP",    "High-pass"),
+        ("LP",    "Low-pass"),
+        ("BP",    "Band-pass"),
+        ("Notch", "Notch (50/60 Hz)"),
+    ];
+    let gap = theme::space::SM;
+    let n   = ITEMS.len();
+    let bw  = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(38.0);
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, (short, full)) in ITEMS.iter().enumerate() {
+            if add_filter_button(ui, bw, i, short)
+                .on_hover_text(format!("Add {full} filter"))
+                .clicked()
+            {
+                chosen = Some(default_kind(i));
+            }
+        }
+    });
+    chosen
+}
+
+/// One response-curve add button: a framed card with the filter's frequency
+/// response drawn above a short label.  Returns its click response.
+fn add_filter_button(ui: &mut egui::Ui, w: f32, curve: usize, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), egui::Sense::click());
+    let hover = resp.hovered();
+    let p = ui.painter();
+    let round = egui::Rounding::same(theme::RADIUS);
+    p.rect_filled(rect, round, if hover { theme::ACCENT_WEAK } else { theme::SURFACE });
+    p.rect_stroke(rect, round, egui::Stroke::new(theme::BORDER_W, if hover { theme::ACCENT } else { theme::BORDER }));
+
+    // Response curve in the upper area.
+    let m = 6.0;
+    let curve_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + m, rect.top() + m),
+        egui::pos2(rect.right() - m, rect.top() + m + 18.0),
+    );
+    draw_response(p, curve_rect, curve, if hover { theme::ACCENT_ACTIVE } else { theme::ACCENT });
+
+    // Short label beneath.
+    p.text(
+        egui::pos2(rect.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER, label,
+        egui::FontId::proportional(theme::text::SMALL),
+        if hover { theme::ACCENT_ACTIVE } else { theme::TEXT_MUTED },
+    );
+    resp
+}
+
+/// Draw a schematic magnitude response for filter kind `curve` into `r`
+/// (x: low→high frequency, y: 0→1 gain).
+fn draw_response(p: &egui::Painter, r: egui::Rect, curve: usize, color: egui::Color32) {
+    let pts: &[(f32, f32)] = match curve {
+        0 => &[(0.0, 0.12), (0.32, 0.16), (0.5, 0.55), (0.68, 0.86), (1.0, 0.9)],  // high-pass
+        1 => &[(0.0, 0.9), (0.32, 0.86), (0.5, 0.55), (0.68, 0.16), (1.0, 0.12)],  // low-pass
+        2 => &[(0.0, 0.1), (0.24, 0.28), (0.5, 0.9), (0.76, 0.28), (1.0, 0.1)],    // band-pass
+        _ => &[(0.0, 0.85), (0.36, 0.8), (0.5, 0.1), (0.64, 0.8), (1.0, 0.85)],    // notch
+    };
+    // Faint baseline, then the response polyline.
+    p.line_segment(
+        [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+        egui::Stroke::new(1.0, theme::BORDER),
+    );
+    let line: Vec<egui::Pos2> = pts.iter()
+        .map(|&(fx, fy)| egui::pos2(r.left() + fx * r.width(), r.bottom() - fy * r.height()))
+        .collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(1.6, color)));
 }
 
 /// A one-line human description of a filter's type and parameters.
@@ -143,28 +217,20 @@ fn describe(kind: &FilterKind) -> String {
     }
 }
 
-/// A frequency `DragValue` (Hz); returns whether the edit was committed.
-fn freq_field(ui: &mut egui::Ui, label: &str, val: &mut f64, max: f64) -> bool {
-    ui.muted_label(label);
-    let r = ui.add(egui::DragValue::new(val)
-        .speed(0.05)
-        .range(0.01..=max.max(0.02))
-        .suffix(" Hz"));
-    r.drag_stopped() || r.lost_focus()
-}
-
-/// The Butterworth order combo; returns whether a new order was picked.
-fn order_combo(ui: &mut egui::Ui, val: &mut u32, salt: &str) -> bool {
+/// The Butterworth order as a segmented switch; returns whether it changed.
+fn order_row(ui: &mut egui::Ui, order: &mut u32) -> bool {
     let mut changed = false;
-    ui.muted_label("Order");
-    egui::ComboBox::from_id_salt(salt)
-        .width(56.0)
-        .selected_text(format!("{val}"))
-        .show_ui(ui, |ui| {
-            for o in ORDERS {
-                if ui.selectable_value(val, o, format!("{o}")).clicked() { changed = true; }
-            }
-        });
+    ui.horizontal(|ui| {
+        ui.add_sized([theme::CAP_W, theme::CONTROL_H],
+            egui::Label::new(egui::RichText::new("Order").color(theme::TEXT_MUTED)));
+        let cur = ORDERS.iter().position(|&o| o == *order).unwrap_or(1);
+        let labels: Vec<String> = ORDERS.iter().map(|o| o.to_string()).collect();
+        let lref:   Vec<&str>   = labels.iter().map(String::as_str).collect();
+        if let Some(i) = theme::segmented(ui, &lref, cur) {
+            *order = ORDERS[i];
+            changed = true;
+        }
+    });
     changed
 }
 
@@ -182,11 +248,8 @@ fn editor(
         FilterKind::HighPass { .. } | FilterKind::LowPass { .. } => {
             let is_high = matches!(row.kind, FilterKind::HighPass { .. });
             let mut commit = false;
-            ui.horizontal(|ui| {
-                commit |= freq_field(ui, "Cut-off", &mut *bufs.cutoff, nyq);
-                ui.add_space(theme::space::MD);
-                commit |= order_combo(ui, &mut *bufs.order, "flt_order");
-            });
+            commit |= theme::tick_slider(ui, "Cut-off", &mut *bufs.cutoff, 0.01..=nyq, 0.05, " Hz");
+            commit |= order_row(ui, &mut *bufs.order);
             if commit {
                 let kind = if is_high {
                     FilterKind::HighPass { cutoff_hz: *bufs.cutoff, order: *bufs.order }
@@ -198,15 +261,9 @@ fn editor(
         }
         FilterKind::BandPass { .. } => {
             let mut commit = false;
-            ui.horizontal(|ui| {
-                commit |= freq_field(ui, "Low", &mut *bufs.low, nyq);
-                ui.add_space(theme::space::MD);
-                commit |= freq_field(ui, "High", &mut *bufs.high, nyq);
-            });
-            ui.add_space(theme::space::XS);
-            ui.horizontal(|ui| {
-                commit |= order_combo(ui, &mut *bufs.order, "flt_order");
-            });
+            commit |= theme::tick_slider(ui, "Low",  &mut *bufs.low,  0.01..=nyq, 0.05, " Hz");
+            commit |= theme::tick_slider(ui, "High", &mut *bufs.high, 0.01..=nyq, 0.05, " Hz");
+            commit |= order_row(ui, &mut *bufs.order);
             if commit {
                 // Keep low < high so the band is well-formed.
                 let (lo, hi) = (bufs.low.min(*bufs.high), bufs.low.max(*bufs.high));
@@ -217,13 +274,8 @@ fn editor(
         }
         FilterKind::Notch { .. } => {
             let mut commit = false;
-            ui.horizontal(|ui| {
-                commit |= freq_field(ui, "Freq", &mut *bufs.freq, nyq);
-                ui.add_space(theme::space::MD);
-                ui.muted_label("Q");
-                let r = ui.add(egui::DragValue::new(&mut *bufs.q).speed(0.2).range(0.5..=100.0));
-                commit |= r.drag_stopped() || r.lost_focus();
-            });
+            commit |= theme::tick_slider(ui, "Freq", &mut *bufs.freq, 0.01..=nyq, 0.05, " Hz");
+            commit |= theme::tick_slider(ui, "Q",    &mut *bufs.q,    0.5..=100.0, 0.2, "");
             if commit {
                 res.set_kind = Some((idx, FilterKind::Notch {
                     freq_hz: *bufs.freq, q: *bufs.q,

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use crate::io::bids::{Entities, Recording};
-use crate::io::SignalSource;
+use crate::io::{FiniteSource, SignalSource};
 use crate::recipe::Recipe;
 use crate::app::edits::Edits;
 use crate::interp::detect::{self, DetectInput};
@@ -125,7 +125,7 @@ fn process_inner(
     pipeline: &str,
 ) -> Result<PathBuf, String> {
     // 1. Open the source (BIDS EEG entry formats are edf/bdf; both use BdfReader).
-    let source: Arc<dyn SignalSource> = match rec.ext() {
+    let source: Arc<dyn FiniteSource> = match rec.ext() {
         "bdf" | "edf" => Arc::new(crate::io::bdf::BdfReader::open(&rec.path).map_err(|e| e.to_string())?),
         other         => return Err(format!("unsupported format .{other}")),
     };
@@ -158,8 +158,7 @@ fn process_inner(
     let proj: Option<Vec<(usize, String)>> = if montage_plan.is_some() {
         None
     } else {
-        edits.channels.as_ref().map(|c|
-            c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+        edits.visible_projection(usize::MAX)
     };
 
     // 6. ASR: re-calibrate + clean on THIS file, if enabled.
@@ -200,16 +199,7 @@ fn resolve_bad_channels(
     let positions = crate::interp::positions_for(names, electrodes);
     let chain = crate::dsp::FilterChain::design(filters, sfreq);
 
-    let windows: Vec<(f64, f64)> = if dur <= BUDGET_S {
-        vec![(0.0, dur)]
-    } else {
-        let n = (BUDGET_S / WINDOW_S).round().max(1.0) as usize;
-        (0..n).map(|i| {
-            let c  = dur * (i as f64 + 0.5) / n as f64;
-            let t0 = (c - WINDOW_S * 0.5).max(0.0).min(dur - WINDOW_S).max(0.0);
-            (t0, (t0 + WINDOW_S).min(dur))
-        }).collect()
-    };
+    let windows = crate::dsp::spread_windows(dur, BUDGET_S, WINDOW_S);
 
     let mut data: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
     for (t0, t1) in windows {
@@ -229,7 +219,7 @@ fn resolve_bad_channels(
 /// Re-calibrate + clean ASR on the source, replicating `Document::ensure_asr`.
 /// Returns the cleaned per-channel samples (source order), or `None` when ASR is
 /// disabled.
-fn resolve_asr(source: &Arc<dyn SignalSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
+fn resolve_asr(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
     let spec = edits.asr.filter(|s| s.enabled)?;
     let fs    = source.sfreq() as f64;
     let dur   = source.duration_s();
@@ -360,5 +350,96 @@ mod tests {
     #[test]
     fn entity_stem_falls_back_when_empty() {
         assert_eq!(entity_stem(&Entities::default()), "recording");
+    }
+
+    // ── end-to-end pipeline (open → seed → recipe → bake → write) ──────────────
+
+    use crate::io::{BdfEncoding, ExportChannel, ExportData, SignalSource};
+
+    /// Write a synthetic `n_ch`-channel BDF (100 Hz, `n_samp` samples) to `path`.
+    fn write_synthetic_bdf(path: &Path, n_ch: usize, n_samp: usize) {
+        let enc = BdfEncoding { phys_min: -1000.0, phys_max: 1000.0,
+                                dig_min: -8_388_608, dig_max: 8_388_607 };
+        let channels = (0..n_ch).map(|c| {
+            // Distinct per-channel signal: a slow ramp + a channel-specific offset.
+            let samples = (0..n_samp).map(|i| ((i as f32) * 0.5).sin() * 100.0 + c as f32 * 10.0).collect();
+            ExportChannel { name: format!("C{c}"), unit: "uV".into(), samples, bdf: Some(enc) }
+        }).collect();
+        let data = ExportData { channels, sfreq: 100.0, samples_per_record: 100,
+                                record_duration_s: 1.0, start: None, n_samples: n_samp };
+        crate::io::writer::write(path, &data, &[]).expect("write synthetic bdf");
+    }
+
+    fn bdf_recording(path: &Path) -> Recording {
+        let e = Entities { sub: Some("01".into()), task: Some("rest".into()),
+                           suffix: Some("eeg".into()), ext: Some("bdf".into()), ..Entities::default() };
+        rec(e, path.to_str().unwrap())
+    }
+
+    #[test]
+    fn process_inner_filters_and_montages_end_to_end() {
+        let src = std::env::temp_dir().join(format!("gsig_batch_src_{}.bdf", std::process::id()));
+        write_synthetic_bdf(&src, 3, 300);
+        let out_dir = std::env::temp_dir().join(format!("gsig_batch_out_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // Recipe: high-pass 1 Hz + average reference (CAR keeps the channel count).
+        let recipe = Recipe {
+            filters: vec![crate::dsp::FilterSpec {
+                kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }, enabled: true }],
+            montage: Some(crate::montage::MontageSpec::Average),
+            ..Recipe::default()
+        };
+
+        let out = process_inner(&recipe, &bdf_recording(&src), Path::new("/ignored"),
+                                &OutputLayout::Flat(out_dir.clone()), "clean")
+            .expect("pipeline runs");
+
+        assert!(out.exists(), "output file written");
+        let reader = crate::io::bdf::BdfReader::open(&out).expect("reopen output");
+        assert_eq!(SignalSource::channel_names(&reader).len(), 3, "CAR preserves channel count");
+        assert_eq!(SignalSource::n_samples(&reader), 300, "filter/montage preserve length");
+        // Output must be finite (a NaN/inf here would mean the chain corrupted the signal).
+        let raw = reader.read_raw(0, 300);
+        assert!(raw.iter().all(|ch| ch.iter().all(|v| v.is_finite())), "no NaN/inf in output");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn run_processes_all_recordings_and_writes_provenance() {
+        let src = std::env::temp_dir().join(format!("gsig_batch_run_src_{}.bdf", std::process::id()));
+        write_synthetic_bdf(&src, 2, 200);
+        let out_dir = std::env::temp_dir().join(format!("gsig_batch_run_out_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let recipe = Recipe {
+            filters: vec![crate::dsp::FilterSpec {
+                kind: crate::dsp::FilterKind::LowPass { cutoff_hz: 30.0, order: 4 }, enabled: true }],
+            ..Recipe::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        run(recipe, vec![bdf_recording(&src)], PathBuf::from("/ignored"),
+            OutputLayout::Flat(out_dir.clone()), "clean".into(), tx);
+
+        // Drain the progress channel: Started(1) → File(ok) → Done.
+        let mut total = None;
+        let mut oks = 0;
+        let mut done = false;
+        for msg in rx {
+            match msg {
+                BatchMsg::Started { total: t } => total = Some(t),
+                BatchMsg::File { status } => if status.result.is_ok() { oks += 1; },
+                BatchMsg::Done => done = true,
+            }
+        }
+        assert_eq!(total, Some(1), "one supported recording");
+        assert_eq!(oks, 1, "recording processed OK");
+        assert!(done, "run signals completion");
+        assert!(out_dir.join("recipe.json").exists(), "recipe provenance written");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

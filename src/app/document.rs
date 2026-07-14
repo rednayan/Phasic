@@ -30,7 +30,7 @@ pub(crate) struct Document {
     /// so baselines don't shift across views/windows of this file.
     pub(crate) row_height:     Option<f64>,
     /// Kept for on-demand window decoding when zoomed in (BDF mmap or CSV RAM).
-    pub(crate) source:         Option<Arc<dyn crate::io::SignalSource>>,
+    pub(crate) source:         Option<Arc<dyn crate::io::FiniteSource>>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
     pub(crate) file_name:      Option<String>,
     /// Full path the document was loaded from (used to detect an already-open
@@ -91,50 +91,27 @@ pub(crate) struct Document {
     /// Cached whole-recording PSD (per displayed channel), built in the background
     /// for spectrum panes in "Whole recording" scope.  `None` until first built or
     /// while a rebuild is in flight.
-    pub(crate) spectrum:      Option<Arc<super::SpectrumData>>,
-    /// In-flight background whole-recording PSD build.
-    pub(crate) spectrum_rx:   Option<std::sync::mpsc::Receiver<super::SpectrumData>>,
-    /// The processing signature `spectrum` was built for; a mismatch triggers a
-    /// rebuild (covers filter / montage / channel-projection changes).
-    pub(crate) spectrum_for:  Option<super::SpectrumKey>,
+    pub(crate) spectrum:    super::bg_cache::BgCache<super::SpectrumKey, super::SpectrumData>,
     /// Cached single-channel spectrogram grid, built in the background for a
-    /// spectrogram pane.  `None` until first built or while rebuilding.
-    pub(crate) spectrogram:     Option<Arc<super::SpectrogramData>>,
-    /// In-flight background spectrogram build.
-    pub(crate) spectrogram_rx:  Option<std::sync::mpsc::Receiver<super::SpectrogramData>>,
-    /// The signature `spectrogram` was built for (includes the selected channel).
-    pub(crate) spectrogram_for: Option<super::SpectrogramKey>,
+    /// spectrogram pane.  The key includes the selected channel.
+    pub(crate) spectrogram: super::bg_cache::BgCache<super::SpectrogramKey, super::SpectrogramData>,
     /// Cached bad-channel detection metrics (per source channel), built in the
-    /// background for the bad-channel review UI.  `None` until first built.
-    pub(crate) badchan:      Option<Arc<super::BadChanData>>,
-    /// In-flight background detection pass.
-    pub(crate) badchan_rx:   Option<std::sync::mpsc::Receiver<super::BadChanData>>,
-    /// The signature `badchan` was built for (the filter chain).
-    pub(crate) badchan_for:  Option<super::BadChanKey>,
+    /// background for the bad-channel review UI.  Keyed on the filter chain.
+    pub(crate) badchan:     super::bg_cache::BgCache<super::BadChanKey, super::BadChanData>,
     /// Cached event-related potential (averaged over epochs of one event type),
-    /// built in the background for an ERP pane.  `None` until first built or
-    /// while a rebuild is in flight.
-    pub(crate) erp:      Option<Arc<super::ErpData>>,
-    /// In-flight background ERP build.
-    pub(crate) erp_rx:   Option<std::sync::mpsc::Receiver<super::ErpData>>,
-    /// The signature `erp` was built for (event + window + processing).
-    pub(crate) erp_for:  Option<super::ErpKey>,
+    /// built in the background for an ERP pane.  Keyed on event + window + processing.
+    pub(crate) erp:         super::bg_cache::BgCache<super::ErpKey, super::ErpData>,
     /// Cached ICA decomposition (unmixing/mixing + per-component maps, activation
-    /// previews, and spectra), built in the background for an ICA review pane.
-    /// `None` until first built or while a rebuild is in flight.
-    pub(crate) ica:      Option<Arc<super::IcaData>>,
-    /// In-flight background ICA fit.
-    pub(crate) ica_rx:   Option<std::sync::mpsc::Receiver<super::IcaData>>,
-    /// The signature `ica` was fit for (processing + fit parameters, *not* the
-    /// rejected set — rejection needs no refit).
-    pub(crate) ica_key:  Option<super::IcaKey>,
+    /// previews, and spectra), built in the background for an ICA review pane.  Keyed
+    /// on processing + fit parameters — *not* the rejected set (rejection needs no refit).
+    pub(crate) ica:         super::bg_cache::BgCache<super::IcaKey, super::IcaData>,
     /// Materialized ASR-cleaned signal (whole recording), built in the background
     /// when `edits.asr` is enabled.  `None` until built, while rebuilding, or when
     /// ASR is off.
     pub(crate) asr_clean:  Option<Arc<crate::asr::AsrClean>>,
     /// The cleaned buffer wrapped as a read-only in-memory `SignalSource`, served
     /// to every decode consumer in place of `source` while ASR is active.
-    pub(crate) asr_source: Option<Arc<dyn crate::io::SignalSource>>,
+    pub(crate) asr_source: Option<Arc<dyn crate::io::FiniteSource>>,
     /// The ASR spec `asr_clean` was built for (change-detection); a mismatch
     /// triggers a rebuild.  Handled by `ensure_asr`, kept out of `sync_processing`
     /// so a montage/filter tweak doesn't re-run whole-file ASR.
@@ -182,21 +159,11 @@ impl Document {
             ica_for:          None,
             electrodes:       None,
             pending_sidecars: None,
-            spectrum:         None,
-            spectrum_rx:      None,
-            spectrum_for:     None,
-            spectrogram:      None,
-            spectrogram_rx:   None,
-            spectrogram_for:  None,
-            badchan:          None,
-            badchan_rx:       None,
-            badchan_for:      None,
-            erp:              None,
-            erp_rx:           None,
-            erp_for:          None,
-            ica:              None,
-            ica_rx:           None,
-            ica_key:          None,
+            spectrum:         Default::default(),
+            spectrogram:      Default::default(),
+            badchan:          Default::default(),
+            erp:              Default::default(),
+            ica:              Default::default(),
             asr_clean:        None,
             asr_source:       None,
             asr_for:          None,
@@ -208,7 +175,7 @@ impl Document {
     /// The source every decode consumer should read from: the ASR-cleaned in-memory
     /// source when ASR is active, else the original file source.  Keeps the ASR
     /// substitution in one place (raw → ASR sits *below* montage/filter/ICA).
-    pub(crate) fn decode_source(&self) -> Option<Arc<dyn crate::io::SignalSource>> {
+    pub(crate) fn decode_source(&self) -> Option<Arc<dyn crate::io::FiniteSource>> {
         self.asr_source.clone().or_else(|| self.source.clone())
     }
 
@@ -282,11 +249,11 @@ impl Document {
         &self,
         names: &[String],
     ) -> (Option<Vec<crate::montage::MontageChannel>>, Option<crate::montage::CommonRef>) {
-        let interp_active = self.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
-        let interp_plan = interp_active.then(|| {
+        let interp_plan = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
             let positions = crate::interp::positions_for(names, self.electrodes.as_deref());
-            self.edits.interp.as_ref().unwrap().compile(names, &positions)
+            spec.compile(names, &positions)
         });
+        let interp_active = interp_plan.is_some();
         let montage_plan = self.edits.montage.as_ref().map(|spec| spec.compile(names));
 
         let plan = match (montage_plan, interp_plan.as_ref()) {
@@ -300,10 +267,10 @@ impl Document {
         // set (like a montage) and back-projects the rejected components out,
         // `ica ∘ (montage ∘ interp)`.  Compose it over the display-channel base so
         // decode/export emit cleaned channels directly.
-        if self.edits.ica.as_ref().is_some_and(|s| !s.is_empty()) {
+        if let Some(ica) = self.edits.ica.as_ref().filter(|s| !s.is_empty()) {
             let base = self.compile_display_base(names);
             let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-            let ica_plan = self.edits.ica.as_ref().unwrap().compile(&disp_names);
+            let ica_plan = ica.compile(&disp_names);
             return (Some(crate::interp::compose(&ica_plan, &base)), None);
         }
 
@@ -323,10 +290,9 @@ impl Document {
     /// compiled cleaning plan derive channels identically.
     pub(crate) fn compile_display_base(&self, names: &[String]) -> Vec<crate::montage::MontageChannel> {
         use crate::montage::MontageChannel;
-        let interp_active = self.edits.interp.as_ref().is_some_and(|s| !s.is_empty());
-        let interp_plan = interp_active.then(|| {
+        let interp_plan = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
             let positions = crate::interp::positions_for(names, self.electrodes.as_deref());
-            self.edits.interp.as_ref().unwrap().compile(names, &positions)
+            spec.compile(names, &positions)
         });
         match &self.edits.montage {
             Some(spec) => {
@@ -338,15 +304,10 @@ impl Document {
             }
             None => {
                 // Projection (visible channels in display order), as identity terms
-                // over the source channels — mirrors `Edits::channel_projection`
-                // but without the montage/ICA-owns-channels short-circuit.
-                let proj: Vec<(usize, String)> = match &self.edits.channels {
-                    Some(c) => c.iter()
-                        .filter(|e| e.visible && e.src < names.len())
-                        .map(|e| (e.src, e.name.clone()))
-                        .collect(),
-                    None => names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
-                };
+                // over the source channels — the montage/ICA-owns-channels case is
+                // handled by the caller, so here we take the base projection directly.
+                let proj: Vec<(usize, String)> = self.edits.visible_projection(names.len())
+                    .unwrap_or_else(|| names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect());
                 let proj_plan: Vec<MontageChannel> = proj.into_iter()
                     .map(|(src, name)| MontageChannel { name, terms: vec![(src, 1.0)] })
                     .collect();

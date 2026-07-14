@@ -42,6 +42,9 @@ pub fn read_csv(path: &Path) -> Result<CsvData> {
         bail!("CSV has fewer than 2 columns (need timestamp + at least one channel)");
     }
     let channel_names: Vec<String> = cols[1..].iter().map(|s| s.trim().to_string()).collect();
+    if channel_names.iter().any(|n| n.is_empty()) {
+        bail!("CSV header has an empty channel name (a trailing comma or blank column?)");
+    }
 
     // ── Index every non-empty data row (newline scan only — no float parse) ──
     let t_idx = Instant::now();
@@ -81,6 +84,11 @@ pub fn read_csv(path: &Path) -> Result<CsvData> {
         }
     };
 
+    // Guard the trusted Meta-CSV rate (the inferred branch is already positive by its
+    // `l > f` test): a non-positive/non-finite rate makes duration + sample times inf.
+    if !(sfreq.is_finite() && sfreq > 0.0) {
+        bail!("CSV sample rate is not a positive number ({sfreq} Hz)");
+    }
     let duration_s = n_samples as f64 / sfreq as f64;
 
     // Markers live in a sibling `…Marker.csv`; onsets are in the ExG time base,
@@ -139,7 +147,6 @@ impl crate::io::SignalSource for CsvData {
     fn sfreq(&self) -> f32 { self.sfreq }
     fn channel_names(&self) -> &[String] { &self.channel_names }
     fn format(&self) -> &'static str { "CSV" }
-    fn export(&self) -> crate::io::ExportData { self.export_data() }
 
     fn n_samples(&self) -> usize { self.n_samples }
 
@@ -156,7 +163,6 @@ impl crate::io::SignalSource for CsvData {
         out
     }
     fn start_time(&self) -> Option<String> { None }
-    fn file_size(&self) -> u64 { self.mmap.len() as u64 }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.annotations.clone() }
 
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
@@ -260,6 +266,11 @@ impl crate::io::SignalSource for CsvData {
     }
 }
 
+impl crate::io::FiniteSource for CsvData {
+    fn file_size(&self) -> u64 { self.mmap.len() as u64 }
+    fn export(&self) -> crate::io::ExportData { self.export_data() }
+}
+
 /// Mentalab convention: `{base}ExG.csv`  →  `{base}Meta.csv`
 fn meta_csv_path(csv_path: &Path) -> PathBuf {
     let dir  = csv_path.parent().unwrap_or(Path::new("."));
@@ -319,4 +330,108 @@ fn read_markers(path: &Path, t0: f64) -> Option<Vec<crate::io::Annotation>> {
     }
     out.sort_by(|a, b| a.onset_s.partial_cmp(&b.onset_s).unwrap_or(std::cmp::Ordering::Equal));
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{FiniteSource, SignalSource};
+
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("gsig_csv_{}_{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn reads_header_rows_and_infers_sfreq() {
+        // 5 rows spanning 0.0…0.4 s ⇒ 4 intervals / 0.4 s ⇒ 10 Hz.  No Meta sibling.
+        let p = tmp("basicExG.csv");
+        std::fs::write(&p, "TimeStamp,Fp1,Fp2\n0.0,1.0,-1.0\n0.1,2.0,-2.0\n0.2,3.0,-3.0\n0.3,4.0,-4.0\n0.4,5.0,-5.0\n").unwrap();
+        let d = read_csv(&p).expect("read");
+        assert_eq!(d.channel_names(), &["Fp1".to_string(), "Fp2".to_string()]);
+        assert_eq!(d.n_samples(), 5);
+        assert!((d.sfreq() - 10.0).abs() < 1e-3, "inferred sfreq = {}", d.sfreq());
+
+        let ex = d.export();
+        assert_eq!(ex.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(ex.channels[1].samples, vec![-1.0, -2.0, -3.0, -4.0, -5.0]);
+        // read_raw sub-range matches.
+        let sub = d.read_raw(1, 3);
+        assert_eq!(sub[0], vec![2.0, 3.0]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn meta_csv_sfreq_overrides_inferred() {
+        let p = tmp("m2ExG.csv");
+        std::fs::write(&p, "TimeStamp,C\n0.0,1.0\n1.0,2.0\n").unwrap(); // inference alone ⇒ 1 Hz
+        let meta = meta_csv_path(&p);
+        std::fs::write(&meta, "sr,other\n250,x\n").unwrap();
+        let d = read_csv(&p).expect("read");
+        assert_eq!(d.sfreq(), 250.0, "Meta.csv sr must win over inference");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&meta);
+    }
+
+    #[test]
+    fn reads_marker_sibling_offset_by_first_timestamp() {
+        let p = tmp("mkExG.csv");
+        std::fs::write(&p, "TimeStamp,C\n100.0,1.0\n100.1,2.0\n100.2,3.0\n").unwrap();
+        let mk = marker_csv_path(&p);
+        std::fs::write(&mk, "TimeStamp,Code\n100.1,go\n100.2,stop\n").unwrap();
+        let d = read_csv(&p).expect("read");
+        let a = d.annotations();
+        assert_eq!(a.len(), 2);
+        assert!((a[0].onset_s - 0.1).abs() < 1e-6, "onset offset by t0=100.0, got {}", a[0].onset_s);
+        assert_eq!(a[0].text, "go");
+        assert_eq!(a[1].text, "stop");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&mk);
+    }
+
+    #[test]
+    fn garbage_and_missing_cells_become_zero() {
+        let p = tmp("garbageExG.csv");
+        // row0: B is non-numeric; row1: A is an empty cell.
+        std::fs::write(&p, "TimeStamp,A,B\n0.0,1.0,xyz\n1.0,,3.0\n").unwrap();
+        let ex = read_csv(&p).expect("read").export();
+        assert_eq!(ex.channels[0].samples, vec![1.0, 0.0]);
+        assert_eq!(ex.channels[1].samples, vec![0.0, 3.0]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rejects_too_few_columns() {
+        let p = tmp("onecol.csv");
+        std::fs::write(&p, "TimeStamp\n0.0\n1.0\n").unwrap();
+        assert!(read_csv(&p).is_err(), "needs timestamp + ≥1 channel");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rejects_file_with_no_data_rows() {
+        let p = tmp("norows.csv");
+        std::fs::write(&p, "TimeStamp,C\n").unwrap();
+        assert!(read_csv(&p).is_err(), "header only ⇒ no data rows");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rejects_empty_channel_name() {
+        let p = tmp("emptycol.csv");
+        // A blank middle column (two consecutive commas) yields an empty channel name.
+        std::fs::write(&p, "TimeStamp,A,,C\n0.0,1,2,3\n1.0,4,5,6\n").unwrap();
+        assert!(read_csv(&p).is_err(), "empty channel name must be rejected");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rejects_nonpositive_meta_sfreq() {
+        let p = tmp("badmetaExG.csv");
+        std::fs::write(&p, "TimeStamp,C\n0.0,1.0\n1.0,2.0\n").unwrap();
+        let meta = meta_csv_path(&p);
+        std::fs::write(&meta, "sr\n0\n").unwrap(); // a zero rate must not slip through
+        assert!(read_csv(&p).is_err(), "non-positive Meta sr must be rejected");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&meta);
+    }
 }

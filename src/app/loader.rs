@@ -89,7 +89,7 @@ impl super::App {
                 // Open/parse the source; the overview is built in the background
                 // afterwards so the first window can paint immediately (BDF opens
                 // in ~ms; CSV must finish its parallel parse first).
-                type Src = Box<dyn crate::io::SignalSource>;
+                type Src = Box<dyn crate::io::FiniteSource>;
                 let ext = path.extension().and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
                 let result: Result<Src, String> = match ext.as_deref() {
@@ -333,11 +333,10 @@ impl super::App {
         // path's `compile_channel_plan`) and apply it as the montage, so the
         // separate interp / montage / projection steps are subsumed.  Otherwise use
         // the usual montage + interp + projection.
-        let ica_active = doc.edits.ica.as_ref().is_some_and(|s| !s.is_empty());
-        let (montage, interp, proj) = if ica_active {
+        let (montage, interp, proj) = if let Some(ica) = doc.edits.ica.as_ref().filter(|s| !s.is_empty()) {
             let base = doc.compile_display_base(source.channel_names());
             let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-            let ica_plan = doc.edits.ica.as_ref().unwrap().compile(&disp);
+            let ica_plan = ica.compile(&disp);
             let composite = crate::interp::compose(&ica_plan, &base);
             (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
         } else {
@@ -354,8 +353,7 @@ impl super::App {
             let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
                 None
             } else {
-                doc.edits.channels.as_ref().map(|c|
-                    c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect())
+                doc.edits.visible_projection(usize::MAX)
             };
             (montage, interp, proj)
         };
@@ -512,13 +510,9 @@ impl Document {
         // plan folds the projection in), so the hide/reorder/rename projection is
         // skipped then and the builders index all decoded channels (mirrors
         // `do_export` + `channel_projection`).
-        let proj = if montage.is_some() || ica.is_some() {
-            None
-        } else {
-            self.edits.channels.as_ref().map(|c| {
-                c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
-            })
-        };
+        let proj = (!self.edits.montage_owns_channels())
+            .then(|| self.edits.visible_projection(usize::MAX))
+            .flatten();
         super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, ica, proj }
     }
 
@@ -534,23 +528,18 @@ impl Document {
         let Some(src) = self.decode_source() else { return };
         let key = self.spectrum_key();
         // Already have — or are already building — the right one.
-        let building = self.spectrum_rx.is_some();
-        if self.spectrum_for.as_ref() == Some(&key) && (self.spectrum.is_some() || building) {
-            return;
-        }
-        self.spectrum_for = Some(key.clone());
-        self.spectrum = None; // drop the stale result so the pane shows "computing"
+        if self.spectrum.is_current(&key) { return; }
 
         // Compile the montage ∘ interp plan / filter fresh from the specs (don't
         // depend on the document's cached chain/montage, which sync one frame later).
         let names = src.channel_names().to_vec();
         let (montage, fast) = self.compile_channel_plan(&names);
-        let super::SpectrumKey { filters, proj, .. } = key;
+        let super::SpectrumKey { filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.spectrum_rx = Some(rx);
+        self.spectrum.begin(key, rx);
         std::thread::spawn(move || {
             use rayon::prelude::*;
 
@@ -560,19 +549,7 @@ impl Document {
             /// Length of each spread window when the file exceeds the budget.
             const SPEC_WINDOW_S: f64 = 25.0;
 
-            // Evenly-spaced analysis windows: the whole file when short, else N
-            // windows centred across it so the estimate is representative (not just
-            // the — often atypical — start).
-            let windows: Vec<(f64, f64)> = if dur <= SPEC_BUDGET_S {
-                vec![(0.0, dur)]
-            } else {
-                let n = (SPEC_BUDGET_S / SPEC_WINDOW_S).round().max(1.0) as usize;
-                (0..n).map(|i| {
-                    let c  = dur * (i as f64 + 0.5) / n as f64;
-                    let t0 = (c - SPEC_WINDOW_S * 0.5).max(0.0);
-                    ((t0).min(dur - SPEC_WINDOW_S).max(0.0), (t0 + SPEC_WINDOW_S).min(dur))
-                }).collect()
-            };
+            let windows = crate::dsp::spread_windows(dur, SPEC_BUDGET_S, SPEC_WINDOW_S);
             // Fix nperseg once (from the nominal window length) so every window's
             // PSD shares a frequency grid and they can be averaged bin-for-bin.
             let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
@@ -640,16 +617,7 @@ impl Document {
 
     /// Receive a finished whole-recording PSD build.
     pub(crate) fn poll_spectrum(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.spectrum_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(data) => {
-                self.spectrum = Some(Arc::new(data));
-                self.spectrum_rx = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.spectrum_rx = None; }
-        }
+        if self.spectrum.poll() { ctx.request_repaint(); }
     }
 
     /// Ensure fresh bad-channel detection metrics are built (or building) for the
@@ -660,23 +628,18 @@ impl Document {
     pub(crate) fn ensure_badchan(&mut self) {
         let Some(src) = self.source.clone() else { return };
         let key = super::BadChanKey { filters: self.edits.filters.clone() };
-        let building = self.badchan_rx.is_some();
-        if self.badchan_for.as_ref() == Some(&key) && (self.badchan.is_some() || building) {
-            return;
-        }
-        self.badchan_for = Some(key.clone());
-        self.badchan = None;
+        if self.badchan.is_current(&key) { return; }
 
         let names     = src.channel_names().to_vec();
         let positions = crate::interp::positions_for(&names, self.electrodes.as_deref());
         let line_hz   = self.info.as_ref().and_then(|i| i.power_line_hz)
             .unwrap_or(crate::interp::detect::DEFAULT_LINE_HZ);
-        let filters   = key.filters;
+        let filters   = key.filters.clone();
         let sfreq     = src.sfreq();
         let dur       = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.badchan_rx = Some(rx);
+        self.badchan.begin(key, rx);
         std::thread::spawn(move || {
             /// Total seconds of signal analyzed for detection (spread across file).
             const BUDGET_S: f64 = 60.0;
@@ -684,16 +647,7 @@ impl Document {
             const WINDOW_S: f64 = 20.0;
 
             let chain = crate::dsp::FilterChain::design(&filters, sfreq);
-            let windows: Vec<(f64, f64)> = if dur <= BUDGET_S {
-                vec![(0.0, dur)]
-            } else {
-                let n = (BUDGET_S / WINDOW_S).round().max(1.0) as usize;
-                (0..n).map(|i| {
-                    let c  = dur * (i as f64 + 0.5) / n as f64;
-                    let t0 = (c - WINDOW_S * 0.5).max(0.0).min(dur - WINDOW_S).max(0.0);
-                    (t0, (t0 + WINDOW_S).min(dur))
-                }).collect()
-            };
+            let windows = crate::dsp::spread_windows(dur, BUDGET_S, WINDOW_S);
 
             // Concatenate raw (non-enveloped) decoded samples per source channel;
             // no montage/interp so metrics reflect each physical electrode.
@@ -717,16 +671,7 @@ impl Document {
 
     /// Receive a finished bad-channel detection pass.
     pub(crate) fn poll_badchan(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.badchan_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(data) => {
-                self.badchan = Some(Arc::new(data));
-                self.badchan_rx = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.badchan_rx = None; }
-        }
+        if self.badchan.poll() { ctx.request_repaint(); }
     }
 
     /// Ensure a fresh spectrogram grid is built (or building) for `channel` under
@@ -739,21 +684,16 @@ impl Document {
         let Some(src) = self.decode_source() else { return };
         let super::SpectrumKey { filters, montage, interp, ica, proj } = self.spectrum_key();
         let key = super::SpectrogramKey { channel, filters, montage, interp, ica, proj };
-        let building = self.spectrogram_rx.is_some();
-        if self.spectrogram_for.as_ref() == Some(&key) && (self.spectrogram.is_some() || building) {
-            return;
-        }
-        self.spectrogram_for = Some(key.clone());
-        self.spectrogram = None;
+        if self.spectrogram.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
-        let super::SpectrogramKey { channel, filters, proj, .. } = key;
+        let super::SpectrogramKey { channel, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.spectrogram_rx = Some(rx);
+        self.spectrogram.begin(key, rx);
         std::thread::spawn(move || {
             /// Number of time columns (image width); each is one short window's PSD.
             const SPECTRO_COLS: usize = 500;
@@ -817,16 +757,7 @@ impl Document {
 
     /// Receive a finished spectrogram build.
     pub(crate) fn poll_spectrogram(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.spectrogram_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(data) => {
-                self.spectrogram = Some(Arc::new(data));
-                self.spectrogram_rx = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.spectrogram_rx = None; }
-        }
+        if self.spectrogram.poll() { ctx.request_repaint(); }
     }
 
     /// Ensure a fresh ERP is built (or building) for `event` under the current
@@ -856,21 +787,16 @@ impl Document {
             event: event.to_string(), onsets, pre_s, post_s, baseline,
             filters, montage, interp, ica, proj,
         };
-        let building = self.erp_rx.is_some();
-        if self.erp_for.as_ref() == Some(&key) && (self.erp.is_some() || building) {
-            return;
-        }
-        self.erp_for = Some(key.clone());
-        self.erp = None;
+        if self.erp.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
-        let super::ErpKey { event, onsets, pre_s, post_s, baseline, filters, proj, .. } = key;
+        let super::ErpKey { event, onsets, pre_s, post_s, baseline, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.erp_rx = Some(rx);
+        self.erp.begin(key, rx);
         std::thread::spawn(move || {
             use crate::dsp::epoch;
 
@@ -919,16 +845,7 @@ impl Document {
 
     /// Receive a finished ERP build.
     pub(crate) fn poll_erp(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.erp_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(data) => {
-                self.erp = Some(Arc::new(data));
-                self.erp_rx = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.erp_rx = None; }
-        }
+        if self.erp.poll() { ctx.request_repaint(); }
     }
 
     /// The processing + fit signature that determines the ICA decomposition.
@@ -967,25 +884,20 @@ impl Document {
     pub(crate) fn ensure_ica(&mut self) {
         let Some(src) = self.decode_source() else { return };
         let key = self.ica_key();
-        let building = self.ica_rx.is_some();
-        if self.ica_key.as_ref() == Some(&key) && (self.ica.is_some() || building) {
-            return;
-        }
-        self.ica_key = Some(key.clone());
-        self.ica = None; // drop the stale result so the pane shows "computing"
+        if self.ica.is_current(&key) { return; }
 
         // Base display plan (montage ∘ interp ∘ projection) — the channel set ICA
         // is fit on; compiled fresh from the specs, WITHOUT ICA cleaning.
         let names = src.channel_names().to_vec();
         let base = self.compile_display_base(&names);
         let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-        let filters = key.filters;
+        let filters = key.filters.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
         let opts  = crate::ica::fastica::IcaOpts::default();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.ica_rx = Some(rx);
+        self.ica.begin(key, rx);
         std::thread::spawn(move || {
             /// Total seconds of signal fed to the fit (spread across the file).
             const ICA_BUDGET_S: f64 = 60.0;
@@ -1006,16 +918,7 @@ impl Document {
             };
 
             // Fit matrix X (n × T): concatenate evenly-spread windows along time.
-            let windows: Vec<(f64, f64)> = if dur <= ICA_BUDGET_S {
-                vec![(0.0, dur)]
-            } else {
-                let cnt = (ICA_BUDGET_S / ICA_WINDOW_S).round().max(1.0) as usize;
-                (0..cnt).map(|i| {
-                    let c  = dur * (i as f64 + 0.5) / cnt as f64;
-                    let t0 = (c - ICA_WINDOW_S * 0.5).max(0.0).min((dur - ICA_WINDOW_S).max(0.0));
-                    (t0, (t0 + ICA_WINDOW_S).min(dur))
-                }).collect()
-            };
+            let windows = crate::dsp::spread_windows(dur, ICA_BUDGET_S, ICA_WINDOW_S);
             let mut x: Vec<Vec<f64>> = vec![Vec::new(); n];
             for (t0, t1) in windows {
                 let w = decode_window(t0, t1);
@@ -1067,16 +970,7 @@ impl Document {
 
     /// Receive a finished ICA decomposition.
     pub(crate) fn poll_ica(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.ica_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(data) => {
-                self.ica = Some(Arc::new(data));
-                self.ica_rx = None;
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.ica_rx = None; }
-        }
+        if self.ica.poll() { ctx.request_repaint(); }
     }
 
     /// Ensure the ASR-cleaned signal is built (or building) whenever `edits.asr`
@@ -1171,14 +1065,10 @@ impl Document {
         self.overview_orig = None;
         self.overview_rx   = None;
         self.row_height    = None;
-        self.spectrum      = None;
-        self.spectrum_rx   = None;
-        self.spectrogram   = None;
-        self.spectrogram_rx = None;
-        self.erp           = None;
-        self.erp_rx        = None;
-        self.ica           = None;
-        self.ica_rx        = None;
+        self.spectrum.invalidate();
+        self.spectrogram.invalidate();
+        self.erp.invalidate();
+        self.ica.invalidate();
     }
 
     /// Parse the file's annotations once, off-thread (BDF scans the whole

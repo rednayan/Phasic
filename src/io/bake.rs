@@ -10,7 +10,7 @@
 //! filter → resample → normalize → projection**.  Everything is whole-signal so it
 //! runs before any crop seam.
 
-use super::{ExportData, SignalSource};
+use super::{ExportData, FiniteSource};
 use crate::dsp::{FilterChain, FilterSpec};
 use crate::montage::MontageChannel;
 
@@ -27,7 +27,7 @@ use crate::montage::MontageChannel;
 ///   skipped when a montage owns the channel set (caller passes `None` then).
 #[allow(clippy::too_many_arguments)]
 pub fn bake(
-    source:       &dyn SignalSource,
+    source:       &dyn FiniteSource,
     asr_channels: Option<&[Vec<f32>]>,
     interp:       Option<&[MontageChannel]>,
     montage:      Option<&[MontageChannel]>,
@@ -60,4 +60,100 @@ pub fn bake(
     if normalize { data.normalize_robust(16.0); }
     if let Some(p) = proj { data = data.project_channels(p); }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{ExportChannel, SignalSource};
+    use crate::data::PlotCache;
+
+    /// A minimal in-RAM source with a real `export()` (the one method `bake` reads).
+    struct Src { names: Vec<String>, ch: Vec<Vec<f32>>, sf: f32 }
+
+    impl SignalSource for Src {
+        fn duration_s(&self) -> f64 { self.ch[0].len() as f64 / self.sf as f64 }
+        fn sfreq(&self) -> f32 { self.sf }
+        fn channel_names(&self) -> &[String] { &self.names }
+        fn format(&self) -> &'static str { "TEST" }
+        fn start_time(&self) -> Option<String> { None }
+        fn n_samples(&self) -> usize { self.ch[0].len() }
+        fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+            self.ch.iter().map(|c| c[i0.min(c.len())..i1.min(c.len())].to_vec()).collect()
+        }
+        fn window_bytes(&self, _: f64, _: f64) -> usize { 0 }
+        fn decode_view_fast(&self, _: f64, _: f64, _: usize, _: Option<f64>) -> PlotCache {
+            unimplemented!("bake never decodes")
+        }
+    }
+
+    impl FiniteSource for Src {
+        fn file_size(&self) -> u64 { 0 }
+        fn export(&self) -> ExportData {
+            let channels = self.names.iter().cloned().zip(self.ch.iter().cloned())
+                .map(|(name, samples)| ExportChannel { name, unit: "uV".into(), samples, bdf: None })
+                .collect();
+            ExportData { channels, sfreq: self.sf, samples_per_record: 0,
+                         record_duration_s: 0.0, start: None, n_samples: self.ch[0].len() }
+        }
+    }
+
+    fn src() -> Src {
+        Src { names: vec!["A".into(), "B".into()],
+              ch: vec![vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]], sf: 4.0 }
+    }
+
+    #[test]
+    fn identity_bake_returns_source_unchanged() {
+        let out = bake(&src(), None, None, None, &[], None, false, None);
+        assert_eq!(out.channels.len(), 2);
+        assert_eq!(out.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(out.channels[1].samples, vec![10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn asr_overwrites_raw_samples() {
+        let clean = vec![vec![0.0; 4], vec![5.0; 4]];
+        let out = bake(&src(), Some(&clean), None, None, &[], None, false, None);
+        assert_eq!(out.channels[0].samples, vec![0.0; 4]);
+        assert_eq!(out.channels[1].samples, vec![5.0; 4]);
+    }
+
+    #[test]
+    fn asr_skips_channel_with_mismatched_length() {
+        let clean = vec![vec![9.0, 9.0], vec![5.0; 4]]; // ch0 wrong length → ignored
+        let out = bake(&src(), Some(&clean), None, None, &[], None, false, None);
+        assert_eq!(out.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0], "mismatched clean ignored");
+        assert_eq!(out.channels[1].samples, vec![5.0; 4]);
+    }
+
+    #[test]
+    fn montage_remaps_channels() {
+        let m = vec![MontageChannel { name: "mean".into(), terms: vec![(0, 0.5), (1, 0.5)] }];
+        let out = bake(&src(), None, None, Some(&m), &[], None, false, None);
+        assert_eq!(out.channels.len(), 1);
+        assert_eq!(out.channels[0].name, "mean");
+        assert_eq!(out.channels[0].samples, vec![5.5, 11.0, 16.5, 22.0]);
+    }
+
+    #[test]
+    fn projection_selects_and_renames() {
+        let out = bake(&src(), None, None, None, &[], None, false, Some(&[(1, "B2".into())]));
+        assert_eq!(out.channels.len(), 1);
+        assert_eq!(out.channels[0].name, "B2");
+        assert_eq!(out.channels[0].samples, vec![10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn interp_runs_before_montage() {
+        // interp is channel-preserving: reconstruct ch A as a copy of B, then the
+        // montage (sum) must see the interpolated values, proving the order.
+        let interp = vec![
+            MontageChannel { name: "A".into(), terms: vec![(1, 1.0)] },
+            MontageChannel { name: "B".into(), terms: vec![(1, 1.0)] },
+        ];
+        let montage = vec![MontageChannel { name: "sum".into(), terms: vec![(0, 1.0), (1, 1.0)] }];
+        let out = bake(&src(), None, Some(&interp), Some(&montage), &[], None, false, None);
+        assert_eq!(out.channels[0].samples, vec![20.0, 40.0, 60.0, 80.0]);
+    }
 }

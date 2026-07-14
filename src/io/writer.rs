@@ -244,3 +244,129 @@ fn start_fields(start: Option<&str>) -> (String, String) {
     }
     ("01.01.00".to_string(), "00.00.00".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::{BdfEncoding, ExportChannel, ExportData, SignalSource};
+    use crate::io::bdf::BdfReader;
+
+    // ── header/helper unit tests ──────────────────────────────────────────────
+
+    #[test]
+    fn trim_num_compacts_integers_and_fractions() {
+        assert_eq!(trim_num(5.0),    "5");        // integral → no decimal point
+        assert_eq!(trim_num(-3.0),   "-3");
+        assert_eq!(trim_num(0.5),    "0.5");      // trailing zeros stripped
+        assert_eq!(trim_num(0.25),   "0.25");
+        assert_eq!(trim_num(1.5000), "1.5");
+        assert!(trim_num(123456.789).len() <= 8, "must fit an 8-char BDF field");
+    }
+
+    #[test]
+    fn csv_escape_quotes_only_when_needed() {
+        assert_eq!(csv_escape("plain"),      "plain");
+        assert_eq!(csv_escape("a,b"),        "\"a,b\"");        // comma → quote
+        assert_eq!(csv_escape("he\"llo"),    "\"he\"\"llo\""); // quote → doubled + wrap
+        assert_eq!(csv_escape("line\nbreak"), "\"line\nbreak\"");
+    }
+
+    #[test]
+    fn field_pads_and_truncates() {
+        let mut buf = [0u8; 4];
+        field(&mut buf, "ab");
+        assert_eq!(&buf, b"ab  ");           // space-padded
+        field(&mut buf, "abcdef");
+        assert_eq!(&buf, b"abcd");           // truncated to width
+    }
+
+    #[test]
+    fn write_i24_le_little_endian_signed() {
+        let mut out = Vec::new();
+        write_i24_le(&mut out, 1).unwrap();
+        write_i24_le(&mut out, -1).unwrap();
+        write_i24_le(&mut out, 0).unwrap();
+        assert_eq!(out, vec![0x01, 0x00, 0x00,  0xFF, 0xFF, 0xFF,  0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn start_fields_reformats_or_defaults() {
+        assert_eq!(start_fields(Some("2020-01-02 13:04:05")),
+                   ("02.01.20".into(), "13.04.05".into()));
+        assert_eq!(start_fields(None),         ("01.01.00".into(), "00.00.00".into()));
+        assert_eq!(start_fields(Some("junk")), ("01.01.00".into(), "00.00.00".into()));
+    }
+
+    #[test]
+    fn marker_path_strips_exg_suffix() {
+        assert_eq!(marker_path(Path::new("/d/sessionExG.csv")),
+                   PathBuf::from("/d/sessionMarker.csv"));
+        assert_eq!(marker_path(Path::new("/d/rec.csv")),
+                   PathBuf::from("/d/recMarker.csv"));
+    }
+
+    // ── full BDF write → read round-trip ──────────────────────────────────────
+
+    fn ramp_export() -> ExportData {
+        // ±1000 µV over the full signed-24-bit range ⇒ ≈ 1.2e-4 µV/LSB.
+        let enc = BdfEncoding { phys_min: -1000.0, phys_max: 1000.0,
+                                dig_min: -8_388_608, dig_max: 8_388_607 };
+        let ch0: Vec<f32> = (0..10).map(|i| i as f32 * 50.0 - 200.0).collect(); // -200..+250
+        let ch1: Vec<f32> = (0..10).map(|_| 123.5).collect();                   // constant
+        ExportData {
+            channels: vec![
+                ExportChannel { name: "Fp1".into(), unit: "uV".into(), samples: ch0, bdf: Some(enc) },
+                ExportChannel { name: "Fp2".into(), unit: "uV".into(), samples: ch1, bdf: Some(enc) },
+            ],
+            sfreq: 10.0,
+            samples_per_record: 10,
+            record_duration_s: 1.0,
+            start: Some("2020-01-02 13:04:05".into()),
+            n_samples: 10,
+        }
+    }
+
+    #[test]
+    fn bdf_round_trip_preserves_physical_uv_and_annotations() {
+        let data = ramp_export();
+        let anns = vec![crate::io::Annotation { onset_s: 0.4, duration_s: 0.2, text: "blink".into() }];
+
+        let path = std::env::temp_dir().join(format!("gsig_writer_rt_{}.bdf", std::process::id()));
+        write(&path, &data, &anns).expect("write bdf");
+
+        let reader = BdfReader::open(&path).expect("reopen bdf");
+        assert_eq!(SignalSource::format(&reader), "BDF");
+        assert_eq!(SignalSource::channel_names(&reader), &["Fp1".to_string(), "Fp2".to_string()]);
+        assert_eq!(SignalSource::sfreq(&reader), 10.0);
+        assert_eq!(SignalSource::n_samples(&reader), 10);
+
+        let got = reader.read_raw(0, 10);
+        for (ch, orig) in data.channels.iter().enumerate() {
+            for (i, &want) in orig.samples.iter().enumerate() {
+                assert!((got[ch][i] - want).abs() < 0.5,
+                        "ch{ch}[{i}]: got {} want {want}", got[ch][i]);
+            }
+        }
+
+        // The event survives the annotation-channel encode/decode.
+        let ra = SignalSource::annotations(&reader);
+        assert_eq!(ra.len(), 1, "one annotation round-trips");
+        assert!((ra[0].onset_s - 0.4).abs() < 1e-6);
+        assert!((ra[0].duration_s - 0.2).abs() < 1e-6);
+        assert_eq!(ra[0].text, "blink");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_rejects_unknown_extension_and_empty_channels() {
+        let data = ramp_export();
+        let bad = std::env::temp_dir().join("gsig_writer.xyz");
+        assert!(write(&bad, &data, &[]).is_err(), "unknown extension must error");
+
+        let empty = ExportData { channels: vec![], ..ramp_export() };
+        let p = std::env::temp_dir().join(format!("gsig_writer_empty_{}.bdf", std::process::id()));
+        assert!(write(&p, &empty, &[]).is_err(), "no channels must error");
+        let _ = std::fs::remove_file(&p);
+    }
+}

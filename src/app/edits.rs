@@ -369,23 +369,35 @@ impl Edits {
         self.preprocess.normalize = on;
     }
 
+    /// Whether a montage — or active ICA cleaning — owns the display channel set.
+    /// When it does, the hide/reorder/rename projection is folded into the decode
+    /// plan, so applying the projection again would double it: the spectrum/ERP/ICA
+    /// keys drop it and `channel_projection` short-circuits to identity.
+    pub fn montage_owns_channels(&self) -> bool {
+        self.montage.is_some() || self.ica.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// The base hide/reorder/rename projection from `channels` — visible entries in
+    /// display order — or `None` when channels haven't been edited (⇒ "all channels").
+    /// `source_len` bounds-checks each entry's source index; pass `usize::MAX` to skip.
+    /// The single expression of "visible channels → projection", shared by
+    /// `channel_projection`, `spectrum_key`, `compile_display_base`, and the batch runner.
+    pub fn visible_projection(&self, source_len: usize) -> Option<Vec<(usize, String)>> {
+        self.channels.as_ref().map(|c| c.iter()
+            .filter(|e| e.visible && e.src < source_len)
+            .map(|e| (e.src, e.name.clone()))
+            .collect())
+    }
+
     /// Visible `(source_index, display_name)` pairs in display order.  Identity
-    /// over `source_names` when channels haven't been edited.
+    /// over `source_names` when channels haven't been edited, or when a montage/ICA
+    /// owns the channel set (`source_names` are then already the derived channels).
     pub fn channel_projection(&self, source_names: &[String]) -> Vec<(usize, String)> {
-        // A montage — or active ICA cleaning — owns the channel set: `source_names`
-        // here are already the derived/cleaned channels, so project them through
-        // unchanged (the hide/reorder/rename projection is folded into the decode
-        // plan in that case, so applying it again here would double it).
-        if self.montage.is_some() || self.ica.as_ref().is_some_and(|s| !s.is_empty()) {
-            return source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect();
+        let identity = || source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect();
+        if self.montage_owns_channels() {
+            return identity();
         }
-        match &self.channels {
-            Some(c) => c.iter()
-                .filter(|e| e.visible && e.src < source_names.len())
-                .map(|e| (e.src, e.name.clone()))
-                .collect(),
-            None => source_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
-        }
+        self.visible_projection(source_names.len()).unwrap_or_else(identity)
     }
 }
 

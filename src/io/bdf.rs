@@ -197,8 +197,13 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     let rec_samples: usize = nsr.iter().sum();
     let rec_bytes = rec_samples * bps;
 
+    // A degenerate digital span (dmax == dmin, a malformed header) would otherwise
+    // yield a ~1e30 gain and decode to ±inf; treat such a channel as flat (gain 0).
     let gains: Vec<f64> = (0..ns)
-        .map(|i| (pmax[i] - pmin[i]) / (dmax[i] - dmin[i]).max(1e-30))
+        .map(|i| {
+            let dspan = dmax[i] - dmin[i];
+            if dspan.abs() < 1.0 { 0.0 } else { (pmax[i] - pmin[i]) / dspan }
+        })
         .collect();
     let phys_offsets: Vec<f64> = (0..ns)
         .map(|i| pmin[i] - dmin[i] * gains[i])
@@ -209,6 +214,11 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     for i in 1..ns { sample_starts[i] = sample_starts[i-1] + nsr[i-1]; }
 
     let sfreq = if rec_dur > 0.0 { (n_per as f64 / rec_dur) as f32 } else { 0.0 };
+    // A non-positive/non-finite rate would make `1/sfreq` (sample times, duration)
+    // infinite and silently poison every downstream decode — reject the file loudly.
+    if !(sfreq.is_finite() && sfreq > 0.0) {
+        bail!("BDF/EDF header yields no positive sample rate (record duration {rec_dur} s, {n_per} samples/record)");
+    }
     let channel_names: Vec<String> = keep.iter().map(|&i| labels[i].clone()).collect();
     let n_ch = keep.len();
     let header_bytes = 256 * (1 + ns);
@@ -534,9 +544,7 @@ impl crate::io::SignalSource for BdfReader {
     fn channel_names(&self) -> &[String] { &self.meta.channel_names }
     fn format(&self) -> &'static str { if self.meta.bps == 2 { "EDF" } else { "BDF" } }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
-    fn file_size(&self) -> u64 { self.file_size }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
-    fn export(&self) -> crate::io::ExportData { self.export_data() }
 
     fn n_samples(&self) -> usize { self.n_records * self.meta.n_per }
 
@@ -573,6 +581,11 @@ impl crate::io::SignalSource for BdfReader {
                         fixed_row_height: Option<f64>) -> PlotCache {
         BdfReader::decode_view_fast(self, t_start, t_end, target_points, fixed_row_height)
     }
+}
+
+impl crate::io::FiniteSource for BdfReader {
+    fn file_size(&self) -> u64 { self.file_size }
+    fn export(&self) -> crate::io::ExportData { self.export_data() }
 }
 
 #[cfg(test)]
@@ -725,7 +738,7 @@ mod edf_tests {
     /// invariant the streamed ASR path relies on.
     #[test]
     fn read_raw_matches_export() {
-        use crate::io::SignalSource;
+        use crate::io::{FiniteSource, SignalSource};
         let path = std::env::temp_dir().join(format!("gsig_readraw_test_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf()).unwrap();
         let reader = BdfReader::open(&path).expect("open EDF");
@@ -744,5 +757,47 @@ mod edf_tests {
             assert_eq!(sub[ch], exp.samples[1..total], "ch{ch} sub-range");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Overwrite an 8-char header field in place (space-padded).
+    fn set8(buf: &mut [u8], off: usize, s: &str) {
+        let mut f = [b' '; 8];
+        let b = s.as_bytes();
+        let n = b.len().min(8);
+        f[..n].copy_from_slice(&b[..n]);
+        buf[off..off + 8].copy_from_slice(&f);
+    }
+
+    /// A header whose record duration is 0 gives no positive sample rate and must be
+    /// rejected at load (else `1/sfreq` = ∞ poisons every sample time downstream).
+    #[test]
+    fn rejects_zero_record_duration() {
+        let mut bytes = tiny_edf();
+        set8(&mut bytes, 244, "0"); // main-header record-duration field (bytes 244..252)
+        let path = std::env::temp_dir().join(format!("gsig_edf_zerodur_{}.edf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let r = BdfReader::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_err(), "zero record duration must be rejected");
+    }
+
+    /// A channel with a degenerate digital span (dig_min == dig_max) must decode to a
+    /// finite (flat) trace, not ±inf from a ~1e30 gain.
+    #[test]
+    fn degenerate_digital_span_decodes_finite() {
+        use crate::io::SignalSource;
+        let ns = 2usize;
+        let dmin0 = 256 + (16 + 80 + 8 + 8 + 8) * ns; // start of digital-min block, ch0
+        let dmax0 = dmin0 + 8 * ns;                    // start of digital-max block, ch0
+        let mut bytes = tiny_edf();
+        set8(&mut bytes, dmin0, "5");
+        set8(&mut bytes, dmax0, "5"); // dig_min == dig_max on ch0
+        let path = std::env::temp_dir().join(format!("gsig_edf_degen_{}.edf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = BdfReader::open(&path).expect("degenerate span still opens");
+        let cache = reader.decode_view(0.0, 1.0, 10_000, None, None, None, None);
+        let _ = std::fs::remove_file(&path);
+        assert!(cache.data_min_uv.iter().all(|v| v.is_finite()), "no ±inf from degenerate gain");
+        assert!(cache.data_max_uv.iter().all(|v| v.is_finite()));
     }
 }

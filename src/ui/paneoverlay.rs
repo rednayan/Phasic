@@ -171,9 +171,11 @@ fn resize_handle(ui: &mut egui::Ui, frame: egui::Rect, st: &mut OverlayState) {
         })
         .collect();
     ui.painter().add(egui::Shape::line(pts.clone(), egui::Stroke::new(width, color)));
-    // Rounded end-caps.
-    ui.painter().circle_filled(pts[0], width * 0.5, color);
-    ui.painter().circle_filled(*pts.last().unwrap(), width * 0.5, color);
+    // Rounded end-caps (pts is a fixed-length arc, but stay index-panic-free).
+    if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+        ui.painter().circle_filled(first, width * 0.5, color);
+        ui.painter().circle_filled(last,  width * 0.5, color);
+    }
 
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNeSw);

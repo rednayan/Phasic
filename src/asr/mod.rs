@@ -562,4 +562,39 @@ mod tests {
         assert!(calibrate(&[vec![1.0], vec![2.0]], fs, 20.0).is_none());   // T < n
         assert!(calibrate(&[vec![1.0, 2.0], vec![3.0]], fs, 20.0).is_none()); // ragged
     }
+
+    /// Chunk-boundary continuity: the streamed `clean` output must track the
+    /// monolithic `process` output across a chunk seam.  The per-chunk margins make
+    /// them agree tightly in clean regions, and stay within a small fraction of the
+    /// artifact amplitude even for a burst straddling the seam — i.e. the chunking
+    /// injects no discontinuity at the 30 s boundary.
+    #[test]
+    fn streaming_matches_monolithic_across_chunk_seam() {
+        let (n, fs) = (4, 200.0);
+        let t = 8000; // 40 s @ 200 Hz ⇒ an internal chunk seam at sample 6000.
+        let clean_sig = clean_data(n, fs as usize * 40, fs);
+        let st = calibrate(&clean_sig, fs, 10.0).unwrap();
+
+        // 12 µV burst straddling the seam at 6000.
+        let mut x = clean_sig.clone();
+        for i in 5960..6040 { x[0][i] += 12.0 * ((i - 5960) as f64 * 0.6).sin(); }
+
+        let mono = process(&st, &x, fs, AsrParams::default());
+        let f32sig: Vec<Vec<f32>> = x.iter().map(|r| r.iter().map(|&v| v as f32).collect()).collect();
+        let streamed = clean(&st, &f32sig, fs, AsrParams::default());
+
+        // Clean regions (away from the burst) must match tightly — no seam glitch.
+        // The burst/seam zone may differ by a small fraction of the 12 µV artifact.
+        let mut clean_diff = 0.0f64;
+        let mut seam_diff  = 0.0f64;
+        for c in 0..n {
+            for i in 0..t {
+                let d = (streamed[c][i] as f64 - mono[c][i]).abs();
+                if (5000..6600).contains(&i) { seam_diff = seam_diff.max(d); }
+                else                         { clean_diff = clean_diff.max(d); }
+            }
+        }
+        assert!(clean_diff < 5e-2, "clean-region seam glitch: {clean_diff}");
+        assert!(seam_diff  < 1.2,  "seam/burst divergence {seam_diff} exceeds ~10% of the 12 µV burst");
+    }
 }

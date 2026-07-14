@@ -266,9 +266,12 @@ pub struct Annotation {
     pub text:       String,
 }
 
-/// A decoded-on-demand signal source — a memory-mapped BDF file or in-RAM CSV.
-/// The app renders every view through `decode_view`, so both formats share the
-/// same overview + detail + async-decode behaviour.
+/// A decoded-on-demand signal source — the **streaming-capable core**: sample rate,
+/// channels, and windowed sample access (`read_raw` + `decode_view`).  A live/LSL
+/// source (append-only, unbounded, only the recent window readable) implements just
+/// this; whole-recording capabilities that assume a finite, fully-materialised
+/// recording live on [`FiniteSource`].  The app renders every view through
+/// `decode_view`, so files and (future) live streams share the same decode path.
 pub trait SignalSource: Send + Sync {
     fn duration_s(&self) -> f64;
 
@@ -285,9 +288,6 @@ pub trait SignalSource: Send + Sync {
     /// Recording start timestamp, if the format records one (BDF header).
     fn start_time(&self) -> Option<String>;
 
-    /// Size of the backing file in bytes.
-    fn file_size(&self) -> u64;
-
     /// Timestamped markers in the file, sorted by onset.  May be expensive
     /// (BDF scans the whole annotation channel), so callers run it off-thread.
     /// Default: none.
@@ -295,11 +295,9 @@ pub trait SignalSource: Send + Sync {
         Vec::new()
     }
 
-    /// Read the whole signal at full resolution for export.  Expensive (loads
-    /// every sample), so callers run it off the UI thread.
-    fn export(&self) -> ExportData;
-
-    /// Total number of samples per channel.
+    /// Total number of samples per channel.  For a live source this is the count
+    /// captured *so far* (it grows); every decode re-queries it, so the trait needs
+    /// no notion of a fixed length.
     fn n_samples(&self) -> usize;
 
     /// Read kept-channel full-resolution samples for the half-open sample range
@@ -357,6 +355,20 @@ pub trait SignalSource: Send + Sync {
             self.decode_view_fast(t_start, t_end, target_points, fixed_row_height)
         }
     }
+}
+
+/// A [`SignalSource`] that is a **finite, fully-materialised recording** — a file on
+/// disk or a completed in-RAM buffer — and so can be exported whole and report a
+/// backing size.  A live/streaming source deliberately does *not* implement this
+/// until it has spooled to disk; that split is what lets the decode path stay generic
+/// over the streaming core while export/save require a finished recording.
+pub trait FiniteSource: SignalSource {
+    /// Read the whole signal at full resolution for export.  Expensive (loads every
+    /// sample), so callers run it off the UI thread.
+    fn export(&self) -> ExportData;
+
+    /// Size of the backing file in bytes (0 for an in-RAM source).
+    fn file_size(&self) -> u64;
 }
 
 /// Sample indices overlapping `[t_start, t_end]`, clamped to `[0, n_samples]`.
@@ -465,8 +477,6 @@ mod decode_tests {
         fn channel_names(&self) -> &[String] { &self.names }
         fn format(&self) -> &'static str { "MOCK" }
         fn start_time(&self) -> Option<String> { None }
-        fn file_size(&self) -> u64 { 0 }
-        fn export(&self) -> ExportData { unimplemented!("mock has no export") }
         fn n_samples(&self) -> usize { self.n() }
 
         fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
