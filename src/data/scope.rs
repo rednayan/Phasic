@@ -1,0 +1,305 @@
+//! Incremental envelope for the live sweep view — the "ring VBO" of the GL plan, but
+//! sited where the cost actually is.
+//!
+//! The ordinary decode re-reads and re-envelopes the *whole* visible window every frame.
+//! For a file that is fine (it only happens on a pan/zoom), but a following live view
+//! re-decodes every frame, and the work scales with `window × sfreq × channels`: at
+//! 8 kHz × 64 ch over a 6 s window that is ~3 M samples enveloped per frame, 60 times a
+//! second.  The samples themselves, though, do not change — only a few new ones arrive.
+//!
+//! The blocker to reusing the previous frame's work was that the decoder bins *relative
+//! to the window start*, which slides every frame, so every bin boundary moves and no
+//! point is stable.  This module bins on the **absolute sample index** instead — bin `b`
+//! is always samples `[b·R, (b+1)·R)` — which makes a bin, once computed, permanent.
+//! Each frame then only envelopes the handful of samples that actually arrived, and the
+//! page is a ring of the last `P` bins (slot = `b % P`), exactly like a scope's trace
+//! memory.  Materializing a `PlotCache` from that ring is an O(points) copy (~3 k), not
+//! an O(window·sfreq) reduction (~3 M).
+//!
+//! Only the raw path is incremental (no montage, no filter): a filter carries state
+//! across samples, so filtering incrementally needs the *causal* streaming path — which
+//! is the next phase.  Until then a filtered live view simply falls back to the ordinary
+//! per-frame decode, which is correct, just not incremental.
+
+use crate::io::SignalSource;
+use super::PlotCache;
+
+/// A ring of globally-aligned envelope bins covering the live page.
+pub struct SweepScope {
+    /// Raw samples per bin (`R`).  Fixed while the config holds; a change rebuilds.
+    r:        usize,
+    /// Bins per page (`P`) — the ring's length.
+    p:        usize,
+    n_ch:     usize,
+    sfreq:    f32,
+    window_s: f64,
+    /// Absolute index of the next bin to compute; every bin below it is already in the
+    /// ring (or has aged out of it).
+    next_bin: usize,
+    /// Per-bin min / max, indexed `[ch * p + slot]`.
+    lo:       Vec<f32>,
+    hi:       Vec<f32>,
+    /// Per-bin validity (a bin with any dropped sample is invalid), indexed by slot.
+    valid:    Vec<bool>,
+}
+
+impl SweepScope {
+    pub fn new() -> Self {
+        Self { r: 0, p: 0, n_ch: 0, sfreq: 0.0, window_s: 0.0, next_bin: 0,
+               lo: Vec::new(), hi: Vec::new(), valid: Vec::new() }
+    }
+
+    /// Bin width and page length for a window/point budget.  `R` is chosen so a page of
+    /// `window_s` fills the point budget; `P` is how many such bins span the page.
+    fn geometry(sfreq: f32, window_s: f64, target_points: usize) -> (usize, usize) {
+        let win_samples = (window_s * sfreq as f64).ceil().max(1.0) as usize;
+        let bins        = (target_points / 2).max(1);
+        let r           = win_samples.div_ceil(bins).max(1);
+        let p           = win_samples.div_ceil(r).max(1);
+        (r, p)
+    }
+
+    /// Bring the ring up to date with `src`, computing only the bins that have newly
+    /// completed.  A change of geometry (window, rate, channel count, or the point
+    /// budget after a resize) invalidates every bin, so the ring is rebuilt from the
+    /// source's retained history.
+    ///
+    /// Returns `false` when there is nothing to show yet (no complete bin).
+    pub fn update<S: SignalSource + ?Sized>(
+        &mut self,
+        src:           &S,
+        window_s:      f64,
+        target_points: usize,
+    ) -> bool {
+        let sfreq = src.sfreq();
+        let n_ch  = src.channel_names().len();
+        if sfreq <= 0.0 || n_ch == 0 {
+            return false;
+        }
+        let (r, p) = Self::geometry(sfreq, window_s, target_points);
+
+        // Geometry change → every bin boundary moved; start over.  `next_bin` rewinds to
+        // the oldest bin still on the page so the rebuild refills it from the ring.
+        let stale = r != self.r || p != self.p || n_ch != self.n_ch
+                 || sfreq != self.sfreq || window_s != self.window_s;
+        if stale {
+            self.r = r; self.p = p; self.n_ch = n_ch;
+            self.sfreq = sfreq; self.window_s = window_s;
+            self.lo    = vec![0.0; n_ch * p];
+            self.hi    = vec![0.0; n_ch * p];
+            self.valid = vec![false; p];
+            let complete = src.n_samples() / r;
+            self.next_bin = complete.saturating_sub(p);
+        }
+
+        // Only *complete* bins are committed: a partial trailing bin would have to be
+        // recomputed as it fills, which is exactly the redundant work being avoided.  The
+        // head therefore lags by < R samples — sub-pixel, since R is chosen as ~1 bin per
+        // pixel column.
+        let complete = src.n_samples() / r;
+        // Never compute more than a page's worth (a long stall must not replay history).
+        let first = self.next_bin.max(complete.saturating_sub(p));
+        if complete <= first {
+            return self.next_bin > 0;
+        }
+
+        // One read for the whole new span (the padded ring makes this a contiguous copy),
+        // then reduce it bin by bin.
+        let (i0, i1) = (first * r, complete * r);
+        let raw   = src.read_raw(i0, i1);
+        let valid = src.sample_valid(i0, i1);
+
+        for b in first..complete {
+            let slot = b % p;
+            let off  = (b - first) * r;
+            for ch in 0..n_ch {
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                if let Some(src_ch) = raw.get(ch) {
+                    for &v in &src_ch[off..(off + r).min(src_ch.len())] {
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                    }
+                }
+                if !lo.is_finite() { lo = 0.0; hi = 0.0; }
+                self.lo[ch * p + slot] = lo;
+                self.hi[ch * p + slot] = hi;
+            }
+            // A bin is valid only if every raw sample in it is (one dropped sample taints
+            // the min/max it helped produce — the same rule as `io::view_valid`).
+            self.valid[slot] = valid.as_ref()
+                .is_none_or(|v| v[off..(off + r).min(v.len())].iter().all(|&ok| ok));
+        }
+        self.next_bin = complete;
+        self.next_bin > 0
+    }
+
+    /// Materialize the page as an ordinary `PlotCache` — ascending in time, min/max pair
+    /// per bin, exactly the shape the normal decode produces, so `ui::plot` and every
+    /// analysis consumer stay unchanged.  This is the cheap part: an O(points) copy of
+    /// the already-computed bins, not a reduction over the raw window.
+    pub fn materialize(
+        &self,
+        names:            &[String],
+        duration_s:       f64,
+        fixed_row_height: Option<f64>,
+    ) -> PlotCache {
+        let (r, p) = (self.r, self.p);
+        let count  = self.next_bin.min(p);              // bins actually on the page
+        let first  = self.next_bin - count;             // oldest bin still held
+        let inv_sf = 1.0 / self.sfreq as f64;
+
+        let mut timestamps = Vec::with_capacity(count * 2);
+        let mut valid      = Vec::with_capacity(count * 2);
+        let mut any_gap    = false;
+        for j in 0..count {
+            let b    = first + j;
+            let slot = b % p;
+            // Bin centre, matching `io::view_timestamps`.
+            let t = (b * r) as f64 * inv_sf + (r as f64 - 1.0) * 0.5 * inv_sf;
+            timestamps.push(t); timestamps.push(t);     // the min point and the max point
+            let ok = self.valid[slot];
+            any_gap |= !ok;
+            valid.push(ok); valid.push(ok);
+        }
+
+        let traces_uv: Vec<Vec<f64>> = (0..self.n_ch).map(|ch| {
+            let mut out = Vec::with_capacity(count * 2);
+            for j in 0..count {
+                let slot = (first + j) % p;
+                out.push(self.lo[ch * p + slot] as f64);
+                out.push(self.hi[ch * p + slot] as f64);
+            }
+            out
+        }).collect();
+
+        let mut cache = super::assemble_cache(
+            names, timestamps, traces_uv, self.sfreq, duration_s, fixed_row_height);
+        // Empty = all valid; only pay for the flags when something actually dropped.
+        if any_gap {
+            cache.valid = valid;
+        }
+        cache
+    }
+}
+
+impl Default for SweepScope {
+    fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::live::{LiveRing, LiveSource};
+    use std::sync::{Arc, Mutex};
+
+    /// A source of `n` ramp samples at 10 Hz, one channel.
+    fn source(n: usize) -> (LiveSource, Arc<Mutex<LiveRing>>) {
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], 10.0, 100.0)));
+        let src  = LiveSource::new(ring.clone());
+        push(&ring, 0, n);
+        (src, ring)
+    }
+    fn push(ring: &Arc<Mutex<LiveRing>>, from: usize, n: usize) {
+        let chunk: Vec<f32> = (from..from + n).map(|i| i as f32).collect();
+        ring.lock().unwrap().push(&[chunk]);
+    }
+
+    /// Bins are anchored to the absolute sample index, so a bin's value never changes
+    /// once computed — that permanence is what makes the incremental update sound.
+    ///
+    /// Asserted on the ring itself, not on the materialized cache: `assemble_cache`
+    /// mean-subtracts, and the window's mean moves as new bins arrive, so the *cache*
+    /// legitimately shifts even though the bins behind it do not.  (Exactly as it does
+    /// for a file's normal decode.)
+    #[test]
+    fn bins_are_globally_aligned_and_stable() {
+        let (src, ring) = source(40);          // 40 samples, values 0..40
+        let mut sc = SweepScope::new();
+        // 10 s window at 10 Hz = 100 samples; budget 20 points → 10 bins → R = 10.
+        assert!(sc.update(&src, 10.0, 20));
+        assert_eq!((sc.r, sc.p), (10, 10));
+        assert_eq!(sc.next_bin, 4);                       // 4 complete bins so far
+
+        // Bin 0 = samples 0..10 → min 0, max 9;  bin 3 = samples 30..40 → 30, 39.
+        assert_eq!((sc.lo[0], sc.hi[0]), (0.0, 9.0));
+        assert_eq!((sc.lo[3], sc.hi[3]), (30.0, 39.0));
+        let before: Vec<f32> = sc.lo[..4].iter().chain(sc.hi[..4].iter()).copied().collect();
+
+        // More samples arrive: the already-computed bins keep their exact values, and
+        // only the new ones are added.
+        push(&ring, 40, 20);
+        assert!(sc.update(&src, 10.0, 20));
+        assert_eq!(sc.next_bin, 6);
+        let after: Vec<f32> = sc.lo[..4].iter().chain(sc.hi[..4].iter()).copied().collect();
+        assert_eq!(before, after, "an already-computed bin must never change");
+        assert_eq!((sc.lo[5], sc.hi[5]), (50.0, 59.0));   // the newly-completed bin
+
+        // And the materialized cache carries all 6 bins (min/max pair each).
+        let c = sc.materialize(&["a".into()], 6.0, Some(100.0));
+        assert_eq!(c.timestamps.len(), 6 * 2);
+    }
+
+    /// Only the newly-completed bins are computed; a partial trailing bin waits.
+    #[test]
+    fn partial_trailing_bin_is_not_committed() {
+        let (src, ring) = source(25);          // R = 10 → 2 complete bins, 5 samples over
+        let mut sc = SweepScope::new();
+        sc.update(&src, 10.0, 20);
+        assert_eq!(sc.next_bin, 2);
+
+        push(&ring, 25, 4);                    // 29 samples → still only 2 complete bins
+        sc.update(&src, 10.0, 20);
+        assert_eq!(sc.next_bin, 2, "a partial bin must not be committed");
+
+        push(&ring, 29, 1);                    // 30 → the third bin completes
+        sc.update(&src, 10.0, 20);
+        assert_eq!(sc.next_bin, 3);
+    }
+
+    /// The page is a ring: it holds the last `P` bins, dropping the oldest.
+    #[test]
+    fn page_holds_only_the_last_p_bins() {
+        let (src, _r) = source(250);           // 25 bins of 10, page holds 10
+        let mut sc = SweepScope::new();
+        sc.update(&src, 10.0, 20);
+        assert_eq!((sc.p, sc.next_bin), (10, 25));
+
+        let c = sc.materialize(&["a".into()], 25.0, Some(100.0));
+        assert_eq!(c.timestamps.len(), 10 * 2, "page = P bins");
+        // Oldest retained bin is 15 (samples 150..160) → its centre is t = 15.45 s.
+        let t0 = 150.0 / 10.0 + (10.0 - 1.0) * 0.5 / 10.0;
+        assert!((c.timestamps[0] - t0).abs() < 1e-9, "oldest bin at {}", c.timestamps[0]);
+    }
+
+    /// A geometry change (here: the point budget, i.e. a pane resize) rebuilds the ring
+    /// rather than mixing bins of two different widths.
+    #[test]
+    fn geometry_change_rebuilds() {
+        let (src, _r) = source(100);
+        let mut sc = SweepScope::new();
+        sc.update(&src, 10.0, 20);             // R = 10
+        assert_eq!(sc.r, 10);
+
+        sc.update(&src, 10.0, 100);            // budget 100 → 50 bins → R = 2
+        assert_eq!(sc.r, 2);
+        let c = sc.materialize(&["a".into()], 10.0, Some(100.0));
+        // 100 samples / R=2 = 50 bins, and the page holds P = 50 → all of them.
+        assert_eq!(c.timestamps.len(), 50 * 2);
+    }
+
+    /// A dropped-sample gap taints the bins it falls in, and only those.
+    #[test]
+    fn dropped_samples_invalidate_their_bins() {
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], 10.0, 100.0)));
+        let src  = LiveSource::new(ring.clone());
+        push(&ring, 0, 10);                    // bin 0: all real
+        ring.lock().unwrap().push_gap(10);     // bin 1: entirely filler
+        push(&ring, 20, 10);                   // bin 2: all real
+
+        let mut sc = SweepScope::new();
+        sc.update(&src, 10.0, 20);             // R = 10
+        let c = sc.materialize(&["a".into()], 3.0, Some(100.0));
+        // Two points per bin; bin 1's pair is invalid, its neighbours are fine.
+        assert_eq!(c.valid, vec![true, true, false, false, true, true]);
+    }
+}

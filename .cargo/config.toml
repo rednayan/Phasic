@@ -1,0 +1,14 @@
+# Build environment for this workspace.
+#
+# The `lsl` feature (real-time Lab Streaming Layer ingest) pulls the `lsl` crate,
+# which vendors + compiles an old liblsl/Boost from C++ at build time.  That old
+# Boost has `#if PTHREAD_STACK_MIN > 0`, which breaks on glibc >= 2.34 where
+# PTHREAD_STACK_MIN is a runtime `sysconf`, not a compile-time constant — so the
+# C++ build fails on modern Linux.  Defining it here restores a compile-time value
+# and lets `cargo build --features lsl` succeed.
+#
+# Harmless to the default (no-feature) build: it compiles no C++, so these flags
+# are simply unused.  Remove once the vendored liblsl is refreshed / replaced.
+[env]
+CFLAGS   = "-DPTHREAD_STACK_MIN=16384"
+CXXFLAGS = "-DPTHREAD_STACK_MIN=16384"

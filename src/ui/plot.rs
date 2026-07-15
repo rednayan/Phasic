@@ -5,7 +5,7 @@
 
 use super::{theme, AppCmd, N_VISIBLE};
 use crate::data::PlotCache;
-use crate::format::{format_time, format_uv};
+use crate::format::format_time;
 use eframe::egui;
 
 /// A marker as handed to the plot for drawing + hit-testing (id-carrying so the
@@ -35,6 +35,11 @@ pub struct PlotState<'a> {
     pub view_width: f64,
     pub amplitude: f64,
     pub uv_per_div: f64,
+    /// The scale-bar caption: what one row means, in each group's own unit.  One line for
+    /// a single-modality document ("50 µV/div"); one line *per group* when several share
+    /// the plot ("accel  0.5 g/div" / "gyro  500 °/s/div") — the bar is one row tall and
+    /// every group is normalised to a row, so a single bar still describes them all.
+    pub scale_label: &'a str,
     pub annotations: &'a [PlotMarker<'a>],
     /// What a plot-body drag does (annotate span / crop select / pan).
     pub mode: super::PlotMode,
@@ -49,8 +54,20 @@ pub struct PlotState<'a> {
     // ── Projected channels (on-screen rows) + scrollbar state ─────────────────
     /// On-screen rows → source channel index (into `cache.traces`).
     pub vis_src: &'a [usize],
-    /// On-screen rows → stacking offset (µV).
+    /// On-screen rows → stacking offset (in the reference group's unit).
     pub vis_offset: &'a [f64],
+    /// On-screen rows → display gain, so each channel *group* sits on its own vertical
+    /// scale (an accelerometer and a gyroscope in one stream are otherwise unreadable
+    /// together — the smaller becomes a flat line).  All 1.0 for a single-modality
+    /// document, i.e. every file.
+    pub vis_gain:   &'a [f64],
+    /// On-screen rows → channel group ("accel", "gyro", …).  Empty for a single-modality
+    /// document, which then draws exactly as it always has: no group rules, one colour.
+    pub vis_group:  &'a [String],
+    /// On-screen rows → trace colour.  Per-axis (x/y/z → red/green/blue) once several
+    /// groups share a document, because three identical lines stacked together cannot be
+    /// told apart — the whole difficulty of reading motion data.
+    pub vis_color:  &'a [egui::Color32],
     /// On-screen rows → display name.
     pub vis_names: &'a [String],
     pub n_total: usize,
@@ -59,14 +76,25 @@ pub struct PlotState<'a> {
     pub ch_scroll_f: f64,
     pub duration_s: f64,
     pub zoomed_in: bool,
+    /// Sweep (oscilloscope) mode: the window is a fixed page and the live write head
+    /// wraps across it.  Samples *older* than `view_x0` (the page start) are the
+    /// previous page's ink and are drawn shifted one page right — i.e. the stale
+    /// region ahead of the head — so only the newest ink moves.  `false` = the window
+    /// scrolls and every sample draws at its true time.
+    pub sweep: bool,
+    /// Shared GL resources for the GPU trace layer.  `Some` → traces are drawn by
+    /// the `plot_gl` paint-callback (with a CPU fallback if GL is unavailable);
+    /// `None` → always the CPU polyline painter.
+    pub gl: Option<&'a super::plot_gl::GlCell>,
 }
 
 pub enum PlotContent<'a> {
     Error(&'a str),
-    /// No cache yet: `loading` distinguishes "first load in progress" from
-    /// "no file chosen".
+    /// No cache yet.  `busy: Some(msg)` shows a spinner with that caption — a file
+    /// loading, or a live stream connected but not yet delivering data.  `None` is the
+    /// empty-app placeholder ("open a file").
     Idle {
-        loading: bool,
+        busy: Option<&'a str>,
     },
     Ready(&'a PlotState<'a>),
 }
@@ -90,9 +118,9 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
             });
             AppCmd::default()
         }
-        PlotContent::Idle { loading } => {
-            if loading {
-                super::loading::Busy::new("Loading").centered(ui, ui.max_rect());
+        PlotContent::Idle { busy } => {
+            if let Some(msg) = busy {
+                super::loading::Busy::new(msg).centered(ui, ui.max_rect());
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -157,15 +185,38 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     let y_range = s.y_hi - s.y_lo;
     if y_range > 0.0 {
         let lp = ui.painter_at(labels_rect);
-        for (name, &off) in s.vis_names.iter().zip(s.vis_offset.iter()) {
-            let frac = ((s.y_hi - off) / y_range) as f32;
-            let y = plot_rect.top() + frac * plot_rect.height();
+        let row_y = |off: f64| -> f32 {
+            plot_rect.top() + ((s.y_hi - off) / y_range) as f32 * plot_rect.height()
+        };
+        for (k, (name, &off)) in s.vis_names.iter().zip(s.vis_offset.iter()).enumerate() {
+            let y = row_y(off);
+            // Tint the channel name with its trace colour, so the label and the line it
+            // names are unmistakably the same thing — the cheapest possible legend.
             lp.text(
                 egui::pos2(labels_rect.right() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
                 name,
                 egui::FontId::proportional(theme::text::CHANNEL),
-                theme::TEXT,
+                s.vis_color.get(k).copied().unwrap_or(theme::TEXT),
+            );
+        }
+
+        // ── Group headers ────────────────────────────────────────────────────────
+        // Once several sensors share a pane (accel / gyro / mag / orientation), the rows
+        // need to read as blocks rather than one undifferentiated stack.  Name each group
+        // at its first row, in the gutter.  Absent for a single-modality document.
+        for k in 0..s.vis_group.len() {
+            let g = &s.vis_group[k];
+            if g.is_empty() || (k > 0 && s.vis_group[k - 1] == *g) {
+                continue;                          // not the first row of its group
+            }
+            let y = row_y(s.vis_offset[k]) - theme::text::CHANNEL * 0.9;
+            lp.text(
+                egui::pos2(labels_rect.left() + 6.0, y),
+                egui::Align2::LEFT_CENTER,
+                g.to_uppercase(),
+                egui::FontId::proportional(theme::text::SMALL - 1.0),
+                theme::GROUP_LABEL,
             );
         }
     }
@@ -279,65 +330,233 @@ fn draw_plot(
         );
         if k + 1 < n_vis {
             let sy = to_px_y((off + s.vis_offset[k + 1]) * 0.5);
+            // A *group* boundary (accel → gyro, …) draws a stronger rule than an ordinary
+            // inter-channel separator, so several sensors on one pane read as distinct
+            // blocks rather than one undifferentiated stack.  Single-modality documents
+            // have no groups, so every separator stays exactly as it was.
+            let boundary = s.vis_group.get(k)
+                .zip(s.vis_group.get(k + 1))
+                .is_some_and(|(a, b)| !a.is_empty() && a != b);
+            let stroke = if boundary {
+                egui::Stroke::new(2.0, theme::GROUP_RULE)
+            } else {
+                egui::Stroke::new(1.5, theme::SEPARATOR)
+            };
             painter.line_segment(
                 [
                     egui::pos2(plot_rect.left(), sy),
                     egui::pos2(plot_rect.right(), sy),
                 ],
-                egui::Stroke::new(1.5, theme::SEPARATOR),
+                stroke,
             );
         }
     }
 
-    // Vertical cursor line.
-    if let Some(hover_pos) = ctx.pointer_hover_pos() {
-        if plot_rect.contains(hover_pos) {
-            painter.line_segment(
-                [
-                    egui::pos2(hover_pos.x, plot_rect.top()),
-                    egui::pos2(hover_pos.x, plot_rect.bottom()),
-                ],
-                egui::Stroke::new(1.0, theme::CURSOR),
-            );
-            ctx.request_repaint();
-        }
-    }
-
-    // Signal polylines — projected rows; only points within the visible window.
-    for k in 0..n_vis {
-        let src = s.vis_src[k];
-        let offset = s.vis_offset[k];
-
-        // Dimmed original ghost underneath (ASR cleaned-vs-original comparison).
-        if let Some(g) = s.ghost {
-            if let Some(gtrace) = g.traces.get(src) {
-                let gts = &g.timestamps;
-                let i0 = gts.partition_point(|&t| t < x0).saturating_sub(1);
-                let i1 = (gts.partition_point(|&t| t <= x1) + 1).min(gts.len());
-                let gpts: Vec<egui::Pos2> = gts[i0..i1]
-                    .iter()
-                    .zip(gtrace[i0..i1].iter())
-                    .map(|(&t, &v)| egui::pos2(to_px_x(t), to_px_y(v * amp + offset)))
-                    .collect();
-                if gpts.len() >= 2 {
-                    painter.add(egui::Shape::line(gpts, egui::Stroke::new(1.0, theme::GHOST)));
-                }
+    // Vertical hover cursor — the pointer's time read-out.  Suppressed while sweeping:
+    // the write head is already a moving vertical line (two would just compete), and
+    // the pointer no longer selects anything there — a sweeping plot feeds its topomap
+    // from the head, not the pointer.  Pausing (Follow off) leaves sweep and brings the
+    // cursor back for scrubbing.
+    if !s.sweep {
+        if let Some(hover_pos) = ctx.pointer_hover_pos() {
+            if plot_rect.contains(hover_pos) {
+                painter.line_segment(
+                    [
+                        egui::pos2(hover_pos.x, plot_rect.top()),
+                        egui::pos2(hover_pos.x, plot_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, theme::CURSOR),
+                );
+                ctx.request_repaint();
             }
         }
+    }
 
-        let ts = &cache.timestamps;
-        let trace = &cache.traces[src];
-        let i_start = ts.partition_point(|&t| t < x0).saturating_sub(1);
-        let i_end = (ts.partition_point(|&t| t <= x1) + 1).min(ts.len());
-        let points: Vec<egui::Pos2> = ts[i_start..i_end]
-            .iter()
-            .zip(trace[i_start..i_end].iter())
-            .map(|(&t, &v)| egui::pos2(to_px_x(t), to_px_y(v * amp + offset)))
-            .collect();
-        if points.len() >= 2 {
-            // Cleaned trace pops in the ASR accent when a ghost is shown.
-            let color = if s.ghost.is_some() { theme::ASR_CLEAN } else { theme::TRACE };
-            painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
+    // ── Signal traces — GPU (`plot_gl`) with a CPU polyline fallback ───────────
+    // Both paths draw the same min/max-envelope points over the visible window;
+    // only the *draw* differs.  Ghost (ASR original) underneath, cleaned/plain
+    // trace on top.  `drew_gl == false` when GL is absent/failed → CPU below.
+    let main_color = if s.ghost.is_some() { theme::ASR_CLEAN } else { theme::TRACE };
+    let ts = &cache.timestamps;
+    let win = |t: &[f64]| -> (usize, usize) {
+        let i0 = t.partition_point(|&v| v < x0).saturating_sub(1);
+        let i1 = (t.partition_point(|&v| v <= x1) + 1).min(t.len());
+        (i0, i1)
+    };
+
+    // Split `[i0, i1)` into the runs of *valid* points — the maximal stretches backed by
+    // real samples.  A live stream that dropped data has filler in the gap; drawing a
+    // line across it would fabricate signal, so each run is emitted separately and the
+    // trace simply breaks over the hole.  `cache.valid` empty = all valid (every file),
+    // in which case this is one run and costs nothing.
+    let runs = |valid: &[bool], i0: usize, i1: usize| -> Vec<(usize, usize)> {
+        if valid.is_empty() {
+            return vec![(i0, i1)];
+        }
+        let mut out = Vec::new();
+        let mut i = i0;
+        while i < i1 {
+            while i < i1 && !valid.get(i).copied().unwrap_or(true) { i += 1; }
+            let start = i;
+            while i < i1 && valid.get(i).copied().unwrap_or(true) { i += 1; }
+            if i > start {
+                out.push((start, i));
+            }
+        }
+        out
+    };
+
+    let drew_gl = s.gl.is_some_and(|cell| {
+        // Vertex times are relative to this epoch — the decoded window's start, which
+        // is stable while the cache is (unlike the viewport), so the buffer survives a
+        // pan.  Keeping it relative also keeps `f32` precise on long recordings.
+        let epoch = ts.first().copied().unwrap_or(0.0);
+        // Emit one channel.  In sweep mode the slice straddles the page boundary
+        // (`x0`): samples before it belong to the *previous* page and are redrawn one
+        // page (`x1 - x0`) to the right — the stale ink ahead of the write head — while
+        // the rest draws at its true time.  Emitting them as two separate strips is
+        // also what breaks the wrap seam: no segment ever joins the right edge back to
+        // the left.  Outside sweep it's a single unshifted strip.
+        let page = x1 - x0;
+        // Sweep decodes exactly the trailing page-width, and its stale samples sit
+        // *before* `x0` — so take the slice whole rather than clipping it to the view.
+        let slice = |t: &[f64]| -> (usize, usize) { if s.sweep { (0, t.len()) } else { win(t) } };
+        // Emit one channel: each run of real (non-dropped) samples becomes its own
+        // strip, so the trace breaks over a dropout; and in sweep each run is further
+        // split at the page boundary, the earlier part redrawn one page right as the
+        // stale ink ahead of the write head (which is also what breaks the wrap seam).
+        let emit = |verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>,
+                    t: &[f64], v: &[f64], valid: &[bool], i0: usize, i1: usize, off: f64, gain: f64| {
+            for (a, b) in runs(valid, i0, i1) {
+                let (t, v) = (&t[a..b], &v[a..b]);
+                if s.sweep {
+                    let cut = t.partition_point(|&x| x < x0);
+                    push_strip(verts, chans, &t[..cut], &v[..cut], epoch, off, gain, page); // stale
+                    push_strip(verts, chans, &t[cut..], &v[cut..], epoch, off, gain, 0.0);  // fresh
+                } else {
+                    push_strip(verts, chans, t, v, epoch, off, gain, 0.0);
+                }
+            }
+        };
+
+        let mut passes: Vec<super::plot_gl::Pass> = Vec::new();
+        // Ghost pass (ASR original), if shown — drawn first so it sits underneath.
+        if let Some(g) = s.ghost {
+            let (mut verts, mut chans) = (Vec::new(), Vec::new());
+            let (i0, i1) = slice(&g.timestamps);
+            for k in 0..n_vis {
+                if let Some(gt) = g.traces.get(s.vis_src[k]) {
+                    emit(&mut verts, &mut chans, &g.timestamps, gt, &g.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
+                }
+            }
+            passes.push(super::plot_gl::Pass { color: rgba(theme::GHOST), verts, chans });
+        }
+        // Main traces, batched by colour — one pass per distinct colour (a plain EEG
+        // document has exactly one, so this collapses to what it always did; a multi-modal
+        // one gets a pass per axis, keeping the draw-call count at 3–4 rather than one per
+        // channel).
+        let (i0, i1) = slice(ts);
+        let mut by_color: Vec<(egui::Color32, Vec<f32>, Vec<super::plot_gl::Chan>)> = Vec::new();
+        for k in 0..n_vis {
+            let col = row_color(s, k, main_color);
+            let idx = match by_color.iter().position(|(c, _, _)| *c == col) {
+                Some(i) => i,
+                None => { by_color.push((col, Vec::new(), Vec::new())); by_color.len() - 1 }
+            };
+            let (_, verts, chans) = &mut by_color[idx];
+            let tr = &cache.traces[s.vis_src[k]];
+            emit(verts, chans, ts, tr, &cache.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
+        }
+        for (col, verts, chans) in by_color {
+            passes.push(super::plot_gl::Pass { color: rgba(col), verts, chans });
+        }
+
+        // Pan / gain / stacking are all uniforms now — the vertices stay raw.
+        let xf = super::plot_gl::Xform {
+            x0:     (x0 - epoch) as f32,
+            x_span: (x1 - x0) as f32,
+            y_lo:   y_lo as f32,
+            y_hi:   y_hi as f32,
+            amp:    amp as f32,
+        };
+        super::plot_gl::draw(painter, plot_rect, cell, xf, passes)
+    });
+
+    if !drew_gl {
+        let page = x1 - x0;
+        // Mirror the GPU path exactly (including the sweep page-shift + seam break), so
+        // the fallback is a pixel-for-pixel stand-in rather than a different plot.
+        let line = |t: &[f64], v: &[f64], valid: &[bool], i0: usize, i1: usize,
+                    offset: f64, gain: f64, stroke: egui::Stroke| {
+            let run = |t: &[f64], v: &[f64], shift: f64| {
+                let pts: Vec<egui::Pos2> = t.iter().zip(v.iter())
+                    .map(|(&t, &v)| egui::pos2(to_px_x(t + shift), to_px_y(v * amp * gain + offset)))
+                    .collect();
+                if pts.len() >= 2 {
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+            };
+            for (a, b) in runs(valid, i0, i1) {
+                let (t, v) = (&t[a..b], &v[a..b]);
+                if s.sweep {
+                    let cut = t.partition_point(|&x| x < x0);
+                    run(&t[..cut], &v[..cut], page); // stale ink (previous page)
+                    run(&t[cut..], &v[cut..], 0.0);  // fresh ink
+                } else {
+                    run(t, v, 0.0);
+                }
+            }
+        };
+
+        for k in 0..n_vis {
+            let src = s.vis_src[k];
+            let offset = s.vis_offset[k];
+            let gain = s.vis_gain[k];
+
+            // Dimmed original ghost underneath (ASR cleaned-vs-original comparison).
+            if let Some(g) = s.ghost {
+                if let Some(gtrace) = g.traces.get(src) {
+                    let (i0, i1) = if s.sweep { (0, g.timestamps.len()) } else { win(&g.timestamps) };
+                    line(&g.timestamps, gtrace, &g.valid, i0, i1, offset, gain,
+                        egui::Stroke::new(1.0, theme::GHOST));
+                }
+            }
+
+            let trace = &cache.traces[src];
+            let (i0, i1) = if s.sweep { (0, ts.len()) } else { win(ts) };
+            line(ts, trace, &cache.valid, i0, i1, offset, gain,
+                egui::Stroke::new(1.5, row_color(s, k, main_color)));
+        }
+    }
+
+    // Sweep write head — the scope cursor at the newest sample, marking where fresh ink
+    // is being laid down and (to its right) where the previous page's stale ink still
+    // stands.  Styled as a *data* marker (bright, opaque, in the gold accent), not like
+    // the pointer's faint grey hover cursor — the two are easy to confuse otherwise.  A
+    // short glow ahead of it (over the ink about to be overwritten) gives the sweep a
+    // direction of travel.
+    if s.sweep {
+        if let Some(&head) = ts.last() {
+            let (l, r) = (plot_rect.left(), plot_rect.right());
+            let hx = to_px_x(head);
+            if hx >= l && hx <= r {
+                let glow_w = 10.0_f32;
+                let glow_r = (hx + glow_w).min(r);
+                if glow_r > hx {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(hx, plot_rect.top()),
+                            egui::pos2(glow_r, plot_rect.bottom()),
+                        ),
+                        0.0,
+                        theme::SWEEP_GLOW,
+                    );
+                }
+                painter.line_segment(
+                    [egui::pos2(hx, plot_rect.top()), egui::pos2(hx, plot_rect.bottom())],
+                    egui::Stroke::new(1.5, theme::SWEEP_HEAD),
+                );
+            }
         }
     }
 
@@ -474,20 +693,20 @@ fn draw_plot(
             stroke,
         );
         // Label to the right of the bar's midpoint — faux-bold by double drawing.
-        let sb_text = format_uv(s.uv_per_div);
+        let sb_text = s.scale_label;
         let sb_font = egui::FontId::proportional(theme::text::SCALE_BAR);
         let lbl = egui::pos2(bar_x + cap + 4.0, (bar_top + bar_bot) * 0.5);
         painter.text(
             lbl + egui::vec2(0.7, 0.0),
             egui::Align2::LEFT_CENTER,
-            &sb_text,
+            sb_text,
             sb_font.clone(),
             theme::TEXT,
         );
         painter.text(
             lbl,
             egui::Align2::LEFT_CENTER,
-            &sb_text,
+            sb_text,
             sb_font,
             theme::TEXT,
         );
@@ -495,9 +714,30 @@ fn draw_plot(
 
     // ── Interactions ─────────────────────────────────────────────────────────
     let plot_width = plot_rect.width() as f64;
-    let time_at = |sx: f32| -> f64 { x0 + (sx as f64 - plot_rect.left() as f64) / pw * (x1 - x0) };
-    // Report the hovered time (for a topomap of this file to sample at).
-    if let Some(hp) = ctx.pointer_hover_pos() {
+    // Feed the viewport width back so the next decode can size its point budget to it.
+    cmd.plot_px_w = Some(plot_rect.width());
+    // Screen x → the *true data time* under it.  In sweep mode the page position is not
+    // the data time: everything to the right of the write head is the previous page's
+    // ink, standing one page (`x1 - x0`) later on screen than it actually occurred.  So
+    // pixels past the head map back a page.  Every consumer below (hover→topomap,
+    // annotation placement, crop edges) goes through here, so they all agree.
+    let sweep_head = s.sweep.then(|| ts.last().copied()).flatten();
+    let time_at = |sx: f32| -> f64 {
+        let t = x0 + (sx as f64 - plot_rect.left() as f64) / pw * (x1 - x0);
+        match sweep_head {
+            Some(head) if t > head => t - (x1 - x0), // stale ink: one page back
+            _ => t,
+        }
+    };
+    // Time a topomap / spectrum of this file samples at.  A sweeping live plot reports
+    // the **write head** — the newest sample — so those views animate at "now" rather
+    // than tracking the pointer: in a live scope the interesting instant is always the
+    // present, and hovering over the stale ink ahead of the head is a meaningless
+    // gesture (which is also why the hover cursor is suppressed in sweep).  Any other
+    // plot reports the hovered time, so the user can scrub the past.
+    if let Some(head) = sweep_head {
+        cmd.hover_time = Some(head.clamp(0.0, s.duration_s));
+    } else if let Some(hp) = ctx.pointer_hover_pos() {
         if plot_rect.contains(hp) {
             cmd.hover_time = Some(time_at(hp.x).clamp(0.0, s.duration_s));
         }
@@ -613,6 +853,49 @@ fn draw_plot(
             }
         }
     }
+}
+
+/// Append one channel's window slice to the shared GL pass buffers as **raw points**,
+/// plus its `Chan` entry.  That's the whole job: `plot_gl` draws each consecutive pair
+/// as an instanced capsule and derives all the geometry (width, round joins, round
+/// caps) in the shader, so there is nothing to tessellate here.
+///
+/// The points are raw: `x = t + t_shift - epoch` (seconds, kept relative so `f32` stays
+/// precise on long recordings) and `y = v` (mean-subtracted µV, *no* gain, *no*
+/// stacking offset).  The shader applies pan / gain / offset from uniforms, so this
+/// buffer is viewport-independent and survives a pan or gain change untouched.
+/// `t_shift` moves a run bodily along the time axis — used by sweep mode to redraw the
+/// previous page's stale ink one page to the right.
+#[allow(clippy::too_many_arguments)]
+fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>, ts: &[f64], vals: &[f64], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
+    let n = ts.len().min(vals.len());
+    if n < 2 {
+        return;
+    }
+    let first = (verts.len() / super::plot_gl::VERT_STRIDE) as i32;
+    for i in 0..n {
+        verts.push((ts[i] + t_shift - epoch) as f32);
+        verts.push(vals[i] as f32);
+    }
+    // `count` is a point count; the draw issues `count - 1` segment instances.
+    chans.push(super::plot_gl::Chan {
+        first, count: n as i32, offset: offset as f32, gain: gain as f32,
+    });
+}
+
+/// The colour of on-screen row `k`.  A multi-modal document colours by axis (so the three
+/// lines of a sensor are distinguishable); everything else — every EEG file — keeps the
+/// single trace colour, including the ASR-cleaned accent when a ghost is shown.
+fn row_color(s: &PlotState<'_>, k: usize, main: egui::Color32) -> egui::Color32 {
+    if s.ghost.is_some() {
+        return main;                       // ASR comparison owns the colour channel
+    }
+    s.vis_color.get(k).copied().unwrap_or(main)
+}
+
+/// egui premultiplied `Color32` → normalized `[f32; 4]` for a GL colour uniform.
+fn rgba(c: egui::Color32) -> [f32; 4] {
+    [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }
 
 /// Vertical channel scrollbar within `rect`.

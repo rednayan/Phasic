@@ -16,6 +16,7 @@ pub mod montage;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
 pub mod recipe;
+pub mod signal;
 pub mod topo;
 pub mod ui;
 

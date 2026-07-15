@@ -26,9 +26,49 @@ pub(crate) struct Document {
     /// In-flight background overview build: (cleaned overview, optional original
     /// overview for the ASR ghost).
     pub(crate) overview_rx:    Option<std::sync::mpsc::Receiver<(PlotCache, Option<PlotCache>)>>,
-    /// Canonical vertical scale (µV per row), fixed by the first decoded window
-    /// so baselines don't shift across views/windows of this file.
+    /// Canonical vertical scale (per row), fixed by the first decoded window so baselines
+    /// don't shift across views/windows of this file.  In the *reference group's* unit —
+    /// for a single-modality document (every file) that is simply µV.
     pub(crate) row_height:     Option<f64>,
+    /// Per-channel display gain putting each channel *group* on its own vertical scale, so
+    /// an accelerometer and a gyroscope in one stream are both readable instead of the
+    /// smaller being a flat line.  Empty ⇒ all 1.0 (a single-modality document, i.e. every
+    /// file — completely unaffected).  Derived once, then held, like `row_height`.
+    pub(crate) ch_gain:        Vec<f64>,
+    /// What one row *means* for each group, in that group's own unit — the scale read-out.
+    pub(crate) group_scales:   Vec<crate::signal::GroupScale>,
+    /// Per-group EMA of the measured spread, parallel to `group_scales` — the smoothing
+    /// state that lets each unbounded group (accel / gyro / mag) auto-range *smoothly*
+    /// while live, instead of freezing at its first window or jittering per frame.
+    pub(crate) group_ema:      Vec<f64>,
+    /// Resolved per-channel semantics (kind / unit / group), cached from the source so the
+    /// plot can colour and label by group without re-resolving each frame.  Empty for a
+    /// plain-EEG document.
+    pub(crate) ch_meta:        Vec<crate::signal::ChannelMeta>,
+    /// Signature of the manual channel-kind overrides the cached `ch_meta` / `ch_gain` were
+    /// built with; when it no longer matches `edits.ch_kinds_sig()`, they re-derive.
+    pub(crate) ch_kinds_sig:   u64,
+    /// Live vertical-scale mode: `true` = slow auto-range (the scale eases to fit the
+    /// streaming signal and steps only when it crosses a round µV/div level);
+    /// `false` = manual (frozen scale, adjusted only via the −/+ gain).  Ignored for
+    /// finite files (always a fixed scale).  Any gain change flips this to manual;
+    /// the live bar's Auto toggle turns it back on.
+    pub(crate) live_scale_auto: bool,
+    /// Smoothed (EMA) amplitude estimate driving the live auto-range; `None` until the
+    /// first live window, and reset when Auto is (re)enabled so it re-fits.
+    pub(crate) live_scale_ema:  Option<f64>,
+    /// Measured live throughput (samples/s), EMA-smoothed — the *actual* delivered rate,
+    /// as opposed to the stream's nominal `sfreq`.  Divergence between the two is the
+    /// clearest sign of a struggling link (as is a rising `lost_samples`).  `None` until
+    /// two frames have been seen.
+    pub(crate) live_rate:       Option<f64>,
+    /// `(n_samples, egui time)` at the previous rate sample, for the delta.
+    pub(crate) live_rate_prev:  Option<(usize, f64)>,
+    /// Desired audio-monitor state for a live audio stream — the UI toggles these; the app
+    /// reconciles the actual `cpal` player to match (`App::poll_audio`).  Ignored for a
+    /// document with no audio channels.
+    pub(crate) audio_playing:   bool,
+    pub(crate) audio_volume:    f32,
     /// Kept for on-demand window decoding when zoomed in (BDF mmap or CSV RAM).
     pub(crate) source:         Option<Arc<dyn crate::io::FiniteSource>>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
@@ -136,6 +176,17 @@ impl Document {
             overview_orig:  None,
             overview_rx:    None,
             row_height:     None,
+            ch_gain:        Vec::new(),
+            group_scales:   Vec::new(),
+            group_ema:      Vec::new(),
+            ch_meta:        Vec::new(),
+            ch_kinds_sig:   0,
+            live_scale_auto: true,
+            live_scale_ema:  None,
+            live_rate:       None,
+            live_rate_prev:  None,
+            audio_playing:   false,
+            audio_volume:    0.7,
             source:         None,
             loading:        Some(rx),
             file_name,
@@ -170,6 +221,40 @@ impl Document {
             asr_rx:           None,
             asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    /// A live-recording document: already backed by a growing [`LiveSource`], with
+    /// no background load and no source annotations (markers arrive live and are
+    /// pushed onto the edit overlay).  On stop the spooled BDF is reopened and
+    /// swapped into `source`, turning this into an ordinary recording.
+    pub(crate) fn live(
+        id:     super::DocId,
+        source: Arc<dyn crate::io::FiniteSource>,
+        name:   String,
+    ) -> Self {
+        let (_tx, rx) = std::sync::mpsc::channel();   // never used; live has no loader
+        let info = crate::ui::FileInfo {
+            name:          name.clone(),
+            format:        source.format(),
+            start_time:    source.start_time(),
+            size_bytes:    0,
+            power_line_hz: None,
+            reference:     None,
+        };
+        Self {
+            source:           Some(source),
+            loading:          None,
+            info:             Some(info),
+            annotations_done: true,        // markers come from the live stream, not a scan
+            ..Self::loading(id, Some(name), None, rx)
+        }
+    }
+
+    /// Whether this document is a live, still-growing recording (backed by a
+    /// `LiveSource`).  Distinguishes the in-progress live session from the ordinary
+    /// file it becomes once stopped and reopened.
+    pub(crate) fn is_live(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.format() == "LIVE")
     }
 
     /// The source every decode consumer should read from: the ASR-cleaned in-memory

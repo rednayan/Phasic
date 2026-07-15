@@ -9,7 +9,24 @@ use crate::dsp::{FilterKind, FilterSpec};
 use crate::montage::MontageSpec;
 use crate::interp::InterpSpec;
 use crate::ica::{IcaModel, IcaSpec};
+use crate::signal::{ChannelKind, ChannelMeta};
 use std::sync::Arc;
+
+/// A manual per-source-channel semantics override.
+///
+/// The inference in `crate::signal` covers devices that publish channel metadata, but
+/// plenty ship bare `Ch1…ChN`, and no amount of guessing can then know which channel is
+/// which.  This is the escape hatch: the user assigns the kind (and, if the default is
+/// wrong, the unit) once, and — being an ordinary edit — it persists, undoes, and applies
+/// offline to the recorded session too.  Sparse: only overridden channels appear.
+#[derive(Clone)]
+pub(crate) struct ChannelKindEdit {
+    /// Source channel index this override applies to.
+    pub src:  usize,
+    pub kind: ChannelKind,
+    /// Display/record unit; empty = the kind's conventional default.
+    pub unit: String,
+}
 
 /// An editable annotation.  Carries a **stable `id`** so selection and drag
 /// survive the re-sort that keeps `Edits::annotations` ordered by onset.
@@ -80,6 +97,9 @@ pub(crate) struct Edits {
     pub next_id:     u64,
     /// Channel projection; `None` until first edited = identity over the source.
     pub channels:    Option<Vec<ChannelEdit>>,
+    /// Manual per-channel semantics overrides (kind / unit), for streams whose channels we
+    /// cannot infer.  Sparse — empty for anything that resolved on its own.
+    pub ch_kinds:    Vec<ChannelKindEdit>,
     /// Named keep-regions, sorted by start.  Empty = export the whole recording;
     /// otherwise export keeps these regions concatenated in time order.
     pub crops:       Vec<CropRegion>,
@@ -232,6 +252,70 @@ impl Edits {
 
     pub fn set_channel_name(&mut self, i: usize, name: String) {
         if let Some(c) = self.channels.as_mut().and_then(|c| c.get_mut(i)) { c.name = name; }
+    }
+
+    // ── Channel semantics overrides ────────────────────────────────────────────
+    /// Set (or replace) a source channel's manual kind/unit override.  An empty `unit`
+    /// means "use the kind's default".
+    pub fn set_channel_kind(&mut self, src: usize, kind: ChannelKind, unit: String) {
+        match self.ch_kinds.iter_mut().find(|e| e.src == src) {
+            Some(e) => { e.kind = kind; e.unit = unit; }
+            None    => self.ch_kinds.push(ChannelKindEdit { src, kind, unit }),
+        }
+    }
+
+    /// Drop a channel's override, letting it fall back to what the stream inferred.
+    pub fn clear_channel_kind(&mut self, src: usize) {
+        self.ch_kinds.retain(|e| e.src != src);
+    }
+
+    /// The override for a source channel, if any.
+    pub fn channel_kind(&self, src: usize) -> Option<&ChannelKindEdit> {
+        self.ch_kinds.iter().find(|e| e.src == src)
+    }
+
+    /// The effective per-channel semantics: the source-inferred `base` with any manual
+    /// overrides layered on top.  A user-set kind carries its own unit (declared, so it
+    /// encodes tightly), and re-derives its group from the chosen kind.
+    pub fn effective_meta(&self, base: &[ChannelMeta]) -> Vec<ChannelMeta> {
+        base.iter().enumerate().map(|(src, m)| {
+            match self.channel_kind(src) {
+                Some(o) => {
+                    // A unit the user actually typed is trusted (encodes tightly); an unset
+                    // one falls back to the kind's default for *display* but stays
+                    // undeclared, so it is encoded generously — the user chose the kind, not
+                    // necessarily the scale, and a wrong tight grid would clip the recording.
+                    let declared = !o.unit.trim().is_empty();
+                    let unit = if declared {
+                        crate::signal::canonical_unit(&o.unit)
+                    } else {
+                        o.kind.default_unit().to_string()
+                    };
+                    ChannelMeta {
+                        name: m.name.clone(),
+                        kind: o.kind,
+                        unit,
+                        unit_declared: declared,
+                        group: o.kind.group().to_string(),
+                    }
+                }
+                None => m.clone(),
+            }
+        }).collect()
+    }
+
+    /// A cheap signature of the override set, so a document can tell when to re-derive its
+    /// cached channel semantics + group scales.
+    pub fn ch_kinds_sig(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;                    // FNV-1a
+        for e in &self.ch_kinds {
+            for b in (e.src as u64).to_le_bytes().iter()
+                .chain(std::slice::from_ref(&(e.kind as u8)))
+                .chain(e.unit.as_bytes()) {
+                h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        h
     }
 
     pub fn toggle_channel(&mut self, i: usize) {
@@ -398,6 +482,68 @@ impl Edits {
             return identity();
         }
         self.visible_projection(source_names.len()).unwrap_or_else(identity)
+    }
+}
+
+#[cfg(test)]
+mod ch_kind_tests {
+    use super::*;
+    use crate::signal::ChannelKind as K;
+
+    fn bare(names: &[&str]) -> Vec<ChannelMeta> {
+        // A stream that published no metadata: everything falls through to Misc.
+        names.iter().map(|n| ChannelMeta::resolve(n, "", "", "")).collect()
+    }
+
+    /// A manual override replaces the inferred kind + group, and — because the user chose
+    /// it — records the unit as declared so it encodes tightly.
+    #[test]
+    fn override_relabels_a_bare_channel() {
+        let base = bare(&["Ch1", "Ch2", "Ch3"]);
+        assert!(base.iter().all(|m| m.kind == K::Misc));   // nothing inferred
+
+        let mut e = Edits::default();
+        e.set_channel_kind(0, K::Accel, "mg".into());
+        let eff = e.effective_meta(&base);
+
+        assert_eq!(eff[0].kind, K::Accel);
+        assert_eq!(eff[0].group, "accel");
+        assert_eq!(eff[0].unit, "mg");
+        assert!(eff[0].unit_declared);                     // typed → tight encoding
+        assert_eq!(eff[0].phys_range(), 16_000.0);         // mg scales the grid
+        assert_eq!(eff[1].kind, K::Misc);                  // untouched channels unchanged
+    }
+
+    /// Choosing a kind but *not* a unit must not clip: we get the kind's default unit for
+    /// display, but the channel stays undeclared and so encodes generously.
+    #[test]
+    fn override_without_a_unit_stays_generous() {
+        let base = bare(&["Ch1"]);
+        let mut e = Edits::default();
+        e.set_channel_kind(0, K::Accel, String::new());
+        let eff = e.effective_meta(&base);
+
+        assert_eq!(eff[0].unit, "g");                      // default, for the label
+        assert!(!eff[0].unit_declared);
+        assert!(eff[0].phys_range() >= 1e6, "an unset unit must not encode tightly");
+    }
+
+    /// Clearing an override falls back to inference, and the signature tracks changes so a
+    /// document knows to re-derive.
+    #[test]
+    fn clear_reverts_and_signature_tracks_changes() {
+        let base = bare(&["Ch1"]);
+        let mut e = Edits::default();
+        let s0 = e.ch_kinds_sig();
+
+        e.set_channel_kind(0, K::Gyro, String::new());
+        let s1 = e.ch_kinds_sig();
+        assert_ne!(s0, s1, "an override must change the signature");
+        assert_eq!(e.effective_meta(&base)[0].kind, K::Gyro);
+
+        e.clear_channel_kind(0);
+        assert_eq!(e.ch_kinds_sig(), s0, "clearing restores the original signature");
+        assert_eq!(e.effective_meta(&base)[0].kind, K::Misc);
     }
 }
 

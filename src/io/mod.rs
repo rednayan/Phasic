@@ -1,12 +1,15 @@
 use crate::data::PlotCache;
 
 pub mod bake;
+pub mod audio;
 pub mod bdf;
 pub mod bids;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
 pub mod csv;
+pub mod lsl;
 pub mod mem;
+pub mod spool;
 pub mod writer;
 
 /// Per-channel signal data for export, in the source's native physical unit.
@@ -306,6 +309,29 @@ pub trait SignalSource: Send + Sync {
     /// chunks instead of materializing the whole recording.
     fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>>;
 
+    /// Per-sample validity over `[i0, i1)`, or `None` when every sample is real — which
+    /// is the case for any file (its samples are contiguous by construction), so the
+    /// default suffices for all of them.  Only a live stream overrides it, to report the
+    /// filler it inserted for samples that were dropped in transit; the plot breaks its
+    /// trace across those rather than drawing data that was never measured.
+    fn sample_valid(&self, _i0: usize, _i1: usize) -> Option<Vec<bool>> {
+        None
+    }
+
+    /// Samples lost in transit over the session — a live-link health metric, surfaced
+    /// on the live bar.  Always 0 for a file (nothing can be missing from one).
+    fn lost_samples(&self) -> usize {
+        0
+    }
+
+    /// Per-channel semantics (kind / unit / group), or `None` when every channel is plain
+    /// EEG in µV — which is every file recording, so they need no changes.  A live stream
+    /// resolves this from the LSL metadata it publishes, so an accelerometer is labelled,
+    /// scaled and recorded as an accelerometer rather than as microvolts.
+    fn channel_meta(&self) -> Option<&[crate::signal::ChannelMeta]> {
+        None
+    }
+
     /// Approximate number of bytes a window touches — used to choose a
     /// synchronous vs background decode.
     fn window_bytes(&self, t_start: f64, t_end: f64) -> usize;
@@ -445,9 +471,12 @@ pub(crate) fn decode_processed<S: SignalSource + ?Sized>(
     let inv_sf = 1.0 / sfreq as f64;
     let t_base = i0 as f64 * inv_sf;
 
+    // Validity of the visible window only (the filter margins are context, not drawn).
+    let valid = src.sample_valid(i0, i1);
     crate::data::processed_cache(
         &names, buffers, head, tail, filter,
         target_points, t_base, inv_sf, sfreq, duration_s, fixed_row_height,
+        valid.as_deref(),
     )
 }
 
@@ -744,4 +773,59 @@ pub(crate) fn view_timestamps(
     } else {
         (0..n_raw).map(|i| t_base + i as f64 * inv_sf).collect()
     }
+}
+
+#[cfg(test)]
+mod valid_tests {
+    use super::*;
+
+    /// An envelope point summarises a whole bin, so a single dropped sample invalidates
+    /// the min/max pair it contributed to — and the output lines up with
+    /// `view_timestamps` (two points per bin).
+    #[test]
+    fn one_dropped_sample_taints_its_bin() {
+        // 6 samples, 2 per bin → 3 bins.  The drop sits in the middle bin.
+        let raw = [true, true, true, false, true, true];
+        assert_eq!(view_valid(&raw, 2, true), vec![true, true, false, false, true, true]);
+        // Same shape as the timestamps for that decode.
+        assert_eq!(view_valid(&raw, 2, true).len(), view_timestamps(0.0, 1.0, 6, 2, true).len());
+    }
+
+    /// A ragged final bin (fewer than `raw_per_bin` samples) still reduces.
+    #[test]
+    fn ragged_final_bin_reduces() {
+        let raw = [true, true, false];                       // bins: [t,t] and [f]
+        assert_eq!(view_valid(&raw, 2, true), vec![true, true, false, false]);
+    }
+
+    /// The raw (non-envelope) path is a straight pass-through, one point per sample.
+    #[test]
+    fn raw_path_passes_validity_through() {
+        let raw = [true, false, true];
+        assert_eq!(view_valid(&raw, 1, false), vec![true, false, true]);
+    }
+}
+
+/// Reduce raw per-sample validity to the per-point validity of an envelope/raw decode
+/// produced with `raw_per_bin` — the exact shape [`view_timestamps`] emits, so the two
+/// line up index-for-index.
+///
+/// A bin is invalid if *any* raw sample in it is: an envelope point summarises the whole
+/// bin, so one dropped sample taints the min/max pair it contributed to.  Erring toward
+/// invalid is the safe direction — it breaks the trace over a partly-real bin rather
+/// than drawing a min/max that a dropout helped produce.
+pub(crate) fn view_valid(raw: &[bool], raw_per_bin: usize, envelope: bool) -> Vec<bool> {
+    if !envelope {
+        return raw.to_vec();
+    }
+    let step = raw_per_bin.max(1);
+    let mut out = Vec::with_capacity(raw.len().div_ceil(step) * 2);
+    let mut s = 0;
+    while s < raw.len() {
+        let e = (s + step).min(raw.len());
+        let ok = raw[s..e].iter().all(|&v| v);
+        out.push(ok); out.push(ok);  // min + max point of this bin
+        s = e;
+    }
+    out
 }

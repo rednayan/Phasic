@@ -195,7 +195,7 @@ fn bench_pipeline(c: &mut Criterion) {
     g.bench_function("processed_cache_raw_256ch", |b| {
         b.iter_batched(
             || raw.clone(),
-            |r| processed_cache(&nm, r, WARMUP, WARMUP, None, TARGET_POINTS, 0.0, inv_sf, SFREQ, WIN_S, None),
+            |r| processed_cache(&nm, r, WARMUP, WARMUP, None, TARGET_POINTS, 0.0, inv_sf, SFREQ, WIN_S, None, None),
             BatchSize::LargeInput,
         )
     });
@@ -204,7 +204,7 @@ fn bench_pipeline(c: &mut Criterion) {
     g.bench_function("processed_cache_filtered_256ch", |b| {
         b.iter_batched(
             || raw.clone(),
-            |r| processed_cache(&nm, r, WARMUP, WARMUP, Some(&chain), TARGET_POINTS, 0.0, inv_sf, SFREQ, WIN_S, None),
+            |r| processed_cache(&nm, r, WARMUP, WARMUP, Some(&chain), TARGET_POINTS, 0.0, inv_sf, SFREQ, WIN_S, None, None),
             BatchSize::LargeInput,
         )
     });

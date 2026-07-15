@@ -11,6 +11,7 @@ pub mod loading;
 pub mod montage;
 pub mod paneoverlay;
 pub mod plot;
+pub mod plot_gl;
 pub mod plotnav;
 pub mod preprocess;
 pub mod recipe;
@@ -61,10 +62,20 @@ pub struct ViewLayout {
     pub y_lo:       f64,
     /// On-screen rows → source channel index (into the cache's channels).
     pub vis_src:    Vec<usize>,
-    /// On-screen rows → stacking offset (µV).
+    /// On-screen rows → stacking offset (in the reference group's unit).
     pub vis_offset: Vec<f64>,
     /// On-screen rows → display name.
     pub vis_names:  Vec<String>,
+    /// On-screen rows → display gain, putting each channel group on its own vertical
+    /// scale (see `signal::group_gains`).  All 1.0 for a single-modality document.
+    pub vis_gain:   Vec<f64>,
+    /// On-screen rows → the channel's group ("accel", "gyro", …).  Empty for a
+    /// single-modality document, which then draws exactly as it always has.
+    pub vis_group:  Vec<String>,
+    /// On-screen rows → trace colour.  Per-axis (x/y/z red/green/blue) once a document
+    /// holds several groups, so the three axes of a sensor can be told apart; a plain EEG
+    /// document keeps one colour throughout.
+    pub vis_color:  Vec<eframe::egui::Color32>,
 }
 
 /// Flat command returned by every panel function.
@@ -76,6 +87,8 @@ pub struct AppCmd {
     pub open_file:    bool,
     /// Open a BIDS dataset folder via the native folder picker.
     pub open_dataset: bool,
+    /// Open the LSL live-stream connect browser.
+    pub open_lsl:     bool,
     pub amp_multiply: Option<f64>,
     /// Absolute new value for view_x0 (from drag or h-scrollbar).
     pub new_view_x0:  Option<f64>,
@@ -86,8 +99,15 @@ pub struct AppCmd {
     /// Time (s) under the pointer while hovering the plot body — drives the
     /// topomap's sample point.  `None` when the plot isn't hovered.
     pub hover_time:   Option<f64>,
+    /// Width (px) of the plot body just drawn.  Reported back so the *next* decode can
+    /// size its point budget to the actual viewport rather than a fixed guess — a
+    /// min/max envelope is only meaningful down to ~1 bin per pixel column, so decoding
+    /// far past that is wasted work at every stage (decimate → upload → rasterise).
+    pub plot_px_w:    Option<f32>,
     /// Toggle the file-info panel.
     pub toggle_info:  bool,
+    /// Open the channel-types editor (manual kind/unit overrides).
+    pub open_channel_types: bool,
     /// Toggle the annotations panel.
     pub toggle_annotations: bool,
     /// Toggle the filters panel.

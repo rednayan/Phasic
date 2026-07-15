@@ -62,6 +62,12 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 {
                     cmd.open_dataset = true;
                 }
+                if ui.button(icon::BROADCAST)
+                    .on_hover_text("Connect a live LSL stream")
+                    .clicked()
+                {
+                    cmd.open_lsl = true;
+                }
                 if !s.recent.is_empty() {
                     ui.menu_button(icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
                         ui.label(egui::RichText::new("Recent files").color(theme::TEXT_FAINT).small());
@@ -78,6 +84,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 }
                 if s.has_file && tool(ui, icon::INFO, "File information").clicked() {
                     cmd.toggle_info = true;
+                }
+                if s.has_file && tool(ui, icon::SLIDERS_HORIZONTAL,
+                    "Channel types — label a stream's channels (accel / gyro / EEG …)").clicked() {
+                    cmd.open_channel_types = true;
                 }
 
                 // ── Right: annotations + edit controls + view tools ───────────

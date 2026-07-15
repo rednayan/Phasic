@@ -24,8 +24,18 @@ const ZOOM_IN:  f64 = 0.8;
 const ZOOM_OUT: f64 = 1.0 / ZOOM_IN;
 /// Time pan per click, as a fraction of the visible window.
 const PAN_STEP:  f64 = 0.25;
-/// Amplitude multiplier per click.
-const AMP_STEP:  f64 = 1.25;
+/// Time constant (s) and hysteresis for the live per-group auto-range — the same feel as
+/// the EEG live scale, applied to each IMU group so they adapt smoothly, not per-frame.
+const GROUP_TAU:  f64 = 4.0;
+const GROUP_HYST: f64 = 1.4;
+
+/// How often (s) the live throughput read-out re-samples the stream's sample count.
+/// Long enough that a burst of chunk arrivals averages out rather than being read as a
+/// rate spike, short enough to react within a second or two.
+const RATE_SAMPLE_S: f64 = 0.25;
+/// Time constant (s) of the throughput EMA — the read-out is a steady number to read,
+/// not a flickering one.
+const RATE_TAU_S:    f64 = 2.0;
 
 /// Centre-anchored time zoom on a plot view (matches scroll-zoom's behaviour).
 fn zoom_view(view: &mut PlotView, factor: f64, dur: f64, min_view: f64) {
@@ -156,6 +166,12 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set by a recipe pane to a meta action (extract/apply/save/load) for `App` to
     /// run after the tree renders.
     pub recipe_meta:   &'a mut Option<(DocId, RecipeMeta)>,
+    /// Set to the live document a plot pane's Stop button was pressed for; `App`
+    /// finalizes its spool and swaps in the recorded file after the tree renders.
+    pub stop_live:     &'a mut Option<DocId>,
+    /// Shared GL resources for the main plot's GPU trace layer (one context, reused
+    /// across every plot pane; CPU fallback lives in `ui::plot`).
+    pub plot_gl:       &'a crate::ui::plot_gl::GlCell,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -170,7 +186,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
         let interacted = match pane {
             Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc|
-                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending)),
+                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending, self.stop_live, self.plot_gl)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
@@ -976,6 +992,7 @@ fn enveloped(cache: &PlotCache) -> bool {
 /// Normalise the pane's viewport, draw it, and apply the resulting commands to
 /// the view (viewport) and document (annotation edits).  Returns whether the
 /// plot body was interacted with (so the caller can focus this pane).
+#[allow(clippy::too_many_arguments)]
 fn render_pane(
     ui:            &mut egui::Ui,
     view:          &mut PlotView,
@@ -983,7 +1000,15 @@ fn render_pane(
     mode:          crate::ui::PlotMode,
     pending_onset: &mut Option<f64>,
     crop_pending:  &mut Option<f64>,
+    stop_live:     &mut Option<DocId>,
+    gl:            &crate::ui::plot_gl::GlCell,
 ) -> bool {
+    // ── Live control bar (only while this document is a growing live recording) ─
+    let mut live_bar = false;
+    if doc.is_live() {
+        live_bar = render_live_bar(ui, view, doc, stop_live);
+    }
+
     // Pane body rect — anchor for the floating nav overlay (drawn at the end).
     let body = ui.max_rect();
 
@@ -993,10 +1018,103 @@ fn render_pane(
         .unwrap_or((1.0, 100.0, 1.0));
     let min_view = if sfreq > 0.0 { (20.0 / sfreq as f64).min(dur) } else { dur * 1e-4 };
     view.amplitude  = view.amplitude.clamp(0.005, 1000.0);
-    view.view_width = view.view_width.clamp(min_view, dur);
-    view.view_x0    = view.view_x0.clamp(0.0, (dur - view.view_width).max(0.0));
+    // A following live view drives its own viewport (`PlotView::update_window`): it
+    // keeps a constant window width even before the stream has filled it, and in sweep
+    // mode its page start deliberately sits past `dur - width`.  Clamping either would
+    // fight that (and rescale the trace every frame), so leave both alone.
+    let live_follow = view.follow && doc.is_live();
+    if !live_follow {
+        view.view_width = view.view_width.clamp(min_view, dur);
+        view.view_x0    = view.view_x0.clamp(0.0, (dur - view.view_width).max(0.0));
+    }
     let uv_per_div = row_height_uv / view.amplitude;
+    // The scale-bar caption, in each group's *own* unit.  One group (every file) prints as
+    // before; several print one line each — the bar is one row tall and every group is
+    // normalised to a row, so a single bar still describes them all.
+    let scale_label = match doc.group_scales.as_slice() {
+        [] => crate::signal::format_scale(uv_per_div, "µV"),
+        [one] => crate::signal::format_scale(one.per_row / view.amplitude, &one.unit),
+        many => many.iter()
+            .map(|g| format!("{}  {}",
+                g.group, crate::signal::format_scale(g.per_row / view.amplitude, &g.unit)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
     let zoomed_in  = view.cache.is_some() && view.view_width < dur * 0.9999;
+
+    // Per-group vertical scales.  Derived once (from the first decode that measured the
+    // channel spreads) and then held, like `row_height` — otherwise the gains would flip
+    // between decodes that measure and decodes that reuse a fixed scale.  A single-
+    // modality document (every file) resolves to all-1.0 gains and is untouched.  A change
+    // to the manual kind overrides invalidates the cache so it re-derives with the new
+    // groups.
+    let sig = doc.edits.ch_kinds_sig();
+    if sig != doc.ch_kinds_sig {
+        doc.ch_kinds_sig = sig;
+        doc.ch_gain.clear();
+        doc.group_scales.clear();
+        doc.group_ema.clear();
+        doc.ch_meta.clear();
+    }
+    if doc.ch_gain.is_empty() {
+        if let Some(c) = view.cache.as_deref() {
+            if !c.ch_range.is_empty() {
+                let base: Vec<crate::signal::ChannelMeta> = doc.source.as_ref()
+                    .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
+                    .unwrap_or_else(|| c.channel_names.iter()
+                        .map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
+                // Layer any manual per-channel overrides on top of what the stream told us.
+                let meta = doc.edits.effective_meta(&base);
+                let (gains, scales) =
+                    crate::signal::group_gains(&meta, &c.ch_range, c.row_height_uv);
+                doc.ch_gain      = gains;
+                doc.group_scales = scales;
+                doc.ch_meta      = meta;
+            }
+        }
+    }
+
+    // ── Live per-group auto-range ─────────────────────────────────────────────
+    // Explore autoscales its IMU groups every frame — but from the raw window peak, so
+    // it jitters.  We do the same *adaptively* but *smoothly*: each unbounded group's
+    // scale eases toward its measured spread (the shared `step_auto_scale`: EMA + round
+    // hysteresis), so accel/gyro/mag track real movement without twitching.  Only while
+    // the scale is auto (a manual gain freezes it), only with several groups (a plain EEG
+    // document keeps its single reference scale), and orientation stays pinned to ±1.
+    let group_auto = doc.is_live() && doc.live_scale_auto && doc.group_scales.len() > 1;
+    if group_auto {
+        if let Some(c) = view.cache.as_deref().filter(|c| !c.ch_range.is_empty()) {
+            let dt = ui.input(|i| i.stable_dt) as f64;
+            if doc.group_ema.len() != doc.group_scales.len() {
+                doc.group_ema = doc.group_scales.iter().map(|s| s.per_row).collect();
+            }
+            for gi in 0..doc.group_scales.len() {
+                let g = &doc.group_scales[gi];
+                // Orientation and friends are pinned to their inherent range — leave them.
+                let kind = doc.ch_meta.iter().find(|m| m.group == g.group).map(|m| m.kind);
+                if kind.is_some_and(|k| k.display_span().is_some()) {
+                    continue;
+                }
+                // This group's current spread over the window (widest robust range in it).
+                let fresh = doc.ch_meta.iter().enumerate()
+                    .filter(|(_, m)| m.group == g.group)
+                    .filter_map(|(i, _)| c.ch_range.get(i).copied())
+                    .fold(0.0_f64, f64::max) * 1.25;
+                if fresh <= 0.0 { continue; }
+                let (per_row, ema) = crate::data::step_auto_scale(
+                    Some(g.per_row), Some(doc.group_ema[gi]), fresh, dt, GROUP_TAU, GROUP_HYST);
+                doc.group_scales[gi].per_row = per_row;
+                doc.group_ema[gi] = ema;
+            }
+            // Recompute each channel's gain from the (now smoothed) group scales.
+            let rh = view.cache.as_deref().map(|c| c.row_height_uv).unwrap_or(1.0);
+            doc.ch_gain = doc.ch_meta.iter().map(|m| {
+                doc.group_scales.iter().find(|s| s.group == m.group)
+                    .filter(|s| s.per_row > 0.0)
+                    .map_or(1.0, |s| rh / s.per_row)
+            }).collect();
+        }
+    }
 
     // Apply the document's channel projection (subset / reorder / rename) to the
     // decoded cache: `proj[display_row] = (source_channel, display_name)`.
@@ -1012,9 +1130,30 @@ fn render_pane(
         let vis_src:    Vec<usize>  = proj[ch_start..ch_end].iter().map(|(s, _)| *s).collect();
         let vis_offset: Vec<f64>    = (ch_start..ch_end).map(off).collect();
         let vis_names:  Vec<String> = proj[ch_start..ch_end].iter().map(|(_, n)| n.clone()).collect();
+        let vis_gain:   Vec<f64>    = vis_src.iter()
+            .map(|&s| doc.ch_gain.get(s).copied().unwrap_or(1.0))
+            .collect();
+        // Group + colour per row.  Only a *multi-group* document gets these: a plain EEG
+        // file keeps one trace colour and no group rules, exactly as before.
+        let multi = doc.group_scales.len() > 1;
+        let (vis_group, vis_color): (Vec<String>, Vec<egui::Color32>) = vis_src.iter()
+            .map(|&s| {
+                if !multi {
+                    return (String::new(), theme::TRACE);
+                }
+                let m = doc.ch_meta.get(s);
+                let group = m.map(|m| m.group.clone()).unwrap_or_default();
+                // Colour by axis, so the three lines of a sensor are distinguishable.
+                let color = m
+                    .and_then(|m| crate::signal::axis_index(&m.name))
+                    .map(|a| [theme::TRACE_X, theme::TRACE_Y, theme::TRACE_Z, theme::TRACE_W][a.min(3)])
+                    .unwrap_or(theme::TRACE);
+                (group, color)
+            })
+            .unzip();
         let y_hi = vis_offset.first().copied().unwrap_or(row_h * 0.6) + row_h * 0.6;
         let y_lo = vis_offset.last().copied().unwrap_or(-row_h * 0.6) - row_h * 0.6;
-        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names }
+        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names, vis_gain, vis_group, vis_color }
     });
     if let Some(ref l) = layout {
         view.ch_scroll = view.ch_scroll.min(l.max_scroll);
@@ -1052,6 +1191,7 @@ fn render_pane(
                 view_width:    view.view_width,
                 amplitude:     view.amplitude,
                 uv_per_div,
+                scale_label:   &scale_label,
                 annotations:   &markers,
                 mode,
                 pending_onset: *pending_onset,
@@ -1060,6 +1200,9 @@ fn render_pane(
                 crop_pending:  *crop_pending,
                 vis_src:       &l.vis_src,
                 vis_offset:    &l.vis_offset,
+                vis_gain:      &l.vis_gain,
+                vis_group:     &l.vis_group,
+                vis_color:     &l.vis_color,
                 vis_names:     &l.vis_names,
                 n_total:       l.n_total,
                 max_scroll:    l.max_scroll,
@@ -1067,6 +1210,8 @@ fn render_pane(
                 ch_scroll_f:   view.ch_scroll_f,
                 duration_s:    dur,
                 zoomed_in,
+                sweep:         live_follow && super::view::LIVE_SWEEP,
+                gl:            Some(gl),
             }
         });
 
@@ -1074,8 +1219,13 @@ fn render_pane(
             ui::plot::PlotContent::Error(e.as_str())
         } else if let Some(ref ps) = plot_state {
             ui::plot::PlotContent::Ready(ps)
+        } else if doc.is_live() {
+            // Connected, but the first samples haven't arrived (or been decoded) yet — a
+            // live stream, not an empty app, so show a "waiting" spinner rather than the
+            // open-a-file placeholder.
+            ui::plot::PlotContent::Idle { busy: Some("Waiting for stream…") }
         } else {
-            ui::plot::PlotContent::Idle { loading: doc.loading.is_some() }
+            ui::plot::PlotContent::Idle { busy: doc.loading.is_some().then_some("Loading") }
         };
         ui::plot::show_in(ui, content)
     };
@@ -1101,7 +1251,14 @@ fn render_pane(
     // Latch the hovered time (for a topomap of this file to sample); `None` clears
     // it when the pointer leaves, so the topomap falls back to the view centre.
     view.hover_time = cmd.hover_time;
-    if let Some(f)  = cmd.amp_multiply { view.amplitude *= f; }
+    // Latch the drawn plot width so the next decode sizes its point budget to it.
+    if let Some(px) = cmd.plot_px_w { view.plot_px_w = Some(px); }
+    // A manual gain change takes the live scale out of auto-range (it then holds
+    // fixed at whatever the user sets); the live bar's Auto toggle re-enables it.
+    if let Some(f)  = cmd.amp_multiply { view.amplitude *= f; doc.live_scale_auto = false; }
+    // Any manual time navigation (drag / h-scrollbar / scroll-zoom) leaves follow
+    // mode so the user can inspect the past; the live bar toggles it back on.
+    if cmd.new_view_x0.is_some() || cmd.zoom.is_some() { view.follow = false; }
     if let Some(x0) = cmd.new_view_x0  { view.view_x0 = x0; }
     if let Some((factor, anchor)) = cmd.zoom {
         let ax = view.view_x0 + anchor * view.view_width;
@@ -1159,37 +1316,54 @@ fn render_pane(
         let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
         nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
             let mut hit = false;
+            // These act on the time axis, so they also leave live-follow mode.
             if ui::paneoverlay::tool(ui, icon::ARROWS_OUT, "Fit the whole recording").clicked() {
                 view.view_x0 = 0.0;
                 view.view_width = dur;
+                view.follow = false;
                 hit = true;
             }
             if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
                 zoom_view(view, ZOOM_IN, dur, min_view);
+                view.follow = false;
                 hit = true;
             }
             if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
                 zoom_view(view, ZOOM_OUT, dur, min_view);
+                view.follow = false;
                 hit = true;
             }
             ui.separator();
             if ui::paneoverlay::tool(ui, icon::CARET_LEFT, "Pan left  ·  drag plot").clicked() {
                 view.view_x0 -= PAN_STEP * view.view_width;
+                view.follow = false;
                 hit = true;
             }
             if ui::paneoverlay::tool(ui, icon::CARET_RIGHT, "Pan right  ·  drag plot").clicked() {
                 view.view_x0 += PAN_STEP * view.view_width;
+                view.follow = false;
                 hit = true;
             }
             ui.separator();
             // No µV/div readout here — the plot paints its own (export-safe)
             // scale label; the overlay is chrome and wouldn't be in a PNG export.
-            if ui::paneoverlay::tool(ui, icon::MINUS, "Decrease amplitude  ·  Shift+scroll down").clicked() {
-                view.amplitude /= AMP_STEP;
+            // −/+ step the *displayed* µV-per-div along the round 1/2/5 ladder (…50 → 100
+            // → 200…) rather than a raw ×1.25, so the scale lands on clean, predictable
+            // numbers — the Explore-style preset feel, from our own continuous gain.
+            // (Shift-scroll stays a continuous fine-tune.)
+            let step_div = |view: &mut PlotView, dir: i32| {
+                let div = (row_height_uv / view.amplitude).max(1e-9);
+                let new_div = crate::data::round_ladder(div, dir);
+                view.amplitude = (row_height_uv / new_div.max(1e-9)).clamp(0.005, 1000.0);
+            };
+            if ui::paneoverlay::tool(ui, icon::MINUS, "Coarser  (bigger µV/div)  ·  Shift+scroll down").clicked() {
+                step_div(view, 1);                 // more µV per division
+                doc.live_scale_auto = false;
                 hit = true;
             }
-            if ui::paneoverlay::tool(ui, icon::PLUS, "Increase amplitude  ·  Shift+scroll up").clicked() {
-                view.amplitude *= AMP_STEP;
+            if ui::paneoverlay::tool(ui, icon::PLUS, "Finer  (smaller µV/div)  ·  Shift+scroll up").clicked() {
+                step_div(view, -1);
+                doc.live_scale_auto = false;
                 hit = true;
             }
             // Channel-scroll only when the channels overflow the visible window.
@@ -1212,5 +1386,158 @@ fn render_pane(
         });
     }
 
-    cmd.focus_requested || nav_used
+    cmd.focus_requested || nav_used || live_bar
+}
+
+/// The live-recording control bar: a "● LIVE" indicator with the running sample
+/// count / duration, a follow-live-edge toggle (pause to inspect), and a Stop
+/// button.  Stopping is deferred to `App` (which finalizes the spool and swaps in
+/// the recorded file) via `stop_live`.  Returns whether it was interacted with.
+/// A compact horizontal dBFS level meter for a live audio stream: a bar that fills with
+/// the current peak (mapped from `METER_FLOOR` dBFS → 0), green→amber near the top, and a
+/// held **red clip** flag when a sample reaches full scale.  `peak` is linear (0…~1).
+fn audio_level_meter(ui: &mut egui::Ui, peak: f64) {
+    use crate::signal::{linear_to_dbfs, CLIP_LEVEL};
+    const METER_FLOOR: f64 = -48.0;                 // bottom of the visible range (dBFS)
+
+    let db = linear_to_dbfs(peak);
+    let frac = ((db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0) as f32;
+    let clip = peak >= CLIP_LEVEL;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 12.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, theme::SCROLL_TRACK);
+    if frac > 0.0 {
+        let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height()));
+        // Green through most of the range, amber in the top ~6 dB (frac > ~0.85).
+        let col = if clip { theme::ERROR }
+                  else if frac > 0.85 { theme::ASR_CLEAN }
+                  else { theme::ACCENT };
+        p.rect_filled(fill, 2.0, col);
+    }
+    // A persistent clip pip at the right edge.
+    if clip {
+        let pip = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 4.0, rect.top()), egui::vec2(4.0, rect.height()));
+        p.rect_filled(pip, 2.0, theme::ERROR);
+    }
+    let txt = if peak <= 1e-6 { "−∞ dBFS".to_string() } else { format!("{db:.0} dBFS") };
+    resp.on_hover_text(format!("Live audio level — {txt}{}", if clip { "  ·  CLIPPING" } else { "" }));
+}
+
+fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>) -> bool {
+    let (n, sfreq, lost) = doc.source.as_ref()
+        .map(|s| (s.n_samples(), s.sfreq(), s.lost_samples()))
+        .unwrap_or((0, 1.0, 0));
+    let secs = if sfreq > 0.0 { n as f64 / sfreq as f64 } else { 0.0 };
+
+    // ── Measured throughput ───────────────────────────────────────────────────
+    // The *delivered* rate, not the stream's nominal one: sample the growth of
+    // `n_samples` against the wall clock and EMA-smooth it (chunks arrive in bursts, so
+    // the instantaneous rate is far too noisy to read).  A reading that sags below
+    // nominal — or a rising "lost" count — is the clearest sign of a struggling link.
+    let now = ui.input(|i| i.time);
+    if let Some((pn, pt)) = doc.live_rate_prev {
+        let dt = now - pt;
+        if dt >= RATE_SAMPLE_S {
+            let inst = (n.saturating_sub(pn)) as f64 / dt;
+            doc.live_rate = Some(match doc.live_rate {
+                Some(r) => r + (inst - r) * (1.0 - (-dt / RATE_TAU_S).exp()),
+                None    => inst,
+            });
+            doc.live_rate_prev = Some((n, now));
+        }
+    } else {
+        doc.live_rate_prev = Some((n, now));
+    }
+
+    let mut hit = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::ERROR).strong());
+        ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
+            .small().color(theme::TEXT_MUTED));
+
+        // Delivered rate, warned when it drifts >10% from nominal (the stream is not
+        // keeping up, or is not what it claimed to be).
+        if let Some(rate) = doc.live_rate {
+            let off = sfreq > 0.0 && (rate - sfreq as f64).abs() > sfreq as f64 * 0.1;
+            ui.label(egui::RichText::new(format!("· {rate:.0} Hz"))
+                .small()
+                .color(if off { theme::ERROR } else { theme::TEXT_MUTED }))
+                .on_hover_text(format!(
+                    "Measured throughput — the rate samples are actually arriving.\n\
+                     Nominal: {sfreq:.0} Hz"));
+        }
+        // Lost samples — only shown once there are any, so a healthy link stays quiet.
+        if lost > 0 {
+            ui.label(egui::RichText::new(format!("· {lost} lost")).small().color(theme::ERROR))
+                .on_hover_text(
+                    "Samples the stream never delivered.  Their time is still reserved, so\n\
+                     the timeline stays correct; the trace breaks over the gap.");
+        }
+        ui.separator();
+        if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))
+            .on_hover_text("Keep the view pinned to the live edge (any pan/zoom pauses it)")
+            .clicked()
+        {
+            view.follow = !view.follow;
+            hit = true;
+        }
+        // Vertical-scale mode: auto slow-range vs a frozen manual scale.  Re-enabling
+        // Auto clears the EMA so it re-fits the current signal.
+        if ui.selectable_label(doc.live_scale_auto, format!("{}  Auto scale", icon::ARROWS_VERTICAL))
+            .on_hover_text("Auto: the µV/div scale slowly fits the signal.  Off: fixed — set it with −/+ gain")
+            .clicked()
+        {
+            doc.live_scale_auto = !doc.live_scale_auto;
+            if doc.live_scale_auto { doc.live_scale_ema = None; }
+            hit = true;
+        }
+        // Audio monitor — only for a stream that actually carries audio.  A dBFS level
+        // meter with clip indication is always shown; the play/volume controls need the
+        // `audio` feature (they drive the real cpal output).
+        let audio_ch: Vec<usize> = doc.ch_meta.iter().enumerate()
+            .filter(|(_, m)| m.kind == crate::signal::ChannelKind::Audio)
+            .map(|(i, _)| i).collect();
+        if !audio_ch.is_empty() {
+            ui.separator();
+            // Current peak over the recent window (the enveloped cache already carries
+            // per-bin min/max, so the max |sample| across audio channels is the peak).
+            let peak = view.cache.as_deref().map_or(0.0, |c| audio_ch.iter()
+                .filter_map(|&ci| c.traces.get(ci))
+                .flat_map(|t| t.iter().rev().take(200))          // ~recent points
+                .fold(0.0_f64, |m, &v| m.max(v.abs())));
+            audio_level_meter(ui, peak);
+
+            if crate::io::audio::AVAILABLE {
+                let (icon_txt, tip) = if doc.audio_playing {
+                    (icon::PAUSE, "Mute the live audio")
+                } else {
+                    (icon::PLAY, "Play the live audio through the speakers")
+                };
+                if ui.selectable_label(doc.audio_playing, icon_txt.to_string())
+                    .on_hover_text(tip).clicked()
+                {
+                    doc.audio_playing = !doc.audio_playing;
+                    hit = true;
+                }
+                if doc.audio_playing
+                    && ui.add(egui::Slider::new(&mut doc.audio_volume, 0.0..=1.0)
+                        .show_value(false).max_decimals(2))
+                        .on_hover_text("Volume").changed()
+                {
+                    hit = true;
+                }
+            }
+        }
+
+        if ui.button(egui::RichText::new(format!("{}  Stop", icon::STOP)).color(theme::ERROR))
+            .on_hover_text("Stop recording and reopen the session as a file")
+            .clicked()
+        {
+            *stop_live = Some(doc.id);
+            hit = true;
+        }
+    });
+    hit
 }

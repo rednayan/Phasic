@@ -1,0 +1,310 @@
+//! Lab Streaming Layer (LSL) ingest — real-time acquisition of an EEG stream (and
+//! an optional marker stream) into the live ring buffer + disk spool.
+//!
+//! Everything the app calls is defined here with a feature-independent signature:
+//! [`StreamDesc`] (a resolved stream's metadata), [`resolve`]/[`describe`] (browse),
+//! and [`spawn_worker`] (start pumping).  Only the bodies that touch `liblsl` are
+//! behind `#[cfg(feature = "lsl")]`; without the feature they return a clear "built
+//! without LSL support" error, and [`AVAILABLE`] is `false`.  Callers guard on
+//! `AVAILABLE` before constructing a session, so the ring / source / spooler code
+//! stays reachable-and-compiled (and unit-tested) with no native toolchain.
+//!
+//! `liblsl`'s `StreamInlet` is `!Send`, so *all* inlet work happens on one worker
+//! thread: it re-resolves the stream, opens the inlet, and loops pulling chunks,
+//! handing samples to the shared [`LiveRing`] + [`BdfSpooler`] and markers over an
+//! mpsc channel.  A [`WorkerHandle`] carries the stop flag and a completion channel
+//! that delivers the finalized spool path.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use anyhow::Result;
+
+/// `true` when built with the `lsl` feature (liblsl linked in).  Callers check this
+/// before offering / starting a live session.
+pub const AVAILABLE: bool = cfg!(feature = "lsl");
+
+/// Metadata for a resolved LSL stream, shown in the connect browser.  Owned (no
+/// borrow of the `!Send` `StreamInfo`) so it can cross threads freely.
+#[derive(Clone, Debug)]
+pub struct StreamDesc {
+    pub name:          String,
+    pub stream_type:   String,     // "EEG", "Markers", …
+    pub source_id:     String,     // stable id used to re-resolve at connect
+    pub sfreq:         f32,        // nominal rate; 0.0 for irregular (markers)
+    pub channel_names: Vec<String>,
+    /// Per-channel `(type, unit)` as *declared* in the stream's XML — either may be empty,
+    /// which is the common case.  Kept raw here and resolved into semantics by
+    /// [`StreamDesc::channel_meta`], so the discovery rules live in one place
+    /// (`crate::signal`) rather than being spread across the LSL layer.
+    pub channel_decl:  Vec<(String, String)>,
+}
+
+impl StreamDesc {
+    pub fn n_channels(&self) -> usize { self.channel_names.len() }
+    /// A continuous (rate-bearing) signal stream we can ingest.
+    pub fn is_signal(&self) -> bool { self.sfreq > 0.0 && !self.channel_names.is_empty() }
+
+    /// Resolve this stream's channels into semantics (kind / unit / group), from whatever
+    /// it declared — falling back to the channel names when it declared nothing, which
+    /// many devices do.  This is what stops an accelerometer being treated as microvolts.
+    pub fn channel_meta(&self) -> Vec<crate::signal::ChannelMeta> {
+        self.channel_names.iter().enumerate().map(|(i, name)| {
+            let (ty, unit) = self.channel_decl.get(i)
+                .map(|(t, u)| (t.as_str(), u.as_str()))
+                .unwrap_or(("", ""));
+            crate::signal::ChannelMeta::resolve(name, &self.stream_type, ty, unit)
+        }).collect()
+    }
+}
+
+/// A running acquisition worker: set [`stop`](Self::stop) to end it, then poll
+/// [`done`](Self::done) for the finalized spool path (or an error string).
+pub struct WorkerHandle {
+    stop: Arc<AtomicBool>,
+    pub done: Receiver<std::result::Result<PathBuf, String>>,
+}
+
+impl WorkerHandle {
+    /// Signal the worker to stop; it finalizes the spool and reports on `done`.
+    pub fn stop(&self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
+}
+
+// ── With the `lsl` feature: real liblsl FFI ────────────────────────────────────
+#[cfg(feature = "lsl")]
+mod backend {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::Mutex;
+    use anyhow::{anyhow, Context};
+    use lsl::{Pullable, StreamInlet, StreamInfo};
+    use crate::data::live::LiveRing;
+    use crate::io::spool::BdfSpooler;
+
+    /// Extract channel labels from a full `StreamInfo`'s XML description, falling
+    /// back to `Ch1..ChN` when the stream omits them.
+    /// Walk the stream's `<channels>` XML for each channel's label, and — the part that
+    /// makes a modality self-describing — its declared `type` and `unit`.  Any of the
+    /// three may be absent; a device that publishes nothing still yields usable names, and
+    /// the kind is then inferred from those (see `crate::signal`).
+    fn channel_decls(info: &mut StreamInfo, n: usize) -> (Vec<String>, Vec<(String, String)>) {
+        let (mut names, mut decls) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut ch = info.desc().child("channels").child("channel");
+        while !ch.empty() && names.len() < n {
+            // LSL's convention is <label>, but a great many producers write <name> instead
+            // (explorepy among them) — reading only <label> silently drops every channel
+            // name and leaves us with "Ch1…ChN", which then defeats name-based inference.
+            // Accept either.
+            let mut label = ch.child_value_named("label");
+            if label.trim().is_empty() {
+                label = ch.child_value_named("name");
+            }
+            let label = label.trim().to_string();
+            names.push(if label.is_empty() { format!("Ch{}", names.len() + 1) } else { label });
+            decls.push((ch.child_value_named("type"), ch.child_value_named("unit")));
+            ch = ch.next_sibling_named("channel");
+        }
+        while names.len() < n {
+            names.push(format!("Ch{}", names.len() + 1));
+            decls.push((String::new(), String::new()));
+        }
+        (names, decls)
+    }
+
+    fn desc_from_info(info: &StreamInfo) -> StreamDesc {
+        let n = info.channel_count().max(0) as usize;
+        StreamDesc {
+            name:          info.stream_name(),
+            stream_type:   info.stream_type(),
+            source_id:     info.source_id(),
+            sfreq:         info.nominal_srate() as f32,
+            channel_names: (0..n).map(|i| format!("Ch{}", i + 1)).collect(),
+            // Placeholders until `describe` opens the stream and reads its real XML.
+            channel_decl:  vec![(String::new(), String::new()); n],
+        }
+    }
+
+    /// Re-resolve a single stream by its `source_id` (or name) to a fresh
+    /// `StreamInfo` on the current thread.
+    fn resolve_one(desc: &StreamDesc, wait_s: f64) -> Result<StreamInfo> {
+        let pred = if !desc.source_id.is_empty() {
+            format!("source_id='{}'", desc.source_id)
+        } else {
+            format!("name='{}'", desc.name)
+        };
+        let hits = lsl::resolve_bypred(&pred, 1, wait_s).map_err(|e| anyhow!("resolve failed: {e}"))?;
+        hits.into_iter().next().ok_or_else(|| anyhow!("stream '{}' no longer available", desc.name))
+    }
+
+    pub fn resolve(wait_s: f64) -> Result<Vec<StreamDesc>> {
+        let infos = lsl::resolve_streams(wait_s).map_err(|e| anyhow!("resolve failed: {e}"))?;
+        Ok(infos.iter().map(desc_from_info).collect())
+    }
+
+    /// Open the stream briefly to read its full info (real channel labels + exact
+    /// rate), then close.
+    pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
+        let info  = resolve_one(desc, wait_s)?;
+        let inlet = StreamInlet::new(&info, 1, 0, true).map_err(|e| anyhow!("open inlet: {e}"))?;
+        let mut full = inlet.info(wait_s).map_err(|e| anyhow!("read stream info: {e}"))?;
+        let n = full.channel_count().max(0) as usize;
+        let (channel_names, channel_decl) = channel_decls(&mut full, n);
+        Ok(StreamDesc {
+            channel_names,
+            channel_decl,
+            sfreq: full.nominal_srate() as f32,
+            ..desc.clone()
+        })
+    }
+
+    pub fn spawn_worker(
+        desc:    &StreamDesc,
+        ring:    Arc<Mutex<LiveRing>>,
+        spooler: BdfSpooler,
+        markers: Sender<(f64, String)>,
+    ) -> Result<WorkerHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let desc = desc.clone();
+        let stop_w = stop.clone();
+        std::thread::Builder::new().name("lsl-worker".into()).spawn(move || {
+            let mut spooler = spooler;
+            let res = pump(&desc, &ring, &mut spooler, &markers, &stop_w);
+            let done = match res {
+                Ok(())  => spooler.finalize().map_err(|e| e.to_string()),
+                Err(e)  => { let _ = spooler.finalize(); Err(e.to_string()) }
+            };
+            let _ = done_tx.send(done);
+        }).context("spawning lsl worker")?;
+        Ok(WorkerHandle { stop, done: done_rx })
+    }
+
+    /// The acquisition loop: open the signal inlet (+ optional marker inlet), pull
+    /// chunks until `stop`, pushing samples to the ring + spool and markers out.
+    fn pump(
+        desc:    &StreamDesc,
+        ring:    &Arc<Mutex<LiveRing>>,
+        spooler: &mut BdfSpooler,
+        markers: &Sender<(f64, String)>,
+        stop:    &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let n_ch  = desc.n_channels();
+        let sfreq = desc.sfreq.max(1e-6);
+        let info  = resolve_one(desc, 5.0)?;
+        let inlet = StreamInlet::new(&info, 8, 0, true).map_err(|e| anyhow!("open inlet: {e}"))?;
+        let _ = inlet.set_postprocessing(&[lsl::ProcessingOption::ClockSync,
+                                           lsl::ProcessingOption::Dejitter,
+                                           lsl::ProcessingOption::Monotonize]);
+
+        // Optional co-resolved marker stream (irregular, string-valued).
+        let marker_inlet = lsl::resolve_byprop("type", "Markers", 1, 0.5).ok()
+            .and_then(|v| v.into_iter().next())
+            .and_then(|mi| StreamInlet::new(&mi, 360, 0, true).ok());
+
+        // Timestamp of the last sample stored, for dropped-sample detection.
+        let mut last_ts: Option<f64> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            // Signal chunk: (samples, timestamps); samples[i] is one sample's channels.
+            let (samples, ts): (Vec<Vec<f32>>, Vec<f64>) =
+                inlet.pull_chunk().map_err(|e| anyhow!("pull: {e}"))?;
+            if samples.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            } else {
+                // ── Dropped samples ────────────────────────────────────────────────
+                // The ring's only clock is the sample index (`time = index / sfreq`), so
+                // samples lost in transit (device hiccup, network stall, an inlet buffer
+                // overflow) must not be silently skipped: the samples after them would
+                // slide earlier and every later timestamp — and marker — would be wrong.
+                // LSL stamps each sample, so compare the chunk's first stamp against the
+                // one we expect and reserve the missing indices as flagged filler.  The
+                // plot then breaks its trace over them instead of drawing a straight line
+                // across data that was never measured.
+                if let (Some(prev), Some(&first)) = (last_ts, ts.first()) {
+                    let missing = ((first - prev) * sfreq as f64).round() as i64 - 1;
+                    // Ignore sub-sample jitter (≤ 0); cap absurd gaps at the ring depth —
+                    // a longer stall has nothing recoverable to show anyway, and we must
+                    // not try to allocate hours of filler.
+                    if missing > 0 {
+                        let cap = (crate::data::live::RING_SECONDS * sfreq as f64) as i64;
+                        let n = missing.min(cap) as usize;
+                        if missing > cap {
+                            eprintln!("[lsl] stream stalled ~{:.1}s; {} samples lost",
+                                (first - prev), missing);
+                        }
+                        ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_gap(n);
+                        // Keep the spool's timeline true as well, so the recorded BDF
+                        // doesn't compress the gap away.
+                        let _ = spooler.push(&vec![vec![0.0; n]; n_ch]);
+                    }
+                }
+                last_ts = ts.last().copied();
+
+                // Transpose sample-major → channel-major for the ring / spool.
+                let mut chans = vec![Vec::with_capacity(samples.len()); n_ch];
+                for s in &samples {
+                    for (ch, out) in chans.iter_mut().enumerate() {
+                        out.push(s.get(ch).copied().unwrap_or(0.0));
+                    }
+                }
+                ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
+                let _ = spooler.push(&chans);
+            }
+
+            // Markers: coarse alignment to the current write head (Phase 0).
+            if let Some(mi) = &marker_inlet {
+                if let Ok((sample, _t)) = Pullable::<String>::pull_sample(mi, 0.0) {
+                    if let Some(text) = sample.into_iter().next().filter(|s| !s.is_empty()) {
+                        let onset = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total() as f64 / sfreq as f64;
+                        let _ = markers.send((onset, text));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Public API (dispatches to the backend or a stub) ───────────────────────────
+
+/// Resolve visible LSL streams (core metadata only; labels are filled in by
+/// [`describe`] at connect time).
+pub fn resolve(wait_s: f64) -> Result<Vec<StreamDesc>> {
+    #[cfg(feature = "lsl")] { backend::resolve(wait_s) }
+    #[cfg(not(feature = "lsl"))] { let _ = wait_s; Err(unavailable()) }
+}
+
+/// Fill in a stream's real channel labels + exact rate by opening it briefly.
+pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
+    #[cfg(feature = "lsl")] { backend::describe(desc, wait_s) }
+    #[cfg(not(feature = "lsl"))] { let _ = (desc, wait_s); Err(unavailable()) }
+}
+
+/// Start pumping `desc` into `ring` + `spooler`, sending markers `(onset_s, text)`
+/// over `markers`.  Returns a handle to stop it and collect the spool path.
+#[cfg(feature = "lsl")]
+pub fn spawn_worker(
+    desc:    &StreamDesc,
+    ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    spooler: crate::io::spool::BdfSpooler,
+    markers: std::sync::mpsc::Sender<(f64, String)>,
+) -> Result<WorkerHandle> {
+    backend::spawn_worker(desc, ring, spooler, markers)
+}
+
+#[cfg(not(feature = "lsl"))]
+pub fn spawn_worker(
+    _desc:    &StreamDesc,
+    _ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    _spooler: crate::io::spool::BdfSpooler,
+    _markers: std::sync::mpsc::Sender<(f64, String)>,
+) -> Result<WorkerHandle> {
+    Err(unavailable())
+}
+
+#[cfg(not(feature = "lsl"))]
+fn unavailable() -> anyhow::Error {
+    anyhow::anyhow!("built without LSL support — rebuild with `--features lsl` (needs CMake + a C++ toolchain)")
+}

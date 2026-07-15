@@ -60,6 +60,23 @@ pub const LED_OFF: Color32 = Color32::from_rgb(0xB4, 0xB9, 0xC0);
 // Kept beside the chrome tokens so waveforms stay visually coherent with the UI.
 /// Signal trace color.
 pub const TRACE: Color32 = ACCENT;
+/// Per-axis trace colours for a multi-modal document (IMU and friends).  The three axes of
+/// a sensor are otherwise three identical lines stacked together and impossible to tell
+/// apart — which is the whole difficulty of reading motion data.  X/Y/Z follow the
+/// near-universal convention (red / green / blue), muted to sit in this palette rather than
+/// shouting; W (a quaternion's scalar part) takes the house accent.
+///
+/// Used **only** when a document actually holds several channel groups — a plain EEG file
+/// keeps its single [`TRACE`] colour, unchanged.
+pub const TRACE_X: Color32 = Color32::from_rgb(0xC0, 0x4B, 0x4B);
+pub const TRACE_Y: Color32 = Color32::from_rgb(0x4C, 0x9A, 0x51);
+pub const TRACE_Z: Color32 = Color32::from_rgb(0x3D, 0x77, 0xC2);
+pub const TRACE_W: Color32 = ACCENT;
+/// A channel-group boundary (accel → gyro → mag → orientation): stronger than the
+/// per-channel separator, so the groups read as distinct blocks.
+pub const GROUP_RULE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x7C);
+/// The group's name + scale, drawn in the label gutter at the top of its block.
+pub const GROUP_LABEL: Color32 = TEXT_MUTED;
 /// ASR-cleaned trace color — a warm gold in the same jewel-tone family as the teal
 /// accent, drawn on top of the dimmed original so the cleaned signal reads as the
 /// emphasised layer.
@@ -83,8 +100,17 @@ pub const TICK: Color32 = Color32::from_rgb(0x96, 0x96, 0x9A);
 pub const TICK_LABEL: Color32 = TEXT_MUTED;
 /// Axis unit glyph ("s").
 pub const UNIT_LABEL: Color32 = TEXT_FAINT;
-/// Hover crosshair cursor (translucent).
+/// Hover crosshair cursor (translucent) — follows the *pointer*.
 pub const CURSOR: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 180);
+/// Live sweep write head — the oscilloscope cursor at the newest sample, with the
+/// stale previous-page ink standing to its right.  Deliberately unlike [`CURSOR`]:
+/// that one tracks the pointer, this one tracks the *data*, so it reads as a bright,
+/// opaque marker in the warm gold (the same jewel-tone counterpoint to the teal trace
+/// as [`ASR_CLEAN`]) rather than a faint grey hairline.  Not red — that's reserved for
+/// annotation markers, which also appear on a live plot.
+pub const SWEEP_HEAD: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
+/// Soft leading glow just behind the sweep head, hinting at the direction of travel.
+pub const SWEEP_GLOW: Color32 = Color32::from_rgba_premultiplied(0x38, 0x2C, 0x10, 0x38);
 /// Annotation / event markers drawn on the plot (themed red).
 pub const ANNOTATION: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
 /// Crop boundary lines (the kept range's edges).

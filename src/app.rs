@@ -87,6 +87,9 @@ pub struct App {
     /// Tiling layout of panes; each `Pane` is a signal plot or a topomap onto a
     /// document.
     pub(crate) tree: egui_tiles::Tree<Pane>,
+    /// Shared GL resources for the main plot's GPU trace layer — one glow context,
+    /// reused across every plot pane (lazily initialised, CPU fallback on failure).
+    pub(crate) plot_gl: crate::ui::plot_gl::GlCell,
     /// The pane the toolbar / windows / keyboard act on (last interacted).
     pub(crate) focused: Option<egui_tiles::TileId>,
     // ── Global UI state ───────────────────────────────────────────────────────
@@ -108,6 +111,12 @@ pub struct App {
     pub(crate) ch_edit_focus: bool,
     /// Whether the crop-regions window is open.
     pub(crate) show_crops: bool,
+    /// Whether the channel-types editor window is open (manual kind/unit overrides for a
+    /// stream we couldn't infer).
+    pub(crate) show_channel_types: bool,
+    /// Open audio-monitor output streams, keyed by the audio document they play.  The UI
+    /// sets each document's desired play/volume; `poll_audio` reconciles these players.
+    pub(crate) audio_players: std::collections::HashMap<DocId, crate::io::audio::AudioPlayer>,
     /// Crop-region inline-edit buffers (which region + name/start/end + focus).
     pub(crate) crop_buf_id: Option<u64>,
     pub(crate) crop_name_buf: String,
@@ -173,9 +182,35 @@ pub struct App {
     pub(crate) pending_badchan_apply: Option<DocId>,
     /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
     pub(crate) batch: Option<Batch>,
+    /// Active live-acquisition sessions, keyed by their document id.  Present only
+    /// while a stream is recording; removed when it stops (and the doc becomes an
+    /// ordinary file).
+    pub(crate) live_sessions: std::collections::HashMap<DocId, LiveSession>,
+    /// Whether the LSL connect browser window is open.
+    pub(crate) show_lsl: bool,
+    /// Last stream resolution: the found streams, or an error message.
+    pub(crate) lsl_streams: Result<Vec<crate::io::lsl::StreamDesc>, String>,
+    /// In-flight background stream scan (resolving blocks ~1 s, so it runs
+    /// off-thread and the browser shows a spinner meanwhile).
+    /// An in-flight connect: `describe` (opening the stream to read its real channel
+    /// labels + rate) blocks up to a few seconds, so it runs off-thread.  `(display name,
+    /// result channel)`; while set, the browser shows a "Connecting…" spinner.
+    pub(crate) lsl_connecting:
+        Option<(String, std::sync::mpsc::Receiver<Result<crate::io::lsl::StreamDesc, String>>)>,
+    pub(crate) lsl_resolving:
+        Option<std::sync::mpsc::Receiver<Result<Vec<crate::io::lsl::StreamDesc>, String>>>,
     /// Developer performance overlay (only built with the `dev-profiler` feature).
     #[cfg(feature = "dev-profiler")]
     pub(crate) profiler: crate::profiler::ProfilerHud,
+}
+
+/// A running live-acquisition session: the marker channel drained onto the
+/// document's edit overlay, and the worker handle that stops it and reports the
+/// finalized spool path.  The ring itself is shared between the worker and the
+/// document's `LiveSource`, so the session doesn't need its own reference.
+pub(crate) struct LiveSession {
+    pub(crate) markers: std::sync::mpsc::Receiver<(f64, String)>,
+    pub(crate) worker:  crate::io::lsl::WorkerHandle,
 }
 
 impl Default for App {
@@ -187,6 +222,7 @@ impl Default for App {
             notice: None,
             next_doc_id: 0,
             tree: egui_tiles::Tree::empty("plots"),
+            plot_gl: crate::ui::plot_gl::new_gl_cell(),
             focused: None,
             show_info: false,
             show_annotations: false,
@@ -198,6 +234,8 @@ impl Default for App {
             ch_edit_buf: String::new(),
             ch_edit_focus: false,
             show_crops: false,
+            show_channel_types: false,
+            audio_players: std::collections::HashMap::new(),
             crop_buf_id: None,
             crop_name_buf: String::new(),
             crop_start_buf: 0.0,
@@ -236,6 +274,11 @@ impl Default for App {
             recipe: crate::recipe::Recipe::default(),
             pending_badchan_apply: None,
             batch: None,
+            live_sessions: std::collections::HashMap::new(),
+            show_lsl: false,
+            lsl_streams: Ok(Vec::new()),
+            lsl_connecting: None,
+            lsl_resolving: None,
             #[cfg(feature = "dev-profiler")]
             profiler: crate::profiler::ProfilerHud::default(),
         }
@@ -304,6 +347,10 @@ impl App {
         self.poll_save(ctx);
         self.poll_batch(ctx);
         self.poll_datasets(ctx);
+        self.poll_live(ctx);
+        self.poll_audio();
+        self.poll_lsl_resolve(ctx);
+        self.poll_lsl_connect(ctx);
         // Each open pane declares its background data need (`Pane::data_need`), so
         // this scheduler stays agnostic of pane-internal fields.  Fold the needs into
         // per-doc want-maps: sets for the pane-agnostic caches, last-writer-wins maps
@@ -437,6 +484,7 @@ impl App {
                 }
             }
         }
+        let now = ctx.input(|i| i.time); // monotonic seconds, for the live glide
         let visible = self.tree.active_tiles();
         let Self {
             tree, documents, ..
@@ -446,25 +494,262 @@ impl App {
                 let doc_id = view.doc;
                 if let Some(doc) = documents.iter_mut().find(|d| d.id == doc_id) {
                     if doc.source.is_some() {
-                        view.update_window(doc);
-                        // Defer the whole-file overview (a full-file read) until
-                        // the first detail window is on screen, so on a large
-                        // cold file the overview's big read doesn't starve the
-                        // initial visible decode (which is all the user needs to
-                        // see the plot).  Small files build eagerly — cheap, and
-                        // their initial view may itself be the near-full overview.
-                        let small_file = doc
-                            .source
-                            .as_ref()
-                            .is_some_and(|s| s.window_bytes(0.0, s.duration_s()) <= SYNC_BYTES);
-                        if small_file || view.cache.is_some() {
-                            doc.ensure_overview();
+                        view.update_window(doc, now);
+                        // A live source grows, so it has no whole-file overview and
+                        // no source annotations (markers arrive on the edit overlay);
+                        // its follow window decodes directly each frame.
+                        if !doc.is_live() {
+                            // Defer the whole-file overview (a full-file read) until
+                            // the first detail window is on screen, so on a large
+                            // cold file the overview's big read doesn't starve the
+                            // initial visible decode (which is all the user needs to
+                            // see the plot).  Small files build eagerly — cheap, and
+                            // their initial view may itself be the near-full overview.
+                            let small_file = doc
+                                .source
+                                .as_ref()
+                                .is_some_and(|s| s.window_bytes(0.0, s.duration_s()) <= SYNC_BYTES);
+                            if small_file || view.cache.is_some() {
+                                doc.ensure_overview();
+                            }
+                            doc.ensure_annotations();
                         }
-                        doc.ensure_annotations();
                     }
                 }
             }
         }
+    }
+
+    // ── Live acquisition (LSL) ────────────────────────────────────────────────
+
+    /// Advance live sessions: drain incoming markers onto each document's edit
+    /// overlay and collect finished (stopped + spooled) sessions.  A live document
+    /// grows every frame, so keep repainting while any session is active.
+    fn poll_live(&mut self, ctx: &egui::Context) {
+        if self.live_sessions.is_empty() { return; }
+        let mut markers:  Vec<(DocId, f64, String)> = Vec::new();
+        let mut finished: Vec<(DocId, Result<std::path::PathBuf, String>)> = Vec::new();
+        for (&id, sess) in &self.live_sessions {
+            while let Ok((onset, text)) = sess.markers.try_recv() {
+                markers.push((id, onset, text));
+            }
+            match sess.worker.done.try_recv() {
+                Ok(res) => finished.push((id, res)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) =>
+                    finished.push((id, Err("LSL worker stopped unexpectedly".into()))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // Live markers append to the edit overlay directly (not via `commit`) so a
+        // busy marker stream doesn't flood the undo stack.
+        for (id, onset, text) in markers {
+            if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                doc.edits.add_annotation(onset, text);
+            }
+        }
+        for (id, res) in finished { self.finish_live(id, res); }
+        ctx.request_repaint();   // live views advance every frame while streaming
+    }
+
+    /// Reconcile the actual audio-output streams with each document's desired monitor
+    /// state (`audio_playing` / `audio_volume`, set by the live bar): start a player when
+    /// one is newly wanted, drop it (which stops playback) when not, and keep the volume in
+    /// sync.  A start that fails clears the flag so the UI reflects reality.
+    fn poll_audio(&mut self) {
+        use crate::signal::ChannelKind::Audio;
+        // Drop any player whose document no longer wants (or no longer exists to want) audio.
+        let keep: std::collections::HashSet<DocId> = self.documents.iter()
+            .filter(|d| d.audio_playing).map(|d| d.id).collect();
+        self.audio_players.retain(|id, _| keep.contains(id));
+
+        for i in 0..self.documents.len() {
+            if !self.documents[i].audio_playing {
+                continue;
+            }
+            let id = self.documents[i].id;
+            if let Some(p) = self.audio_players.get(&id) {
+                p.set_volume(self.documents[i].audio_volume);
+                p.set_playing(true);
+                continue;
+            }
+            // Newly wanted → start a player over this document's audio channels.
+            let chans: Vec<usize> = self.documents[i].ch_meta.iter().enumerate()
+                .filter(|(_, m)| m.kind == Audio).map(|(j, _)| j).collect();
+            match (self.documents[i].source.clone(), chans.is_empty()) {
+                (Some(src), false) => match crate::io::audio::AudioPlayer::start(src, chans) {
+                    Some(p) => { self.audio_players.insert(id, p); }
+                    None    => self.documents[i].audio_playing = false,
+                },
+                _ => self.documents[i].audio_playing = false,
+            }
+        }
+    }
+
+    /// Kick off an off-thread scan for LSL streams (the resolve blocks ~1 s, so it
+    /// must not run on the UI thread).  The result lands in `poll_lsl_resolve`; the
+    /// browser shows a spinner while `lsl_resolving` is set.
+    pub(crate) fn resolve_lsl(&mut self) {
+        if self.lsl_resolving.is_some() { return; }   // a scan is already running
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::io::lsl::resolve(1.0).map_err(|e| e.to_string()));
+        });
+        self.lsl_resolving = Some(rx);
+    }
+
+    /// Receive a finished stream scan (if any) and swap it into `lsl_streams`.
+    fn poll_lsl_resolve(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.lsl_resolving else { return };
+        match rx.try_recv() {
+            Ok(res) => { self.lsl_streams = res; self.lsl_resolving = None; ctx.request_repaint(); }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lsl_resolving = None,
+        }
+    }
+
+    /// Begin connecting to `desc`.  `describe` (opening the stream to read its real
+    /// channel labels + rate) can block a few seconds, so it runs off-thread; the browser
+    /// shows a "Connecting…" spinner until it lands in `poll_lsl_connect`, which then
+    /// finishes the wiring.  This is what gives the Connect button immediate feedback
+    /// instead of freezing the UI.
+    pub(crate) fn connect_lsl(&mut self, desc: crate::io::lsl::StreamDesc) {
+        if !crate::io::lsl::AVAILABLE {
+            self.notice = Some(("Built without LSL support — rebuild with --features lsl".into(),
+                                std::time::Instant::now()));
+            return;
+        }
+        if self.lsl_connecting.is_some() {
+            return;                                       // one connect at a time
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = desc.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::io::lsl::describe(&d, 5.0).map_err(|e| e.to_string()));
+        });
+        self.lsl_connecting = Some((desc.name.clone(), rx));
+    }
+
+    /// Poll the in-flight connect's `describe`; when it lands, finish the wiring (or
+    /// surface the error).
+    fn poll_lsl_connect(&mut self, ctx: &egui::Context) {
+        let Some((_, rx)) = &self.lsl_connecting else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.lsl_connecting = None;
+                match res {
+                    Ok(d) if d.is_signal() => self.finish_connect(d),
+                    Ok(_)  => self.live_notice("stream has no sample rate (not a signal stream)"),
+                    Err(e) => self.live_notice(&format!("LSL: {e}")),
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lsl_connecting = None,
+        }
+    }
+
+    /// Finish a connect once the stream has been described: build the ring + live source +
+    /// disk spool, spawn the acquisition worker, and open a following live plot pane.
+    fn finish_connect(&mut self, desc: crate::io::lsl::StreamDesc) {
+        use crate::data::live::{LiveRing, LiveSource, RING_SECONDS};
+        let sfreq = desc.sfreq;
+        let n_per = (sfreq.round() as usize).max(1);        // ≈ 1 s data records
+        // Resolve what this stream's channels actually *are* (kind / unit / group) from the
+        // metadata it publishes, falling back to its channel names.  Everything downstream
+        // — scale bar, export, and the spool's per-channel encoding grid — reads this
+        // instead of assuming EEG in µV.
+        let meta  = desc.channel_meta();
+        let ring  = Arc::new(std::sync::Mutex::new(
+            LiveRing::new(desc.channel_names.clone(), sfreq, RING_SECONDS)));
+        let source: Arc<dyn crate::io::FiniteSource> =
+            Arc::new(LiveSource::with_meta(ring.clone(), meta.clone()));
+
+        let path = live_spool_path(&desc.name);
+        let spooler = match crate::io::spool::BdfSpooler::create(
+            &path, &desc.channel_names, sfreq, n_per, &meta) {
+            Ok(s)  => s,
+            Err(e) => { self.live_notice(&format!("spool: {e}")); return; }
+        };
+        let (mtx, mrx) = std::sync::mpsc::channel();
+        let worker = match crate::io::lsl::spawn_worker(&desc, ring.clone(), spooler, mtx) {
+            Ok(w)  => w,
+            Err(e) => { self.live_notice(&format!("LSL: {e}")); return; }
+        };
+
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        self.documents.push(Document::live(id, source, desc.name.clone()));
+        self.live_sessions.insert(id, LiveSession { markers: mrx, worker });
+        self.add_live_pane(id);
+        self.show_lsl = false;
+    }
+
+    /// Insert a following live plot pane for `doc_id` and focus it.
+    fn add_live_pane(&mut self, doc_id: DocId) {
+        let pane_id = self.tree.tiles.insert_pane(Pane::Plot(PlotView::new_live(doc_id)));
+        match self.tree.root {
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => { self.tree.root = Some(self.tree.tiles.insert_tab_tile(vec![pane_id])); }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Request a live session to stop; its worker finalizes the spool and the swap
+    /// to an ordinary recording happens in `finish_live` once the file is ready.
+    pub(crate) fn stop_live(&mut self, doc_id: DocId) {
+        if let Some(sess) = self.live_sessions.get(&doc_id) {
+            sess.worker.stop();
+        }
+    }
+
+    /// A live session finished: reopen its spooled BDF as an ordinary source and
+    /// swap it into the document (keeping the edit overlay, including live markers),
+    /// so the whole offline suite applies.  The follow mode is turned off.
+    fn finish_live(&mut self, id: DocId, res: Result<std::path::PathBuf, String>) {
+        self.live_sessions.remove(&id);
+        let reopened = res.and_then(|path|
+            crate::io::bdf::BdfReader::open(&path)
+                .map(|r| (path, r))
+                .map_err(|e| format!("reopen recording: {e}")));
+        match reopened {
+            Ok((path, reader)) => {
+                let src: Arc<dyn crate::io::FiniteSource> = Arc::new(reader);
+                if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                    doc.info = Some(crate::ui::FileInfo {
+                        name:          doc.file_name.clone().unwrap_or_default(),
+                        format:        src.format(),
+                        start_time:    src.start_time(),
+                        size_bytes:    src.file_size(),
+                        power_line_hz: None,
+                        reference:     None,
+                    });
+                    doc.source        = Some(src);
+                    doc.path          = Some(path);
+                    doc.overview      = None;   // rebuild against the finite source
+                    doc.overview_orig = None;
+                    doc.overview_rx   = None;
+                    doc.row_height    = None;
+                }
+                for tile in self.tree.tiles.tiles_mut() {
+                    if let Tile::Pane(Pane::Plot(v)) = tile {
+                        if v.doc == id { v.follow = false; v.decoded_window = (f64::INFINITY, f64::INFINITY); }
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                    doc.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn live_notice(&mut self, msg: &str) {
+        self.notice = Some((msg.to_string(), std::time::Instant::now()));
     }
 
     // ── Focus accessors ───────────────────────────────────────────────────────
@@ -600,6 +885,10 @@ impl App {
         if cmd.open_dataset {
             self.open_dataset_dialog();
         }
+        if cmd.open_lsl {
+            self.show_lsl = true;
+            self.resolve_lsl();     // populate the browser on open
+        }
         if let Some(idx) = cmd.open_recent {
             if let Some(path) = self.recent.get(idx).cloned() {
                 self.open_paths(vec![path]);
@@ -621,6 +910,9 @@ impl App {
         }
         if cmd.toggle_info {
             self.show_info = !self.show_info;
+        }
+        if cmd.open_channel_types {
+            self.show_channel_types = !self.show_channel_types;
         }
         if cmd.toggle_annotations {
             self.show_annotations = !self.show_annotations;
@@ -1038,6 +1330,7 @@ impl App {
 
         let analysis_inputs = self.build_analysis_inputs();
         let mut recipe_meta: Option<(DocId, panes::RecipeMeta)> = None;
+        let mut stop_req: Option<DocId> = None;
         {
             let Self {
                 tree,
@@ -1047,6 +1340,7 @@ impl App {
                 focused,
                 plot_mode,
                 recipe,
+                plot_gl,
                 ..
             } = self;
             let mode = *plot_mode;
@@ -1059,6 +1353,8 @@ impl App {
                     analysis: &analysis_inputs,
                     recipe,
                     recipe_meta: &mut recipe_meta,
+                    stop_live: &mut stop_req,
+                    plot_gl,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -1069,6 +1365,9 @@ impl App {
         }
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(doc_id, meta);
+        }
+        if let Some(doc_id) = stop_req {
+            self.stop_live(doc_id);
         }
         self.reconcile_focus();
     }
@@ -1420,6 +1719,214 @@ impl App {
         if self.batch.is_some() {
             self.show_batch_window(ctx);
         }
+
+        // LSL live-stream connect browser.
+        if self.show_lsl {
+            self.show_lsl_window(ctx);
+        }
+
+        // Channel-types editor (manual kind/unit overrides).
+        if self.show_channel_types {
+            self.show_channel_types_window(ctx);
+        }
+    }
+
+    /// The channel-types editor: assign each source channel a kind (and, if the default is
+    /// wrong, a unit) for a stream we couldn't infer.  Edits go through `commit`, so they
+    /// undo and are baked into the recorded session.  Operates on the focused document.
+    fn show_channel_types_window(&mut self, ctx: &egui::Context) {
+        use crate::signal::ChannelKind as K;
+        use crate::ui::theme;
+
+        // Snapshot what the focused document currently resolves to, so the borrow of
+        // `self` is released before we mutate on a click.
+        let Some(doc) = self.focused_doc() else { self.show_channel_types = false; return; };
+        let base: Vec<crate::signal::ChannelMeta> = doc.source.as_ref()
+            .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
+            .unwrap_or_else(|| doc.source.as_ref()
+                .map(|s| s.channel_names().iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect())
+                .unwrap_or_default());
+        // Rows: (src, name, resolved-kind, resolved-unit, is-overridden).
+        let rows: Vec<(usize, String, K, String, bool)> = base.iter().enumerate().map(|(i, m)| {
+            let ov = doc.edits.channel_kind(i);
+            let eff = doc.edits.effective_meta(&base);
+            (i, m.name.clone(), eff[i].kind, eff[i].unit.clone(), ov.is_some())
+        }).collect();
+
+        const KINDS: &[(K, &str)] = &[
+            (K::Eeg, "EEG"), (K::Eog, "EOG"), (K::Ecg, "ECG"), (K::Emg, "EMG"),
+            (K::Accel, "Accel"), (K::Gyro, "Gyro"), (K::Mag, "Mag"),
+            (K::Quat, "Quaternion"), (K::Euler, "Euler"),
+            (K::Ppg, "PPG"), (K::Eda, "EDA"), (K::Resp, "Resp"), (K::Misc, "Other"),
+        ];
+        let kind_name = |k: K| KINDS.iter().find(|(kk, _)| *kk == k).map_or("Other", |(_, n)| *n);
+
+        let mut open = true;
+        let mut set:   Vec<(usize, K)>       = Vec::new();   // channel → new kind
+        let mut unit:  Vec<(usize, String)>  = Vec::new();   // channel → new unit
+        let mut clear: Vec<usize>            = Vec::new();   // channel → drop override
+
+        egui::Window::new(format!("{}  Channel types", egui_phosphor::regular::SLIDERS_HORIZONTAL))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(360.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(
+                    "Assign what each channel is.  Leave the unit blank to use the kind's \
+                     default; type the real unit (e.g. mg) to record it at full precision.")
+                    .small().color(theme::TEXT_MUTED));
+                ui.add_space(theme::space::SM);
+
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    egui::Grid::new("ch_types_grid").num_columns(4).spacing([8.0, 4.0])
+                        .striped(true).show(ui, |ui| {
+                        for (src, name, kind, u, overridden) in &rows {
+                            ui.label(egui::RichText::new(name).color(
+                                if *overridden { theme::ACCENT } else { theme::TEXT }));
+
+                            egui::ComboBox::from_id_salt(("chkind", src))
+                                .selected_text(kind_name(*kind))
+                                .show_ui(ui, |ui| {
+                                    for (k, label) in KINDS {
+                                        if ui.selectable_label(kind == k, *label).clicked() {
+                                            set.push((*src, *k));
+                                        }
+                                    }
+                                });
+
+                            let mut ubuf = u.clone();
+                            if ui.add(egui::TextEdit::singleline(&mut ubuf)
+                                .desired_width(60.0).hint_text("unit")).lost_focus()
+                                && ubuf != *u {
+                                unit.push((*src, ubuf));
+                            }
+
+                            if *overridden {
+                                if ui.small_button("reset").clicked() { clear.push(*src); }
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+
+        // Apply after the UI, so the `self`/doc borrow above is done.
+        if let Some(doc) = self.focused_doc_mut() {
+            for (src, k) in set {
+                doc.commit(|e| {
+                    // Keep any unit the user already typed when only the kind changes.
+                    let unit = e.channel_kind(src).map(|o| o.unit.clone()).unwrap_or_default();
+                    e.set_channel_kind(src, k, unit);
+                });
+            }
+            for (src, u) in unit {
+                doc.commit(|e| {
+                    let kind = e.channel_kind(src).map(|o| o.kind)
+                        .unwrap_or_else(|| base.get(src).map(|m| m.kind).unwrap_or(K::Misc));
+                    e.set_channel_kind(src, kind, u);
+                });
+            }
+            for src in clear {
+                doc.commit(|e| e.clear_channel_kind(src));
+            }
+        }
+        if !open { self.show_channel_types = false; }
+    }
+
+    /// The LSL connect browser: list resolved streams as themed cards (name /
+    /// type / rate / channels), with Refresh and a Connect action per signal stream.
+    fn show_lsl_window(&mut self, ctx: &egui::Context) {
+        use crate::ui::theme;
+        use egui_phosphor::regular as icon;
+        let mut open = true;
+        let mut refresh = false;
+        let mut connect: Option<crate::io::lsl::StreamDesc> = None;
+
+        egui::Window::new(format!("{}  Connect live stream", icon::BROADCAST))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::space::SM;
+
+                if !crate::io::lsl::AVAILABLE {
+                    lsl_unavailable_note(ui);
+                    return;
+                }
+
+                // ── Header: title + stream count, Refresh on the right ────────────
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Live streams")
+                        .size(theme::text::HEADING).strong().color(theme::TEXT));
+                    if let Ok(streams) = &self.lsl_streams {
+                        if !streams.is_empty() {
+                            ui.label(egui::RichText::new(format!("({})", streams.len()))
+                                .color(theme::TEXT_FAINT));
+                        }
+                    }
+                    let scanning = self.lsl_resolving.is_some();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if scanning {
+                            crate::ui::loading::Busy::new("Scanning").inline(ui, 14.0, true);
+                        } else if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
+                            .on_hover_text("Re-scan the network for LSL sources")
+                            .clicked() { refresh = true; }
+                    });
+                });
+                ui.label(egui::RichText::new("Lab Streaming Layer sources on the network")
+                    .small().color(theme::TEXT_MUTED));
+                ui.add_space(theme::space::XS);
+                ui.separator();
+                ui.add_space(theme::space::XS);
+
+                // ── Body: connecting / scanning / error / empty / list ────────────
+                // A connect in progress takes over the body with its own spinner — the
+                // immediate feedback the Connect click was missing.
+                if let Some((name, _)) = &self.lsl_connecting {
+                    let rect = ui.available_rect_before_wrap();
+                    let rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 96.0));
+                    ui.allocate_rect(rect, egui::Sense::hover());
+                    crate::ui::loading::Busy::new(&format!("Connecting to {name}…"))
+                        .centered(ui, rect);
+                    return;
+                }
+                if self.lsl_resolving.is_some() {
+                    // First scan (nothing to show yet) → a centered spinner; a re-scan
+                    // over an existing list keeps the list visible under the header spinner.
+                    let showing = matches!(&self.lsl_streams, Ok(s) if !s.is_empty());
+                    if !showing {
+                        let rect = ui.available_rect_before_wrap();
+                        let rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 96.0));
+                        ui.allocate_rect(rect, egui::Sense::hover());
+                        crate::ui::loading::Busy::new("Scanning for streams").centered(ui, rect);
+                        return;
+                    }
+                }
+                match &self.lsl_streams {
+                    Err(e) => lsl_state_note(ui, icon::WARNING_CIRCLE, theme::ERROR, e),
+                    Ok(streams) if streams.is_empty() => lsl_state_note(
+                        ui, icon::WIFI_SLASH, theme::TEXT_FAINT,
+                        "No streams found. Start an LSL source, then Refresh.",
+                    ),
+                    Ok(streams) => {
+                        egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(340.0)
+                            .show(ui, |ui| {
+                                for s in streams {
+                                    if lsl_stream_card(ui, s) { connect = Some(s.clone()); }
+                                }
+                            });
+                    }
+                }
+            });
+
+        if refresh { self.resolve_lsl(); }
+        if let Some(desc) = connect { self.connect_lsl(desc); }
+        if !open { self.show_lsl = false; }
     }
 
     /// The "Run recipe on dataset" modal: a config phase (pick pipeline name +
@@ -2165,6 +2672,89 @@ fn rest_label(e: &crate::io::bids::Entities) -> String {
         }
     }
     parts.join("  ")
+}
+
+/// One resolved LSL stream, drawn as a themed card: name + metadata on the left,
+/// a Connect action (signal streams) or a faint "markers" tag (irregular) on the
+/// right.  Returns whether Connect was clicked.
+fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc) -> bool {
+    use crate::ui::theme::{self, UiExt};
+    let mut connect = false;
+    egui::Frame::none()
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+        .rounding(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(egui::RichText::new(&s.name)
+                        .size(theme::text::BODY).strong().color(theme::TEXT));
+                    let meta = if s.sfreq > 0.0 {
+                        format!("{}  ·  {:.0} Hz  ·  {} ch", s.stream_type, s.sfreq, s.n_channels())
+                    } else {
+                        format!("{}  ·  irregular", s.stream_type)
+                    };
+                    ui.label(egui::RichText::new(meta).small().color(theme::TEXT_MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Only continuous (rate-bearing) streams can be ingested as EEG.
+                    if s.is_signal() {
+                        if ui.primary_button("Connect")
+                            .on_hover_text("Record this stream as a live session")
+                            .clicked() { connect = true; }
+                    } else {
+                        ui.label(egui::RichText::new("markers").small().color(theme::TEXT_FAINT));
+                    }
+                });
+            });
+        });
+    ui.add_space(theme::space::SM);
+    connect
+}
+
+/// A centered icon + message for the browser's empty / error states.
+fn lsl_state_note(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, msg: &str) {
+    use crate::ui::theme;
+    ui.add_space(theme::space::LG);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(glyph).size(28.0).color(color.gamma_multiply(0.8)));
+        ui.add_space(theme::space::SM);
+        ui.label(egui::RichText::new(msg).color(theme::TEXT_MUTED));
+    });
+    ui.add_space(theme::space::LG);
+}
+
+/// The "built without LSL support" explanation shown when the feature is off.
+fn lsl_unavailable_note(ui: &mut egui::Ui) {
+    use crate::ui::theme;
+    use egui_phosphor::regular as icon;
+    ui.add_space(theme::space::SM);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(icon::WARNING).size(18.0).color(theme::WARN));
+        ui.label(egui::RichText::new("Built without live-streaming support")
+            .strong().color(theme::TEXT));
+    });
+    ui.add_space(theme::space::XS);
+    ui.label(egui::RichText::new(
+        "Rebuild with `cargo run --features lsl` to resolve and stream live Lab Streaming \
+         Layer sources (needs CMake + a C++ toolchain).")
+        .small().color(theme::TEXT_MUTED));
+}
+
+/// Path a live session spools to: a uniquely-named `.bdf` in the OS temp dir.  The
+/// session becomes an ordinary recording there; the user can Save it elsewhere.
+fn live_spool_path(stream_name: &str) -> std::path::PathBuf {
+    let safe: String = stream_name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(32).collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("gsig_live_{}_{}.bdf",
+        if safe.is_empty() { "stream" } else { &safe }, stamp))
 }
 
 fn draw_drop_hint(ctx: &egui::Context) {

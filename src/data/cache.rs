@@ -2,6 +2,21 @@ use rayon::prelude::*;
 
 pub struct PlotCache {
     pub timestamps: Vec<f64>,
+    /// Per-point validity, parallel to `timestamps`.  A point is invalid where the
+    /// source had no real samples — a live stream that dropped data (see
+    /// `LiveRing::push_gap`).  **Empty means "all valid"**, which is the case for every
+    /// file source, so nothing else has to care.
+    ///
+    /// The plot breaks its trace across invalid points rather than drawing a line over
+    /// them: the filler samples are not signal, and interpolating across a dropout
+    /// would present fabricated data as real.
+    pub valid: Vec<bool>,
+    /// Per-channel robust spread (p2→p98, in the channel's own unit) over this window.
+    /// Empty when the decode reused a fixed row height (the spread is only measured when
+    /// deriving one).  This is what lets a *group* of channels — the three axes of an
+    /// accelerometer, say — be given one shared vertical scale, so their axes stay
+    /// comparable instead of each auto-fitting to its own range.
+    pub ch_range: Vec<f64>,
     /// traces[channel][point], mean-subtracted µV — NO stacking offset applied
     /// (the plot computes per-display-row stacking offsets after projection).
     pub traces: Vec<Vec<f64>>,
@@ -104,7 +119,7 @@ pub fn assemble_cache(
     }
 
     let row_height_uv = fixed_row_height.unwrap_or_else(|| {
-        let mut sr = ranges;
+        let mut sr = ranges.clone();
         sr.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p90  = ((n_ch as f64 * 0.9) as usize).min(n_ch.saturating_sub(1));
         let base = sr.get(p90).map_or(10.0, |&r| (r * 1.25).max(10.0));
@@ -112,6 +127,10 @@ pub fn assemble_cache(
     });
     PlotCache {
         timestamps,
+        // Empty = all valid.  Only a live source with dropouts fills this in (it sets
+        // the field after assembly); every file source is contiguous by construction.
+        valid: Vec::new(),
+        ch_range: ranges,
         traces,
         channel_names: channel_names.to_vec(),
         row_height_uv,
@@ -129,7 +148,7 @@ mod value_at_tests {
 
     fn cache(ts: Vec<f64>, trace: Vec<f64>) -> PlotCache {
         PlotCache {
-            timestamps: ts, traces: vec![trace.clone()],
+            timestamps: ts, valid: Vec::new(), ch_range: Vec::new(), traces: vec![trace.clone()],
             channel_names: vec!["c".into()], row_height_uv: 1.0, n_channels: 1,
             sfreq: 1.0, duration_s: 1.0,
             data_min_uv: vec![0.0], data_max_uv: vec![0.0],
@@ -163,6 +182,8 @@ pub fn empty_cache(
     let n_ch = channel_names.len();
     PlotCache {
         timestamps: Vec::new(),
+        valid: Vec::new(),
+        ch_range: Vec::new(),
         traces: (0..n_ch).map(|_| Vec::new()).collect(),
         channel_names: channel_names.to_vec(),
         row_height_uv,

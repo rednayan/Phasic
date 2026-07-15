@@ -114,78 +114,32 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     let anno_bytes = rec_anno.iter().map(|t| t.len()).max().unwrap_or(3).max(3);
     let anno_per = anno_bytes.div_ceil(3); // 3 bytes/sample in BDF
 
-    let ns = n_sig + 1; // + annotation channel
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut w = BufWriter::new(file);
 
-    // ── Main header (256 bytes) ──────────────────────────────────────────────
-    let mut main = [b' '; 256];
-    main[0] = 0xFF;
-    main[1..8].copy_from_slice(b"BIOSEMI");
-    field(&mut main[8..88],   "X");                       // patient id
-    field(&mut main[88..168], "X");                       // recording id
-    let (date, time) = start_fields(data.start.as_deref());
-    field(&mut main[168..176], &date);
-    field(&mut main[176..184], &time);
-    field(&mut main[184..192], &(256 * (ns + 1)).to_string());
-    field(&mut main[192..236], "BDF+C");                  // continuous BDF+
-    field(&mut main[236..244], &n_records.to_string());
-    field(&mut main[244..252], &trim_num(rec_dur));
-    field(&mut main[252..256], &ns.to_string());
-    w.write_all(&main)?;
+    // Per-channel digital encoders (annotation channel uses the default grid).
+    let encoders: Vec<(f64, f64, i32, i32)> = (0..n_sig).map(|i| {
+        data.channels[i].bdf
+            .map(|b| (b.phys_min, b.phys_max, b.dig_min, b.dig_max))
+            .unwrap_or((-1.0, 1.0, ANNO_DMIN, ANNO_DMAX))
+    }).collect();
+    let units: Vec<&str> = data.channels.iter().map(|c| c.unit.as_str()).collect();
+    let names: Vec<&str> = data.channels.iter().map(|c| c.name.as_str()).collect();
 
-    // ── Signal headers ───────────────────────────────────────────────────────
-    // Default annotation-channel encoding.
-    const A_DMIN: i32 = -8_388_608;
-    const A_DMAX: i32 =  8_388_607;
-
-    let enc = |i: usize| -> (f64, f64, i32, i32) {
-        if i < n_sig {
-            data.channels[i].bdf
-                .map(|b| (b.phys_min, b.phys_max, b.dig_min, b.dig_max))
-                .unwrap_or((-1.0, 1.0, A_DMIN, A_DMAX))
-        } else {
-            (-1.0, 1.0, A_DMIN, A_DMAX)
-        }
-    };
-
-    // labels (16)
-    let mut shdr: Vec<u8> = Vec::with_capacity(256 * ns);
-    for i in 0..n_sig { push_field(&mut shdr, 16, &data.channels[i].name); }
-    push_field(&mut shdr, 16, "BDF Annotations");
-    // transducer (80)
-    for _ in 0..ns { push_field(&mut shdr, 80, ""); }
-    // physical dimension (8)
-    for i in 0..n_sig { push_field(&mut shdr, 8, &data.channels[i].unit); }
-    push_field(&mut shdr, 8, "");
-    // physical min / max (8)
-    for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).0)); }
-    for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).1)); }
-    // digital min / max (8)
-    for i in 0..ns { push_field(&mut shdr, 8, &enc(i).2.to_string()); }
-    for i in 0..ns { push_field(&mut shdr, 8, &enc(i).3.to_string()); }
-    // prefiltering (80)
-    for _ in 0..ns { push_field(&mut shdr, 80, ""); }
-    // samples per record (8)
-    for _ in 0..n_sig { push_field(&mut shdr, 8, &n_per.to_string()); }
-    push_field(&mut shdr, 8, &anno_per.to_string());
-    // reserved (32)
-    for _ in 0..ns { push_field(&mut shdr, 32, ""); }
-    w.write_all(&shdr)?;
+    // ── Header (main + signal headers) ────────────────────────────────────────
+    write_bdf_header(&mut w, &BdfHeader {
+        names: &names, units: &units, encoders: &encoders,
+        n_per, rec_dur, anno_per, start: data.start.as_deref(), n_records,
+    })?;
 
     // ── Data records ─────────────────────────────────────────────────────────
-    // Precompute per-channel digital encoders.
-    let encoders: Vec<(f64, f64, i32, i32)> = (0..n_sig).map(enc).collect();
     for r in 0..n_records {
         let s0 = r * n_per;
-        for ch in 0..n_sig {
-            let (pmin, pmax, dmin, dmax) = encoders[ch];
-            let gain = (pmax - pmin) / ((dmax - dmin) as f64).max(1e-30);
+        for (ch, &enc) in encoders.iter().enumerate() {
             let samples = &data.channels[ch].samples;
             for j in 0..n_per {
-                let phys = samples.get(s0 + j).copied().unwrap_or(0.0) as f64;
-                let dig = (dmin as f64 + (phys - pmin) / gain).round() as i32;
-                write_i24_le(&mut w, dig.clamp(dmin, dmax))?;
+                let phys = samples.get(s0 + j).copied().unwrap_or(0.0);
+                write_i24_le(&mut w, encode_dig(phys, enc))?;
             }
         }
         // Annotation channel: the record's TAL bytes, zero-padded.
@@ -196,6 +150,79 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
 
     w.flush()?;
     Ok(())
+}
+
+/// Default BDF annotation-channel digital range (full signed 24-bit).
+pub(crate) const ANNO_DMIN: i32 = -8_388_608;
+pub(crate) const ANNO_DMAX: i32 =  8_388_607;
+
+/// The fields a BDF+ header needs, shared by the one-shot [`write_bdf`] and the
+/// incremental [`crate::io::spool::BdfSpooler`].  `encoders`/`units`/`names` cover
+/// the `n_sig` data channels; the annotation channel is appended automatically.
+pub(crate) struct BdfHeader<'a> {
+    pub names:     &'a [&'a str],
+    pub units:     &'a [&'a str],
+    pub encoders:  &'a [(f64, f64, i32, i32)],
+    pub n_per:     usize,
+    pub rec_dur:   f64,
+    pub anno_per:  usize,
+    pub start:     Option<&'a str>,
+    pub n_records: usize,
+}
+
+/// Byte offset of the number-of-data-records field in the main header — the one
+/// value a spooler patches on finalize once the count is known.
+pub(crate) const N_RECORDS_OFFSET: u64 = 236;
+
+/// Write the 256-byte main header + `(n_sig + 1) × 256` signal headers.
+pub(crate) fn write_bdf_header(w: &mut impl Write, h: &BdfHeader) -> std::io::Result<()> {
+    let n_sig = h.names.len();
+    let ns    = n_sig + 1; // + annotation channel
+
+    // ── Main header (256 bytes) ──────────────────────────────────────────────
+    let mut main = [b' '; 256];
+    main[0] = 0xFF;
+    main[1..8].copy_from_slice(b"BIOSEMI");
+    field(&mut main[8..88],   "X");                       // patient id
+    field(&mut main[88..168], "X");                       // recording id
+    let (date, time) = start_fields(h.start);
+    field(&mut main[168..176], &date);
+    field(&mut main[176..184], &time);
+    field(&mut main[184..192], &(256 * (ns + 1)).to_string());
+    field(&mut main[192..236], "BDF+C");                  // continuous BDF+
+    field(&mut main[236..244], &h.n_records.to_string());
+    field(&mut main[244..252], &trim_num(h.rec_dur));
+    field(&mut main[252..256], &ns.to_string());
+    w.write_all(&main)?;
+
+    // ── Signal headers ───────────────────────────────────────────────────────
+    let enc = |i: usize| -> (f64, f64, i32, i32) {
+        if i < n_sig { h.encoders[i] } else { (-1.0, 1.0, ANNO_DMIN, ANNO_DMAX) }
+    };
+    let mut shdr: Vec<u8> = Vec::with_capacity(256 * ns);
+    for &name in h.names { push_field(&mut shdr, 16, name); }   // labels (16)
+    push_field(&mut shdr, 16, "BDF Annotations");
+    for _ in 0..ns { push_field(&mut shdr, 80, ""); }          // transducer (80)
+    for &unit in h.units { push_field(&mut shdr, 8, unit); }    // physical dim (8)
+    push_field(&mut shdr, 8, "");
+    for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).0)); }   // phys min
+    for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).1)); }   // phys max
+    for i in 0..ns { push_field(&mut shdr, 8, &enc(i).2.to_string()); } // dig min
+    for i in 0..ns { push_field(&mut shdr, 8, &enc(i).3.to_string()); } // dig max
+    for _ in 0..ns { push_field(&mut shdr, 80, ""); }          // prefiltering (80)
+    for _ in 0..n_sig { push_field(&mut shdr, 8, &h.n_per.to_string()); } // samples/rec
+    push_field(&mut shdr, 8, &h.anno_per.to_string());
+    for _ in 0..ns { push_field(&mut shdr, 32, ""); }          // reserved (32)
+    w.write_all(&shdr)
+}
+
+/// Encode one physical sample to a clamped 24-bit digital value under `enc`
+/// `(phys_min, phys_max, dig_min, dig_max)`.
+pub(crate) fn encode_dig(phys: f32, enc: (f64, f64, i32, i32)) -> i32 {
+    let (pmin, pmax, dmin, dmax) = enc;
+    let gain = (pmax - pmin) / ((dmax - dmin) as f64).max(1e-30);
+    let dig  = (dmin as f64 + (phys as f64 - pmin) / gain).round() as i32;
+    dig.clamp(dmin, dmax)
 }
 
 /// Write a signed 24-bit little-endian sample.

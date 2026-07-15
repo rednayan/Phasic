@@ -14,6 +14,23 @@ path = "src/main.rs"
 #   cargo run --features dev-profiler
 dev-profiler = []
 
+# Real-time LSL (Lab Streaming Layer) ingest (BCI Phase 0).  Pulls the `lsl`
+# crate, which vendors + builds liblsl via CMake at BUILD time (a C++ toolchain +
+# CMake are required to build WITH this feature; the linked lib is static, so no
+# runtime dependency).  Off by default so a normal build needs none of that.  The
+# live ring buffer / source / spooler and their tests compile without the feature
+# — only the liblsl FFI in `io/lsl.rs` is gated — so `cargo test` covers the pure
+# layers with no native toolchain.  Run live streaming with:
+#   cargo run --features lsl
+lsl = ["dep:lsl"]
+
+# Live audio playback (multi-modal): monitor an incoming "Audio" LSL stream through the
+# speakers.  Pulls `cpal` (cross-platform audio output), which links the system audio lib
+# at build time (ALSA on Linux, CoreAudio/WASAPI elsewhere).  Off by default so a normal
+# build needs none of that; only the output stream in `io/audio.rs` is gated.  Run with:
+#   cargo run --features lsl,audio
+audio = ["dep:cpal"]
+
 [dependencies]
 eframe     = { version = "0.29", features = ["persistence"] }
 rfd        = "0.15"
@@ -34,6 +51,12 @@ serde      = { version = "1", features = ["derive"] }
 serde_json = "1.0.150"
 # FFT backend for Welch PSD spectral analysis (src/dsp/spectrum.rs).
 rustfft    = "6"
+# Lab Streaming Layer bindings for real-time ingest — optional, behind the `lsl`
+# feature (see [features]).  Vendors + static-links liblsl via CMake at build time.
+lsl        = { version = "0.1", optional = true }
+# Cross-platform audio output for live audio-stream monitoring — optional, behind the
+# `audio` feature (see [features]).
+cpal       = { version = "0.15", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
