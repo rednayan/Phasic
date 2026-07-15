@@ -29,10 +29,18 @@ pub struct PlotState<'a> {
     /// ASR calibration window `(start_s, end_s)` to shade behind the traces; `None`
     /// when ASR is inactive.
     pub calib_window: Option<(f64, f64)>,
+    /// Whether `calib_window` is a **live** calibration being recorded right now (draw it
+    /// prominently, with a "CALIBRATING" label) vs. a settled reference window (subtle).
+    pub calib_active: bool,
     pub y_hi: f64,
     pub y_lo: f64,
     pub view_x0: f64,
     pub view_width: f64,
+    /// Offset (s) added to axis-tick / cursor time *labels* so they read on the shared
+    /// session clock instead of this stream's local `index / sfreq`.  `0.0` for every
+    /// file and solo stream; geometry (`view_x0`, decode) stays in local time — only the
+    /// displayed number shifts.  See [`crate::data::session_clock`].
+    pub time_origin: f64,
     pub amplitude: f64,
     pub uv_per_div: f64,
     /// The scale-bar caption: what one row means, in each group's own unit.  One line for
@@ -258,18 +266,29 @@ fn draw_plot(
     let to_px_y =
         |y: f64| -> f32 { (plot_rect.top() as f64 + (y_hi - y) / (y_hi - y_lo) * ph) as f32 };
 
-    // ASR calibration window — a translucent band behind everything, marking the
-    // clean reference segment the model was learned from.
+    // ASR calibration window — a translucent band behind everything, marking the clean
+    // reference segment the model was learned from.  A *live* calibration being recorded
+    // right now is drawn prominently (amber tint + leading edge + a "CALIBRATING" label) so
+    // it's unmistakable; a settled reference window stays a subtle grey.
     if let Some((cs, ce)) = s.calib_window {
         let (l, r) = (plot_rect.left(), plot_rect.right());
         let x_a = to_px_x(cs).clamp(l, r);
         let x_b = to_px_x(ce).clamp(l, r);
         if x_b > x_a {
+            let fill = if s.calib_active { theme::CALIB_BAND_ACTIVE } else { theme::CALIB_BAND };
             painter.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(x_a, plot_rect.top()), egui::pos2(x_b, plot_rect.bottom())),
-                0.0,
-                theme::CALIB_BAND,
+                0.0, fill,
             );
+            if s.calib_active {
+                painter.line_segment(
+                    [egui::pos2(x_a, plot_rect.top()), egui::pos2(x_a, plot_rect.bottom())],
+                    egui::Stroke::new(1.0, theme::CALIB_EDGE));
+                painter.text(
+                    egui::pos2(x_a + 4.0, plot_rect.top() + 3.0),
+                    egui::Align2::LEFT_TOP, "CALIBRATING",
+                    egui::FontId::proportional(theme::text::TICK), theme::CALIB_EDGE);
+            }
         }
     }
 
@@ -302,7 +321,7 @@ fn draw_plot(
         painter.text(
             egui::pos2(px, axis_rect.center().y + 1.0),
             egui::Align2::CENTER_CENTER,
-            format_time(tick),
+            format_time(tick + s.time_origin),
             egui::FontId::proportional(theme::text::TICK),
             theme::TICK_LABEL,
         );
@@ -710,6 +729,25 @@ fn draw_plot(
             sb_font,
             theme::TEXT,
         );
+    }
+
+    // Legend for the ASR original/cleaned overlay — top-right, so it's obvious which
+    // colour is the raw signal and which is the cleaned one (they coincide except where an
+    // artifact was actually removed, so without this they look like one trace).
+    if s.ghost.is_some() {
+        let font = egui::FontId::proportional(theme::text::TICK);
+        let x_r  = plot_rect.right() - 8.0;
+        let mut y = plot_rect.top() + 5.0;
+        for (label, color) in [("ASR cleaned", theme::ASR_CLEAN), ("Original", theme::GHOST)] {
+            let galley = painter.layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
+            let tw = galley.size().x;
+            let sw = x_r - tw - 6.0;                          // swatch right edge
+            painter.line_segment(
+                [egui::pos2(sw - 16.0, y + 6.0), egui::pos2(sw, y + 6.0)],
+                egui::Stroke::new(2.5, color));
+            painter.galley(egui::pos2(x_r - tw, y), galley, theme::TEXT);
+            y += 15.0;
+        }
     }
 
     // ── Interactions ─────────────────────────────────────────────────────────

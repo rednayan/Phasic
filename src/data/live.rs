@@ -49,6 +49,15 @@ pub struct LiveRing {
     /// Samples the stream never delivered, reserved as filler (see [`Self::push_gap`]).
     /// Cumulative over the session — a health metric, surfaced on the live bar.
     lost:    usize,
+    /// LSL-corrected timestamp (local clock, s) of sample 0, set once by the worker on
+    /// the first chunk.  `None` until then.  The session's shared clock is anchored on
+    /// one stream's `first_local`; every stream's [`time_origin`](Self::time_origin) is
+    /// derived from these (see [`crate::data::session_clock`]).
+    first_local:  Option<f64>,
+    /// Offset (s) of this stream's sample 0 on the session clock — `first_local` minus
+    /// the session origin.  `0.0` for the anchor (and for any solo stream); set once by
+    /// the app when the session origin is known.
+    time_origin:  f64,
 }
 
 impl LiveRing {
@@ -57,7 +66,8 @@ impl LiveRing {
         let cap   = (sfreq as f64 * seconds).ceil().max(1.0) as usize;
         let chans = names.iter().map(|_| vec![0.0; cap * 2]).collect();
         let valid = vec![false; cap * 2];
-        Self { names, sfreq, cap, chans, valid, total: 0, dropped: 0, lost: 0 }
+        Self { names, sfreq, cap, chans, valid, total: 0, dropped: 0, lost: 0,
+               first_local: None, time_origin: 0.0 }
     }
 
     pub fn channel_names(&self) -> &[String] { &self.names }
@@ -66,6 +76,27 @@ impl LiveRing {
     pub fn total(&self) -> usize { self.total }
     /// Samples lost in transit over the session (reserved as flagged filler).
     pub fn lost(&self) -> usize { self.lost }
+
+    /// Advance the write head to absolute index `target` **without writing** — the skipped
+    /// indices read back as invalid `0.0` (they miss the retained `window`).  Used to seed a
+    /// derived ring (e.g. live-ASR cleaned output) so its absolute sample indices stay
+    /// aligned with the raw ring it mirrors, without materialising the skipped prefix.
+    pub fn skip_to(&mut self, target: usize) {
+        if target > self.total {
+            self.total   = target;
+            self.dropped = self.total.saturating_sub(self.cap);
+        }
+    }
+
+    /// LSL-corrected timestamp of sample 0, once the worker has seen the first chunk.
+    pub fn first_local(&self) -> Option<f64> { self.first_local }
+    /// Record sample 0's session-clock timestamp; the worker calls this exactly once.
+    /// Ignored if already set, so a re-entrant call can't move the origin.
+    pub fn set_first_local(&mut self, t: f64) { self.first_local.get_or_insert(t); }
+    /// This stream's offset on the session clock (s); `0.0` until resolved.
+    pub fn time_origin(&self) -> f64 { self.time_origin }
+    /// Set this stream's session-clock offset; the app calls this once the origin is known.
+    pub fn set_time_origin(&mut self, o: f64) { self.time_origin = o; }
 
     /// Write `n` samples at absolute index `total..total + n`, taking each channel's
     /// values from `f` (and validity from `ok`), then advance the head.  The dual write
@@ -223,6 +254,10 @@ impl crate::io::SignalSource for LiveSource {
     fn channel_meta(&self) -> Option<&[crate::signal::ChannelMeta]> {
         (!self.meta.is_empty()).then_some(&self.meta)
     }
+
+    /// This stream's offset on the shared session clock, as resolved into the ring by
+    /// the app.  `0.0` for the anchor / a solo stream (the whole non-live world).
+    fn time_origin_s(&self) -> f64 { lock(&self.ring).time_origin() }
 
     /// Untouched fast path: snapshot the window under the lock, then envelope it
     /// off-lock (parallel across channels) so the worker keeps filling the ring.

@@ -1,6 +1,7 @@
 mod cache;
 pub mod live;
 pub mod scope;
+pub mod session_clock;
 
 pub use cache::{assemble_cache, empty_cache, PlotCache};
 pub use scope::SweepScope;

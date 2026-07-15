@@ -386,6 +386,98 @@ pub fn clean(state: &AsrState, data: &[Vec<f32>], fs: f64, p: AsrParams) -> Vec<
         |i0, i1| data.iter().map(|r| r[i0..i1].to_vec()).collect(), None)
 }
 
+/// Online (streaming, causal-with-delay) ASR finalizer for a **live** stream.
+///
+/// The batch [`process`]/[`clean_streaming`] paths clean a whole finite recording; a live
+/// stream grows without end, so instead this holds the calibrated [`AsrState`] and, on each
+/// [`advance`](Self::advance), finalizes cleaned samples up to `head − (win + margin)` — the
+/// bounded look-ahead delay that guarantees every finalized sample has the full settled
+/// window the reference math assumes.  It reuses [`chunk_correction`] and [`highpass_rows`]
+/// **unchanged** (windows are placed on the same global hop grid, so the output matches the
+/// offline path within the reconstruction tolerance), recomputing a short grid-aligned
+/// look-back each call for crossfade continuity and emitting only the newly-settled samples.
+pub struct AsrLive {
+    state:     AsrState,
+    fs:        f64,
+    n:         usize,
+    win:       usize,
+    hop:       usize,
+    blend:     usize,
+    margin:    usize,
+    finalized: usize,   // absolute count of cleaned samples emitted so far
+}
+
+impl AsrLive {
+    /// Build a finalizer from a completed calibration, beginning to clean at absolute
+    /// sample index `start` (the raw write head at calibration time — cleaning runs
+    /// *forward* from there).  `win`/`hop`/`blend`/`margin` mirror [`clean_streaming`]
+    /// (there's no fixed length to clamp `win` against, so a live stream just uses the
+    /// nominal window).
+    pub fn new(state: AsrState, fs: f64, p: AsrParams, start: usize) -> Self {
+        let mut win = ((p.window_s * fs) as usize).max(2);
+        if win % 2 == 1 { win += 1; }
+        let hop    = (win / 2).max(1);
+        let blend  = (win / 4).max(1);
+        let margin = ((CHUNK_MARGIN_S * fs) as usize).max(win);
+        let n      = state.mixing.len();
+        AsrLive { state, fs, n, win, hop, blend, margin, finalized: start }
+    }
+
+    /// Absolute number of cleaned samples finalized so far (the cleaned edge, `win+margin`
+    /// behind the live write head).
+    pub fn finalized(&self) -> usize { self.finalized }
+
+    /// The fixed look-ahead delay (samples) between the raw write head and the cleaned edge.
+    pub fn delay(&self) -> usize { self.win + self.margin }
+
+    /// Finalize cleaned samples up to `head − (win + margin)`, reading raw samples via
+    /// `read(i0, i1)` (kept-channel `f32`, `n` rows each `i1 − i0` long — e.g. a live ring
+    /// read).  Returns the newly-finalized cleaned rows (`n` rows, possibly empty when the
+    /// stream hasn't advanced a full delay yet) and advances the internal cursor.
+    pub fn advance(&mut self, head: usize,
+                   read: impl Fn(usize, usize) -> Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        let target = head.saturating_sub(self.win + self.margin);
+        // Finalize whatever is newly settled *this frame* (even a few samples) so the cleaned
+        // edge advances smoothly, matching the raw live path — batching into `hop` chunks
+        // made the write head jump forward ~0.25 s at a time.  Each call reprocesses a small
+        // fixed look-back (a ~2 s high-pass + a handful of window reconstructions, ~2M ops);
+        // cheap enough to run per frame, unlike the whole-window re-decode it replaced.
+        if target <= self.finalized { return vec![Vec::new(); self.n]; }
+
+        // Windows start on the same global hop grid as the offline path (so corrections
+        // coincide), one look-back window before the kept region for crossfade continuity;
+        // the hp read reaches a further `margin` earlier so the zero-phase filter is settled
+        // by the kept region.  The right edge carries the full look-ahead + settle margin.
+        let ps         = self.finalized.saturating_sub(self.win + self.margin);
+        let proc_start = (ps / self.hop) * self.hop;
+        let rs         = proc_start.saturating_sub(self.margin);
+        let re         = (target + self.win + self.margin).min(head);
+
+        let seg: Vec<Vec<f64>> = read(rs, re).into_iter()
+            .map(|row| row.into_iter().map(|v| v as f64).collect())
+            .collect();
+        if seg.len() != self.n || seg.first().map_or(0, Vec::len) < (re - rs) {
+            return vec![Vec::new(); self.n];   // short read (aged out); try again next tick
+        }
+        let hp = highpass_rows(&seg, self.fs);
+
+        let ls     = proc_start - rs;
+        let le     = target - rs;
+        let proc_e = (le + self.win).min(re - rs);
+        let corr   = chunk_correction(&hp, &self.state, ls, le, proc_e, self.win, self.hop, self.blend);
+
+        // Emit only [finalized, target): raw + correction, offset into the grid-aligned corr.
+        let emit_off = self.finalized - proc_start;
+        let keep     = target - self.finalized;
+        let base     = self.finalized - rs;
+        let cleaned: Vec<Vec<f32>> = (0..self.n).map(|i| {
+            (0..keep).map(|k| (seg[i][base + k] + corr[i][emit_off + k]) as f32).collect()
+        }).collect();
+        self.finalized = target;
+        cleaned
+    }
+}
+
 /// Compute the ASR correction `(R − I)·hp` for the samples `[start, keep_end)` of
 /// one chunk.  Windows slide from `start` (up to `proc_end`, a forward margin so the
 /// tail is covered by full windows), each applying its full correction with a
@@ -596,5 +688,50 @@ mod tests {
         }
         assert!(clean_diff < 5e-2, "clean-region seam glitch: {clean_diff}");
         assert!(seam_diff  < 1.2,  "seam/burst divergence {seam_diff} exceeds ~10% of the 12 µV burst");
+    }
+
+    /// The online [`AsrLive`] finalizer, fed a stream in irregular growing heads, must
+    /// reproduce the offline [`process`] over its finalized region within the same
+    /// reconstruction tolerance — live ASR is the same math with a bounded delay.
+    #[test]
+    fn live_finalizer_matches_batch() {
+        let (n, fs) = (4, 200.0);
+        let t = 6000; // 30 s @ 200 Hz
+        let clean_sig = clean_data(n, t, fs);
+        let st = calibrate(&clean_sig, fs, 10.0).unwrap();
+
+        // A 12 µV burst partway through, so the reconstruction is non-trivial.
+        let mut x = clean_sig.clone();
+        for i in 3000..3080 { x[0][i] += 12.0 * ((i - 3000) as f64 * 0.6).sin(); }
+
+        let batch = process(&st, &x, fs, AsrParams::default());
+
+        // Feed the finalizer in irregular, non-hop-aligned head increments (bursty arrival).
+        let live_st = calibrate(&clean_sig, fs, 10.0).unwrap();   // deterministic ⇒ identical
+        let mut live = AsrLive::new(live_st, fs, AsrParams::default(), 0);
+        let read = |i0: usize, i1: usize| -> Vec<Vec<f32>> {
+            x.iter().map(|r| r[i0..i1].iter().map(|&v| v as f32).collect()).collect()
+        };
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut head = 0usize;
+        while head < t {
+            head = (head + 137).min(t);
+            let rows = live.advance(head, &read);
+            for i in 0..n { out[i].extend_from_slice(&rows[i]); }
+        }
+        let m = live.finalized();
+        assert!(m >= t - (live.delay() + 200), "finalized too little: {m}/{t}");
+
+        let mut clean_diff = 0.0f64;
+        let mut burst_diff = 0.0f64;
+        for c in 0..n {
+            for i in 0..m {
+                let d = (out[c][i] as f64 - batch[c][i]).abs();
+                if (2800..3300).contains(&i) { burst_diff = burst_diff.max(d); }
+                else                         { clean_diff = clean_diff.max(d); }
+            }
+        }
+        assert!(clean_diff < 5e-2, "live vs batch clean-region drift: {clean_diff}");
+        assert!(burst_diff < 1.2,  "live vs batch burst divergence: {burst_diff}");
     }
 }

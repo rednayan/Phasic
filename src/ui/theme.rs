@@ -82,12 +82,18 @@ pub const GROUP_LABEL: Color32 = TEXT_MUTED;
 /// emphasised layer.
 pub const ASR_CLEAN: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
 /// Dimmed "original" ghost trace drawn under the ASR-cleaned trace for comparison —
-/// the signal's own accent (teal) at ~70% opacity (premultiplied: ACCENT × α), so
-/// the original keeps its identity but sits subordinate to the cleaned trace.
-pub const GHOST: Color32 = Color32::from_rgba_premultiplied(0x09, 0x68, 0x5F, 0xB3);
+/// the signal's own accent (teal) at ~38% opacity (premultiplied: ACCENT × α), clearly
+/// subordinate so the amber cleaned trace reads as an overlay *on top of* a dim original
+/// rather than the signal merely changing colour.
+pub const GHOST: Color32 = Color32::from_rgba_premultiplied(0x05, 0x38, 0x33, 0x61);
 /// Translucent band marking the ASR calibration window (the clean reference segment
 /// the model was learned from), drawn behind the traces.
 pub const CALIB_BAND: Color32 = Color32::from_rgba_premultiplied(0x1A, 0x1C, 0x20, 0x1C);
+/// The same band while a **live** calibration is actively being recorded — far more
+/// prominent (the user is bracketing a clean window right now), an amber "recording" tint.
+pub const CALIB_BAND_ACTIVE: Color32 = Color32::from_rgba_premultiplied(0x3A, 0x2B, 0x0C, 0x59);
+/// Leading-edge line + label colour for the active calibration band.
+pub const CALIB_EDGE: Color32 = ASR_CLEAN;
 /// Vertical time gridlines.
 pub const GRID: Color32 = Color32::from_rgb(0xDA, 0xDD, 0xE2);
 /// Per-channel zero baseline.

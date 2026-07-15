@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """Mock EEG + marker (+ optional audio) LSL streams for verifying g-signals live ingest.
 
-Emits an 8-channel 256 Hz "EEG" stream of labelled sine waves + noise (in µV) and an
-irregular "Markers" stream firing a label every ~3 s, so you can watch the live follow
-view, channel labels, and live annotations.
+Emits a 64-channel 256 Hz "EEG" stream (10-10 labelled, in µV) and an irregular
+"Markers" stream firing a label every ~3 s, so you can watch the live follow view,
+channel labels, and live annotations.  The EEG is a mix of per-channel band
+oscillations (delta/theta/alpha/beta/gamma) with region-dependent amplitudes, pink
+(1/f) noise, and a slowly waxing/waning alpha envelope — so every trace looks
+distinct and "alive" rather than a bank of identical sines.
+
+For ASR testing it runs in two phases: the first CALIB_SECONDS (60 s) are kept
+clean so ASR can learn an uncontaminated calibration baseline, after which it
+injects the artifacts ASR removes — big frontal eye-blinks, lateral EMG bursts, and
+single-channel electrode pops.  Calibrate on the initial segment, enable ASR, and
+watch the later bursts get reconstructed.
 
 Pass a local .mp3 (or .wav/.flac/.ogg) as an argument and it *also* opens a "MockAudio"
 stream carrying the decoded waveform — a second, higher-rate modality to test the
@@ -31,8 +40,22 @@ import numpy as np
 from pylsl import StreamInfo, StreamOutlet, local_clock
 
 SFREQ = 256.0
-CHANS = ["Fp1", "Fp2", "C3", "C4", "P7", "P8", "O1", "O2"]
+# Canonical BioSemi/10-10 64-channel layout (A1..A32 then B1..B32 order).
+CHANS = [
+    "Fp1", "AF7", "AF3", "F1", "F3", "F5", "F7", "FT7", "FC5", "FC3", "FC1",
+    "C1", "C3", "C5", "T7", "TP7", "CP5", "CP3", "CP1", "P1", "P3", "P5", "P7",
+    "P9", "PO7", "PO3", "O1", "Iz", "Oz", "POz", "Pz", "CPz",
+    "Fpz", "Fp2", "AF8", "AF4", "AFz", "Fz", "F2", "F4", "F6", "F8", "FT8",
+    "FC6", "FC4", "FC2", "FCz", "Cz", "C2", "C4", "C6", "T8", "TP8", "CP6",
+    "CP4", "CP2", "P2", "P4", "P6", "P8", "P10", "PO8", "PO4", "O2",
+]
 CHUNK = 32  # EEG samples pushed per burst
+
+# The first CALIB_SECONDS of the EEG stream are kept deliberately clean (band
+# oscillations + pink noise only) so ASR can learn an uncontaminated baseline; the
+# artifacts it exists to remove — eye-blinks, EMG bursts, electrode pops — are
+# injected only *after* this window.  Comfortably covers a 30–60 s calibration.
+CALIB_SECONDS = 60.0
 
 # Audio is decoded/streamed at this rate (mono).  16 kHz mono keeps the sample volume
 # modest for the live view while staying well within audible range; raise toward 44100
@@ -55,6 +78,153 @@ def make_eeg_outlet():
 def make_marker_outlet():
     info = StreamInfo("MockMarkers", "Markers", 1, 0.0, "string", "mockmarkers-001")
     return StreamOutlet(info)
+
+
+class EegSim:
+    """Vectorised, stateful pseudo-EEG generator (µV).
+
+    Every channel gets its own jittered band frequencies, random phases and a
+    region-dependent amplitude profile (posterior = strong alpha, frontal =
+    stronger delta/theta), so no two traces look alike.  On top of the band
+    sines we add per-sample pink (1/f) noise, a slowly waxing/waning alpha
+    envelope, and the occasional big frontal eye-blink — the things that make
+    real EEG look "alive" rather than a clean bank of sine waves."""
+
+    # letter-group → anterior(+1)…posterior(-1) coordinate, drives band weights
+    _AP = {"FP": 1.0, "AF": 0.8, "F": 0.55, "FT": 0.5, "FC": 0.4,
+           "C": 0.0, "T": 0.0, "CP": -0.2, "TP": -0.25,
+           "P": -0.6, "PO": -0.8, "O": -1.0, "I": -1.0}
+
+    def __init__(self, chans, sfreq, calib_s=CALIB_SECONDS):
+        self.sfreq = float(sfreq)
+        self.n = len(chans)
+        self.calib_s = float(calib_s)
+        m = np.random.default_rng(7)          # fixed → stable per-channel layout
+        self.rng = np.random.default_rng()    # free-running → live noise/artifacts
+
+        y = np.array([self._ap(c) for c in chans])
+        post = (1.0 - y) / 2.0                 # 0 frontal … 1 occipital
+        front = (1.0 + y) / 2.0                # 1 frontal … 0 occipital
+        self.front = front
+        # lateral/temporal weighting — where EMG/muscle bursts land hardest
+        self.temporal = np.array([self._temporal(c) for c in chans])
+
+        jit = lambda: m.uniform(0.7, 1.3, self.n)
+        pha = lambda: m.uniform(0.0, 2 * np.pi, self.n)
+
+        # per-channel band centre frequencies (Hz)
+        self.f_delta = m.uniform(1.5, 3.0, self.n)
+        self.f_theta = m.uniform(4.0, 7.0, self.n)
+        self.f_alpha = m.uniform(9.0, 11.5, self.n)
+        self.f_beta  = m.uniform(15.0, 25.0, self.n)
+        self.f_gamma = m.uniform(30.0, 45.0, self.n)
+        # per-channel band amplitudes (µV), shaped by scalp region
+        self.a_delta = (12.0 + 8.0 * front) * jit()
+        self.a_theta = (8.0 + 6.0 * front) * jit()
+        self.a_alpha = (6.0 + 22.0 * post) * jit()
+        self.a_beta  = (4.0 + 3.0 * front) * jit()
+        self.a_gamma = 1.5 * jit()
+        # per-channel band phases
+        self.p_delta, self.p_theta, self.p_alpha = pha(), pha(), pha()
+        self.p_beta, self.p_gamma = pha(), pha()
+        # slow alpha waxing/waning envelope (0.05–0.2 Hz)
+        self.f_aenv = m.uniform(0.05, 0.2, self.n)
+        self.p_aenv = pha()
+
+        self.noise_scale = 5.0
+        self.k = [np.zeros(self.n) for _ in range(7)]  # Paul-Kellet pink state
+        # One artifact at a time, injected only *after* the clean calibration window
+        # so ASR gets an uncontaminated baseline then clear bursts to reconstruct.
+        self.art_left = 0            # samples remaining in the active artifact
+        self.art_len  = 1
+        self.art_kind = None         # "blink" | "muscle" | "pop"
+        self.art_mask = front        # per-channel spatial weighting of the artifact
+        self.art_amp  = 0.0
+
+    @classmethod
+    def _ap(cls, name):
+        s = "".join(ch for ch in name if ch.isalpha()).upper().rstrip("Z")
+        return cls._AP.get(s, 0.0)
+
+    @staticmethod
+    def _temporal(name):
+        """Weight (0–1) for how strongly muscle/EMG bursts hit this electrode —
+        lateral temporal/frontal sites the most, midline the least."""
+        grp = "".join(c for c in name if c.isalpha()).upper().rstrip("Z")
+        num = "".join(c for c in name if c.isdigit())
+        base = 1.0 if grp in ("T", "FT", "TP") else \
+               0.5 if grp in ("F", "FC", "C", "CP", "P") else 0.2
+        lat = min(int(num), 10) / 10.0 if num else 0.3   # bigger index → more lateral
+        return base * (0.4 + 0.6 * lat)
+
+    def _spawn_artifact(self):
+        """Pick and arm the next artifact (mutually exclusive — one at a time)."""
+        kind = self.rng.choice(("blink", "muscle", "pop"), p=(0.4, 0.4, 0.2))
+        self.art_kind = kind
+        if kind == "blink":                       # slow, large, frontal eye-blink
+            self.art_len  = max(1, int(0.30 * self.sfreq))
+            self.art_mask = self.front
+            self.art_amp  = self.rng.uniform(60.0, 110.0)
+        elif kind == "muscle":                    # lateral EMG burst (broadband HF)
+            self.art_len  = max(1, int(self.rng.uniform(0.4, 0.9) * self.sfreq))
+            self.art_mask = self.temporal
+            self.art_amp  = self.rng.uniform(30.0, 60.0)
+        else:                                     # single-channel electrode pop
+            self.art_len  = max(1, int(0.12 * self.sfreq))
+            mask = np.zeros(self.n)
+            mask[self.rng.integers(self.n)] = 1.0
+            self.art_mask = mask
+            self.art_amp  = self.rng.uniform(120.0, 200.0) * self.rng.choice((-1.0, 1.0))
+        self.art_left = self.art_len
+
+    def _apply_artifact(self, row):
+        """Add the active artifact's contribution to one sample `row` (shape n)."""
+        frac = (self.art_len - self.art_left) / self.art_len   # 0 → 1 over its life
+        if self.art_kind == "muscle":
+            # smooth on/off window × fresh broadband noise → a high-variance burst
+            env = math.sin(math.pi * frac)
+            row += self.art_amp * env * self.rng.standard_normal(self.n) * self.art_mask
+        elif self.art_kind == "pop":
+            env = math.exp(-6.0 * frac)            # sharp onset, fast decay
+            row += self.art_amp * env * self.art_mask
+        else:                                      # blink: smooth raised bump
+            env = math.sin(math.pi * frac)
+            row += self.art_amp * env * self.art_mask
+
+    def chunk(self, n0, count):
+        """Return a (count, n_chan) float32 array starting at sample index n0."""
+        t = (n0 + np.arange(count)) / self.sfreq
+        tt = t[:, None]                        # (count, 1) broadcasts over chans
+        tau = 2 * np.pi
+        aenv = 0.35 + 0.65 * 0.5 * (1 + np.sin(tau * self.f_aenv * tt + self.p_aenv))
+        sig = (self.a_delta * np.sin(tau * self.f_delta * tt + self.p_delta)
+               + self.a_theta * np.sin(tau * self.f_theta * tt + self.p_theta)
+               + self.a_alpha * aenv * np.sin(tau * self.f_alpha * tt + self.p_alpha)
+               + self.a_beta * np.sin(tau * self.f_beta * tt + self.p_beta)
+               + self.a_gamma * np.sin(tau * self.f_gamma * tt + self.p_gamma))
+
+        # per-sample pink noise + occasional frontal eye-blink (both stateful)
+        k = self.k
+        for j in range(count):
+            w = self.rng.standard_normal(self.n)
+            k[0] = 0.99886 * k[0] + w * 0.0555179
+            k[1] = 0.99332 * k[1] + w * 0.0750759
+            k[2] = 0.96900 * k[2] + w * 0.1538520
+            k[3] = 0.86650 * k[3] + w * 0.3104856
+            k[4] = 0.55000 * k[4] + w * 0.5329522
+            k[5] = -0.7616 * k[5] - w * 0.0168980
+            pink = k[0] + k[1] + k[2] + k[3] + k[4] + k[5] + k[6] + w * 0.5362
+            k[6] = w * 0.115926
+            sig[j] += pink * self.noise_scale
+
+            # Artifacts, but only once the clean calibration window has elapsed.
+            if self.art_left > 0:
+                self._apply_artifact(sig[j])
+                self.art_left -= 1
+            elif (n0 + j) / self.sfreq >= self.calib_s and self.rng.random() < 0.0015:
+                self._spawn_artifact()             # ≈ one artifact every few seconds
+
+        return sig.astype(np.float32)
 
 
 def stream_audio(path, stop):
@@ -113,6 +283,7 @@ def stream_audio(path, stop):
 def main():
     eeg = make_eeg_outlet()
     markers = make_marker_outlet()
+    sim = EegSim(CHANS, SFREQ)
 
     # Optional audio stream from a local file, on its own thread.
     stop = threading.Event()
@@ -122,24 +293,26 @@ def main():
         audio_thread.start()
 
     print(f"Streaming MockEEG ({len(CHANS)} ch @ {SFREQ:.0f} Hz) + MockMarkers. Ctrl-C to stop.")
+    print(f"  first {CALIB_SECONDS:.0f}s are clean (ASR calibration); "
+          f"blinks/EMG/pops start after.")
 
     t0 = local_clock()
     n = 0
     next_marker = t0 + 3.0
     marker_i = 0
+    artifacts_live = False
 
     try:
         while True:
             # One chunk of CHUNK samples, each a list of len(CHANS) floats (µV).
-            chunk = np.empty((CHUNK, len(CHANS)), dtype=np.float32)
-            for j in range(CHUNK):
-                t = (n + j) / SFREQ
-                for ci in range(len(CHANS)):
-                    freq = 8.0 + ci * 2.0            # per-channel alpha-ish tone
-                    chunk[j, ci] = 30.0 * math.sin(2 * math.pi * freq * t) \
-                        + np.random.randn() * 5.0    # + noise, in µV
+            chunk = sim.chunk(n, CHUNK)
             eeg.push_chunk(chunk.tolist())
             n += CHUNK
+
+            if not artifacts_live and n / SFREQ >= CALIB_SECONDS:
+                artifacts_live = True
+                print(f"  calibration window over ({CALIB_SECONDS:.0f}s) — "
+                      f"injecting artifacts now.")
 
             now = local_clock()
             if now >= next_marker:

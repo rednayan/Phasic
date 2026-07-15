@@ -980,6 +980,9 @@ impl Document {
     /// cleaned buffer served as `asr_source`.  Returns `true` when the active source
     /// changed (spec toggled/edited) so the caller can refresh plot views.
     pub(crate) fn ensure_asr(&mut self) -> bool {
+        // A live stream is unbounded, so it can't be materialized whole — it runs the
+        // online finalizer instead (calibrated manually via start/stop_live_calibration).
+        if self.is_live() { return self.ensure_live_asr(); }
         let Some(src) = self.source.clone() else { return false };
         let want = self.edits.asr.filter(|s| !s.is_empty());
         let building = self.asr_rx.is_some();
@@ -1035,6 +1038,129 @@ impl Document {
                 }));
             });
         }
+        true
+    }
+
+    /// Begin bracketing a live-ASR calibration window: the user clicked "Calibrate", and
+    /// from now until "Stop calibration" the raw stream is marked (shaded) as the clean
+    /// reference the model will be learned from.  Any current cleaning is paused (the trace
+    /// returns to raw) so the reference is genuine raw signal.  Returns an error for the
+    /// notice if ASR isn't enabled on a live pane.
+    pub(crate) fn start_live_calibration(&mut self) -> Result<(), String> {
+        if self.edits.asr.filter(|s| !s.is_empty()).is_none() {
+            return Err("enable ASR first".into());
+        }
+        let Some(src) = self.source.as_ref() else { return Err("no live source".into()) };
+        if src.sfreq() <= 0.0 { return Err("live source has no sample rate".into()); }
+        self.asr_calib_start = Some(src.n_samples());   // bracket starts at the current head
+        self.asr_live        = None;                    // pause any prior cleaning → raw
+        self.asr_source      = None;
+        self.invalidate_asr_dependents();
+        Ok(())
+    }
+
+    /// End the calibration bracket: fit the ASR model on the recorded `[start, head]`
+    /// window and start cleaning forward from the live edge.  Driven by "Stop calibration".
+    /// Returns an error for the notice (too short / degenerate reference).
+    pub(crate) fn stop_live_calibration(&mut self) -> Result<(), String> {
+        let Some(start) = self.asr_calib_start else { return Ok(()) };  // not calibrating
+        let Some(spec)  = self.edits.asr.filter(|s| !s.is_empty()) else {
+            self.asr_calib_start = None;
+            return Err("ASR was disabled".into());
+        };
+        let Some(src) = self.source.clone() else { return Err("no live source".into()) };
+        let fs    = src.sfreq() as f64;
+        let total = src.n_samples();
+        if total.saturating_sub(start) < fs as usize {   // need ≳ 1 s of reference
+            return Err("calibration too short — hold it for at least a second".into());
+        }
+        let cal: Vec<Vec<f64>> = src.read_raw(start, total).into_iter()
+            .map(|row| row.into_iter().map(|v| v as f64).collect())
+            .collect();
+        let state = match crate::asr::calibrate(&cal, fs, spec.cutoff) {
+            Some(s) => s,
+            None => { self.asr_calib_start = None;
+                      return Err("calibration failed — the reference window is too flat".into()); }
+        };
+
+        // Cleaned samples grow into their own ring, index-aligned with the raw ring (skip
+        // the un-cleaned prefix) so the raw ghost overlay lines up; wrapped as a normal
+        // LiveSource so the whole live decode/sweep path serves cleaned data unchanged.
+        let names = src.channel_names().to_vec();
+        let meta  = src.channel_meta().map(<[_]>::to_vec).unwrap_or_default();
+        let mut ring = crate::data::live::LiveRing::new(names, src.sfreq(), crate::data::live::RING_SECONDS);
+        ring.skip_to(total);
+        let clean = Arc::new(std::sync::Mutex::new(ring));
+        let proc  = crate::asr::AsrLive::new(state, fs, crate::asr::AsrParams::default(), total);
+        self.asr_source      = Some(Arc::new(crate::data::live::LiveSource::with_meta(clean.clone(), meta)));
+        self.asr_live        = Some(super::document::LiveAsr { proc, clean, for_spec: spec, calib: (start, total) });
+        self.asr_calib_start = None;
+        self.invalidate_asr_dependents();
+        Ok(())
+    }
+
+    /// Per-frame live-ASR step (the `is_live` branch of `ensure_asr`): tear the finalizer
+    /// down when ASR is switched off or a model-affecting param (`cutoff`/`enabled`) changes
+    /// — recalibration is manual — otherwise advance it, cleaning newly-settled samples into
+    /// the cleaned ring.  Returns `true` only when the active decode source changed.
+    fn ensure_live_asr(&mut self) -> bool {
+        let want = self.edits.asr.filter(|s| !s.is_empty());
+        // ASR switched off: drop any cleaning *and* any in-progress calibration bracket.
+        if want.is_none() {
+            if self.asr_live.is_some() || self.asr_calib_start.is_some() {
+                self.asr_live        = None;
+                self.asr_source      = None;
+                self.asr_calib_start = None;
+                self.invalidate_asr_dependents();
+                return true;
+            }
+            return false;
+        }
+        let spec = want.unwrap();   // enabled
+        // Cutoff changed while cleaning → re-fit the model on the *same* reference window
+        // (cheap) so the cleaning strength updates without re-bracketing.  If that window
+        // has aged out of the ring, fall back to raw (the user must recalibrate).
+        if self.asr_live.as_ref().is_some_and(|la| la.for_spec.cutoff != spec.cutoff) {
+            if !self.refit_live_asr(spec) {
+                self.asr_live   = None;
+                self.asr_source = None;
+                self.invalidate_asr_dependents();
+            }
+            return true;
+        }
+        // Advance the finalizer: clean newly-settled samples into the cleaned ring.
+        let Some(src) = self.source.clone() else { return false };
+        let Some(la)  = self.asr_live.as_mut() else { return false };
+        let head    = src.n_samples();
+        let cleaned = la.proc.advance(head, |i0, i1| src.read_raw(i0, i1));
+        if cleaned.first().is_some_and(|r| !r.is_empty()) {
+            la.clean.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&cleaned);
+        }
+        false
+    }
+
+    /// Re-fit the live ASR model on its existing reference window with the current spec's
+    /// cutoff — a cleaning-strength tweak shouldn't force re-bracketing a clean window.
+    /// Cleaning continues from where it is now (already-emitted samples keep their prior
+    /// cutoff; new samples use the new model).  Returns `false` if the reference window has
+    /// aged out of the ring (reads back as zeros ⇒ degenerate calibration).
+    fn refit_live_asr(&mut self, spec: super::edits::AsrSpec) -> bool {
+        let Some(src) = self.source.clone() else { return false };
+        let (a, b, finalized) = match self.asr_live.as_ref() {
+            Some(la) => (la.calib.0, la.calib.1, la.proc.finalized()),
+            None => return false,
+        };
+        let fs = src.sfreq() as f64;
+        let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
+            .map(|row| row.into_iter().map(|v| v as f64).collect())
+            .collect();
+        let Some(state) = crate::asr::calibrate(&cal, fs, spec.cutoff) else { return false };
+        let proc = crate::asr::AsrLive::new(state, fs, crate::asr::AsrParams::default(), finalized);
+        if let Some(la) = self.asr_live.as_mut() {
+            la.proc     = proc;
+            la.for_spec = spec;
+        }
+        self.invalidate_asr_dependents();
         true
     }
 

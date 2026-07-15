@@ -9,6 +9,7 @@ pub mod corpus;
 pub mod csv;
 pub mod lsl;
 pub mod mem;
+pub mod session;
 pub mod spool;
 pub mod writer;
 
@@ -330,6 +331,15 @@ pub trait SignalSource: Send + Sync {
     /// scaled and recorded as an accelerometer rather than as microvolts.
     fn channel_meta(&self) -> Option<&[crate::signal::ChannelMeta]> {
         None
+    }
+
+    /// Offset (s) of this source's sample 0 on the shared **session clock** — how far
+    /// its timeline sits after session `t = 0`.  Non-zero only for a live stream that
+    /// joined a multi-stream session behind the anchor; every file (and a solo stream)
+    /// reads `0.0`, so the axis renders local time exactly as before.  See
+    /// [`crate::data::session_clock`].
+    fn time_origin_s(&self) -> f64 {
+        0.0
     }
 
     /// Approximate number of bytes a window touches — used to choose a

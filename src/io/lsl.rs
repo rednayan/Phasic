@@ -164,6 +164,7 @@ mod backend {
         ring:    Arc<Mutex<LiveRing>>,
         spooler: BdfSpooler,
         markers: Sender<(f64, String)>,
+        resolve_markers: bool,
     ) -> Result<WorkerHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = mpsc::channel();
@@ -171,7 +172,7 @@ mod backend {
         let stop_w = stop.clone();
         std::thread::Builder::new().name("lsl-worker".into()).spawn(move || {
             let mut spooler = spooler;
-            let res = pump(&desc, &ring, &mut spooler, &markers, &stop_w);
+            let res = pump(&desc, &ring, &mut spooler, &markers, resolve_markers, &stop_w);
             let done = match res {
                 Ok(())  => spooler.finalize().map_err(|e| e.to_string()),
                 Err(e)  => { let _ = spooler.finalize(); Err(e.to_string()) }
@@ -181,27 +182,42 @@ mod backend {
         Ok(WorkerHandle { stop, done: done_rx })
     }
 
-    /// The acquisition loop: open the signal inlet (+ optional marker inlet), pull
-    /// chunks until `stop`, pushing samples to the ring + spool and markers out.
+    /// The acquisition loop: open the signal inlet, pull chunks until `stop`, pushing
+    /// samples to the ring + spool.  Only the session **anchor** (`resolve_markers`)
+    /// co-resolves the shared `Markers` inlet, so N streams don't each duplicate it; its
+    /// markers are stamped on the session clock and sent out.
     fn pump(
         desc:    &StreamDesc,
         ring:    &Arc<Mutex<LiveRing>>,
         spooler: &mut BdfSpooler,
         markers: &Sender<(f64, String)>,
+        resolve_markers: bool,
         stop:    &Arc<AtomicBool>,
     ) -> Result<()> {
         let n_ch  = desc.n_channels();
         let sfreq = desc.sfreq.max(1e-6);
         let info  = resolve_one(desc, 5.0)?;
         let inlet = StreamInlet::new(&info, 8, 0, true).map_err(|e| anyhow!("open inlet: {e}"))?;
+        // `ClockSync` already maps this inlet's timestamps onto the local clock (it is
+        // "equivalent to adding time_correction() to the timestamps"), so every stream's
+        // `ts` share one timebase directly — the basis of the session clock (see
+        // `crate::data::session_clock`).  We therefore take signal stamps as-is; no manual
+        // correction (adding it again would double-count).
         let _ = inlet.set_postprocessing(&[lsl::ProcessingOption::ClockSync,
                                            lsl::ProcessingOption::Dejitter,
                                            lsl::ProcessingOption::Monotonize]);
 
-        // Optional co-resolved marker stream (irregular, string-valued).
-        let marker_inlet = lsl::resolve_byprop("type", "Markers", 1, 0.5).ok()
-            .and_then(|v| v.into_iter().next())
-            .and_then(|mi| StreamInlet::new(&mi, 360, 0, true).ok());
+        // Optional co-resolved marker stream (irregular, string-valued) — only the anchor
+        // resolves it, so a multi-stream session pulls the shared marker inlet once.
+        let marker_inlet = resolve_markers
+            .then(|| lsl::resolve_byprop("type", "Markers", 1, 0.5).ok()
+                .and_then(|v| v.into_iter().next())
+                .and_then(|mi| StreamInlet::new(&mi, 360, 0, true).ok()))
+            .flatten();
+        // The marker inlet has no post-processing, so its stamps are in *its* clock; map
+        // them onto the local (session) clock explicitly.
+        let marker_correction = marker_inlet.as_ref()
+            .and_then(|mi| mi.time_correction(0.2).ok()).unwrap_or(0.0);
 
         // Timestamp of the last sample stored, for dropped-sample detection.
         let mut last_ts: Option<f64> = None;
@@ -213,6 +229,13 @@ mod backend {
             if samples.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             } else {
+                // Anchor this stream on the session clock the first time real data lands:
+                // sample 0's (already ClockSync'd) local timestamp.  Set-once
+                // (`set_first_local` ignores later calls), so the origin can't drift.
+                if let Some(&first) = ts.first() {
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_first_local(first);
+                }
                 // ── Dropped samples ────────────────────────────────────────────────
                 // The ring's only clock is the sample index (`time = index / sfreq`), so
                 // samples lost in transit (device hiccup, network stall, an inlet buffer
@@ -253,12 +276,19 @@ mod backend {
                 let _ = spooler.push(&chans);
             }
 
-            // Markers: coarse alignment to the current write head (Phase 0).
+            // Markers: stamp on the session clock.  The anchor's first sample is session
+            // `t = 0`, so a marker's session onset is its (corrected) timestamp minus the
+            // anchor's `first_local`.  Falls back to the write head until the first sample
+            // has anchored the clock.
             if let Some(mi) = &marker_inlet {
-                if let Ok((sample, _t)) = Pullable::<String>::pull_sample(mi, 0.0) {
+                if let Ok((sample, t)) = Pullable::<String>::pull_sample(mi, 0.0) {
                     if let Some(text) = sample.into_iter().next().filter(|s| !s.is_empty()) {
-                        let onset = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).total() as f64 / sfreq as f64;
-                        let _ = markers.send((onset, text));
+                        let r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let onset = match r.first_local() {
+                            Some(first) => (t + marker_correction) - first,
+                            None        => r.total() as f64 / sfreq as f64,
+                        };
+                        let _ = markers.send((onset.max(0.0), text));
                     }
                 }
             }
@@ -283,15 +313,18 @@ pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
 }
 
 /// Start pumping `desc` into `ring` + `spooler`, sending markers `(onset_s, text)`
-/// over `markers`.  Returns a handle to stop it and collect the spool path.
+/// over `markers`.  `resolve_markers` is `true` only for a session's anchor stream — the
+/// one that co-resolves the shared `Markers` inlet and stamps onsets on the session clock.
+/// Returns a handle to stop it and collect the spool path.
 #[cfg(feature = "lsl")]
 pub fn spawn_worker(
     desc:    &StreamDesc,
     ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     spooler: crate::io::spool::BdfSpooler,
     markers: std::sync::mpsc::Sender<(f64, String)>,
+    resolve_markers: bool,
 ) -> Result<WorkerHandle> {
-    backend::spawn_worker(desc, ring, spooler, markers)
+    backend::spawn_worker(desc, ring, spooler, markers, resolve_markers)
 }
 
 #[cfg(not(feature = "lsl"))]
@@ -300,6 +333,7 @@ pub fn spawn_worker(
     _ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     _spooler: crate::io::spool::BdfSpooler,
     _markers: std::sync::mpsc::Sender<(f64, String)>,
+    _resolve_markers: bool,
 ) -> Result<WorkerHandle> {
     Err(unavailable())
 }

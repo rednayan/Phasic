@@ -160,6 +160,25 @@ pub(crate) struct Document {
     pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<Arc<crate::asr::AsrClean>>>,
     /// Progress (0–100) of the in-flight ASR pass, updated from the worker thread.
     pub(crate) asr_progress: Arc<std::sync::atomic::AtomicU32>,
+    /// Online ASR state for a **live** stream (whole-recording ASR can't apply to an
+    /// unbounded stream).  `Some` only after the user finishes calibrating a live pane; the
+    /// cleaned samples grow into `clean` and are served as `asr_source`.
+    pub(crate) asr_live:   Option<LiveAsr>,
+    /// Raw sample index where an **in-progress** live calibration started, i.e. the user
+    /// clicked "Calibrate" and is bracketing a clean stretch (`Stop calibration` ends it).
+    /// `Some` ⇒ calibration is being recorded now; the plot shades `[start, head]`.
+    pub(crate) asr_calib_start: Option<usize>,
+}
+
+/// Live-ASR working state: the online finalizer, the cleaned ring it fills (index-aligned
+/// with the raw ring so the raw ghost lines up), the spec it was calibrated under (a
+/// `cutoff`/`enabled` change tears it down), and the raw index window `[a, b)` the model was
+/// learned from (shaded on the plot so the user sees which data was the reference).
+pub(crate) struct LiveAsr {
+    pub(crate) proc:     crate::asr::AsrLive,
+    pub(crate) clean:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    pub(crate) for_spec: super::edits::AsrSpec,
+    pub(crate) calib:    (usize, usize),
 }
 
 impl Document {
@@ -220,6 +239,8 @@ impl Document {
             asr_for:          None,
             asr_rx:           None,
             asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            asr_live:         None,
+            asr_calib_start:  None,
         }
     }
 
@@ -262,6 +283,19 @@ impl Document {
     /// substitution in one place (raw → ASR sits *below* montage/filter/ICA).
     pub(crate) fn decode_source(&self) -> Option<Arc<dyn crate::io::FiniteSource>> {
         self.asr_source.clone().or_else(|| self.source.clone())
+    }
+
+    /// The live-ASR calibration window to shade on the plot, in local seconds
+    /// (`index / sfreq`): the **growing** `[start, head]` while a calibration is being
+    /// recorded, or the fixed reference window the active live model was learned from.
+    /// `None` when no live calibration is in progress or active.
+    pub(crate) fn asr_calib_band(&self) -> Option<(f64, f64)> {
+        let fs = self.source.as_ref().map(|s| s.sfreq() as f64).filter(|&f| f > 0.0)?;
+        if let Some(start) = self.asr_calib_start {
+            let head = self.source.as_ref().map_or(start, |s| s.n_samples());
+            return Some((start as f64 / fs, head as f64 / fs));
+        }
+        self.asr_live.as_ref().map(|la| (la.calib.0 as f64 / fs, la.calib.1 as f64 / fs))
     }
 
     /// Apply parsed BIDS sidecars once the source has loaded (its channel names

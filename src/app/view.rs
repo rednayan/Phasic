@@ -50,6 +50,10 @@ pub(crate) struct PlotView {
     /// whole window (see [`crate::data::SweepScope`]).  Used only on the raw live path;
     /// a montage/filter decode still goes through `decode_view` each frame.
     pub(crate) scope:          crate::data::SweepScope,
+    /// Second incremental scope for the raw "ghost" under the cleaned trace while live ASR
+    /// is active — capped to the cleaned length so it overlays the cleaned scope exactly.
+    /// Unused (idle) when ASR is off.
+    pub(crate) ghost_scope:    crate::data::SweepScope,
     // ── Viewport ──────────────────────────────────────────────────────────────
     pub(crate) ch_scroll:      usize,
     pub(crate) ch_scroll_f:    f64,
@@ -59,6 +63,13 @@ pub(crate) struct PlotView {
     /// Time (s) last under the pointer while hovering this plot, or `None` when
     /// not hovered.  A topomap of the same document samples at this time.
     pub(crate) hover_time:     Option<f64>,
+    /// The live **session** (link group) this pane belongs to, or `None` for a file /
+    /// solo view.  Panes sharing a group can sync their viewport on the session clock.
+    pub(crate) link_group:     Option<super::SessionId>,
+    /// Per-view **Link** toggle: when set (and `link_group` is `Some`), this pane's
+    /// pan / zoom / sweep follow the group's focused pane.  Defaults on for a session's
+    /// panes so joined streams line up immediately; the live bar can turn it off.
+    pub(crate) linked:         bool,
 }
 
 impl PlotView {
@@ -77,19 +88,24 @@ impl PlotView {
             prev_t:         None,
             plot_px_w:      None,
             scope:          crate::data::SweepScope::new(),
+            ghost_scope:    crate::data::SweepScope::new(),
             ch_scroll:      0,
             ch_scroll_f:    0.0,
             view_x0:        0.0,
             view_width:     1.0,
             amplitude:      1.0,
             hover_time:     None,
+            link_group:     None,
+            linked:         false,
         }
     }
 
-    /// A viewport for a live source: starts in follow mode with a fixed live
-    /// window, already "fitted" (the source grows, so there is nothing to fit to).
-    pub(crate) fn new_live(doc: super::DocId) -> Self {
-        Self { follow: true, initialized: true, view_width: LIVE_WINDOW_S, amplitude: LIVE_AMPLITUDE, ..Self::new(doc) }
+    /// A viewport for a live source in session `link_group`: starts in follow mode with a
+    /// fixed live window, already "fitted" (the source grows, so there is nothing to fit
+    /// to), and linked to its session by default.
+    pub(crate) fn new_live(doc: super::DocId, link_group: super::SessionId) -> Self {
+        Self { follow: true, initialized: true, view_width: LIVE_WINDOW_S, amplitude: LIVE_AMPLITUDE,
+               link_group: Some(link_group), linked: true, ..Self::new(doc) }
     }
 }
 
@@ -325,8 +341,13 @@ impl PlotView {
         // across samples, so an incremental filter needs the causal streaming path (next
         // phase); a montage/filter decode falls back to the per-frame `decode_view` below,
         // which is correct, just not incremental.
-        let raw_path = doc.chain.is_none() && doc.montage.is_none() && doc.asr_source.is_none();
-        if live && self.follow && raw_path {
+        // The cleaned ASR output is *also* append-only — the online finalizer never
+        // rewrites a sample it has emitted — so it envelopes incrementally just like the raw
+        // ring; only a montage/filter (which carries per-sample state) forces the per-frame
+        // decode below.  When the decode source switches (ASR on/off, or a cutoff re-fit) the
+        // scope is reset in `app.rs`'s reprocess pass, so it never mixes raw and cleaned bins.
+        let incremental = doc.chain.is_none() && doc.montage.is_none();
+        if live && self.follow && incremental {
             if self.scope.update(src.as_ref(), self.view_width, target) {
                 // The live scale still auto-ranges / holds, exactly as on the decode path.
                 let live_auto = doc.live_scale_auto;
@@ -343,8 +364,20 @@ impl PlotView {
                 cache.row_height_uv = rh;
                 doc.row_height      = Some(rh);
 
-                self.cache          = Some(Arc::new(cache));
-                self.ghost          = None;
+                self.cache = Some(Arc::new(cache));
+                // Dimmed raw ghost under the cleaned trace while live ASR is active: a second
+                // incremental scope over the raw source, capped to the cleaned length
+                // (`src.n_samples()`) so both scopes bin the same range and overlay exactly.
+                // Same `rh`, so raw and cleaned share the vertical scale.  Incremental like
+                // the primary — only the newly-arrived bins are enveloped each frame.
+                self.ghost = None;
+                if doc.asr_source.is_some() {
+                    if let Some(raw) = doc.source.clone() {
+                        self.ghost_scope.update_to(raw.as_ref(), self.view_width, target, src.n_samples());
+                        self.ghost = Some(Arc::new(
+                            self.ghost_scope.materialize(raw.channel_names(), dur, Some(rh))));
+                    }
+                }
                 self.decoded_window = (ws, we);
                 self.decode_rx      = None;
                 self.pending_window = None;

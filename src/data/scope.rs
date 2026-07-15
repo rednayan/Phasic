@@ -71,6 +71,21 @@ impl SweepScope {
         window_s:      f64,
         target_points: usize,
     ) -> bool {
+        self.update_to(src, window_s, target_points, src.n_samples())
+    }
+
+    /// Like [`update`](Self::update) but envelopes only up to absolute sample `n_samples`
+    /// (≤ the source's own length) rather than the whole source.  Lets a raw "ghost" scope
+    /// track the *cleaned* edge exactly — capped to the cleaned length, both scopes bin the
+    /// same range, so their pages share bins/timestamps and overlay pixel-for-pixel despite
+    /// the cleaned trace lagging the raw head by the ASR delay.
+    pub fn update_to<S: SignalSource + ?Sized>(
+        &mut self,
+        src:           &S,
+        window_s:      f64,
+        target_points: usize,
+        n_samples:     usize,
+    ) -> bool {
         let sfreq = src.sfreq();
         let n_ch  = src.channel_names().len();
         if sfreq <= 0.0 || n_ch == 0 {
@@ -88,7 +103,7 @@ impl SweepScope {
             self.lo    = vec![0.0; n_ch * p];
             self.hi    = vec![0.0; n_ch * p];
             self.valid = vec![false; p];
-            let complete = src.n_samples() / r;
+            let complete = n_samples / r;
             self.next_bin = complete.saturating_sub(p);
         }
 
@@ -96,7 +111,7 @@ impl SweepScope {
         // recomputed as it fills, which is exactly the redundant work being avoided.  The
         // head therefore lags by < R samples — sub-pixel, since R is chosen as ~1 bin per
         // pixel column.
-        let complete = src.n_samples() / r;
+        let complete = n_samples / r;
         // Never compute more than a page's worth (a long stall must not replay history).
         let first = self.next_bin.max(complete.saturating_sub(p));
         if complete <= first {

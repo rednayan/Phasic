@@ -35,6 +35,11 @@ pub(crate) use view::PlotView;
 /// Stable per-file identity; panes reference their document by this.
 pub(crate) type DocId = u64;
 
+/// Stable per-live-session identity.  A session groups the several LSL streams
+/// (EEG + IMU + …) captured together onto one shared session clock; it doubles as
+/// the `link_group` id its panes sync through.  See [`crate::data::session_clock`].
+pub(crate) type SessionId = u64;
+
 /// Each rendered view targets ~this many plot points per channel (min/max
 /// envelope, so ~half this many time bins).
 const TARGET_POINTS: usize = 10_000;
@@ -185,7 +190,20 @@ pub struct App {
     /// Active live-acquisition sessions, keyed by their document id.  Present only
     /// while a stream is recording; removed when it stops (and the doc becomes an
     /// ordinary file).
-    pub(crate) live_sessions: std::collections::HashMap<DocId, LiveSession>,
+    pub(crate) live_sessions: Vec<LiveSession>,
+    /// Next session id to hand out.
+    pub(crate) next_session_id: SessionId,
+    /// The session a new connect joins (additive join), unless `lsl_new_session` is set
+    /// or it no longer exists — then a fresh session starts.  `None` before any session.
+    pub(crate) active_session: Option<SessionId>,
+    /// LSL browser toggle: when set, the next Connect starts a *new* session instead of
+    /// joining `active_session`.
+    pub(crate) lsl_new_session: bool,
+    /// Streams (by `source_id`) checked in the browser for a multi-stream connect.
+    pub(crate) lsl_selected: std::collections::HashSet<String>,
+    /// Streams queued to connect one after another (a multi-select batch); the connect
+    /// path is one-at-a-time, so they're drained sequentially and join into one session.
+    pub(crate) lsl_connect_queue: Vec<crate::io::lsl::StreamDesc>,
     /// Whether the LSL connect browser window is open.
     pub(crate) show_lsl: bool,
     /// Last stream resolution: the found streams, or an error message.
@@ -204,13 +222,36 @@ pub struct App {
     pub(crate) profiler: crate::profiler::ProfilerHud,
 }
 
-/// A running live-acquisition session: the marker channel drained onto the
-/// document's edit overlay, and the worker handle that stops it and reports the
-/// finalized spool path.  The ring itself is shared between the worker and the
-/// document's `LiveSource`, so the session doesn't need its own reference.
-pub(crate) struct LiveSession {
-    pub(crate) markers: std::sync::mpsc::Receiver<(f64, String)>,
+/// One stream within a live session: its document, its worker, and a handle to the
+/// shared ring (kept so the app can push the resolved session-clock origin down into
+/// it).  `markers` is `Some` only for the session's **anchor** stream — the single
+/// stream that resolves the shared `Markers` inlet, so N streams don't each duplicate it.
+pub(crate) struct LiveStream {
+    pub(crate) doc:     DocId,
+    pub(crate) name:    String,
+    pub(crate) ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    pub(crate) markers: Option<std::sync::mpsc::Receiver<(f64, String)>>,
     pub(crate) worker:  crate::io::lsl::WorkerHandle,
+    /// Spool file this stream records to — recorded in the session manifest.
+    pub(crate) spool_path: std::path::PathBuf,
+    /// Whether this stream's session-clock origin has been resolved into its ring yet.
+    pub(crate) origin_set: bool,
+}
+
+/// A running live-acquisition session: the several streams captured together, sharing
+/// one session clock and one `link_group`.  Built by *additive join* — connecting a
+/// stream appends a [`LiveStream`] here rather than starting an independent session.
+pub(crate) struct LiveSession {
+    pub(crate) id:      SessionId,
+    pub(crate) streams: Vec<LiveStream>,
+    /// The session clock's `t = 0` on the shared LSL local clock: the anchor stream's
+    /// first-sample timestamp.  `None` until the anchor delivers its first chunk.
+    pub(crate) origin_local: Option<f64>,
+}
+
+impl LiveSession {
+    /// The anchor is the first stream (it owns the marker inlet and defines `t = 0`).
+    fn anchor(&self) -> Option<&LiveStream> { self.streams.first() }
 }
 
 impl Default for App {
@@ -274,7 +315,12 @@ impl Default for App {
             recipe: crate::recipe::Recipe::default(),
             pending_badchan_apply: None,
             batch: None,
-            live_sessions: std::collections::HashMap::new(),
+            live_sessions: Vec::new(),
+            next_session_id: 0,
+            active_session: None,
+            lsl_new_session: false,
+            lsl_selected: std::collections::HashSet::new(),
+            lsl_connect_queue: Vec::new(),
             show_lsl: false,
             lsl_streams: Ok(Vec::new()),
             lsl_connecting: None,
@@ -461,6 +507,11 @@ impl App {
                         view.decoded_window = (f64::INFINITY, f64::INFINITY);
                         view.decode_rx = None;
                         view.pending_window = None;
+                        // The decode source may have switched (ASR on/off / re-fit): drop the
+                        // incremental sweep bins (primary + ghost) so they rebuild from the
+                        // new source instead of showing stale raw-vs-cleaned mixed bins.
+                        view.scope       = crate::data::SweepScope::new();
+                        view.ghost_scope = crate::data::SweepScope::new();
                     }
                 }
             }
@@ -518,6 +569,37 @@ impl App {
                 }
             }
         }
+        self.sync_linked_viewports();
+    }
+
+    /// After each view's own `update_window`, lock every **linked** pane in a live
+    /// session to its group's leader — the focused pane — so linked panes pan, zoom and
+    /// sweep together on the shared session clock.  The leader's local `view_x0` is
+    /// converted into each follower's local frame through their session-clock origins
+    /// ([`crate::data::session_clock::relink_x0`]), so the same *instant* sits at the left
+    /// edge of every pane despite different stream start times.  Panes with Link off (or
+    /// whose group has no focused member) keep their own viewport.
+    fn sync_linked_viewports(&mut self) {
+        // The leader is the focused pane, when it is a linked live view.
+        let lead = match self.focused.and_then(|t| self.tree.tiles.get(t)) {
+            Some(Tile::Pane(Pane::Plot(v))) if v.linked && v.link_group.is_some() =>
+                (v.link_group.unwrap(), v.doc, v.view_x0, v.view_width, v.follow),
+            _ => return,
+        };
+        let (group, lead_doc, lx0, lw, lfollow) = lead;
+        let Self { tree, documents, .. } = self;
+        let origin = |doc: DocId| documents.iter().find(|d| d.id == doc)
+            .and_then(|d| d.source.as_ref()).map_or(0.0, |s| s.time_origin_s());
+        let lead_origin = origin(lead_doc);
+        for tile in tree.tiles.tiles_mut() {
+            if let Tile::Pane(Pane::Plot(v)) = tile {
+                if v.doc != lead_doc && v.linked && v.link_group == Some(group) {
+                    v.view_x0    = crate::data::session_clock::relink_x0(lx0, lead_origin, origin(v.doc));
+                    v.view_width = lw;
+                    v.follow     = lfollow;
+                }
+            }
+        }
     }
 
     // ── Live acquisition (LSL) ────────────────────────────────────────────────
@@ -527,24 +609,60 @@ impl App {
     /// grows every frame, so keep repainting while any session is active.
     fn poll_live(&mut self, ctx: &egui::Context) {
         if self.live_sessions.is_empty() { return; }
-        let mut markers:  Vec<(DocId, f64, String)> = Vec::new();
+        // Session markers, stamped on the session clock, fanned out to *every* doc in the
+        // session: `(session index, onset_session_s, text)`.
+        let mut markers:  Vec<(usize, f64, String)> = Vec::new();
         let mut finished: Vec<(DocId, Result<std::path::PathBuf, String>)> = Vec::new();
-        for (&id, sess) in &self.live_sessions {
-            while let Ok((onset, text)) = sess.markers.try_recv() {
-                markers.push((id, onset, text));
+        for (si, sess) in self.live_sessions.iter_mut().enumerate() {
+            // Resolve the shared session origin once the anchor has delivered data, then
+            // push each stream's session-clock offset into its ring (idempotent).
+            if sess.origin_local.is_none() {
+                sess.origin_local = sess.anchor().and_then(|a| a.ring.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).first_local());
             }
-            match sess.worker.done.try_recv() {
-                Ok(res) => finished.push((id, res)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) =>
-                    finished.push((id, Err("LSL worker stopped unexpectedly".into()))),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            let mut origin_changed = false;
+            if let Some(origin) = sess.origin_local {
+                for st in &mut sess.streams {
+                    if st.origin_set { continue; }
+                    let first = st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).first_local();
+                    if let Some(first) = first {
+                        let o = crate::data::session_clock::display_origin(first, origin);
+                        st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_time_origin(o);
+                        st.origin_set = true;
+                        origin_changed = true;
+                    }
+                }
+            }
+            // A stream's session-clock offset just became known — persist the session's
+            // timing sidecar so the per-stream spools can be lined back up later.
+            if origin_changed { write_session_manifest(sess); }
+            // Drain the anchor's markers (the only stream that resolves the inlet); they
+            // already arrive stamped on the session clock (see `pump`).
+            for st in &sess.streams {
+                if let Some(rx) = &st.markers {
+                    while let Ok((onset, text)) = rx.try_recv() {
+                        markers.push((si, onset, text));
+                    }
+                }
+                match st.worker.done.try_recv() {
+                    Ok(res) => finished.push((st.doc, res)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) =>
+                        finished.push((st.doc, Err("LSL worker stopped unexpectedly".into()))),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
             }
         }
-        // Live markers append to the edit overlay directly (not via `commit`) so a
-        // busy marker stream doesn't flood the undo stack.
-        for (id, onset, text) in markers {
-            if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
-                doc.edits.add_annotation(onset, text);
+        // A session marker belongs to every stream in the session — place it at the same
+        // absolute instant in each pane by converting the session onset into each doc's
+        // local frame (`onset - doc.time_origin_s`).  Appended directly (not via `commit`)
+        // so a busy marker stream doesn't flood the undo stack.
+        for (si, onset, text) in markers {
+            let doc_ids: Vec<DocId> = self.live_sessions[si].streams.iter().map(|st| st.doc).collect();
+            for id in doc_ids {
+                if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                    let local = onset - doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+                    doc.edits.add_annotation(local.max(0.0), text.clone());
+                }
             }
         }
         for (id, res) in finished { self.finish_live(id, res); }
@@ -641,10 +759,23 @@ impl App {
                     Ok(_)  => self.live_notice("stream has no sample rate (not a signal stream)"),
                     Err(e) => self.live_notice(&format!("LSL: {e}")),
                 }
+                self.pump_connect_queue();   // start the next stream of a multi-select batch
                 ctx.request_repaint();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lsl_connecting = None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lsl_connecting = None;
+                self.pump_connect_queue();
+            }
+        }
+    }
+
+    /// Start the next queued connect (a multi-select batch), if the connect path is free.
+    /// Streams connect one at a time and join into a single session via additive join.
+    fn pump_connect_queue(&mut self) {
+        if self.lsl_connecting.is_none() && !self.lsl_connect_queue.is_empty() {
+            let desc = self.lsl_connect_queue.remove(0);
+            self.connect_lsl(desc);
         }
     }
 
@@ -670,8 +801,16 @@ impl App {
             Ok(s)  => s,
             Err(e) => { self.live_notice(&format!("spool: {e}")); return; }
         };
+        // Which session does this stream join?  The active one — unless the user asked
+        // for a new session, or the active one has since ended.  The session's first
+        // stream is its **anchor**: it alone resolves the shared `Markers` inlet (so N
+        // streams don't each duplicate it) and its first sample defines session `t = 0`.
+        let join = (!self.lsl_new_session).then_some(self.active_session).flatten()
+            .filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
+        let is_anchor = join.is_none();
+
         let (mtx, mrx) = std::sync::mpsc::channel();
-        let worker = match crate::io::lsl::spawn_worker(&desc, ring.clone(), spooler, mtx) {
+        let worker = match crate::io::lsl::spawn_worker(&desc, ring.clone(), spooler, mtx, is_anchor) {
             Ok(w)  => w,
             Err(e) => { self.live_notice(&format!("LSL: {e}")); return; }
         };
@@ -679,14 +818,35 @@ impl App {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         self.documents.push(Document::live(id, source, desc.name.clone()));
-        self.live_sessions.insert(id, LiveSession { markers: mrx, worker });
-        self.add_live_pane(id);
-        self.show_lsl = false;
+        let stream = LiveStream {
+            doc: id, name: desc.name.clone(), ring: ring.clone(), worker, spool_path: path,
+            origin_set: false,
+            markers: is_anchor.then_some(mrx),   // only the anchor drains markers
+        };
+        let link_group = match join {
+            Some(sid) => {
+                self.live_sessions.iter_mut().find(|s| s.id == sid).unwrap().streams.push(stream);
+                sid
+            }
+            None => {
+                let sid = self.next_session_id;
+                self.next_session_id += 1;
+                self.live_sessions.push(LiveSession { id: sid, streams: vec![stream], origin_local: None });
+                sid
+            }
+        };
+        self.active_session = Some(link_group);
+        self.lsl_new_session = false;   // subsequent connects join this session by default
+        self.add_live_pane(id, link_group);
+        // Keep the browser open (with its "Connecting…" spinner) until a multi-select batch
+        // has fully drained; otherwise close it now.
+        self.show_lsl = !self.lsl_connect_queue.is_empty();
     }
 
-    /// Insert a following live plot pane for `doc_id` and focus it.
-    fn add_live_pane(&mut self, doc_id: DocId) {
-        let pane_id = self.tree.tiles.insert_pane(Pane::Plot(PlotView::new_live(doc_id)));
+    /// Insert a following live plot pane for `doc_id`, linked to its session's group, and
+    /// focus it.
+    fn add_live_pane(&mut self, doc_id: DocId, link_group: SessionId) {
+        let pane_id = self.tree.tiles.insert_pane(Pane::Plot(PlotView::new_live(doc_id, link_group)));
         match self.tree.root {
             Some(root) => {
                 let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
@@ -698,19 +858,36 @@ impl App {
         self.focused = Some(pane_id);
     }
 
-    /// Request a live session to stop; its worker finalizes the spool and the swap
-    /// to an ordinary recording happens in `finish_live` once the file is ready.
+    /// Request a live stream to stop; its worker finalizes the spool and the swap
+    /// to an ordinary recording happens in `finish_live` once the file is ready.  Other
+    /// streams in the same session keep running.
     pub(crate) fn stop_live(&mut self, doc_id: DocId) {
-        if let Some(sess) = self.live_sessions.get(&doc_id) {
-            sess.worker.stop();
+        if let Some(st) = self.live_sessions.iter().flat_map(|s| &s.streams).find(|st| st.doc == doc_id) {
+            st.worker.stop();
         }
     }
 
-    /// A live session finished: reopen its spooled BDF as an ordinary source and
+    /// Stop every stream in a session at once; each finalizes its spool and swaps to a file
+    /// via `finish_live` as it lands.
+    pub(crate) fn stop_session(&mut self, id: SessionId) {
+        if let Some(sess) = self.live_sessions.iter().find(|s| s.id == id) {
+            for st in &sess.streams { st.worker.stop(); }
+        }
+    }
+
+    /// A live stream finished: reopen its spooled BDF as an ordinary source and
     /// swap it into the document (keeping the edit overlay, including live markers),
-    /// so the whole offline suite applies.  The follow mode is turned off.
+    /// so the whole offline suite applies.  The follow mode is turned off.  The stream is
+    /// dropped from its session; the session ends (and stops being the join target) once
+    /// its last stream finishes.
     fn finish_live(&mut self, id: DocId, res: Result<std::path::PathBuf, String>) {
-        self.live_sessions.remove(&id);
+        if let Some(si) = self.live_sessions.iter().position(|s| s.streams.iter().any(|st| st.doc == id)) {
+            self.live_sessions[si].streams.retain(|st| st.doc != id);
+            if self.live_sessions[si].streams.is_empty() {
+                let sid = self.live_sessions.remove(si).id;
+                if self.active_session == Some(sid) { self.active_session = None; }
+            }
+        }
         let reopened = res.and_then(|path|
             crate::io::bdf::BdfReader::open(&path)
                 .map(|r| (path, r))
@@ -733,6 +910,11 @@ impl App {
                     doc.overview_orig = None;
                     doc.overview_rx   = None;
                     doc.row_height    = None;
+                    // Drop live-ASR state: the doc is now a finite recording, so (if ASR
+                    // is still enabled) the offline whole-file path takes over cleanly.
+                    doc.asr_live      = None;
+                    doc.asr_source    = None;
+                    doc.asr_for       = None;
                 }
                 for tile in self.tree.tiles.tiles_mut() {
                     if let Tile::Pane(Pane::Plot(v)) = tile {
@@ -1331,6 +1513,11 @@ impl App {
         let analysis_inputs = self.build_analysis_inputs();
         let mut recipe_meta: Option<(DocId, panes::RecipeMeta)> = None;
         let mut stop_req: Option<DocId> = None;
+        let mut stop_session_req: Option<SessionId> = None;
+        let mut calibrate_asr_req: Option<DocId> = None;
+        // Sessions holding more than one stream — the only ones offered a "Stop session".
+        let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
+            .filter(|s| s.streams.len() > 1).map(|s| s.id).collect();
         {
             let Self {
                 tree,
@@ -1354,6 +1541,9 @@ impl App {
                     recipe,
                     recipe_meta: &mut recipe_meta,
                     stop_live: &mut stop_req,
+                    stop_session: &mut stop_session_req,
+                    session_multi: &session_multi,
+                    calibrate_asr: &mut calibrate_asr_req,
                     plot_gl,
                     new_focus: None,
                 };
@@ -1366,8 +1556,22 @@ impl App {
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(doc_id, meta);
         }
+        if let Some(sid) = stop_session_req {
+            self.stop_session(sid);
+        }
         if let Some(doc_id) = stop_req {
             self.stop_live(doc_id);
+        }
+        if let Some(doc_id) = calibrate_asr_req {
+            // One button toggles the calibration bracket: start recording the clean
+            // reference, or stop it and fit the model + begin cleaning.
+            let err = self.documents.iter_mut().find(|d| d.id == doc_id).and_then(|doc| {
+                if doc.asr_calib_start.is_some() { doc.stop_live_calibration().err() }
+                else                             { doc.start_live_calibration().err() }
+            });
+            if let Some(e) = err {
+                self.notice = Some((format!("ASR: {e}"), std::time::Instant::now()));
+            }
         }
         self.reconcile_focus();
     }
@@ -1843,7 +2047,14 @@ impl App {
         use egui_phosphor::regular as icon;
         let mut open = true;
         let mut refresh = false;
-        let mut connect: Option<crate::io::lsl::StreamDesc> = None;
+        // Selected streams (mirrored so the render closure can toggle without borrowing
+        // `self`), and the batch to connect when the footer button is pressed.
+        let mut selected = self.lsl_selected.clone();
+        let mut connect_batch: Vec<crate::io::lsl::StreamDesc> = Vec::new();
+        // Additive join: a new connect joins the active session unless the user opts out.
+        // Only offered once a session actually exists to join.
+        let active = self.active_session.filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
+        let mut new_session = self.lsl_new_session;
 
         egui::Window::new(format!("{}  Connect live stream", icon::BROADCAST))
             .collapsible(false)
@@ -1884,6 +2095,16 @@ impl App {
                 ui.separator();
                 ui.add_space(theme::space::XS);
 
+                // With a session already live, connecting a stream *joins* it (shared
+                // session clock + linked panes) unless the user asks for a fresh session.
+                if active.is_some() {
+                    ui.checkbox(&mut new_session, "Start a new session")
+                        .on_hover_text("Off: the next stream joins the current live session — \
+                                        shared clock, time-linked panes.\n\
+                                        On: it starts a separate session.");
+                    ui.add_space(theme::space::XS);
+                }
+
                 // ── Body: connecting / scanning / error / empty / list ────────────
                 // A connect in progress takes over the body with its own spinner — the
                 // immediate feedback the Connect click was missing.
@@ -1917,15 +2138,49 @@ impl App {
                         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(340.0)
                             .show(ui, |ui| {
                                 for s in streams {
-                                    if lsl_stream_card(ui, s) { connect = Some(s.clone()); }
+                                    let mut sel = selected.contains(&s.source_id);
+                                    lsl_stream_card(ui, s, &mut sel);
+                                    if s.is_signal() {
+                                        if sel { selected.insert(s.source_id.clone()); }
+                                        else   { selected.remove(&s.source_id); }
+                                    }
                                 }
                             });
+                        // Footer: connect the checked streams together as one session.
+                        let picked: Vec<&crate::io::lsl::StreamDesc> = streams.iter()
+                            .filter(|s| s.is_signal() && selected.contains(&s.source_id)).collect();
+                        ui.add_space(theme::space::XS);
+                        ui.separator();
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal(|ui| {
+                            let label = match picked.len() {
+                                0 => "Connect".to_string(),
+                                1 => "Connect 1 stream".to_string(),
+                                n => format!("Connect {n} streams"),
+                            };
+                            if ui.add_enabled(!picked.is_empty(),
+                                egui::Button::new(egui::RichText::new(label).strong())).clicked()
+                            {
+                                connect_batch = picked.iter().map(|s| (*s).clone()).collect();
+                            }
+                            if picked.len() > 1 {
+                                ui.label(egui::RichText::new("→ one session, shared clock")
+                                    .small().color(theme::TEXT_MUTED));
+                            }
+                        });
                     }
                 }
             });
 
+        self.lsl_new_session = new_session;
+        self.lsl_selected = selected;
         if refresh { self.resolve_lsl(); }
-        if let Some(desc) = connect { self.connect_lsl(desc); }
+        // Queue the batch and kick off the first; the rest join it via additive join.
+        if !connect_batch.is_empty() {
+            self.lsl_selected.clear();
+            self.lsl_connect_queue = connect_batch;
+            self.pump_connect_queue();
+        }
         if !open { self.show_lsl = false; }
     }
 
@@ -2674,12 +2929,12 @@ fn rest_label(e: &crate::io::bids::Entities) -> String {
     parts.join("  ")
 }
 
-/// One resolved LSL stream, drawn as a themed card: name + metadata on the left,
-/// a Connect action (signal streams) or a faint "markers" tag (irregular) on the
-/// right.  Returns whether Connect was clicked.
-fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc) -> bool {
-    use crate::ui::theme::{self, UiExt};
-    let mut connect = false;
+/// One resolved LSL stream, drawn as a themed card: name + metadata on the left, and on
+/// the right a **select** checkbox (continuous streams — several can be picked and
+/// connected together as one session) or a faint "markers" tag (irregular streams, which
+/// are co-resolved automatically).  `selected` is toggled in place.
+fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: &mut bool) {
+    use crate::ui::theme;
     egui::Frame::none()
         .fill(theme::SURFACE)
         .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
@@ -2699,11 +2954,10 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc) -> bool {
                     ui.label(egui::RichText::new(meta).small().color(theme::TEXT_MUTED));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Only continuous (rate-bearing) streams can be ingested as EEG.
+                    // Only continuous (rate-bearing) streams can be ingested as a signal.
                     if s.is_signal() {
-                        if ui.primary_button("Connect")
-                            .on_hover_text("Record this stream as a live session")
-                            .clicked() { connect = true; }
+                        ui.checkbox(selected, "")
+                            .on_hover_text("Select to record — check several to capture them as one session");
                     } else {
                         ui.label(egui::RichText::new("markers").small().color(theme::TEXT_FAINT));
                     }
@@ -2711,7 +2965,6 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc) -> bool {
             });
         });
     ui.add_space(theme::space::SM);
-    connect
 }
 
 /// A centered icon + message for the browser's empty / error states.
@@ -2755,6 +3008,32 @@ fn live_spool_path(stream_name: &str) -> std::path::PathBuf {
         .unwrap_or(0);
     std::env::temp_dir().join(format!("gsig_live_{}_{}.bdf",
         if safe.is_empty() { "stream" } else { &safe }, stamp))
+}
+
+/// Path a session's manifest sidecar is written to: `gsig_session_<id>.json` in the temp
+/// dir, alongside the streams' spools.
+fn session_manifest_path(id: SessionId) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("gsig_session_{id}.json"))
+}
+
+/// Persist a session's timing (its streams' shared-clock offsets) as a JSON sidecar next
+/// to the spools, so the per-stream recordings can be lined back up later.  Best-effort:
+/// a write failure must not disturb the live capture, so the result is ignored.
+fn write_session_manifest(sess: &LiveSession) {
+    use crate::io::session::{SessionManifest, StreamEntry};
+    let streams = sess.streams.iter().map(|st| {
+        let r = st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        StreamEntry {
+            name:          st.name.clone(),
+            file:          st.spool_path.file_name().map(|f| f.to_string_lossy().into_owned())
+                               .unwrap_or_default(),
+            time_origin_s: r.time_origin(),
+            sfreq:         r.sfreq(),
+            channels:      r.channel_names().len(),
+        }
+    }).collect();
+    let manifest = SessionManifest { session_id: sess.id, origin_local: sess.origin_local, streams };
+    let _ = manifest.write(&session_manifest_path(sess.id));
 }
 
 fn draw_drop_hint(ctx: &egui::Context) {

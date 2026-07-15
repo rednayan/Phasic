@@ -3,7 +3,7 @@
 //! interactions (pan / zoom / channel scroll / on-plot annotation edits) apply
 //! to *that* pane; the toolbar acts on the focused pane separately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use eframe::egui;
 use egui_phosphor::regular as icon;
@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
-use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 use crate::recipe::Recipe;
 
 /// A meta action from a recipe pane that acts on the focused document / a file
@@ -169,6 +169,15 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set to the live document a plot pane's Stop button was pressed for; `App`
     /// finalizes its spool and swaps in the recorded file after the tree renders.
     pub stop_live:     &'a mut Option<DocId>,
+    /// Set to the session a plot pane's "Stop session" button was pressed for; `App`
+    /// stops every stream in it after the tree renders.
+    pub stop_session:  &'a mut Option<SessionId>,
+    /// Live sessions that currently hold more than one stream — only these panes show a
+    /// "Stop session" button (a lone stream's Stop already stops the whole session).
+    pub session_multi: &'a HashSet<SessionId>,
+    /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
+    /// fits the model on the recent window after the tree renders.
+    pub calibrate_asr: &'a mut Option<DocId>,
     /// Shared GL resources for the main plot's GPU trace layer (one context, reused
     /// across every plot pane; CPU fallback lives in `ui::plot`).
     pub plot_gl:       &'a crate::ui::plot_gl::GlCell,
@@ -186,7 +195,9 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
         let interacted = match pane {
             Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc|
-                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending, self.stop_live, self.plot_gl)),
+                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
+                                self.stop_live, self.stop_session, self.session_multi,
+                                self.calibrate_asr, self.plot_gl)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
@@ -1001,12 +1012,15 @@ fn render_pane(
     pending_onset: &mut Option<f64>,
     crop_pending:  &mut Option<f64>,
     stop_live:     &mut Option<DocId>,
+    stop_session:  &mut Option<SessionId>,
+    session_multi: &HashSet<SessionId>,
+    calibrate_asr: &mut Option<DocId>,
     gl:            &crate::ui::plot_gl::GlCell,
 ) -> bool {
     // ── Live control bar (only while this document is a growing live recording) ─
     let mut live_bar = false;
     if doc.is_live() {
-        live_bar = render_live_bar(ui, view, doc, stop_live);
+        live_bar = render_live_bar(ui, view, doc, stop_live, stop_session, session_multi, calibrate_asr);
     }
 
     // Pane body rect — anchor for the floating nav overlay (drawn at the end).
@@ -1181,14 +1195,24 @@ fn render_pane(
             ui::plot::PlotState {
                 cache,
                 ghost:         view.ghost.as_deref(),
-                // Shade the ASR calibration window only while the cleaned overlay is active.
-                calib_window:  doc.asr_source.as_ref()
-                    .and(doc.edits.asr.filter(|a| a.enabled))
-                    .map(|a| a.calib_range(dur)),
+                // Shade the ASR calibration window: for a live pane the bracket being
+                // recorded (or the reference the live model was learned from); for a file
+                // the fixed offline calibration slice while the cleaned overlay is active.
+                calib_window:  if doc.is_live() {
+                    doc.asr_calib_band()
+                } else {
+                    doc.asr_source.as_ref()
+                        .and(doc.edits.asr.filter(|a| a.enabled))
+                        .map(|a| a.calib_range(dur))
+                },
+                // A live bracket being recorded right now → draw the band prominently.
+                calib_active:  doc.asr_calib_start.is_some(),
                 y_hi:          l.y_hi,
                 y_lo:          l.y_lo,
                 view_x0:       view.view_x0,
                 view_width:    view.view_width,
+                // Axis labels read on the shared session clock; 0.0 for files / solo streams.
+                time_origin:   doc.source.as_ref().map_or(0.0, |s| s.time_origin_s()),
                 amplitude:     view.amplitude,
                 uv_per_div,
                 scale_label:   &scale_label,
@@ -1425,7 +1449,9 @@ fn audio_level_meter(ui: &mut egui::Ui, peak: f64) {
     resp.on_hover_text(format!("Live audio level — {txt}{}", if clip { "  ·  CLIPPING" } else { "" }));
 }
 
-fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>) -> bool {
+fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>,
+                   stop_session: &mut Option<SessionId>, session_multi: &HashSet<SessionId>,
+                   calibrate_asr: &mut Option<DocId>) -> bool {
     let (n, sfreq, lost) = doc.source.as_ref()
         .map(|s| (s.n_samples(), s.sfreq(), s.lost_samples()))
         .unwrap_or((0, 1.0, 0));
@@ -1483,6 +1509,16 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             view.follow = !view.follow;
             hit = true;
         }
+        // Link — sync this pane's pan/zoom/sweep with the rest of its session (on the
+        // shared session clock).  Only shown for a pane that belongs to a session group.
+        if view.link_group.is_some()
+            && ui.selectable_label(view.linked, format!("{}  Link", icon::LINK))
+                .on_hover_text("Sync pan/zoom/sweep with the other panes of this live session")
+                .clicked()
+        {
+            view.linked = !view.linked;
+            hit = true;
+        }
         // Vertical-scale mode: auto slow-range vs a frozen manual scale.  Re-enabling
         // Auto clears the EMA so it re-fits the current signal.
         if ui.selectable_label(doc.live_scale_auto, format!("{}  Auto scale", icon::ARROWS_VERTICAL))
@@ -1492,6 +1528,60 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             doc.live_scale_auto = !doc.live_scale_auto;
             if doc.live_scale_auto { doc.live_scale_ema = None; }
             hit = true;
+        }
+        // Live ASR — online artifact-subspace cleaning.  Enabling arms it; the trace stays
+        // raw until the user calibrates on a calm stretch ("Calibrate now"), then follows
+        // the cleaned edge ~1 window behind.  Disabling or changing the cutoff clears it.
+        let asr_on = doc.edits.asr.is_some_and(|s| s.enabled);
+        if ui.selectable_label(asr_on, format!("{}  ASR", icon::BROOM))
+            .on_hover_text("Online artifact-subspace cleaning of the live stream")
+            .clicked()
+        {
+            let mut next = doc.edits.asr.unwrap_or_default();
+            next.enabled = !asr_on;
+            doc.commit(|e| e.set_asr(next));
+            hit = true;
+        }
+        if asr_on {
+            // Cleaning strength: lower cutoff (σ) rejects more, cleans harder.  Changing it
+            // re-fits the live model on the same reference window — no re-bracketing.
+            let mut cutoff = doc.edits.asr.map_or(5.0, |s| s.cutoff);
+            let cr = ui.add(egui::DragValue::new(&mut cutoff).speed(0.1).range(3.0..=50.0).suffix(" σ"))
+                .on_hover_text("Burst-rejection cutoff — lower cleans harder (rejects more)");
+            if cr.drag_stopped() || (cr.changed() && !cr.dragged()) {
+                let mut s = doc.edits.asr.unwrap_or_default();
+                s.cutoff = cutoff;
+                s.enabled = true;
+                doc.commit(|e| e.set_asr(s));
+                hit = true;
+            }
+            // One button brackets the clean reference: Calibrate (start) → Stop calibration
+            // (fit + clean) → Recalibrate (start a fresh bracket).  The window is shaded on
+            // the plot the whole time (see `Document::asr_calib_band`).
+            let calibrating = doc.asr_calib_start.is_some();
+            let (glyph, label, tip) = if calibrating {
+                (icon::STOP, "Stop calibration", "Stop and fit the ASR model on the marked window")
+            } else if doc.asr_live.is_some() {
+                (icon::TARGET, "Recalibrate", "Discard the current model and mark a fresh clean window")
+            } else {
+                (icon::TARGET, "Calibrate", "Mark a clean stretch to learn the ASR model from")
+            };
+            if ui.button(format!("{glyph}  {label}")).on_hover_text(tip).clicked() {
+                *calibrate_asr = Some(doc.id);
+                hit = true;
+            }
+            let fs = doc.source.as_ref().map_or(1.0, |s| s.sfreq() as f64).max(1.0);
+            let (txt, col) = if calibrating {
+                let head  = doc.source.as_ref().map_or(0, |s| s.n_samples());
+                let start = doc.asr_calib_start.unwrap_or(head);
+                let secs  = head.saturating_sub(start) as f64 / fs;
+                (format!("calibrating… {secs:.0}s"), theme::WARN)
+            } else if let Some(la) = &doc.asr_live {
+                (format!("cleaning · ~{:.1}s behind", la.proc.delay() as f64 / fs), theme::TEXT_MUTED)
+            } else {
+                ("not calibrated".to_string(), theme::TEXT_FAINT)
+            };
+            ui.label(egui::RichText::new(txt).small().color(col));
         }
         // Audio monitor — only for a stream that actually carries audio.  A dBFS level
         // meter with clip indication is always shown; the play/volume controls need the
@@ -1532,11 +1622,22 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         }
 
         if ui.button(egui::RichText::new(format!("{}  Stop", icon::STOP)).color(theme::ERROR))
-            .on_hover_text("Stop recording and reopen the session as a file")
+            .on_hover_text("Stop recording and reopen this stream as a file")
             .clicked()
         {
             *stop_live = Some(doc.id);
             hit = true;
+        }
+        // "Stop session" — end every stream of a multi-stream session at once.  Omitted for
+        // a lone stream, where the plain Stop already ends the whole session.
+        if let Some(sid) = view.link_group.filter(|s| session_multi.contains(s)) {
+            if ui.button(egui::RichText::new(format!("{}  Stop session", icon::STOP_CIRCLE)).color(theme::ERROR))
+                .on_hover_text("Stop every stream in this live session")
+                .clicked()
+            {
+                *stop_session = Some(sid);
+                hit = true;
+            }
         }
     });
     hit
