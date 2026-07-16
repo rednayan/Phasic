@@ -94,6 +94,9 @@ pub struct PlotState<'a> {
     /// the `plot_gl` paint-callback (with a CPU fallback if GL is unavailable);
     /// `None` → always the CPU polyline painter.
     pub gl: Option<&'a super::plot_gl::GlCell>,
+    /// Phosphor trail intensity for the live-following paint (GPU only; the CPU fallback
+    /// ignores it).  `Off` for files and paused views — every trace stays fully lit.
+    pub phosphor: super::plot_gl::Phosphor,
 }
 
 pub enum PlotContent<'a> {
@@ -490,13 +493,22 @@ fn draw_plot(
             passes.push(super::plot_gl::Pass { color: rgba(col), verts, chans });
         }
 
+        // Phosphor age-fade parameters.  The head is the newest decoded sample (the live
+        // write head); the decay length scales with the visible span so the trail keeps
+        // its look across zoom.  `Off` yields floor 1.0 → the shader leaves traces untouched.
+        let (floor, decay_frac) = s.phosphor.params();
+        let head = ts.last().copied().unwrap_or(0.0) - epoch;
+
         // Pan / gain / stacking are all uniforms now — the vertices stay raw.
         let xf = super::plot_gl::Xform {
-            x0:     (x0 - epoch) as f32,
-            x_span: (x1 - x0) as f32,
-            y_lo:   y_lo as f32,
-            y_hi:   y_hi as f32,
-            amp:    amp as f32,
+            x0:       (x0 - epoch) as f32,
+            x_span:   (x1 - x0) as f32,
+            y_lo:     y_lo as f32,
+            y_hi:     y_hi as f32,
+            amp:      amp as f32,
+            head:     head as f32,
+            phosphor: (decay_frac as f64 * (x1 - x0)) as f32,
+            floor,
         };
         super::plot_gl::draw(painter, plot_rect, cell, xf, passes)
     });
@@ -559,7 +571,7 @@ fn draw_plot(
             let (l, r) = (plot_rect.left(), plot_rect.right());
             let hx = to_px_x(head);
             if hx >= l && hx <= r {
-                let glow_w = 10.0_f32;
+                let glow_w = s.phosphor.glow_px();
                 let glow_r = (hx + glow_w).min(r);
                 if glow_r > hx {
                     painter.rect_filled(

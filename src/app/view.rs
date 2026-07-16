@@ -70,6 +70,9 @@ pub(crate) struct PlotView {
     /// pan / zoom / sweep follow the group's focused pane.  Defaults on for a session's
     /// panes so joined streams line up immediately; the live bar can turn it off.
     pub(crate) linked:         bool,
+    /// Phosphor-trail intensity for this pane's live-following paint (oscilloscope look).
+    /// Applied only while following a live source; the live bar's "Trail" menu sets it.
+    pub(crate) phosphor:       crate::ui::plot_gl::Phosphor,
 }
 
 impl PlotView {
@@ -97,6 +100,7 @@ impl PlotView {
             hover_time:     None,
             link_group:     None,
             linked:         false,
+            phosphor:       crate::ui::plot_gl::Phosphor::default(),
         }
     }
 

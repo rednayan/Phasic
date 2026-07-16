@@ -47,6 +47,42 @@ pub enum GlState { Untried, Failed, Ready(TraceGl) }
 pub type GlCell = Arc<Mutex<GlState>>;
 pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(GlState::Untried)) }
 
+/// Phosphor "trail" intensity for the live-following view — how strongly older ink is
+/// dimmed toward the write head, an oscilloscope look.  Purely a GPU render knob (the
+/// CPU fallback ignores it); it never touches the samples.  `Off` leaves every trace at
+/// full brightness (what files and paused views always get); `Subtle` is a gentle fade
+/// across the whole window; `Dramatic` is a short bright trail behind a mostly-dark page.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Phosphor { Off, #[default] Subtle, Dramatic }
+
+impl Phosphor {
+    /// `(floor, decay_frac)`: the minimum brightness fully-aged ink keeps (`1.0` = no
+    /// fade), and the decay length as a fraction of the visible span — ink that old sits
+    /// at `floor`, everything older stays there.  Consumed by the shader via [`Xform`].
+    pub fn params(self) -> (f32, f32) {
+        match self {
+            Phosphor::Off      => (1.0, 1.0),   // floor 1 → mix() is a no-op
+            Phosphor::Subtle   => (0.55, 1.0),  // dims to 55% across the whole page
+            Phosphor::Dramatic => (0.10, 0.40), // bright only in the trailing 40%
+        }
+    }
+
+    /// Width (px) of the sweep write-head's leading glow — widens with the trail drama so
+    /// the cursor reads as brighter when the fade behind it is stronger.
+    pub fn glow_px(self) -> f32 {
+        match self { Phosphor::Off => 8.0, Phosphor::Subtle => 10.0, Phosphor::Dramatic => 16.0 }
+    }
+
+    /// Cycle Off → Subtle → Dramatic → Off (for a one-click toggle, if ever wanted).
+    pub fn next(self) -> Self {
+        match self { Phosphor::Off => Phosphor::Subtle, Phosphor::Subtle => Phosphor::Dramatic, Phosphor::Dramatic => Phosphor::Off }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self { Phosphor::Off => "Off", Phosphor::Subtle => "Subtle", Phosphor::Dramatic => "Dramatic" }
+    }
+}
+
 /// Floats per point in the buffer: `[t, v]` — the **raw** sample (time since the pass
 /// epoch, mean-subtracted µV).  That's all: the shader derives each segment's quad
 /// from consecutive points, so there is no per-vertex geometry to store.
@@ -92,6 +128,15 @@ pub struct Xform {
     pub y_hi:   f32,
     /// Vertical gain applied to the raw µV samples.
     pub amp:    f32,
+    /// Live write-head position (s, relative to the vertex epoch): the newest ink, which
+    /// the phosphor fade brightens toward.  Ignored when `floor == 1.0`.
+    pub head:     f32,
+    /// Phosphor decay length (s): ink `head - phosphor` seconds old reaches `floor`
+    /// brightness; anything older stays there.  `<= 0` disables the fade.
+    pub phosphor: f32,
+    /// Minimum brightness of fully-aged ink (`0..=1`).  `1.0` = no fade — the default for
+    /// files and paused views, where every trace stays uniformly lit as before.
+    pub floor:    f32,
 }
 
 /// Submit the trace paint-callback to `painter`, drawing into `rect` (the plot
@@ -158,9 +203,13 @@ uniform float u_gain;                // this channel's group scale
 uniform float u_row;                 // this channel's stacking offset
 uniform vec2  u_vp;                  // viewport size (px)
 uniform float u_half;                // capsule half-extent (px)
+uniform float u_head;                // live write-head time (epoch-relative s)
+uniform float u_phosphor;            // phosphor decay length (s); <=0 disables
+uniform float u_floor;               // min brightness of fully-aged ink (1 = no fade)
 out vec2 v_pos;                      // this fragment's pixel position
 out vec2 v_p0;                       // the segment, in pixels
 out vec2 v_p1;
+out float v_bright;                  // phosphor brightness for this segment
 
 // Raw sample → pixel space.  The whole viewport transform lives here: pan (u_x0), gain
 // (u_amp) and channel stacking (u_row) are uniforms, so the buffer stays raw.
@@ -189,6 +238,18 @@ void main() {
     v_pos = pos;
     v_p0  = p0;
     v_p1  = p1;
+
+    // Phosphor age-fade: brightest at the write head, dimming to u_floor over u_phosphor
+    // seconds behind it.  Age is measured on the segment's *newest* endpoint (raw time,
+    // pre-viewport).  In sweep mode the ink drawn one page ahead of the head is the
+    // oldest, so a negative age wraps by one page (u_xspan) into the correct positive age.
+    // u_floor == 1 collapses mix() to 1.0, so files and paused views are untouched.
+    float t_new = max(a_p0.x, a_p1.x);
+    float age   = u_head - t_new;
+    if (age < 0.0) age += u_xspan;
+    float f = (u_phosphor > 0.0) ? clamp(age / u_phosphor, 0.0, 1.0) : 0.0;
+    v_bright = mix(1.0, u_floor, f);
+
     gl_Position = vec4(pos / u_vp * 2.0 - 1.0, 0.0, 1.0);
 }
 "#;
@@ -200,6 +261,7 @@ uniform float u_feather; // AA falloff width (px)
 in vec2 v_pos;
 in vec2 v_p0;
 in vec2 v_p1;
+in float v_bright;
 out vec4 o_col;
 void main() {
     // True distance from this pixel to the segment — exact at any angle, which is the
@@ -210,7 +272,9 @@ void main() {
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
     float dist = length(pa - ba * h);
     float cov  = clamp((u_half - dist) / u_feather, 0.0, 1.0);
-    o_col = u_color * cov; // premultiplied → scale rgb & a together by coverage.
+    // Premultiplied → scaling rgb & a together by coverage *and* the phosphor brightness
+    // dims older ink toward transparent, so it fades into the background like a trail.
+    o_col = u_color * (cov * v_bright);
 }
 "#;
 
@@ -308,6 +372,15 @@ impl TraceGl {
             if let Some(l) = gl.get_uniform_location(self.program, "u_feather") {
                 gl.uniform_1_f32(Some(&l), FEATHER_PX);
             }
+            if let Some(l) = gl.get_uniform_location(self.program, "u_head") {
+                gl.uniform_1_f32(Some(&l), xf.head);
+            }
+            if let Some(l) = gl.get_uniform_location(self.program, "u_phosphor") {
+                gl.uniform_1_f32(Some(&l), xf.phosphor);
+            }
+            if let Some(l) = gl.get_uniform_location(self.program, "u_floor") {
+                gl.uniform_1_f32(Some(&l), xf.floor);
+            }
             let color_loc = gl.get_uniform_location(self.program, "u_color");
             let row_loc   = gl.get_uniform_location(self.program, "u_row");
             let gain_loc  = gl.get_uniform_location(self.program, "u_gain");
@@ -355,4 +428,44 @@ impl TraceGl {
 /// Reinterpret an `f32` slice as bytes for a GL upload.
 fn bytes(s: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Phosphor;
+
+    #[test]
+    fn off_is_a_no_op() {
+        // floor 1.0 makes the shader's mix(1, floor, f) ≡ 1 for any age — traces stay
+        // fully lit, exactly as before the phosphor path existed.
+        let (floor, _) = Phosphor::Off.params();
+        assert_eq!(floor, 1.0);
+    }
+
+    #[test]
+    fn drama_increases_monotonically() {
+        // More dramatic → darker fully-aged ink (lower floor) and a shorter bright trail
+        // (smaller decay fraction).  Off keeps everything lit.
+        let (off_floor, _)          = Phosphor::Off.params();
+        let (sub_floor, sub_frac)   = Phosphor::Subtle.params();
+        let (dram_floor, dram_frac) = Phosphor::Dramatic.params();
+        assert!(off_floor > sub_floor && sub_floor > dram_floor, "floor must drop with drama");
+        assert!(sub_frac  > dram_frac, "bright trail must shorten with drama");
+        for (_, frac) in [Phosphor::Off, Phosphor::Subtle, Phosphor::Dramatic].map(|p| p.params()) {
+            assert!(frac > 0.0, "decay fraction must be positive to avoid a divide-by-zero fade");
+        }
+    }
+
+    #[test]
+    fn next_cycles_through_all_three() {
+        assert_eq!(Phosphor::Off.next(),      Phosphor::Subtle);
+        assert_eq!(Phosphor::Subtle.next(),   Phosphor::Dramatic);
+        assert_eq!(Phosphor::Dramatic.next(), Phosphor::Off);
+    }
+
+    #[test]
+    fn glow_widens_with_drama() {
+        assert!(Phosphor::Dramatic.glow_px() > Phosphor::Subtle.glow_px());
+        assert!(Phosphor::Subtle.glow_px()   > Phosphor::Off.glow_px());
+    }
 }

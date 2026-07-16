@@ -1236,6 +1236,9 @@ fn render_pane(
                 zoomed_in,
                 sweep:         live_follow && super::view::LIVE_SWEEP,
                 gl:            Some(gl),
+                // Phosphor trail only while actively following a live edge; files and
+                // paused views draw flat (Off → the shader leaves every trace fully lit).
+                phosphor:      if live_follow { view.phosphor } else { crate::ui::plot_gl::Phosphor::Off },
             }
         });
 
@@ -1509,6 +1512,21 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             view.follow = !view.follow;
             hit = true;
         }
+        // Phosphor "trail" intensity — how strongly older ink fades toward the live write
+        // head (oscilloscope look).  GPU-only polish; takes effect while following.
+        ui.menu_button(format!("{}  Trail", icon::WAVE_SINE), |ui| {
+            for p in [crate::ui::plot_gl::Phosphor::Off,
+                      crate::ui::plot_gl::Phosphor::Subtle,
+                      crate::ui::plot_gl::Phosphor::Dramatic] {
+                if ui.selectable_label(view.phosphor == p, p.label()).clicked() {
+                    view.phosphor = p;
+                    hit = true;
+                    ui.close_menu();
+                }
+            }
+        }).response.on_hover_text(
+            "Phosphor trail — fade older ink toward the live edge, brightest at the write \
+             head (oscilloscope look).  GPU only.");
         // Link — sync this pane's pan/zoom/sweep with the rest of its session (on the
         // shared session clock).  Only shown for a pane that belongs to a session group.
         if view.link_group.is_some()

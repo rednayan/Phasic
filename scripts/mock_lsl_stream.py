@@ -57,11 +57,10 @@ CHUNK = 32  # EEG samples pushed per burst
 # injected only *after* this window.  Comfortably covers a 30–60 s calibration.
 CALIB_SECONDS = 60.0
 
-# Audio is decoded/streamed at this rate (mono).  16 kHz mono keeps the sample volume
-# modest for the live view while staying well within audible range; raise toward 44100
-# and/or bump AUDIO_CH to 2 for full-fidelity stereo.
-AUDIO_SR = 16000
-AUDIO_CH = 1
+# Audio is decoded and streamed at the file's *native* sample rate and channel count
+# (probed per file), so the "MockAudio" stream mirrors the source faithfully — no forced
+# resample.  g-signals reads whatever rate the stream declares, so nothing downstream
+# cares what it is.
 
 
 def make_eeg_outlet():
@@ -239,9 +238,12 @@ def stream_audio(path, stop):
         return
 
     try:
+        # Probe the file's native rate/channels, then decode to float32 at those exact
+        # values so miniaudio does no resample or down-mix.
+        finfo   = miniaudio.get_file_info(path)
         decoded = miniaudio.decode_file(
             path, output_format=miniaudio.SampleFormat.FLOAT32,
-            nchannels=AUDIO_CH, sample_rate=AUDIO_SR)
+            nchannels=finfo.nchannels, sample_rate=finfo.sample_rate)
     except Exception as e:  # noqa: BLE001 — a mock; any decode failure just skips audio
         print(f"  [audio] could not decode {path!r}: {e}", file=sys.stderr)
         return
