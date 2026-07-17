@@ -399,8 +399,8 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             let Some(e) = resolve(name) else { unplaced += 1; continue };
             let value = match view.scalar {
                 ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
-                ScalarMode::Rms     => rms(&cache.traces[i]),
-                ScalarMode::Band    => band_power(&cache.traces[i], cache.sfreq, view.band),
+                ScalarMode::Rms     => rms(cache.trace(i).unwrap_or(&[])),
+                ScalarMode::Band    => band_power(cache.trace(i).unwrap_or(&[]), cache.sfreq, view.band),
             };
             placed.push((i, e, value, label_of(name)));
         }
@@ -524,7 +524,7 @@ fn render_spectrum(
                 return note_focus(ui, rect, "Zoom in on the plot to compute the spectrum");
             }
             let fs = cache.sfreq as f64;
-            let nperseg = dsp::default_nperseg(cache.traces.first().map_or(0, |t| t.len()));
+            let nperseg = dsp::default_nperseg(cache.n_points());
             if nperseg == 0 {
                 return note_focus(ui, rect, "Window too short for a spectrum — zoom in a little");
             }
@@ -532,8 +532,8 @@ fn render_spectrum(
             // map; one Welch PSD each, computed in parallel across channels.
             let proj = doc.edits.channel_projection(&cache.channel_names);
             let psds: Vec<(usize, String, Psd)> = proj.par_iter().map(|(src, name)| {
-                let psd = cache.traces.get(*src)
-                    .map(|t| dsp::welch(t, fs, nperseg, nperseg / 2))
+                let psd = cache.trace(*src)
+                    .map(|t| dsp::welch(&crate::data::stats::to_f64(t), fs, nperseg, nperseg / 2))
                     .unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() });
                 (*src, name.clone(), psd)
             }).collect();
@@ -974,23 +974,28 @@ fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
         egui::FontId::proportional(theme::text::BODY), theme::TEXT_MUTED);
 }
 
-/// Root-mean-square of a (mean-subtracted) trace.
-fn rms(trace: &[f64]) -> f32 {
+/// Root-mean-square of a (mean-subtracted) trace.  Samples are f32; the sum of squares
+/// accumulates in f64 (see `data::stats`) — squaring is exactly where an f32 accumulator
+/// would drift fastest.
+fn rms(trace: &[f32]) -> f32 {
     if trace.is_empty() { return 0.0; }
-    (trace.iter().map(|v| v * v).sum::<f64>() / trace.len() as f64).sqrt() as f32
+    (trace.iter().map(|&v| { let v = v as f64; v * v }).sum::<f64>() / trace.len() as f64)
+        .sqrt() as f32
 }
 
 /// Band power as an amplitude (µV): integrate the channel's Welch PSD over
 /// `band` and take the square root, so it reads in the same µV units as `rms` for
 /// the topomap's colour scale / read-out — and agrees with the spectrum pane,
 /// which shares the same PSD estimator.
-fn band_power(trace: &[f64], sfreq: f32, band: Band) -> f32 {
+fn band_power(trace: &[f32], sfreq: f32, band: Band) -> f32 {
     let nperseg = dsp::default_nperseg(trace.len());
     if nperseg == 0 {
         return 0.0;
     }
     let (lo, hi) = band.range();
-    let psd = dsp::welch(trace, sfreq as f64, nperseg, nperseg / 2);
+    // Widen at the DSP boundary: the estimator computes in f64 throughout, and this is off
+    // the per-frame path (a topomap value, not a trace).
+    let psd = dsp::welch(&crate::data::stats::to_f64(trace), sfreq as f64, nperseg, nperseg / 2);
     (psd.band_power(lo, hi).max(0.0)).sqrt() as f32
 }
 
@@ -1648,9 +1653,9 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             // Current peak over the recent window (the enveloped cache already carries
             // per-bin min/max, so the max |sample| across audio channels is the peak).
             let peak = view.cache.as_deref().map_or(0.0, |c| audio_ch.iter()
-                .filter_map(|&ci| c.traces.get(ci))
+                .filter_map(|&ci| c.trace(ci))
                 .flat_map(|t| t.iter().rev().take(200))          // ~recent points
-                .fold(0.0_f64, |m, &v| m.max(v.abs())));
+                .fold(0.0_f64, |m, &v| m.max((v as f64).abs())));
             audio_level_meter(ui, peak);
 
             if crate::io::audio::AVAILABLE {

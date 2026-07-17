@@ -1,10 +1,10 @@
 //! Writers that serialise an edited document to a new file.  The viewer never
 //! mutates the source; saving re-encodes the effective `ExportData` (signal +
-//! edits) plus annotations into a fresh BDF, XDF or CSV.
+//! edits) plus annotations into a fresh BDF or XDF.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use anyhow::{bail, Context, Result};
 use super::{Annotation, ExportData};
 
@@ -13,8 +13,7 @@ pub fn write(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("bdf") => write_bdf(path, data, annotations),
         Some("xdf") => write_xdf(path, data, annotations),
-        Some("csv") => write_csv(path, data, annotations),
-        _ => bail!("unsupported save extension (use .bdf, .xdf or .csv)"),
+        _ => bail!("unsupported save extension (use .bdf or .xdf)"),
     }
 }
 
@@ -92,61 +91,6 @@ const MARKER_ID: crate::io::xdf::header::StreamId = 2;
 /// Samples per Samples chunk on export — the same order as a real writer's bursts.
 const XDF_EXPORT_CHUNK: usize = 256;
 
-// ── CSV ───────────────────────────────────────────────────────────────────────
-
-/// Write an ExG CSV (timestamp + channels) and a sibling `…Marker.csv`.
-fn write_csv(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
-    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut w = BufWriter::new(file);
-
-    // Header: timestamp + channel names.
-    write!(w, "TimeStamp")?;
-    for ch in &data.channels {
-        write!(w, ",{}", ch.name)?;
-    }
-    writeln!(w)?;
-
-    // Rows: t = i / sfreq, then each channel's sample.
-    let inv_sf = if data.sfreq > 0.0 { 1.0 / data.sfreq as f64 } else { 0.0 };
-    for i in 0..data.n_samples {
-        write!(w, "{:.6}", i as f64 * inv_sf)?;
-        for ch in &data.channels {
-            write!(w, ",{}", ch.samples.get(i).copied().unwrap_or(0.0))?;
-        }
-        writeln!(w)?;
-    }
-    w.flush()?;
-
-    // Markers sibling (TimeStamp,Code,Duration) — onsets share the ExG base.
-    let marker_path = marker_path(path);
-    let mfile = File::create(&marker_path)
-        .with_context(|| format!("creating {}", marker_path.display()))?;
-    let mut mw = BufWriter::new(mfile);
-    writeln!(mw, "TimeStamp,Code,Duration")?;
-    for a in annotations {
-        writeln!(mw, "{:.6},{},{:.6}", a.onset_s, csv_escape(&a.text), a.duration_s)?;
-    }
-    mw.flush()?;
-    Ok(())
-}
-
-/// `<base>ExG.csv` → `<base>Marker.csv` (matches the reader's convention);
-/// otherwise `<stem>Marker.csv`.
-fn marker_path(csv_path: &Path) -> PathBuf {
-    let dir  = csv_path.parent().unwrap_or(Path::new("."));
-    let stem = csv_path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-    let base = stem.strip_suffix("ExG").unwrap_or(stem);
-    dir.join(format!("{base}Marker.csv"))
-}
-
-/// Minimal CSV field escaping for the marker code.
-fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 // ── BDF (BioSemi 24-bit; BDF+ continuous with an annotation channel) ───────────
 
@@ -363,14 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn csv_escape_quotes_only_when_needed() {
-        assert_eq!(csv_escape("plain"),      "plain");
-        assert_eq!(csv_escape("a,b"),        "\"a,b\"");        // comma → quote
-        assert_eq!(csv_escape("he\"llo"),    "\"he\"\"llo\""); // quote → doubled + wrap
-        assert_eq!(csv_escape("line\nbreak"), "\"line\nbreak\"");
-    }
-
-    #[test]
     fn field_pads_and_truncates() {
         let mut buf = [0u8; 4];
         field(&mut buf, "ab");
@@ -394,14 +330,6 @@ mod tests {
                    ("02.01.20".into(), "13.04.05".into()));
         assert_eq!(start_fields(None),         ("01.01.00".into(), "00.00.00".into()));
         assert_eq!(start_fields(Some("junk")), ("01.01.00".into(), "00.00.00".into()));
-    }
-
-    #[test]
-    fn marker_path_strips_exg_suffix() {
-        assert_eq!(marker_path(Path::new("/d/sessionExG.csv")),
-                   PathBuf::from("/d/sessionMarker.csv"));
-        assert_eq!(marker_path(Path::new("/d/rec.csv")),
-                   PathBuf::from("/d/recMarker.csv"));
     }
 
     // ── full BDF write → read round-trip ──────────────────────────────────────

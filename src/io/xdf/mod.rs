@@ -93,7 +93,7 @@ struct ChunkRef {
 pub fn scan(path: &Path) -> Result<Vec<StreamInfo>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    // SAFETY: same contract the BDF/CSV readers rely on — the file is not expected to be
+    // SAFETY: same contract the BDF reader relies on — the file is not expected to be
     // mutated underneath us while open.
     let mmap = unsafe { memmap2::Mmap::map(&file) }
         .with_context(|| format!("cannot map {}", path.display()))?;
@@ -620,8 +620,10 @@ impl SignalSource for XdfStream {
         let inv_sf     = 1.0 / self.sfreq as f64;
         let t_base     = i0 as f64 * inv_sf;
         let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
-        crate::data::assemble_cache(names, timestamps, traces_uv, self.sfreq, self.duration_s,
-                                    fixed_row_height)
+        let n_points = crate::data::view_n_points(n_raw, raw_per_bin, envelope);
+        let samples  = crate::data::flatten_traces_f32(&traces_uv, n_points);
+        crate::data::assemble_cache(names, timestamps, samples, n_points, self.sfreq,
+                                    self.duration_s, fixed_row_height)
     }
 }
 
@@ -1176,9 +1178,9 @@ mod tests {
         // target_points ≥ 2×n_raw ⇒ raw_per_bin == 1 ⇒ no enveloping, values pass through.
         let c = s.decode_view_fast(0.0, 37.0 / 100.0, 400, None);
         let raw = s.read_raw(0, s.n_samples());
-        assert_eq!(c.traces.len(), 2);
+        assert_eq!(c.n_channels, 2);
         for (ch, r) in raw.iter().enumerate() {
-            assert_eq!(c.traces[ch].len(), r.len(), "ch{ch} point count");
+            assert_eq!(c.trace(ch).unwrap().len(), r.len(), "ch{ch} point count");
         }
     }
 
@@ -1191,9 +1193,9 @@ mod tests {
         let f = read_bytes(&buf, &[]).unwrap();
         let s = &f.streams[0];
         let c = s.decode_view_fast(0.0, 0.30, 4, None);   // 4 points over 30 samples
-        assert!(c.traces[0].len() < 30, "the window must actually be enveloped down");
-        let lo = c.traces[0].iter().cloned().fold(f64::INFINITY, f64::min);
-        let hi = c.traces[0].iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        assert!(c.n_points() < 30, "the window must actually be enveloped down");
+        let lo = c.trace(0).unwrap().iter().fold(f64::INFINITY, |m, &v| m.min(v as f64));
+        let hi = c.trace(0).unwrap().iter().fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64));
         assert_eq!(hi - lo, 290.0, "enveloping must not shrink the signal's extent");
     }
 
@@ -1334,7 +1336,7 @@ mod tests {
     fn decode_view_fast_envelopes_a_wide_window() {
         let f = read_bytes(&two_stream_file(), &[1]).unwrap();
         let c = f.streams[0].decode_view_fast(0.0, 1.0, 20, None);
-        assert_eq!(c.traces.len(), 2);
-        assert!(!c.traces[0].is_empty());
+        assert_eq!(c.n_channels, 2);
+        assert!(!c.trace(0).unwrap().is_empty());
     }
 }

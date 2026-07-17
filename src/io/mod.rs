@@ -6,7 +6,6 @@ pub mod bdf;
 pub mod bids;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
-pub mod csv;
 pub mod lsl;
 pub mod mem;
 pub mod writer;
@@ -15,7 +14,7 @@ pub mod xdf;
 /// Per-channel signal data for export, in the source's native physical unit.
 pub struct ExportChannel {
     pub name:    String,
-    /// Physical dimension as written ("uV", "V", …).  Empty for unitless CSV.
+    /// Physical dimension as written ("uV", "V", …).  Empty when the source declares none.
     pub unit:    String,
     /// What the channel *is*.  Carried because a writer has to record it and cannot recover
     /// it: "Fp1" and "µV" do not, between them, say EEG — [`ChannelKind::infer`] needs a type
@@ -25,7 +24,7 @@ pub struct ExportChannel {
     /// Full-resolution samples in `unit`.
     pub samples: Vec<f32>,
     /// BDF digital-encoding parameters, for a faithful header on BDF re-encode.
-    /// `None` for CSV sources.
+    /// `None` for sources that carry no BDF encoding (XDF, live).
     pub bdf:     Option<BdfEncoding>,
 }
 
@@ -45,7 +44,7 @@ pub struct BdfEncoding {
 pub struct ExportData {
     pub channels:           Vec<ExportChannel>,
     pub sfreq:              f32,
-    /// BDF samples-per-record (record granularity); 0/none for CSV.
+    /// BDF samples-per-record (record granularity); 0/none for sources without records.
     pub samples_per_record: usize,
     pub record_duration_s:  f64,
     /// Recording start as "YYYY-MM-DD HH:MM:SS", if known.
@@ -102,7 +101,7 @@ impl ExportData {
     /// sum of source channels).  Replaces `self.channels` with the derived set,
     /// in montage order with montage names.  For BDF sources each derived channel
     /// gets a fresh digital encoding sized to bound its value range (so the
-    /// re-quantised samples never clip); CSV channels stay unitless/unencoded.
+    /// re-quantised samples never clip); unencoded sources stay that way.
     pub fn apply_montage(&mut self, channels: &[crate::montage::MontageChannel]) {
         let n = self.n_samples;
         let unit = self.channels.first().map(|c| c.unit.clone()).unwrap_or_default();
@@ -166,7 +165,7 @@ impl ExportData {
             ch.samples = y.into_iter().map(|v| v as f32).collect();
         });
         // Preserve each record's duration by rescaling the per-record sample
-        // count to the new rate (BDF only; CSV carries no record granularity).
+        // count to the new rate (BDF only; other sources carry no record granularity).
         let rec_dur = if self.record_duration_s > 0.0 {
             self.record_duration_s
         } else if self.samples_per_record > 0 {
@@ -235,7 +234,7 @@ impl ExportData {
 /// A safe digital encoding for a montage-derived BDF channel.  The derived value
 /// is `Σ wⱼ·sourceⱼ`, so `|derived| ≤ Σ |wⱼ|·max(|phys_min|,|phys_max|)` of its
 /// source channels — use that symmetric bound so re-quantising never clips.
-/// Returns `None` if any referenced source channel lacks a BDF encoding (CSV) or
+/// Returns `None` if any referenced source channel lacks a BDF encoding (XDF, live) or
 /// the channel is flat (no terms), in which case the writer's default applies.
 fn montage_encoding(
     mc:     &crate::montage::MontageChannel,
@@ -268,8 +267,8 @@ fn percentile(sorted: &[f32], q: f64) -> f32 {
     }
 }
 
-/// A timestamped marker/event read from the file (BDF annotation channel or a
-/// CSV `Marker.csv` sibling).  Onsets are seconds from the recording start, i.e.
+/// A timestamped marker/event read from the file (e.g. the BDF annotation channel or
+/// an XDF marker stream).  Onsets are seconds from the recording start, i.e.
 /// directly on the plot's time axis.
 #[derive(Clone, Debug)]
 pub struct Annotation {
@@ -294,7 +293,7 @@ pub trait SignalSource: Send + Sync {
     /// channel indices refer to.
     fn channel_names(&self) -> &[String];
 
-    /// Human-readable file format ("BDF", "CSV").
+    /// Human-readable file format ("BDF", "XDF", …).
     fn format(&self) -> &'static str;
 
     /// Recording start timestamp, if the format records one (BDF header).
@@ -356,7 +355,7 @@ pub trait SignalSource: Send + Sync {
 
     /// Untouched fast path: decode the window with no montage and no filter, using
     /// the format's most direct route (BDF decodes integer envelopes straight from
-    /// the mmap, CSV parses rows in parallel, ASR slices RAM).  `montage`/`filter`
+    /// the mmap, XDF walks its chunk index, ASR slices RAM).  `montage`/`filter`
     /// decodes go through the shared [`decode_processed`] path instead.
     fn decode_view_fast(
         &self,
@@ -429,8 +428,8 @@ pub(crate) fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f6
 /// contiguous `Vec<f32>` per channel: min/max envelope straight out of the slices, in
 /// parallel across channels (each is independent).
 ///
-/// The mmap-backed readers can't use this — BDF decodes integers record-aligned, CSV
-/// parses rows — but every in-RAM source has the identical job, so ASR
+/// The mmap-backed readers can't use this — BDF decodes integers record-aligned — but
+/// every in-RAM source has the identical job, so ASR
 /// ([`mem::MemSource`]) and XDF ([`xdf::XdfStream`]) share it here rather than each
 /// carrying a copy that could drift.
 #[allow(clippy::too_many_arguments)]
@@ -458,41 +457,52 @@ pub(crate) fn decode_ram_fast(
     let envelope    = raw_per_bin >= 2;
     let inv_sf      = 1.0 / sfreq as f64;
 
-    let traces_uv: Vec<Vec<f64>> = channels.par_iter().map(|src| {
+    // One flat buffer, filled in parallel over its own per-channel chunks.  The samples are
+    // already f32 (`read_raw`'s type), so this path copies them at their native width —
+    // there is nothing to convert.
+    debug_assert_eq!(names.len(), channels.len(),
+                     "one name per channel buffer — the flat cache indexes by name count");
+    let n_points    = crate::data::view_n_points(n_raw, raw_per_bin, envelope);
+    let mut samples = vec![0.0f32; names.len() * n_points];
+    samples.par_chunks_mut(n_points.max(1)).zip(channels.par_iter()).for_each(|(dst, src)| {
         // A channel shorter than the window is clamped rather than indexed past its end:
         // an XDF stream's channels are all the same length by construction, but nothing
-        // in the type says so.
+        // in the type says so.  Its chunk's tail then stays zero (the buffer starts zeroed),
+        // which keeps every chunk the same stride.
         let hi = i1.min(src.len());
         let lo = i0.min(hi);
         if envelope {
-            let mut out = Vec::with_capacity((hi - lo).div_ceil(raw_per_bin) * 2);
             let mut s = lo;
-            while s < hi {
+            let mut o = 0;
+            while s < hi && o + 1 < dst.len() {
                 let e = (s + raw_per_bin).min(hi);
                 let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
                 for &v in &src[s..e] {
                     if v < mn { mn = v; }
                     if v > mx { mx = v; }
                 }
-                out.push(mn as f64);
-                out.push(mx as f64);
-                s = e;
+                if !mn.is_finite() { mn = 0.0; mx = 0.0; }
+                dst[o]     = mn;
+                dst[o + 1] = mx;
+                o += 2;
+                s  = e;
             }
-            out
         } else {
-            src[lo..hi].iter().map(|&v| v as f64).collect()
+            let n = (hi - lo).min(dst.len());
+            dst[..n].copy_from_slice(&src[lo..lo + n]);
         }
-    }).collect();
+    });
 
     let t_base     = i0 as f64 * inv_sf;
     let timestamps = view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
-    crate::data::assemble_cache(names, timestamps, traces_uv, sfreq, duration_s, fixed_row_height)
+    crate::data::assemble_cache(
+        names, timestamps, samples, n_points, sfreq, duration_s, fixed_row_height)
 }
 
 /// Shared processed decode: gather full-resolution µV for the window plus a filter
 /// warm-up margin each side (via [`SignalSource::read_raw`]), apply the montage
 /// and/or zero-phase filter, then envelope.  Format-independent — the only
-/// per-format input is `read_raw` — so BDF/CSV/ASR all funnel through here instead
+/// per-format input is `read_raw` — so BDF/XDF/ASR all funnel through here instead
 /// of each carrying its own copy.  `?Sized` so it also accepts `&dyn SignalSource`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_processed<S: SignalSource + ?Sized>(
@@ -604,11 +614,15 @@ mod decode_tests {
             if i1 == i0 {
                 return empty_cache(&self.names, self.sfreq, self.duration_s(), fixed_row_height.unwrap_or(100.0));
             }
-            let inv_sf = 1.0 / self.sfreq as f64;
-            let traces: Vec<Vec<f64>> = self.channels.iter()
-                .map(|c| c[i0..i1].iter().map(|&v| v as f64).collect()).collect();
-            let ts = view_timestamps(i0 as f64 * inv_sf, inv_sf, i1 - i0, 1, false);
-            assemble_cache(&self.names, ts, traces, self.sfreq, self.duration_s(), fixed_row_height)
+            let inv_sf   = 1.0 / self.sfreq as f64;
+            let n_points = i1 - i0;
+            let mut samples = Vec::with_capacity(self.names.len() * n_points);
+            for c in &self.channels {
+                samples.extend_from_slice(&c[i0..i1]);
+            }
+            let ts = view_timestamps(i0 as f64 * inv_sf, inv_sf, n_points, 1, false);
+            assemble_cache(&self.names, ts, samples, n_points, self.sfreq, self.duration_s(),
+                           fixed_row_height)
         }
     }
 
@@ -625,7 +639,7 @@ mod decode_tests {
         };
         let m = MontageSpec::Average.compile(&src.names);
         let cache = src.decode_view(0.0, 0.08, 10_000, None, Some(&m), None, None);
-        assert_eq!(cache.traces.len(), 3);
+        assert_eq!(cache.n_channels, 3);
         // The plotted traces are baseline-centred, but `data_{min,max}_uv` keep the
         // true µV, so assert the CAR values there (constant ⇒ min == max).
         for (ch, want) in [(-1.0), 0.0, 1.0].into_iter().enumerate() {
@@ -645,8 +659,8 @@ mod decode_tests {
         };
         let m = MontageSpec::Average.compile(&src.names);
         let cache = src.decode_view(100.0, 100.0, 10_000, None, Some(&m), None, None);
-        assert_eq!(cache.traces.len(), 3);
-        assert!(cache.traces.iter().all(|t| t.is_empty()));
+        assert_eq!(cache.n_channels, 3);
+        assert!(cache.traces().all(|t| t.is_empty()));
         assert!(cache.timestamps.is_empty());
     }
 
@@ -672,7 +686,7 @@ mod decode_tests {
         let cache = src.decode_view(4.0, 6.0, 10_000, None, Some(&MontageSpec::Average.compile(&src.names)),
                                     Some(&chain), None);
         assert_eq!(cache.timestamps.len(), i1 - i0, "warm-up margin leaked into the output");
-        assert!(cache.traces.iter().all(|t| t.len() == i1 - i0));
+        assert!(cache.traces().all(|t| t.len() == i1 - i0));
     }
 }
 

@@ -64,7 +64,7 @@ impl super::App {
     pub(crate) fn open_file(&mut self) {
         let Some(paths) = rfd::FileDialog::new()
             .set_title("Open EEG files")
-            .add_filter("EEG files", &["bdf", "edf", "csv", "xdf"])
+            .add_filter("EEG files", &["bdf", "edf", "xdf"])
             .add_filter("All files", &["*"])
             .pick_files()
         else {
@@ -96,7 +96,7 @@ impl super::App {
             std::thread::spawn(move || {
                 // Open/parse the source; the overview is built in the background
                 // afterwards so the first window can paint immediately (BDF opens
-                // in ~ms; CSV must finish its parallel parse first).
+                // in ~ms — it only reads the header and mmaps the rest).
                 type Src = Box<dyn crate::io::FiniteSource>;
                 let ext = path.extension().and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
@@ -105,10 +105,7 @@ impl super::App {
                     Some("bdf") | Some("edf") => crate::io::bdf::BdfReader::open(&path)
                         .map(|r| Box::new(r) as Src)
                         .map_err(|e| e.to_string()),
-                    Some("csv") => crate::io::csv::read_csv(&path)
-                        .map(|d| Box::new(d) as Src)
-                        .map_err(|e| e.to_string()),
-                    _ => Err("Unsupported file type. Please choose a .bdf, .edf or .csv file.".to_string()),
+                    _ => Err("Unsupported file type. Please choose a .bdf, .edf or .xdf file.".to_string()),
                 };
                 let _ = tx.send(result.map(LoadMsg::Loaded));
             });
@@ -125,7 +122,7 @@ impl super::App {
 
     /// Handle files/folders dropped onto the window: a directory (or a dropped
     /// `dataset_description.json`) opens as a BIDS dataset in the browser; loose
-    /// `.bdf`/`.edf`/`.csv` files open directly.
+    /// `.bdf`/`.edf` files open directly.
     pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
@@ -138,7 +135,7 @@ impl super::App {
             }
             match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
                 // `.xdf` rides along: `open_paths` splits it off to the stream picker.
-                Some("bdf") | Some("edf") | Some("csv") | Some("xdf") => files.push(p),
+                Some("bdf") | Some("edf") | Some("xdf") => files.push(p),
                 // Any file inside a BIDS tree (notably a dropped description) → dataset.
                 _ if p.file_name().and_then(|n| n.to_str()) == Some("dataset_description.json") => {
                     self.open_dataset(&p);
@@ -446,17 +443,16 @@ impl super::App {
         // Default to the format that costs this source the least. XDF keeps `f32` exactly, so
         // an XDF source (a recorded live session, or a file) exports as XDF rather than being
         // re-quantised onto BDF's 24-bit grid — the whole reason live recording stopped using
-        // BDF. EDF has no writer, so it re-encodes to BDF as it always has; CSV stays CSV.
+        // BDF. EDF has no writer, so it re-encodes to BDF as it always has.
         //
-        // The other formats stay offered: the dialog lists all three and `writer::write`
+        // The other format stays offered: the dialog lists both and `writer::write`
         // dispatches on whatever extension comes back, so exporting a session to BDF for a
         // tool that demands it is still one dropdown away.
         let (fmt_label, ext) = match source.format() {
             "XDF" | "LIVE" => ("XDF", "xdf"),
-            "BDF" | "EDF"  => ("BDF", "bdf"),
-            _              => ("CSV", "csv"),
+            _              => ("BDF", "bdf"),
         };
-        let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf"), ("CSV", "csv")]
+        let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf")]
             .into_iter().filter(|(_, e)| *e != ext).collect();
         // Propose the source's name but with the export extension (an EDF source
         // saves as `.bdf`, so its `.edf` name must not be offered verbatim — the
@@ -731,8 +727,9 @@ impl Document {
                     };
                     let fs = sfreq as f64;
                     let win: Vec<(String, crate::dsp::Psd)> = display.par_iter().map(|(ci, name)| {
-                        let psd = cache.traces.get(*ci)
-                            .map(|t| crate::dsp::welch(t, fs, nperseg, nperseg / 2))
+                        let psd = cache.trace(*ci)
+                            .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
+                                                       fs, nperseg, nperseg / 2))
                             .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
                         (name.clone(), psd)
                     }).collect();
@@ -807,8 +804,11 @@ impl Document {
                 if wsamp == 0 { continue; }
                 let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw decode
                 let cache = src.decode_view(t0, t1, target, None, None, Some(&chain), None);
-                for (ci, trace) in cache.traces.iter().enumerate() {
-                    if let Some(buf) = data.get_mut(ci) { buf.extend_from_slice(trace); }
+                for (ci, trace) in cache.traces().enumerate() {
+                    // Widen at the boundary: bad-channel detection computes in f64.
+                    if let Some(buf) = data.get_mut(ci) {
+                        buf.extend(trace.iter().map(|&v| v as f64));
+                    }
                 }
             }
 
@@ -878,9 +878,10 @@ impl Document {
                     let target = wsamp * 2 + 16;
                     let cache = src.decode_view(
                         t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let psd = trace_idx.and_then(|ti| cache.traces.get(ti))
+                    let psd = trace_idx.and_then(|ti| cache.trace(ti))
                         .filter(|t| t.len() >= nperseg)
-                        .map(|t| crate::dsp::welch(t, sfreq as f64, nperseg, nperseg / 2))
+                        .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
+                                                   sfreq as f64, nperseg, nperseg / 2))
                         .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
                     if freqs.is_empty() && !psd.freqs.is_empty() {
                         freqs = psd.freqs.clone();
@@ -1064,7 +1065,8 @@ impl Document {
                 let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
                 let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw (non-enveloped)
                 let cache  = src.decode_view(t0, t1, target, None, m_slice, Some(&chain), None);
-                (0..n).map(|ci| cache.traces.get(ci).cloned().unwrap_or_default()).collect()
+                (0..n).map(|ci| cache.trace(ci).map(crate::data::stats::to_f64)
+                                .unwrap_or_default()).collect()
             };
 
             // Fit matrix X (n × T): concatenate evenly-spread windows along time.
@@ -1348,7 +1350,7 @@ impl Document {
     }
 
     /// Parse the file's annotations once, off-thread (BDF scans the whole
-    /// annotation channel; CSV returns its already-parsed markers).
+    /// annotation channel; XDF has none of its own).
     pub(crate) fn ensure_annotations(&mut self) {
         if self.annotations_done || self.annotations_rx.is_some() { return; }
         let Some(src) = self.source.clone() else { return };

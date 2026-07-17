@@ -5,8 +5,7 @@
 //! in the background and wrapped here as a read-only [`SignalSource`].  Every
 //! decode consumer then reads cleaned samples through the same `decode_view` path,
 //! so montage / interp / filter / projection / enveloping all run on cleaned data
-//! for free.  Mirrors `CsvData`'s decode, but slices an in-RAM `Vec<Vec<f32>>`
-//! where CSV parses mmap rows.
+//! for free.  Slices an in-RAM `Vec<Vec<f32>>` rather than decoding a mmap.
 
 use std::sync::Arc;
 use crate::asr::AsrClean;

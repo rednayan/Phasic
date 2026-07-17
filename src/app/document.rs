@@ -69,7 +69,7 @@ pub(crate) struct Document {
     /// document with no audio channels.
     pub(crate) audio_playing:   bool,
     pub(crate) audio_volume:    f32,
-    /// Kept for on-demand window decoding when zoomed in (BDF mmap or CSV RAM).
+    /// Kept for on-demand window decoding when zoomed in (BDF/XDF mmap or live RAM).
     pub(crate) source:         Option<Arc<dyn crate::io::FiniteSource>>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
     pub(crate) file_name:      Option<String>,

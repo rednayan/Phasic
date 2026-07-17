@@ -75,6 +75,41 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 }
 
+// ── GL trace-layer counters ───────────────────────────────────────────────────
+// Written by `ui::plot` deep in the paint path (which has no handle on the HUD) and
+// read+reset by the HUD once a frame.  Statics rather than plumbing because this
+// exists only in `dev-profiler` builds; `Relaxed` for the same reason as above.
+
+/// Nanoseconds `ui::plot` spent building the GL vertex passes this frame — the CPU
+/// half of the per-frame re-upload: the f64→f32 copy plus the `Vec` growth, summed
+/// over every pane painted.  A plain CPU timer is honest here because the work is
+/// pure CPU.  The *upload* half cannot be timed this way (the driver may defer the
+/// copy) — ablate it with `GSIG_GL_NO_UPLOAD=1` and read the frame-time delta.
+pub static GL_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of vertex data handed to `plot_gl::draw` this frame — i.e. what the
+/// per-frame re-upload pushes at the bus, which an append/ring VBO would replace
+/// with just the new samples.
+pub static GL_VERT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Uploads the ablation actually skipped this frame.  Reported so a run can't quietly
+/// measure nothing: the skip needs a lone pass (see `plot_gl::paint`), so with the ASR
+/// ghost on it never fires — and a flat frame time would then read as "the upload is
+/// free" when it simply never went away.  `0` here with the flag set means the run is
+/// invalid, not that the upload is cheap.
+pub static GL_UPLOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `GSIG_GL_NO_UPLOAD=1` — the upload ablation (see [`GL_BUILD_NS`]).  When set,
+/// `ui::plot_gl` skips the per-frame vertex re-upload whenever the resident buffer is
+/// already the same size, which is the steady live state: the traces then freeze at
+/// stale GPU data, but the frame time shows what the upload really costs — an upper
+/// bound on what an append/ring VBO could recover.  **A measurement mode, not a
+/// feature**: the picture is wrong on purpose, and it only exists in this build.
+pub fn ablating_upload() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("GSIG_GL_NO_UPLOAD").as_deref() == Ok("1"))
+}
+
 // ── Per-frame stats gathered from App state ───────────────────────────────────
 
 /// Stats about the focused pane's decoded cache.
@@ -99,7 +134,7 @@ pub struct Stats {
 /// Approximate heap footprint of a decoded cache (the big arrays only).
 pub fn cache_bytes(c: &PlotCache) -> usize {
     let mut b = c.timestamps.len() * 8;
-    for t in &c.traces { b += t.len() * 8; }
+    b += c.n_points() * c.n_channels * 4;
     b += (c.data_min_uv.len() + c.data_max_uv.len()) * 8;
     for n in &c.channel_names { b += n.len(); }
     b
@@ -123,6 +158,8 @@ pub struct ProfilerHud {
     acc_alloc:      u64,
     acc_alloc_peak: u64,
     acc_bytes:      u64,
+    acc_gl_ns:      u64,
+    acc_gl_bytes:   u64,
 }
 
 impl Default for ProfilerHud {
@@ -138,6 +175,8 @@ impl Default for ProfilerHud {
             acc_alloc:      0,
             acc_alloc_peak: 0,
             acc_bytes:      0,
+            acc_gl_ns:      0,
+            acc_gl_bytes:   0,
         }
     }
 }
@@ -161,6 +200,12 @@ impl ProfilerHud {
         self.prev_bytes = bytes;
         let live = LIVE_BYTES.load(Ordering::Relaxed);
 
+        // Take-and-reset: these accumulate across every pane painted this frame, so the
+        // reading is "GL vertex work per frame", not per pane.
+        let gl_ns      = GL_BUILD_NS.swap(0, Ordering::Relaxed);
+        let gl_bytes   = GL_VERT_BYTES.swap(0, Ordering::Relaxed);
+        let gl_skipped = GL_UPLOADS_SKIPPED.swap(0, Ordering::Relaxed);
+
         let (last_ms, mean_ms, p95_ms, max_ms) = self.frame_stats();
         let fps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
 
@@ -171,22 +216,28 @@ impl ProfilerHud {
         self.acc_alloc      += d_count;
         self.acc_alloc_peak  = self.acc_alloc_peak.max(d_count);
         self.acc_bytes      += d_bytes;
+        self.acc_gl_ns      += gl_ns;
+        self.acc_gl_bytes   += gl_bytes;
         let now = ctx.input(|i| i.time);
         if now - self.last_log_t >= 1.0 {
             let f = self.acc_frames.max(1) as u64;
             let (ch, pts) = stats.focus.as_ref().map_or((0, 0), |x| (x.channels, x.points));
             eprintln!(
                 "[hud] fps={fps:.1} frame_ms mean={mean_ms:.2} p95={p95_ms:.2} max={max_ms:.2} \
-                 alloc/frame mean={} peak={} bytes/frame={} heap={} cache={} ch={ch} pts={pts}",
+                 alloc/frame mean={} peak={} bytes/frame={} heap={} cache={} ch={ch} pts={pts} \
+                 gl_build_ms={:.3} gl_verts/frame={}",
                 self.acc_alloc / f, self.acc_alloc_peak,
                 fmt_bytes((self.acc_bytes / f) as usize), fmt_bytes(live),
                 fmt_bytes(stats.cache_bytes),
+                (self.acc_gl_ns / f) as f64 / 1e6, fmt_bytes((self.acc_gl_bytes / f) as usize),
             );
             self.last_log_t     = now;
             self.acc_frames     = 0;
             self.acc_alloc      = 0;
             self.acc_alloc_peak = 0;
             self.acc_bytes      = 0;
+            self.acc_gl_ns      = 0;
+            self.acc_gl_bytes   = 0;
         }
 
         if !self.visible { return; }
@@ -208,6 +259,18 @@ impl ProfilerHud {
                         row(ui, "frame mean", &format!("{mean_ms:6.2} ms"));
                         row(ui, "frame p95",  &format!("{p95_ms:6.2} ms"));
                         row(ui, "frame max",  &format!("{max_ms:6.2} ms"));
+
+                        heading(ui, "gl trace layer");
+                        row(ui, "build/frame", &format!("{:6.3} ms", gl_ns as f64 / 1e6));
+                        row(ui, "verts/frame", &fmt_bytes(gl_bytes as usize));
+                        if ablating_upload() {
+                            let (msg, col) = if gl_skipped > 0 {
+                                ("NO_UPLOAD: skipping\n(traces stale — timing only)", egui::Color32::from_rgb(255, 180, 80))
+                            } else {
+                                ("NO_UPLOAD: NOT skipping!\nturn the ASR ghost off\n(needs a single pass)", egui::Color32::from_rgb(255, 90, 90))
+                            };
+                            ui.label(egui::RichText::new(msg).color(col).small());
+                        }
 
                         heading(ui, "memory");
                         row(ui, "alloc/frame", &format!("{d_count:6}"));

@@ -177,6 +177,10 @@ pub struct TraceGl {
     _quad:   glow::Buffer,
     /// The dynamic point buffer (`(t, µV)` pairs), re-uploaded per pass.
     vbo:     glow::Buffer,
+    /// Diagnostic only (see `profiler::ablating_upload`): the vertex count last uploaded,
+    /// so the ablation can recognise a size-identical buffer and skip re-sending it.
+    #[cfg(feature = "dev-profiler")]
+    last_len: std::cell::Cell<usize>,
 }
 
 /// Capsule half-extent (px): the opaque core half-width plus the feather margin.  A
@@ -326,7 +330,11 @@ impl TraceGl {
             }
             gl.bind_vertex_array(None);
 
-            Some(TraceGl { program, vao, _quad: quad, vbo })
+            Some(TraceGl {
+                program, vao, _quad: quad, vbo,
+                #[cfg(feature = "dev-profiler")]
+                last_len: std::cell::Cell::new(0),
+            })
         }
     }
 
@@ -395,7 +403,29 @@ impl TraceGl {
                 if let Some(l) = &color_loc {
                     gl.uniform_4_f32_slice(Some(l), &pass.color);
                 }
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&pass.verts), glow::DYNAMIC_DRAW);
+                // Normally: re-upload the whole visible window, every pass, every frame.
+                // Under the `GSIG_GL_NO_UPLOAD=1` ablation, skip that when the resident
+                // buffer is already this size — the steady live state, and the case an
+                // append/ring VBO would make cheap.  Restricted to a lone pass because
+                // the VBO is *shared*: with 2+ passes each upload overwrites the last, so
+                // skipping would leave one pass drawing another's samples (and, worse, a
+                // different length → out-of-range attribute reads).  Same-size guarantees
+                // the draw stays in bounds; the pixels are stale, which is the point.
+                #[cfg(feature = "dev-profiler")]
+                let skip = crate::profiler::ablating_upload()
+                        && passes.len() == 1
+                        && self.last_len.get() == pass.verts.len();
+                #[cfg(not(feature = "dev-profiler"))]
+                let skip = false;
+                if !skip {
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&pass.verts), glow::DYNAMIC_DRAW);
+                }
+                #[cfg(feature = "dev-profiler")]
+                if skip {
+                    crate::profiler::GL_UPLOADS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(feature = "dev-profiler")]
+                self.last_len.set(pass.verts.len());
                 // One instanced draw per channel: the points are shared and raw, so only
                 // the stacking offset (a uniform) and the buffer range differ.  The two
                 // endpoint attributes point at the same buffer one point apart, so

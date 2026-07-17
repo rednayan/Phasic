@@ -302,7 +302,7 @@ impl ChannelMeta {
         phys_range_for(self.kind, &self.unit, self.unit_declared)
     }
 
-    /// The plain-EEG default, for every file source (a BDF/EDF/CSV recording is EEG in µV
+    /// The plain-EEG default, for every file source (a BDF/EDF recording is EEG in µV
     /// until something says otherwise), so those paths need no changes at all.
     pub fn eeg(name: &str) -> Self {
         ChannelMeta {

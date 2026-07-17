@@ -2,6 +2,7 @@ mod cache;
 pub mod live;
 pub mod scope;
 pub mod session_clock;
+pub mod stats;
 
 pub use cache::{assemble_cache, empty_cache, PlotCache};
 pub use scope::SweepScope;
@@ -60,15 +61,31 @@ pub fn processed_cache(
     let raw_per_bin = (n_raw + bins - 1) / bins; // ≥ 1
     let envelope    = raw_per_bin >= 2;
 
-    let traces_uv: Vec<Vec<f64>> = raw.par_iter().map(|ch| {
+    // One flat buffer, filled in parallel over its own per-channel chunks — the filter
+    // above works in f64 (it must), and this is where that narrows to the f32 the cache
+    // and the GPU both want, exactly once.
+    //
+    // The flat layout needs one chunk per name, so the two must agree: a montage decode
+    // passes the *montage's* names alongside the derived buffers, an untouched one passes
+    // the source's alongside its own.  Both hold today; assert it rather than silently
+    // zip-truncating (which would drop a channel, or plot an empty row, with no complaint).
+    debug_assert_eq!(channel_names.len(), raw.len(),
+                     "one name per channel buffer — the flat cache indexes by name count");
+    let n_points = view_n_points(n_raw, raw_per_bin, envelope);
+    let mut samples = vec![0.0f32; channel_names.len() * n_points];
+    samples.par_chunks_mut(n_points.max(1)).zip(raw.par_iter()).for_each(|(dst, ch)| {
         let w = &ch[win_start..win_end];
-        if envelope { envelope_minmax(w, raw_per_bin) } else { w.to_vec() }
-    }).collect();
+        if envelope {
+            envelope_minmax_into(w, raw_per_bin, dst);
+        } else {
+            for (d, &s) in dst.iter_mut().zip(w) { *d = s as f32; }
+        }
+    });
 
     let timestamps =
         crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
-    let mut cache =
-        assemble_cache(channel_names, timestamps, traces_uv, sfreq, duration_s, fixed_row_height);
+    let mut cache = assemble_cache(
+        channel_names, timestamps, samples, n_points, sfreq, duration_s, fixed_row_height);
     // Carry dropped-sample gaps through the decimation, so the plot can break its trace
     // over them (empty = all valid; see `PlotCache::valid`).
     if let Some(v) = valid_raw {
@@ -102,6 +119,64 @@ pub fn envelope_minmax(w: &[f64], raw_per_bin: usize) -> Vec<f64> {
         i = end;
     }
     out
+}
+
+/// Min/max envelope of `w`, written **into** `dst` as `f32` — the flat-buffer counterpart
+/// of [`envelope_minmax`], for callers filling one channel's chunk of a [`PlotCache`]'s
+/// sample buffer.  Emits `min, max` per bin, exactly as `envelope_minmax` does.
+///
+/// `dst` is the channel's whole chunk, so it may be *longer* than this channel has bins
+/// (channels are the same length by construction, but nothing in the type says so, and the
+/// flat layout needs every chunk the same size).  Any tail is zero-filled: a channel that
+/// ran short contributes silence rather than whatever the buffer held before.
+///
+/// Reduces in `f64` — `w` is already `f64` here (the processed path filters in it) and the
+/// narrowing happens once, at the write.
+pub fn envelope_minmax_into(w: &[f64], raw_per_bin: usize, dst: &mut [f32]) {
+    let step = raw_per_bin.max(1);
+    let n    = w.len();
+    let mut i = 0;
+    let mut o = 0;
+    while i < n && o + 1 < dst.len() {
+        let end = (i + step).min(n);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in &w[i..end] {
+            if v < lo { lo = v; }
+            if v > hi { hi = v; }
+        }
+        if !lo.is_finite() { lo = 0.0; hi = 0.0; }
+        dst[o]     = lo as f32;
+        dst[o + 1] = hi as f32;
+        o += 2;
+        i  = end;
+    }
+    dst[o..].fill(0.0);
+}
+
+/// Pack per-channel `f64` traces into the cache's flat `f32` buffer, padding or truncating
+/// each to `n_points` so every chunk has the same stride.
+///
+/// For producers whose own parallelism builds per-channel `Vec`s and isn't worth unpicking —
+/// the BDF decode concatenates record-parallel partials, for instance.  Those are all *file*
+/// decodes, which run on a pan or zoom rather than every frame, so the copy here is not on
+/// the hot path; the live path ([`scope::SweepScope::materialize`]) fills the flat buffer
+/// directly instead.
+pub fn flatten_traces_f32(traces: &[Vec<f64>], n_points: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; traces.len() * n_points];
+    for (ch, trace) in traces.iter().enumerate() {
+        let dst = &mut out[ch * n_points..(ch + 1) * n_points];
+        for (d, &s) in dst.iter_mut().zip(trace.iter()) {
+            *d = s as f32;
+        }
+    }
+    out
+}
+
+/// Points a channel occupies for a window of `n_raw` raw samples at `raw_per_bin`: two per
+/// bin when enveloping (min + max), else one per sample.  The single definition of the flat
+/// buffer's stride, so producers and [`envelope_minmax_into`] cannot disagree about it.
+pub fn view_n_points(n_raw: usize, raw_per_bin: usize, envelope: bool) -> usize {
+    if envelope { n_raw.div_ceil(raw_per_bin.max(1)) * 2 } else { n_raw }
 }
 
 /// Round `value` up to the nearest 1/2/5 × 10^n.
@@ -290,6 +365,6 @@ mod filter_tests {
         // bins = target/2 = 500, raw_per_bin = ceil(20000/500) = 40,
         // bins_total = 20000/40 = 500 ⇒ 2 points (min,max) per bin = 1000.
         assert_eq!(cache.timestamps.len(), 1_000);
-        assert_eq!(cache.traces[0].len(), 1_000);
+        assert_eq!(cache.n_points(), 1_000);
     }
 }

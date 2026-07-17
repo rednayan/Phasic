@@ -443,8 +443,10 @@ impl BdfReader {
             if envelope { "envelope" } else { "raw" },
             t0.elapsed().as_secs_f64() * 1000.0);
 
+        let n_points = crate::data::view_n_points(n_raw, raw_per_bin, envelope);
+        let samples  = crate::data::flatten_traces_f32(&traces_uv, n_points);
         crate::data::assemble_cache(
-            &meta.channel_names, timestamps, traces_uv,
+            &meta.channel_names, timestamps, samples, n_points,
             meta.sfreq, self.duration_s, fixed_row_height,
         )
     }

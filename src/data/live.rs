@@ -278,7 +278,7 @@ impl crate::io::SignalSource for LiveSource {
         let envelope    = raw_per_bin >= 2;
         let inv_sf      = 1.0 / self.sfreq as f64;
 
-        let traces_uv: Vec<Vec<f64>> = raw.par_iter().map(|src| {
+        let traces_uv: Vec<Vec<f32>> = raw.par_iter().map(|src| {
             if envelope {
                 let mut out = Vec::with_capacity(n_raw.div_ceil(raw_per_bin) * 2);
                 let mut s = 0;
@@ -289,20 +289,27 @@ impl crate::io::SignalSource for LiveSource {
                         if v < lo { lo = v; }
                         if v > hi { hi = v; }
                     }
-                    out.push(lo as f64);
-                    out.push(hi as f64);
+                    out.push(lo);
+                    out.push(hi);
                     s = e;
                 }
                 out
             } else {
-                src.iter().map(|&v| v as f64).collect()
+                src.to_vec()
             }
         }).collect();
 
         let t_base     = i0 as f64 * inv_sf;
         let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
+        let n_points = crate::data::view_n_points(n_raw, raw_per_bin, envelope);
+        let mut samples = vec![0.0f32; self.names.len() * n_points];
+        for (ch, trace) in traces_uv.iter().enumerate() {
+            let dst = &mut samples[ch * n_points..(ch + 1) * n_points];
+            let n = trace.len().min(n_points);
+            dst[..n].copy_from_slice(&trace[..n]);
+        }
         let mut cache = crate::data::assemble_cache(
-            &self.names, timestamps, traces_uv, self.sfreq, dur, fixed_row_height);
+            &self.names, timestamps, samples, n_points, self.sfreq, dur, fixed_row_height);
         // Mark the dropped-sample gaps (empty = all valid), so the plot breaks its trace
         // over the filler instead of drawing a line that was never measured.
         if let Some(v) = crate::io::SignalSource::sample_valid(self, i0, i1) {

@@ -163,7 +163,10 @@ fn bench_assemble(c: &mut Criterion) {
     // Operates on already-decimated traces (~TARGET_POINTS each).  The expensive
     // path (fixed_row_height = None) clones + sorts each trace for its p2/p98
     // range — the `select_nth_unstable` optimization candidate.
-    let traces = gen_channels(N_CH, TARGET_POINTS);
+    // The cache's sample buffer is flat + f32 (channel-major), which is also what every
+    // producer now fills directly — so the bench feeds it the same shape the app does.
+    let samples: Vec<f32> = gen_channels(N_CH, TARGET_POINTS)
+        .iter().flat_map(|c| c.iter().map(|&v| v as f32)).collect();
     let ts: Vec<f64> = (0..TARGET_POINTS).map(|i| i as f64).collect();
     let nm = names(N_CH);
 
@@ -171,8 +174,8 @@ fn bench_assemble(c: &mut Criterion) {
     g.throughput(Throughput::Elements((N_CH * TARGET_POINTS) as u64));
     g.bench_function("256ch_with_range", |b| {
         b.iter_batched(
-            || (traces.clone(), ts.clone()),
-            |(tr, t)| assemble_cache(&nm, t, tr, SFREQ, WIN_S, None),
+            || (samples.clone(), ts.clone()),
+            |(sm, t)| assemble_cache(&nm, t, sm, TARGET_POINTS, SFREQ, WIN_S, None),
             BatchSize::LargeInput,
         )
     });

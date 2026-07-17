@@ -206,8 +206,9 @@ fn resolve_bad_channels(
         let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
         let target = wsamp * 2 + 16;   // ≥ raw count ⇒ a raw (non-enveloped) decode
         let cache  = source.decode_view(t0, t1, target, None, None, Some(&chain), None);
-        for (ci, trace) in cache.traces.iter().enumerate() {
-            if ci < data.len() { data[ci].extend_from_slice(trace); }
+        for (ci, trace) in cache.traces().enumerate() {
+            // Widen at the boundary: bad-channel detection computes in f64.
+            if ci < data.len() { data[ci].extend(trace.iter().map(|&v| v as f64)); }
         }
     }
     let metrics = detect::detect(&DetectInput {
@@ -244,7 +245,7 @@ fn resolve_asr(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<
 // ── Output paths + provenance ────────────────────────────────────────────────
 
 /// The output path for one recording under `layout`.  Always `.bdf` (the only
-/// writer besides CSV; EDF sources re-encode to BDF).
+/// EDF sources re-encode to BDF).
 fn output_path(root: &Path, layout: &OutputLayout, rec: &Recording, pipeline: &str) -> PathBuf {
     match layout {
         OutputLayout::Derivatives => {

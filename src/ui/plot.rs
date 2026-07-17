@@ -135,7 +135,7 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new("Open a .bdf or .csv file to get started.")
+                        egui::RichText::new("Open a .bdf or .xdf file to get started.")
                             .size(theme::text::PLACEHOLDER)
                             .color(theme::TEXT_FAINT),
                     );
@@ -448,7 +448,7 @@ fn draw_plot(
         // split at the page boundary, the earlier part redrawn one page right as the
         // stale ink ahead of the write head (which is also what breaks the wrap seam).
         let emit = |verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>,
-                    t: &[f64], v: &[f64], valid: &[bool], i0: usize, i1: usize, off: f64, gain: f64| {
+                    t: &[f64], v: &[f32], valid: &[bool], i0: usize, i1: usize, off: f64, gain: f64| {
             for (a, b) in runs(valid, i0, i1) {
                 let (t, v) = (&t[a..b], &v[a..b]);
                 if s.sweep {
@@ -461,13 +461,17 @@ fn draw_plot(
             }
         };
 
+        // Times the CPU half of the per-frame re-upload (this whole build), for the HUD.
+        #[cfg(feature = "dev-profiler")]
+        let build_t0 = std::time::Instant::now();
+
         let mut passes: Vec<super::plot_gl::Pass> = Vec::new();
         // Ghost pass (ASR original), if shown — drawn first so it sits underneath.
         if let Some(g) = s.ghost {
             let (mut verts, mut chans) = (Vec::new(), Vec::new());
             let (i0, i1) = slice(&g.timestamps);
             for k in 0..n_vis {
-                if let Some(gt) = g.traces.get(s.vis_src[k]) {
+                if let Some(gt) = g.trace(s.vis_src[k]) {
                     emit(&mut verts, &mut chans, &g.timestamps, gt, &g.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
                 }
             }
@@ -486,11 +490,21 @@ fn draw_plot(
                 None => { by_color.push((col, Vec::new(), Vec::new())); by_color.len() - 1 }
             };
             let (_, verts, chans) = &mut by_color[idx];
-            let tr = &cache.traces[s.vis_src[k]];
+            let tr = cache.trace(s.vis_src[k]).unwrap_or(&[]);
             emit(verts, chans, ts, tr, &cache.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
         }
         for (col, verts, chans) in by_color {
             passes.push(super::plot_gl::Pass { color: rgba(col), verts, chans });
+        }
+
+        // Accumulated (not stored) — several panes may paint per frame; the HUD takes
+        // and resets the total once a frame.
+        #[cfg(feature = "dev-profiler")]
+        {
+            use std::sync::atomic::Ordering;
+            let vbytes: usize = passes.iter().map(|p| p.verts.len() * 4).sum();
+            crate::profiler::GL_BUILD_NS.fetch_add(build_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::profiler::GL_VERT_BYTES.fetch_add(vbytes as u64, Ordering::Relaxed);
         }
 
         // Phosphor age-fade parameters.  The head is the newest decoded sample (the live
@@ -517,11 +531,11 @@ fn draw_plot(
         let page = x1 - x0;
         // Mirror the GPU path exactly (including the sweep page-shift + seam break), so
         // the fallback is a pixel-for-pixel stand-in rather than a different plot.
-        let line = |t: &[f64], v: &[f64], valid: &[bool], i0: usize, i1: usize,
+        let line = |t: &[f64], v: &[f32], valid: &[bool], i0: usize, i1: usize,
                     offset: f64, gain: f64, stroke: egui::Stroke| {
-            let run = |t: &[f64], v: &[f64], shift: f64| {
+            let run = |t: &[f64], v: &[f32], shift: f64| {
                 let pts: Vec<egui::Pos2> = t.iter().zip(v.iter())
-                    .map(|(&t, &v)| egui::pos2(to_px_x(t + shift), to_px_y(v * amp * gain + offset)))
+                    .map(|(&t, &v)| egui::pos2(to_px_x(t + shift), to_px_y(v as f64 * amp * gain + offset)))
                     .collect();
                 if pts.len() >= 2 {
                     painter.add(egui::Shape::line(pts, stroke));
@@ -546,14 +560,14 @@ fn draw_plot(
 
             // Dimmed original ghost underneath (ASR cleaned-vs-original comparison).
             if let Some(g) = s.ghost {
-                if let Some(gtrace) = g.traces.get(src) {
+                if let Some(gtrace) = g.trace(src) {
                     let (i0, i1) = if s.sweep { (0, g.timestamps.len()) } else { win(&g.timestamps) };
                     line(&g.timestamps, gtrace, &g.valid, i0, i1, offset, gain,
                         egui::Stroke::new(1.0, theme::GHOST));
                 }
             }
 
-            let trace = &cache.traces[src];
+            let trace = cache.trace(src).unwrap_or(&[]);
             let (i0, i1) = if s.sweep { (0, ts.len()) } else { win(ts) };
             line(ts, trace, &cache.valid, i0, i1, offset, gain,
                 egui::Stroke::new(1.5, row_color(s, k, main_color)));
@@ -917,15 +931,18 @@ fn draw_plot(
 /// `t_shift` moves a run bodily along the time axis — used by sweep mode to redraw the
 /// previous page's stale ink one page to the right.
 #[allow(clippy::too_many_arguments)]
-fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>, ts: &[f64], vals: &[f64], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
+fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>, ts: &[f64], vals: &[f32], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
     let n = ts.len().min(vals.len());
     if n < 2 {
         return;
     }
     let first = (verts.len() / super::plot_gl::VERT_STRIDE) as i32;
     for i in 0..n {
+        // `x` still narrows: timestamps are absolute f64 and only survive f32 once rebased
+        // on the epoch.  `y` doesn't — the samples are already f32 all the way from
+        // `read_raw`, which is the point of the flat cache.
         verts.push((ts[i] + t_shift - epoch) as f32);
-        verts.push(vals[i] as f32);
+        verts.push(vals[i]);
     }
     // `count` is a point count; the draw issues `count - 1` segment instances.
     chans.push(super::plot_gl::Chan {

@@ -177,18 +177,22 @@ impl SweepScope {
             valid.push(ok); valid.push(ok);
         }
 
-        let traces_uv: Vec<Vec<f64>> = (0..self.n_ch).map(|ch| {
-            let mut out = Vec::with_capacity(count * 2);
+        // Straight from the ring into the cache's flat buffer: same width (both f32), same
+        // channel-major layout, one allocation for the lot.  This runs every frame while
+        // following a live stream, so it is deliberately a copy and nothing else.
+        let n_points = count * 2;
+        let mut samples = vec![0.0f32; self.n_ch * n_points];
+        for ch in 0..self.n_ch {
+            let dst = &mut samples[ch * n_points..(ch + 1) * n_points];
             for j in 0..count {
                 let slot = (first + j) % p;
-                out.push(self.lo[ch * p + slot] as f64);
-                out.push(self.hi[ch * p + slot] as f64);
+                dst[j * 2]     = self.lo[ch * p + slot];
+                dst[j * 2 + 1] = self.hi[ch * p + slot];
             }
-            out
-        }).collect();
+        }
 
         let mut cache = super::assemble_cache(
-            names, timestamps, traces_uv, self.sfreq, duration_s, fixed_row_height);
+            names, timestamps, samples, n_points, self.sfreq, duration_s, fixed_row_height);
         // Empty = all valid; only pay for the flags when something actually dropped.
         if any_gap {
             cache.valid = valid;

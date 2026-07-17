@@ -73,7 +73,7 @@ const RECENT_KEY: &str = "recent_files";
 const SIDEBAR_KEY: &str = "sidebar_collapsed";
 
 pub(crate) enum LoadMsg {
-    /// An opened signal source (BDF or CSV).  The overview is built afterwards
+    /// An opened signal source (BDF or XDF).  The overview is built afterwards
     /// in the background so the first view paints immediately.
     Loaded(Box<dyn crate::io::FiniteSource>),
     /// A source that arrives with its markers already resolved, in *its own* local frame.
@@ -1623,7 +1623,7 @@ impl App {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new("Open a .bdf, .edf, or .csv file to get started.")
+                        egui::RichText::new("Open a .bdf, .edf, or .xdf file to get started.")
                             .size(crate::ui::theme::text::PLACEHOLDER)
                             .color(crate::ui::theme::TEXT_FAINT),
                     );
@@ -3169,7 +3169,7 @@ fn draw_drop_hint(ctx: &egui::Context) {
     painter.text(
         screen.center(),
         egui::Align2::CENTER_CENTER,
-        "Drop a BIDS dataset folder, or .bdf / .edf / .csv / .xdf files",
+        "Drop a BIDS dataset folder, or .bdf / .edf / .xdf files",
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );
