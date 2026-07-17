@@ -517,6 +517,10 @@ impl BdfReader {
             crate::io::ExportChannel {
                 name: m.channel_names[ch].clone(),
                 unit: m.dims[si].clone(),
+                // BDF has no notion of a channel kind, so this is the best available answer:
+                // what the name and the declared dimension imply.
+                kind: crate::signal::ChannelMeta::resolve(
+                          &m.channel_names[ch], "", "", &m.dims[si]).kind,
                 samples,
                 bdf: Some(crate::io::BdfEncoding {
                     phys_min: m.phys_min[si],

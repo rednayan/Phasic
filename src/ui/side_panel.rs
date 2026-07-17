@@ -10,6 +10,13 @@ use super::theme;
 /// One open file, as shown in the Files section.
 pub struct FileEntry<'a> {
     pub name:    &'a str,
+    /// The source's own format tag ("BDF", "XDF", "LIVE", …), shown right-aligned so a row's
+    /// type is readable without opening the info panel.  Empty while the file is still
+    /// loading, since nothing has told us yet.
+    ///
+    /// Taken from the *source*, not the filename: a stopped live session is an XDF whose name
+    /// says nothing, and an EDF is read by the BDF reader but is still an EDF.
+    pub format:  &'a str,
     pub loading: bool,
     pub failed:  bool,
     pub dirty:   bool,
@@ -393,8 +400,34 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                     ui.painter().circle_filled(egui::pos2(x + 3.0, cy), 3.5, theme::ACCENT);
                     x += 12.0;
                 }
+                // Format tag, right-aligned and faint, like the dataset browser's rows.
+                //
+                // Shown verbatim ("XDF", "LIVE") rather than as a dotted extension: this is the
+                // *source's* format, not the filename's, and a live stream is not a `.live`
+                // file. The two genuinely differ — a stopped session is an XDF named after the
+                // stream, and an EDF is read by the BDF reader but is still an EDF.
+                //
+                // Painted before the name so its width is known: the name then clips against
+                // it, running out *under* the tag rather than over it.
+                let tag_w = if f.format.is_empty() { 0.0 } else {
+                    let galley = ui.painter().layout_no_wrap(
+                        f.format.to_string(),
+                        egui::FontId::proportional(theme::text::SMALL),
+                        theme::TEXT_FAINT,
+                    );
+                    let w = galley.size().x;
+                    ui.painter().galley(
+                        egui::pos2(rect.right() - 6.0 - w, cy - galley.size().y * 0.5),
+                        galley, theme::TEXT_FAINT);
+                    w + 12.0
+                };
                 let color = if f.failed { theme::ERROR } else { theme::TEXT };
-                let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), rect.right_bottom());
+                // `max(x)` because a narrow sidebar can leave less room than the tag needs, and
+                // an inverted rect clips the name away entirely rather than merely truncating.
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(x, rect.top()),
+                    egui::pos2((rect.right() - tag_w).max(x), rect.bottom()),
+                );
                 ui.painter().with_clip_rect(clip).text(
                     egui::pos2(x, cy), egui::Align2::LEFT_CENTER,
                     f.name, egui::FontId::proportional(theme::text::BODY), color,

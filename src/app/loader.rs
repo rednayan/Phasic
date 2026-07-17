@@ -64,7 +64,7 @@ impl super::App {
     pub(crate) fn open_file(&mut self) {
         let Some(paths) = rfd::FileDialog::new()
             .set_title("Open EEG files")
-            .add_filter("EEG files", &["bdf", "edf", "csv"])
+            .add_filter("EEG files", &["bdf", "edf", "csv", "xdf"])
             .add_filter("All files", &["*"])
             .pick_files()
         else {
@@ -81,6 +81,14 @@ impl super::App {
         }
         let mut first_focus = None;
         for path in paths {
+            // An XDF holds *several* streams, so it can't become one Document — it opens
+            // through the picker instead, which then joins the chosen streams as a session.
+            if path.extension().and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xdf"))
+            {
+                self.open_xdf(&path);
+                continue;
+            }
             self.add_recent(&path);
             let file_name = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string());
             let doc_path = path.clone();
@@ -129,7 +137,8 @@ impl super::App {
                 continue;
             }
             match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-                Some("bdf") | Some("edf") | Some("csv") => files.push(p),
+                // `.xdf` rides along: `open_paths` splits it off to the stream picker.
+                Some("bdf") | Some("edf") | Some("csv") | Some("xdf") => files.push(p),
                 // Any file inside a BIDS tree (notably a dropped description) → dataset.
                 _ if p.file_name().and_then(|n| n.to_str()) == Some("dataset_description.json") => {
                     self.open_dataset(&p);
@@ -200,6 +209,133 @@ impl super::App {
         }
     }
 
+    // ── XDF: one file, several streams, one session ───────────────────────────
+
+    /// Scan an XDF file's stream headers off-thread; `poll_xdf` opens the picker with the
+    /// result.
+    ///
+    /// Mirrors `open_dataset`: an XDF is a *container*, so — like a BIDS folder — the path
+    /// names a set of recordings to choose among, not one to open.  The scan skips every
+    /// sample payload by its length prefix, so this stays fast on a multi-gigabyte file.
+    pub(crate) fn open_xdf(&mut self, path: &Path) {
+        self.add_recent(path);
+        let p = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::io::xdf::scan(&p).map_err(|e| format!("{e:#}")));
+        });
+        self.xdf_scanning.push((path.to_path_buf(), rx));
+        self.set_notice("Scanning XDF…".to_string());
+    }
+
+    /// Receive finished XDF header scans and open the picker (or toast the failure).
+    pub(crate) fn poll_xdf(&mut self, ctx: &egui::Context) {
+        let mut i = 0;
+        while i < self.xdf_scanning.len() {
+            match self.xdf_scanning[i].1.try_recv() {
+                Ok(Ok(streams)) => {
+                    let (path, _) = self.xdf_scanning.remove(i);
+                    self.notice = None;
+                    // Pre-check every openable stream: the common intent for a session
+                    // recording is "show me all of it", and unticking is cheaper than
+                    // hunting for the ones that matter.
+                    let selected = streams.iter().filter(|s| s.is_signal()).map(|s| s.id).collect();
+                    self.xdf_pick = Some(super::XdfPick { path, streams, selected });
+                    self.show_info = false;
+                    ctx.request_repaint();
+                }
+                Ok(Err(msg)) => {
+                    self.xdf_scanning.remove(i);
+                    self.set_notice(msg);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; ctx.request_repaint(); }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.xdf_scanning.remove(i); }
+            }
+        }
+    }
+
+    /// Open `wanted` streams of an XDF file as one linked session.
+    ///
+    /// The file is parsed **once**, on one thread that then fans each stream's source out
+    /// to its own Document's channel — so `LoadMsg`/`poll_loader` need no notion of a
+    /// multi-stream load, and each Document lands exactly as a BDF would.
+    ///
+    /// The streams share a fresh `link_group` drawn from the *same* counter live sessions
+    /// use, so their panes sync on the session clock through the existing
+    /// `sync_linked_viewports` — which never asks whether a source is live.
+    pub(crate) fn open_xdf_streams(&mut self, path: &Path, wanted: Vec<crate::io::xdf::header::StreamId>) {
+        if wanted.is_empty() { return; }
+        let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("XDF").to_string();
+        let names: Vec<String> = {
+            let by_id = self.xdf_pick.as_ref().map(|p| p.streams.clone()).unwrap_or_default();
+            wanted.iter().map(|id| by_id.iter().find(|s| s.id == *id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| format!("Stream {id}")))
+                .collect()
+        };
+
+        // One session for the whole file, from the shared counter — a file session and a
+        // live session must never collide on a link_group.
+        let sid = self.next_session_id;
+        self.next_session_id += 1;
+
+        let mut txs = Vec::with_capacity(wanted.len());
+        let mut first_focus = None;
+        for (k, id) in wanted.iter().enumerate() {
+            let (tx, rx) = std::sync::mpsc::channel::<Result<LoadMsg, String>>();
+            txs.push((*id, tx));
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            // "file.xdf › EEG" — the file alone would repeat across every pane of the
+            // session and name none of them.
+            let label = format!("{stem} › {}", names[k]);
+            let mut doc = Document::loading(doc_id, Some(label), Some(path.to_path_buf()), rx);
+            // Several Documents now share one path, so the path alone no longer identifies
+            // a document; the stream id is what disambiguates them.
+            doc.stream_index = Some(*id as usize);
+            self.documents.push(doc);
+            self.add_linked_pane(doc_id, sid);
+            first_focus.get_or_insert(self.focused);
+        }
+
+        let p = path.to_path_buf();
+        let ids: Vec<_> = wanted.clone();
+        std::thread::spawn(move || {
+            match crate::io::xdf::read(&p, &ids) {
+                Ok(f) => {
+                    // Markers belong to the session, not to any one stream, so every
+                    // document gets them — each converted into its own local frame by its
+                    // stream's session origin.  Mirrors the live anchor-marker fan-out.
+                    let markers = f.markers;
+                    let mut by_id: std::collections::HashMap<_, _> =
+                        f.streams.into_iter().map(|s| (s.id(), s)).collect();
+                    for (id, tx) in txs {
+                        let msg = match by_id.remove(&id) {
+                            Some(s) => {
+                                let origin = crate::io::SignalSource::time_origin_s(&s);
+                                let local: Vec<_> = markers.iter().cloned()
+                                    .map(|mut a| { a.onset_s -= origin; a })
+                                    .collect();
+                                Ok(LoadMsg::LoadedWithMarkers(Box::new(s), local))
+                            }
+                            None => Err(format!("stream {id} is not in this file")),
+                        };
+                        let _ = tx.send(msg);
+                    }
+                }
+                Err(e) => {
+                    // One parse, so one failure — every waiting document hears it.
+                    for (_, tx) in txs { let _ = tx.send(Err(format!("{e:#}"))); }
+                }
+            }
+        });
+
+        self.focused = first_focus.flatten();
+        self.show_info = false;
+        self.sidebar_collapsed = false;
+    }
+
     /// Set the transient bottom toast message.
     pub(crate) fn set_notice(&mut self, msg: String) {
         self.notice = Some((msg, std::time::Instant::now()));
@@ -241,7 +377,7 @@ impl super::App {
             return;
         }
         if let Some(id) = self.documents.iter()
-            .find(|d| d.path.as_deref() == Some(path.as_path()))
+            .find(|d| d.is_whole_file(&path))
             .map(|d| d.id)
         {
             self.focus_or_open_doc(id);
@@ -250,7 +386,7 @@ impl super::App {
         self.open_paths(vec![path.clone()]);
         // Attach the parsed sidecars to the just-created document; they apply once
         // its source finishes loading (see `apply_sidecars`).
-        if let Some(doc) = self.documents.iter_mut().find(|d| d.path.as_deref() == Some(path.as_path())) {
+        if let Some(doc) = self.documents.iter_mut().find(|d| d.is_whole_file(&path)) {
             doc.pending_sidecars = Some(sidecars);
         }
     }
@@ -307,11 +443,21 @@ impl super::App {
         let Some(doc) = self.focused_doc() else { return };
         let Some(source) = doc.source.clone() else { return };
         let id = doc.id;
-        // EDF sources export as BDF (24-bit re-encode — no EDF writer); CSV stays CSV.
+        // Default to the format that costs this source the least. XDF keeps `f32` exactly, so
+        // an XDF source (a recorded live session, or a file) exports as XDF rather than being
+        // re-quantised onto BDF's 24-bit grid — the whole reason live recording stopped using
+        // BDF. EDF has no writer, so it re-encodes to BDF as it always has; CSV stays CSV.
+        //
+        // The other formats stay offered: the dialog lists all three and `writer::write`
+        // dispatches on whatever extension comes back, so exporting a session to BDF for a
+        // tool that demands it is still one dropdown away.
         let (fmt_label, ext) = match source.format() {
-            "BDF" | "EDF" => ("BDF", "bdf"),
-            _             => ("CSV", "csv"),
+            "XDF" | "LIVE" => ("XDF", "xdf"),
+            "BDF" | "EDF"  => ("BDF", "bdf"),
+            _              => ("CSV", "csv"),
         };
+        let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf"), ("CSV", "csv")]
+            .into_iter().filter(|(_, e)| *e != ext).collect();
         // Propose the source's name but with the export extension (an EDF source
         // saves as `.bdf`, so its `.edf` name must not be offered verbatim — the
         // writer dispatches on extension and rejects `.edf`).
@@ -361,12 +507,16 @@ impl super::App {
         let regions: Vec<(f64, f64, String)> = doc.edits.crops.iter()
             .map(|c| (c.start_s, c.end_s, c.name.clone())).collect();
 
-        let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Export to a new file")
             .set_file_name(&default_name)
-            .add_filter(fmt_label, &[ext])
-            .save_file()
-        else {
+            .add_filter(fmt_label, &[ext]);
+        // The source's own format leads; the rest follow, so a different one is a dropdown
+        // away rather than unavailable.
+        for (label, e) in &others {
+            dialog = dialog.add_filter(*label, &[*e]);
+        }
+        let Some(path) = dialog.save_file() else {
             return;
         };
 
@@ -1252,26 +1402,11 @@ impl Document {
     pub(crate) fn poll_loader(&mut self, ctx: &egui::Context) {
         let load_result = self.loading.as_ref().map(|rx| rx.try_recv());
         match load_result {
-            Some(Ok(Ok(LoadMsg::Loaded(source)))) => {
-                // The view's first `update_window` decodes the first window this
-                // same frame and fits its width; `ensure_overview` then kicks off
-                // the background overview build.
-                self.info = Some(crate::ui::FileInfo {
-                    name:       self.file_name.clone().unwrap_or_default(),
-                    format:     source.format(),
-                    start_time: source.start_time(),
-                    size_bytes: source.file_size(),
-                    power_line_hz: None,
-                    reference:     None,
-                });
-                self.source  = Some(Arc::from(source));
-                // Layer on any BIDS sidecars now that channel names are available.
-                if let Some(sc) = self.pending_sidecars.take() {
-                    self.apply_sidecars(sc);
-                }
-                self.loading = None;
-                ctx.request_repaint();
-            }
+            Some(Ok(Ok(LoadMsg::Loaded(source)))) => self.finish_load(source, None, ctx),
+            // XDF resolves its markers with the file, so they arrive here rather than
+            // through the background `annotations()` pass every other format needs.
+            Some(Ok(Ok(LoadMsg::LoadedWithMarkers(source, markers)))) =>
+                self.finish_load(source, Some(markers), ctx),
             Some(Ok(Err(e))) => {
                 self.error   = Some(e);
                 self.loading = None;
@@ -1284,5 +1419,38 @@ impl Document {
             }
             None => {}
         }
+    }
+
+    /// Adopt a freshly-opened source: build the info panel's metadata, install it, and
+    /// prime the decode pipeline.
+    ///
+    /// `markers`, when given, are the source's annotations already resolved in *this
+    /// document's* local frame — the XDF path, where markers come from a sibling stream of
+    /// the same file rather than from this source.  Seeding them here also marks the
+    /// annotation pass done, so `ensure_annotations` won't later run a redundant (and, for
+    /// XDF, empty) background scan over the source.
+    fn finish_load(&mut self, source: Box<dyn crate::io::FiniteSource>,
+                   markers: Option<Vec<Annotation>>, ctx: &egui::Context) {
+        // The view's first `update_window` decodes the first window this same frame and
+        // fits its width; `ensure_overview` then kicks off the background overview build.
+        self.info = Some(crate::ui::FileInfo {
+            name:       self.file_name.clone().unwrap_or_default(),
+            format:     source.format(),
+            start_time: source.start_time(),
+            size_bytes: source.file_size(),
+            power_line_hz: None,
+            reference:     None,
+        });
+        self.source = Some(Arc::from(source));
+        if let Some(anns) = markers {
+            self.edits.seed_annotations(&anns);
+            self.annotations_done = true;
+        }
+        // Layer on any BIDS sidecars now that channel names are available.
+        if let Some(sc) = self.pending_sidecars.take() {
+            self.apply_sidecars(sc);
+        }
+        self.loading = None;
+        ctx.request_repaint();
     }
 }

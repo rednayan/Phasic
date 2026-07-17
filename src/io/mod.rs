@@ -9,15 +9,19 @@ pub mod corpus;
 pub mod csv;
 pub mod lsl;
 pub mod mem;
-pub mod session;
-pub mod spool;
 pub mod writer;
+pub mod xdf;
 
 /// Per-channel signal data for export, in the source's native physical unit.
 pub struct ExportChannel {
     pub name:    String,
     /// Physical dimension as written ("uV", "V", …).  Empty for unitless CSV.
     pub unit:    String,
+    /// What the channel *is*.  Carried because a writer has to record it and cannot recover
+    /// it: "Fp1" and "µV" do not, between them, say EEG — [`ChannelKind::infer`] needs a type
+    /// hint, and this is where the source's own answer survives the trip.  BDF projects it
+    /// into [`bdf`](Self::bdf)'s range; XDF writes it as the channel's `<type>`.
+    pub kind:    crate::signal::ChannelKind,
     /// Full-resolution samples in `unit`.
     pub samples: Vec<f32>,
     /// BDF digital-encoding parameters, for a faithful header on BDF re-encode.
@@ -102,6 +106,9 @@ impl ExportData {
     pub fn apply_montage(&mut self, channels: &[crate::montage::MontageChannel]) {
         let n = self.n_samples;
         let unit = self.channels.first().map(|c| c.unit.clone()).unwrap_or_default();
+        // A weighted sum of EEG is still EEG — the derived channels inherit their sources'
+        // kind for the same reason they inherit the unit.
+        let kind = self.channels.first().map(|c| c.kind).unwrap_or_default();
         let derived: Vec<ExportChannel> = channels.iter().map(|mc| {
             let mut acc = vec![0.0f64; n];
             for &(si, w) in &mc.terms {
@@ -115,6 +122,7 @@ impl ExportData {
             ExportChannel {
                 name: mc.name.clone(),
                 unit: unit.clone(),
+                kind,
                 samples,
                 bdf:  montage_encoding(mc, &self.channels),
             }
@@ -210,7 +218,7 @@ impl ExportData {
     fn clone_meta(&self, samples: Vec<Vec<f32>>, n_samples: usize) -> ExportData {
         let channels = self.channels.iter().zip(samples)
             .map(|(c, s)| ExportChannel {
-                name: c.name.clone(), unit: c.unit.clone(), samples: s, bdf: c.bdf,
+                name: c.name.clone(), unit: c.unit.clone(), kind: c.kind, samples: s, bdf: c.bdf,
             })
             .collect();
         ExportData {
@@ -417,6 +425,70 @@ pub(crate) fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f6
     (i0, i1)
 }
 
+/// Shared untouched fast path for a source whose samples are **already in RAM**, one
+/// contiguous `Vec<f32>` per channel: min/max envelope straight out of the slices, in
+/// parallel across channels (each is independent).
+///
+/// The mmap-backed readers can't use this — BDF decodes integers record-aligned, CSV
+/// parses rows — but every in-RAM source has the identical job, so ASR
+/// ([`mem::MemSource`]) and XDF ([`xdf::XdfStream`]) share it here rather than each
+/// carrying a copy that could drift.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_ram_fast(
+    names:            &[String],
+    channels:         &[Vec<f32>],
+    sfreq:            f32,
+    duration_s:       f64,
+    n_samples:        usize,
+    t_start:          f64,
+    t_end:            f64,
+    target_points:    usize,
+    fixed_row_height: Option<f64>,
+) -> PlotCache {
+    use rayon::prelude::*;
+    let (i0, i1) = sample_range(sfreq, n_samples, t_start, t_end);
+    let n_raw    = i1 - i0;
+    if n_raw == 0 {
+        let rh = fixed_row_height.unwrap_or(100.0);
+        return crate::data::empty_cache(names, sfreq, duration_s, rh);
+    }
+
+    let bins        = (target_points / 2).max(1);
+    let raw_per_bin = n_raw.div_ceil(bins); // ≥ 1
+    let envelope    = raw_per_bin >= 2;
+    let inv_sf      = 1.0 / sfreq as f64;
+
+    let traces_uv: Vec<Vec<f64>> = channels.par_iter().map(|src| {
+        // A channel shorter than the window is clamped rather than indexed past its end:
+        // an XDF stream's channels are all the same length by construction, but nothing
+        // in the type says so.
+        let hi = i1.min(src.len());
+        let lo = i0.min(hi);
+        if envelope {
+            let mut out = Vec::with_capacity((hi - lo).div_ceil(raw_per_bin) * 2);
+            let mut s = lo;
+            while s < hi {
+                let e = (s + raw_per_bin).min(hi);
+                let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &v in &src[s..e] {
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                }
+                out.push(mn as f64);
+                out.push(mx as f64);
+                s = e;
+            }
+            out
+        } else {
+            src[lo..hi].iter().map(|&v| v as f64).collect()
+        }
+    }).collect();
+
+    let t_base     = i0 as f64 * inv_sf;
+    let timestamps = view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
+    crate::data::assemble_cache(names, timestamps, traces_uv, sfreq, duration_s, fixed_row_height)
+}
+
 /// Shared processed decode: gather full-resolution µV for the window plus a filter
 /// warm-up margin each side (via [`SignalSource::read_raw`]), apply the montage
 /// and/or zero-phase filter, then envelope.  Format-independent — the only
@@ -613,7 +685,7 @@ mod export_filter_tests {
         let n = samples.len();
         ExportData {
             channels: vec![ExportChannel {
-                name: "ch".into(), unit: "uV".into(), samples, bdf: None,
+                name: "ch".into(), unit: "uV".into(), kind: Default::default(), samples, bdf: None,
             }],
             sfreq: 256.0,
             samples_per_record: 0,
@@ -648,7 +720,7 @@ mod export_filter_tests {
     }
 
     fn export_channel(name: &str, samples: Vec<f32>, bdf: Option<BdfEncoding>) -> ExportChannel {
-        ExportChannel { name: name.into(), unit: "uV".into(), samples, bdf }
+        ExportChannel { name: name.into(), unit: "uV".into(), kind: Default::default(), samples, bdf }
     }
 
     /// `apply_montage` re-derives channels in the export pipeline (CAR: each

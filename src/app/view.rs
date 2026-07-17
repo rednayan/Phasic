@@ -111,6 +111,16 @@ impl PlotView {
         Self { follow: true, initialized: true, view_width: LIVE_WINDOW_S, amplitude: LIVE_AMPLITUDE,
                link_group: Some(link_group), linked: true, ..Self::new(doc) }
     }
+
+    /// A viewport for a *file* that belongs to a session — the streams of one XDF, which
+    /// share a clock exactly as connected LSL streams do.
+    ///
+    /// [`new_live`](Self::new_live) minus the liveness: a file doesn't grow, so it neither
+    /// follows nor skips fitting.  Session membership is a property of the *view*, not of
+    /// the source, which is what lets file-backed panes sync through the same path.
+    pub(crate) fn new_linked(doc: super::DocId, link_group: super::SessionId) -> Self {
+        Self { link_group: Some(link_group), linked: true, ..Self::new(doc) }
+    }
 }
 
 /// Default time window (s) a file opens at — the initial horizontal zoom, capped at

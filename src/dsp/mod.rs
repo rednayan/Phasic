@@ -17,6 +17,8 @@ pub use spectrum::{default_nperseg, welch, Psd};
 
 pub mod epoch;
 
+pub mod dejitter;
+
 use std::f64::consts::PI;
 
 /// One filter's type and its parameters.  `order` is the Butterworth order

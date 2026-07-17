@@ -24,6 +24,7 @@ pub mod toolbar;
 pub mod topo3d;
 pub mod topomap;
 pub mod tools_panel;
+pub mod xdf;
 
 pub const N_VISIBLE: usize = 8;
 

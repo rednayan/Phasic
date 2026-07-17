@@ -363,7 +363,8 @@ mod tests {
         let channels = (0..n_ch).map(|c| {
             // Distinct per-channel signal: a slow ramp + a channel-specific offset.
             let samples = (0..n_samp).map(|i| ((i as f32) * 0.5).sin() * 100.0 + c as f32 * 10.0).collect();
-            ExportChannel { name: format!("C{c}"), unit: "uV".into(), samples, bdf: Some(enc) }
+            ExportChannel { name: format!("C{c}"), unit: "uV".into(), kind: Default::default(),
+                            samples, bdf: Some(enc) }
         }).collect();
         let data = ExportData { channels, sfreq: 100.0, samples_per_record: 100,
                                 record_duration_s: 1.0, start: None, n_samples: n_samp };

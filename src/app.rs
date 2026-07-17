@@ -3,6 +3,7 @@ use crate::ui::side_panel;
 use crate::ui::{AppCmd, PlotMode, N_VISIBLE};
 use eframe::egui;
 use egui_tiles::Tile;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 mod badchan;
@@ -40,6 +41,16 @@ pub(crate) type DocId = u64;
 /// the `link_group` id its panes sync through.  See [`crate::data::session_clock`].
 pub(crate) type SessionId = u64;
 
+/// The anchor stream's id inside a session's XDF file.
+///
+/// Per-file, not global: ids only have to be unique within one recording, and starting each
+/// file at 1 keeps them readable.
+pub(crate) const ANCHOR_STREAM_ID: crate::io::xdf::header::StreamId = 1;
+
+/// The marker stream's id inside a session's XDF file. Declared by the anchor, which is the
+/// only stream that resolves the shared `Markers` inlet.
+pub(crate) const MARKER_STREAM_ID: crate::io::xdf::header::StreamId = 2;
+
 /// Each rendered view targets ~this many plot points per channel (min/max
 /// envelope, so ~half this many time bins).
 const TARGET_POINTS: usize = 10_000;
@@ -65,6 +76,13 @@ pub(crate) enum LoadMsg {
     /// An opened signal source (BDF or CSV).  The overview is built afterwards
     /// in the background so the first view paints immediately.
     Loaded(Box<dyn crate::io::FiniteSource>),
+    /// A source that arrives with its markers already resolved, in *its own* local frame.
+    ///
+    /// Only XDF sends this: its markers live in a separate stream of the file and belong
+    /// to the session, so they're read once with the file and fanned out to each stream's
+    /// document — there is no per-source `annotations()` to call afterwards, the way BDF
+    /// scans its own annotation channel.
+    LoadedWithMarkers(Box<dyn crate::io::FiniteSource>, Vec<crate::io::Annotation>),
 }
 
 /// How crop regions are written on export.
@@ -206,6 +224,13 @@ pub struct App {
     pub(crate) lsl_connect_queue: Vec<crate::io::lsl::StreamDesc>,
     /// Whether the LSL connect browser window is open.
     pub(crate) show_lsl: bool,
+    /// The XDF stream picker, when a file has been scanned and is waiting on the user.
+    /// An XDF holds several streams, so — like a BIDS dataset — the file names a *set* of
+    /// recordings to choose from rather than one to open.
+    pub(crate) xdf_pick: Option<XdfPick>,
+    /// In-flight background XDF header scans (`open_xdf` → `poll_xdf`).  Header-only, so
+    /// fast even on a big file, but still off-thread: it opens and mmaps.
+    pub(crate) xdf_scanning: Vec<XdfScan>,
     /// Last stream resolution: the found streams, or an error message.
     pub(crate) lsl_streams: Result<Vec<crate::io::lsl::StreamDesc>, String>,
     /// In-flight background stream scan (resolving blocks ~1 s, so it runs
@@ -228,22 +253,49 @@ pub struct App {
 /// stream that resolves the shared `Markers` inlet, so N streams don't each duplicate it.
 pub(crate) struct LiveStream {
     pub(crate) doc:     DocId,
-    pub(crate) name:    String,
     pub(crate) ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     pub(crate) markers: Option<std::sync::mpsc::Receiver<(f64, String)>>,
     pub(crate) worker:  crate::io::lsl::WorkerHandle,
-    /// Spool file this stream records to — recorded in the session manifest.
-    pub(crate) spool_path: std::path::PathBuf,
     /// Whether this stream's session-clock origin has been resolved into its ring yet.
     pub(crate) origin_set: bool,
 }
 
 /// A running live-acquisition session: the several streams captured together, sharing
+/// An XDF header scan running off-thread: the file it is scanning, and where its stream
+/// list will arrive.
+pub(crate) type XdfScan =
+    (PathBuf, std::sync::mpsc::Receiver<Result<Vec<crate::io::xdf::header::StreamInfo>, String>>);
+
+/// A scanned XDF file waiting for the user to choose which of its streams to open.
+///
+/// The file is *not* held open between the scan and the choice: only the headers are kept,
+/// and the samples are read afresh once the selection is made.  A header scan is cheap
+/// however large the file, so nothing is gained by hanging on to a mapping the user may
+/// never act on.
+pub(crate) struct XdfPick {
+    pub(crate) path:     PathBuf,
+    /// Every stream the file declares, in id order — including markers and the ones we
+    /// can't open, which are listed (greyed) rather than hidden, so a stream that won't
+    /// appear is visibly accounted for.
+    pub(crate) streams:  Vec<crate::io::xdf::header::StreamInfo>,
+    /// Stream ids checked for opening.
+    pub(crate) selected: std::collections::HashSet<crate::io::xdf::header::StreamId>,
+}
+
 /// one session clock and one `link_group`.  Built by *additive join* — connecting a
 /// stream appends a [`LiveStream`] here rather than starting an independent session.
 pub(crate) struct LiveSession {
     pub(crate) id:      SessionId,
     pub(crate) streams: Vec<LiveStream>,
+    /// The one file this session records into, shared by every stream's worker.
+    ///
+    /// A BDF holds one sample rate, so a multi-modal session used to spool one file per
+    /// stream and describe their alignment in a JSON sidecar beside them. XDF holds mixed
+    /// rates and stamps every sample, so the alignment lives in the data and the sidecar is
+    /// gone — `io/session.rs` deleted with it.
+    pub(crate) spool:   Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
+    /// Next stream id to hand out within [`spool`](Self::spool).
+    pub(crate) next_stream_id: crate::io::xdf::header::StreamId,
     /// The session clock's `t = 0` on the shared LSL local clock: the anchor stream's
     /// first-sample timestamp.  `None` until the anchor delivers its first chunk.
     pub(crate) origin_local: Option<f64>,
@@ -319,6 +371,8 @@ impl Default for App {
             next_session_id: 0,
             active_session: None,
             lsl_new_session: false,
+            xdf_pick: None,
+            xdf_scanning: Vec::new(),
             lsl_selected: std::collections::HashSet::new(),
             lsl_connect_queue: Vec::new(),
             show_lsl: false,
@@ -393,6 +447,7 @@ impl App {
         self.poll_save(ctx);
         self.poll_batch(ctx);
         self.poll_datasets(ctx);
+        self.poll_xdf(ctx);
         self.poll_live(ctx);
         self.poll_audio();
         self.poll_lsl_resolve(ctx);
@@ -612,7 +667,8 @@ impl App {
         // Session markers, stamped on the session clock, fanned out to *every* doc in the
         // session: `(session index, onset_session_s, text)`.
         let mut markers:  Vec<(usize, f64, String)> = Vec::new();
-        let mut finished: Vec<(DocId, Result<std::path::PathBuf, String>)> = Vec::new();
+        let mut finished: Vec<(DocId, Result<crate::io::xdf::write::SpoolSnapshot, String>)> =
+            Vec::new();
         for (si, sess) in self.live_sessions.iter_mut().enumerate() {
             // Resolve the shared session origin once the anchor has delivered data, then
             // push each stream's session-clock offset into its ring (idempotent).
@@ -620,7 +676,6 @@ impl App {
                 sess.origin_local = sess.anchor().and_then(|a| a.ring.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner).first_local());
             }
-            let mut origin_changed = false;
             if let Some(origin) = sess.origin_local {
                 for st in &mut sess.streams {
                     if st.origin_set { continue; }
@@ -629,13 +684,9 @@ impl App {
                         let o = crate::data::session_clock::display_origin(first, origin);
                         st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_time_origin(o);
                         st.origin_set = true;
-                        origin_changed = true;
                     }
                 }
             }
-            // A stream's session-clock offset just became known — persist the session's
-            // timing sidecar so the per-stream spools can be lined back up later.
-            if origin_changed { write_session_manifest(sess); }
             // Drain the anchor's markers (the only stream that resolves the inlet); they
             // already arrive stamped on the session clock (see `pump`).
             for st in &sess.streams {
@@ -779,38 +830,71 @@ impl App {
         }
     }
 
-    /// Finish a connect once the stream has been described: build the ring + live source +
-    /// disk spool, spawn the acquisition worker, and open a following live plot pane.
+    /// Finish a connect once the stream has been described: build the ring + live source,
+    /// declare the stream in its session's spool, spawn the acquisition worker, and open a
+    /// following live plot pane.
     fn finish_connect(&mut self, desc: crate::io::lsl::StreamDesc) {
         use crate::data::live::{LiveRing, LiveSource, RING_SECONDS};
         let sfreq = desc.sfreq;
-        let n_per = (sfreq.round() as usize).max(1);        // ≈ 1 s data records
         // Resolve what this stream's channels actually *are* (kind / unit / group) from the
         // metadata it publishes, falling back to its channel names.  Everything downstream
-        // — scale bar, export, and the spool's per-channel encoding grid — reads this
-        // instead of assuming EEG in µV.
+        // — scale bar, export, and the recording's own header — reads this instead of
+        // assuming EEG in µV.
         let meta  = desc.channel_meta();
         let ring  = Arc::new(std::sync::Mutex::new(
             LiveRing::new(desc.channel_names.clone(), sfreq, RING_SECONDS)));
         let source: Arc<dyn crate::io::FiniteSource> =
             Arc::new(LiveSource::with_meta(ring.clone(), meta.clone()));
 
-        let path = live_spool_path(&desc.name);
-        let spooler = match crate::io::spool::BdfSpooler::create(
-            &path, &desc.channel_names, sfreq, n_per, &meta) {
-            Ok(s)  => s,
-            Err(e) => { self.live_notice(&format!("spool: {e}")); return; }
-        };
         // Which session does this stream join?  The active one — unless the user asked
         // for a new session, or the active one has since ended.  The session's first
         // stream is its **anchor**: it alone resolves the shared `Markers` inlet (so N
         // streams don't each duplicate it) and its first sample defines session `t = 0`.
+        //
+        // Decided before anything is written, because it decides *what* is written to: a
+        // session is one XDF file, so an anchor creates it and a joiner appends to it.
         let join = (!self.lsl_new_session).then_some(self.active_session).flatten()
             .filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
-        let is_anchor = join.is_none();
+
+        let (spool, stream_id, marker_id, new_sid) = match join {
+            Some(sid) => {
+                let sess = self.live_sessions.iter_mut().find(|s| s.id == sid).unwrap();
+                let stream_id = sess.next_stream_id;
+                sess.next_stream_id += 1;
+                let spool = Arc::clone(&sess.spool);
+                let declared = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .add_stream(stream_id, &desc.name, &desc.stream_type, sfreq as f64, &meta);
+                if let Err(e) = declared {
+                    self.live_notice(&format!("spool: {e:#}"));
+                    return;
+                }
+                (spool, stream_id, None, None)
+            }
+            None => {
+                let sid  = self.next_session_id;
+                let path = session_spool_path(sid);
+                let mut sp = match crate::io::xdf::write::XdfSpooler::create(&path) {
+                    Ok(s)  => s,
+                    Err(e) => { self.live_notice(&format!("spool: {e:#}")); return; }
+                };
+                // Ids are per-file: the anchor is 1, its marker stream 2, joiners 3 upward.
+                let declared = sp.add_stream(ANCHOR_STREAM_ID, &desc.name, &desc.stream_type,
+                                             sfreq as f64, &meta)
+                    .and_then(|_| sp.add_marker_stream(MARKER_STREAM_ID, "Markers"));
+                if let Err(e) = declared {
+                    self.live_notice(&format!("spool: {e:#}"));
+                    return;
+                }
+                self.next_session_id += 1;
+                (Arc::new(std::sync::Mutex::new(sp)), ANCHOR_STREAM_ID, Some(MARKER_STREAM_ID),
+                 Some(sid))
+            }
+        };
+        let is_anchor = new_sid.is_some();
 
         let (mtx, mrx) = std::sync::mpsc::channel();
-        let worker = match crate::io::lsl::spawn_worker(&desc, ring.clone(), spooler, mtx, is_anchor) {
+        let worker = match crate::io::lsl::spawn_worker(
+            &desc, stream_id, ring.clone(), Arc::clone(&spool), mtx, marker_id) {
             Ok(w)  => w,
             Err(e) => { self.live_notice(&format!("LSL: {e}")); return; }
         };
@@ -819,21 +903,23 @@ impl App {
         self.next_doc_id += 1;
         self.documents.push(Document::live(id, source, desc.name.clone()));
         let stream = LiveStream {
-            doc: id, name: desc.name.clone(), ring: ring.clone(), worker, spool_path: path,
-            origin_set: false,
+            doc: id, ring: ring.clone(), worker, origin_set: false,
             markers: is_anchor.then_some(mrx),   // only the anchor drains markers
         };
-        let link_group = match join {
-            Some(sid) => {
+        let link_group = match (join, new_sid) {
+            (Some(sid), _) => {
                 self.live_sessions.iter_mut().find(|s| s.id == sid).unwrap().streams.push(stream);
                 sid
             }
-            None => {
-                let sid = self.next_session_id;
-                self.next_session_id += 1;
-                self.live_sessions.push(LiveSession { id: sid, streams: vec![stream], origin_local: None });
+            (None, Some(sid)) => {
+                self.live_sessions.push(LiveSession {
+                    id: sid, streams: vec![stream], origin_local: None, spool,
+                    next_stream_id: MARKER_STREAM_ID + 1,
+                });
                 sid
             }
+            // Unreachable: `new_sid` is `Some` exactly when `join` is `None`.
+            (None, None) => return,
         };
         self.active_session = Some(link_group);
         self.lsl_new_session = false;   // subsequent connects join this session by default
@@ -846,7 +932,21 @@ impl App {
     /// Insert a following live plot pane for `doc_id`, linked to its session's group, and
     /// focus it.
     fn add_live_pane(&mut self, doc_id: DocId, link_group: SessionId) {
-        let pane_id = self.tree.tiles.insert_pane(Pane::Plot(PlotView::new_live(doc_id, link_group)));
+        self.add_session_pane(PlotView::new_live(doc_id, link_group));
+    }
+
+    /// Insert a *file* pane belonging to a session (the streams of one XDF), linked to its
+    /// group and focused.  Same placement as a live stream's pane — a session's members sit
+    /// side by side however they were sourced.
+    pub(crate) fn add_linked_pane(&mut self, doc_id: DocId, link_group: SessionId) {
+        self.add_session_pane(PlotView::new_linked(doc_id, link_group));
+    }
+
+    /// Place a session member's pane: split beside the existing content rather than
+    /// stacking as a tab, so the streams sharing a clock are visible together — which is
+    /// the entire point of linking them.
+    fn add_session_pane(&mut self, view: PlotView) {
+        let pane_id = self.tree.tiles.insert_pane(Pane::Plot(view));
         match self.tree.root {
             Some(root) => {
                 let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
@@ -880,7 +980,8 @@ impl App {
     /// so the whole offline suite applies.  The follow mode is turned off.  The stream is
     /// dropped from its session; the session ends (and stops being the join target) once
     /// its last stream finishes.
-    fn finish_live(&mut self, id: DocId, res: Result<std::path::PathBuf, String>) {
+    fn finish_live(&mut self, id: DocId,
+                   res: Result<crate::io::xdf::write::SpoolSnapshot, String>) {
         if let Some(si) = self.live_sessions.iter().position(|s| s.streams.iter().any(|st| st.doc == id)) {
             self.live_sessions[si].streams.retain(|st| st.doc != id);
             if self.live_sessions[si].streams.is_empty() {
@@ -888,14 +989,30 @@ impl App {
                 if self.active_session == Some(sid) { self.active_session = None; }
             }
         }
-        let reopened = res.and_then(|path|
-            crate::io::bdf::BdfReader::open(&path)
-                .map(|r| (path, r))
-                .map_err(|e| format!("reopen recording: {e}")));
+        // Reopen this stream out of the shared session file, as far as it had been written
+        // when the stream stopped.  The snapshot's length is what makes that safe while the
+        // session's *other* streams keep appending: XDF only ever appends, so the prefix
+        // below `len` is final.  See `xdf::read_prefix`.
+        let reopened = res.and_then(|snap| {
+            crate::io::xdf::read_prefix(&snap.path, snap.len, &[snap.stream_id])
+                .map_err(|e| format!("reopen recording: {e:#}"))
+                .and_then(|mut f| match f.streams.pop() {
+                    Some(s) => Ok((snap.path, s)),
+                    None    => Err(format!("stream {} is not in the recording", snap.stream_id)),
+                })
+        });
         match reopened {
             Ok((path, reader)) => {
                 let src: Arc<dyn crate::io::FiniteSource> = Arc::new(reader);
                 if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                    // The markers are already on the edit overlay, put there by `poll_live`
+                    // as they arrived — so this must NOT seed annotations from the file, even
+                    // though the file now contains them too.  `Document::live` sets
+                    // `annotations_done`, which keeps `ensure_annotations` from ever running
+                    // here; leave it set.  It looks like it would merely re-add what is
+                    // already there, but `Edits::seed_annotations` *replaces* — and
+                    // `XdfStream` has no `annotations()` of its own — so running it would
+                    // silently wipe every marker of the session that just ended.
                     doc.info = Some(crate::ui::FileInfo {
                         name:          doc.file_name.clone().unwrap_or_default(),
                         format:        src.format(),
@@ -1294,12 +1411,16 @@ impl App {
             .unwrap_or_default();
 
         // Owned file rows so no `self` borrow is held during `show`.
-        let file_rows: Vec<(String, bool, bool, bool)> = self
+        let file_rows: Vec<(String, &'static str, bool, bool, bool)> = self
             .documents
             .iter()
             .map(|d| {
                 (
                     d.file_name.clone().unwrap_or_else(|| "(unnamed)".into()),
+                    // The source's own answer, not the filename's: a stopped live session is
+                    // an XDF called whatever the stream was, and an EDF is read by the BDF
+                    // reader but is still an EDF.  Empty until the source lands.
+                    d.source.as_ref().map_or("", |s| s.format()),
                     d.loading.is_some(),
                     d.error.is_some(),
                     d.dirty,
@@ -1321,7 +1442,7 @@ impl App {
                             .map(|s| format!("sub-{s}"))
                             .unwrap_or_else(|| "(no subject)".into());
                         let open = self.documents.iter()
-                            .any(|d| d.path.as_deref() == Some(r.path.as_path()));
+                            .any(|d| d.is_whole_file(&r.path));
                         (sub, rest_label(&r.entities), r.ext().to_string(), r.is_supported(), open)
                     })
                     .collect();
@@ -1349,8 +1470,9 @@ impl App {
         let res = {
             let files: Vec<side_panel::FileEntry> = file_rows
                 .iter()
-                .map(|(name, loading, failed, dirty)| side_panel::FileEntry {
+                .map(|(name, format, loading, failed, dirty)| side_panel::FileEntry {
                     name,
+                    format,
                     loading: *loading,
                     failed: *failed,
                     dirty: *dirty,
@@ -1929,6 +2051,9 @@ impl App {
             self.show_lsl_window(ctx);
         }
 
+        // XDF stream picker: which of a scanned file's streams to open.
+        self.show_xdf_window(ctx);
+
         // Channel-types editor (manual kind/unit overrides).
         if self.show_channel_types {
             self.show_channel_types_window(ctx);
@@ -2041,6 +2166,26 @@ impl App {
     }
 
     /// The LSL connect browser: list resolved streams as themed cards (name /
+    /// The XDF stream picker, when a scanned file is waiting on a choice.
+    ///
+    /// The window owns no decision: `ui::xdf::show` reports what was clicked and this
+    /// applies it, so the borrow of `self` never overlaps the render closure.
+    fn show_xdf_window(&mut self, ctx: &egui::Context) {
+        let Some(pick) = self.xdf_pick.as_ref() else { return };
+        let file = pick.path.file_name().and_then(|n| n.to_str()).unwrap_or("XDF").to_string();
+        let r = crate::ui::xdf::show(ctx, &file, &pick.streams, &pick.selected);
+
+        if !r.open.is_empty() {
+            let path = pick.path.clone();
+            self.open_xdf_streams(&path, r.open);
+            self.xdf_pick = None;      // the choice is made; the picker's work is done
+        } else if !r.keep {
+            self.xdf_pick = None;
+        } else if let Some(p) = self.xdf_pick.as_mut() {
+            p.selected = r.picked;
+        }
+    }
+
     /// type / rate / channels), with Refresh and a Connect action per signal stream.
     fn show_lsl_window(&mut self, ctx: &egui::Context) {
         use crate::ui::theme;
@@ -2996,44 +3141,19 @@ fn lsl_unavailable_note(ui: &mut egui::Ui) {
         .small().color(theme::TEXT_MUTED));
 }
 
-/// Path a live session spools to: a uniquely-named `.bdf` in the OS temp dir.  The
-/// session becomes an ordinary recording there; the user can Save it elsewhere.
-fn live_spool_path(stream_name: &str) -> std::path::PathBuf {
-    let safe: String = stream_name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(32).collect();
+/// Path a live session records to: a uniquely-named `.xdf` in the OS temp dir.
+///
+/// One path per **session**, not per stream — every stream of the session writes into this
+/// one file. That is what retired the JSON manifest sidecar: a BDF holds a single sample
+/// rate, so mixed-rate streams had to go in separate files and be described by a sidecar,
+/// whereas XDF holds them together and stamps every sample, putting the alignment in the
+/// data. The session becomes an ordinary recording there; the user can Save it elsewhere.
+fn session_spool_path(id: SessionId) -> std::path::PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("gsig_live_{}_{}.bdf",
-        if safe.is_empty() { "stream" } else { &safe }, stamp))
-}
-
-/// Path a session's manifest sidecar is written to: `gsig_session_<id>.json` in the temp
-/// dir, alongside the streams' spools.
-fn session_manifest_path(id: SessionId) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("gsig_session_{id}.json"))
-}
-
-/// Persist a session's timing (its streams' shared-clock offsets) as a JSON sidecar next
-/// to the spools, so the per-stream recordings can be lined back up later.  Best-effort:
-/// a write failure must not disturb the live capture, so the result is ignored.
-fn write_session_manifest(sess: &LiveSession) {
-    use crate::io::session::{SessionManifest, StreamEntry};
-    let streams = sess.streams.iter().map(|st| {
-        let r = st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        StreamEntry {
-            name:          st.name.clone(),
-            file:          st.spool_path.file_name().map(|f| f.to_string_lossy().into_owned())
-                               .unwrap_or_default(),
-            time_origin_s: r.time_origin(),
-            sfreq:         r.sfreq(),
-            channels:      r.channel_names().len(),
-        }
-    }).collect();
-    let manifest = SessionManifest { session_id: sess.id, origin_local: sess.origin_local, streams };
-    let _ = manifest.write(&session_manifest_path(sess.id));
+    std::env::temp_dir().join(format!("gsig_live_{id}_{stamp}.xdf"))
 }
 
 fn draw_drop_hint(ctx: &egui::Context) {
@@ -3049,7 +3169,7 @@ fn draw_drop_hint(ctx: &egui::Context) {
     painter.text(
         screen.center(),
         egui::Align2::CENTER_CENTER,
-        "Drop a BIDS dataset folder, or .bdf / .edf / .csv files",
+        "Drop a BIDS dataset folder, or .bdf / .edf / .csv / .xdf files",
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );

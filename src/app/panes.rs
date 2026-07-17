@@ -1021,6 +1021,10 @@ fn render_pane(
     let mut live_bar = false;
     if doc.is_live() {
         live_bar = render_live_bar(ui, view, doc, stop_live, stop_session, session_multi, calibrate_asr);
+    } else if view.link_group.is_some() {
+        // A finished session's pane (an XDF file's streams): no live controls, but it
+        // still shares a clock with its siblings, so it still gets Link.
+        live_bar = render_session_bar(ui, view, doc);
     }
 
     // Pane body rect — anchor for the floating nav overlay (drawn at the end).
@@ -1452,6 +1456,47 @@ fn audio_level_meter(ui: &mut egui::Ui, peak: f64) {
     resp.on_hover_text(format!("Live audio level — {txt}{}", if clip { "  ·  CLIPPING" } else { "" }));
 }
 
+/// **Link** — sync this pane's pan/zoom/sweep with the rest of its session, on the shared
+/// session clock.  Shown only for a pane that belongs to a session group; returns whether
+/// it was clicked.
+///
+/// Deliberately not live-specific: a session is a set of streams sharing a clock, and an
+/// XDF file's streams are exactly that with the recording already finished.  Both bars call
+/// this so the control is identical either way.
+fn link_toggle(ui: &mut egui::Ui, view: &mut PlotView) -> bool {
+    if view.link_group.is_none() { return false; }
+    if ui.selectable_label(view.linked, format!("{}  Link", icon::LINK))
+        .on_hover_text("Sync pan/zoom with the other panes of this session")
+        .clicked()
+    {
+        view.linked = !view.linked;
+        return true;
+    }
+    false
+}
+
+/// The bar for a **file** pane that belongs to a session — the streams of one XDF.
+///
+/// Only Link: the live bar's other controls (Stop, throughput, live ASR, trail) are all
+/// about a recording still in progress, and none of them mean anything for a finished one.
+fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) -> bool {
+    let mut hit = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{} SESSION", icon::LINK_SIMPLE))
+            .color(theme::ACCENT).strong());
+        // Where this stream sits in the session — the reason its pane's time axis doesn't
+        // start at zero.  Silent for the stream that anchors it.
+        let origin = doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+        if origin.abs() > 1e-6 {
+            ui.label(egui::RichText::new(format!("starts +{origin:.2} s"))
+                .small().color(theme::TEXT_MUTED))
+                .on_hover_text("This stream began later than the session's first sample");
+        }
+        hit |= link_toggle(ui, view);
+    });
+    hit
+}
+
 fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>,
                    stop_session: &mut Option<SessionId>, session_multi: &HashSet<SessionId>,
                    calibrate_asr: &mut Option<DocId>) -> bool {
@@ -1527,16 +1572,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         }).response.on_hover_text(
             "Phosphor trail — fade older ink toward the live edge, brightest at the write \
              head (oscilloscope look).  GPU only.");
-        // Link — sync this pane's pan/zoom/sweep with the rest of its session (on the
-        // shared session clock).  Only shown for a pane that belongs to a session group.
-        if view.link_group.is_some()
-            && ui.selectable_label(view.linked, format!("{}  Link", icon::LINK))
-                .on_hover_text("Sync pan/zoom/sweep with the other panes of this live session")
-                .clicked()
-        {
-            view.linked = !view.linked;
-            hit = true;
-        }
+        hit |= link_toggle(ui, view);
         // Vertical-scale mode: auto slow-range vs a frozen manual scale.  Re-enabling
         // Auto clears the EMA so it re-fits the current signal.
         if ui.selectable_label(doc.live_scale_auto, format!("{}  Auto scale", icon::ARROWS_VERTICAL))

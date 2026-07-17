@@ -91,7 +91,8 @@ mod tests {
         fn file_size(&self) -> u64 { 0 }
         fn export(&self) -> ExportData {
             let channels = self.names.iter().cloned().zip(self.ch.iter().cloned())
-                .map(|(name, samples)| ExportChannel { name, unit: "uV".into(), samples, bdf: None })
+                .map(|(name, samples)| ExportChannel {
+                    name, unit: "uV".into(), kind: Default::default(), samples, bdf: None })
                 .collect();
             ExportData { channels, sfreq: self.sf, samples_per_record: 0,
                          record_duration_s: 0.0, start: None, n_samples: self.ch[0].len() }

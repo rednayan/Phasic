@@ -9,7 +9,6 @@
 //! where CSV parses mmap rows.
 
 use std::sync::Arc;
-use rayon::prelude::*;
 use crate::asr::AsrClean;
 use crate::data::PlotCache;
 
@@ -52,50 +51,13 @@ impl crate::io::SignalSource for MemSource {
         self.data.channels.iter().map(|c| c[i0..i1].to_vec()).collect()
     }
 
-    /// Untouched fast path (no montage / no filter): min/max envelope per channel
-    /// straight from RAM (parallel across channels, since each is independent).
+    /// Untouched fast path (no montage / no filter): the shared in-RAM envelope decode
+    /// — identical work to any other RAM-backed source, so it lives in `io::mod`.
     fn decode_view_fast(&self, t_start: f64, t_end: f64, target_points: usize,
                         fixed_row_height: Option<f64>) -> PlotCache {
-        let n_ch = self.data.names.len();
-        let (i0, i1) = crate::io::sample_range(self.data.sfreq, self.n_samples(), t_start, t_end);
-        let n_raw = i1 - i0;
-        if n_raw == 0 {
-            let rh = fixed_row_height.unwrap_or(100.0);
-            return crate::data::empty_cache(&self.data.names, self.data.sfreq, self.data.duration_s, rh);
-        }
-
-        let bins        = (target_points / 2).max(1);
-        let raw_per_bin = n_raw.div_ceil(bins); // ≥ 1
-        let envelope    = raw_per_bin >= 2;
-        let inv_sf      = 1.0 / self.data.sfreq as f64;
-
-        let traces_uv: Vec<Vec<f64>> = (0..n_ch).into_par_iter().map(|ch| {
-            let src = &self.data.channels[ch];
-            if envelope {
-                let mut out = Vec::with_capacity(n_raw.div_ceil(raw_per_bin) * 2);
-                let mut s = 0;
-                while s < n_raw {
-                    let e = (s + raw_per_bin).min(n_raw);
-                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                    for &v in &src[i0 + s..i0 + e] {
-                        if v < lo { lo = v; }
-                        if v > hi { hi = v; }
-                    }
-                    out.push(lo as f64);
-                    out.push(hi as f64);
-                    s = e;
-                }
-                out
-            } else {
-                src[i0..i1].iter().map(|&v| v as f64).collect()
-            }
-        }).collect();
-
-        let t_base = i0 as f64 * inv_sf;
-        let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
-        crate::data::assemble_cache(
-            &self.data.names, timestamps, traces_uv,
-            self.data.sfreq, self.data.duration_s, fixed_row_height,
+        crate::io::decode_ram_fast(
+            &self.data.names, &self.data.channels, self.data.sfreq, self.data.duration_s,
+            self.n_samples(), t_start, t_end, target_points, fixed_row_height,
         )
     }
 }
@@ -108,6 +70,7 @@ impl crate::io::FiniteSource for MemSource {
     fn export(&self) -> crate::io::ExportData {
         let channels = self.data.names.iter().cloned().zip(self.data.channels.iter())
             .map(|(name, samples)| crate::io::ExportChannel {
+                kind: crate::signal::ChannelMeta::resolve(&name, "", "", "").kind,
                 name,
                 unit: "uV".to_string(),
                 samples: samples.clone(),

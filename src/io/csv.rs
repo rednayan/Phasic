@@ -125,6 +125,9 @@ impl CsvData {
         }
         let channels = self.channel_names.iter().cloned().zip(chans)
             .map(|(name, samples)| crate::io::ExportChannel {
+                // A CSV declares nothing about its channels, so their names are the only
+                // evidence available.
+                kind: crate::signal::ChannelMeta::resolve(&name, "", "", "").kind,
                 name,
                 unit: "uV".to_string(),
                 samples,

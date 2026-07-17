@@ -11,15 +11,18 @@
 //!
 //! `liblsl`'s `StreamInlet` is `!Send`, so *all* inlet work happens on one worker
 //! thread: it re-resolves the stream, opens the inlet, and loops pulling chunks,
-//! handing samples to the shared [`LiveRing`] + [`BdfSpooler`] and markers over an
+//! handing samples to the shared [`LiveRing`] + [`XdfSpooler`] and markers over an
 //! mpsc channel.  A [`WorkerHandle`] carries the stop flag and a completion channel
-//! that delivers the finalized spool path.
+//! that delivers a [`SpoolSnapshot`] of the session file.
+//!
+//! Every stream of a session writes into **one** XDF file, so the workers share a spooler
+//! behind a mutex rather than each owning a private one.
 
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use anyhow::Result;
+use crate::io::xdf::write::SpoolSnapshot;
 
 /// `true` when built with the `lsl` feature (liblsl linked in).  Callers check this
 /// before offering / starting a live session.
@@ -60,10 +63,10 @@ impl StreamDesc {
 }
 
 /// A running acquisition worker: set [`stop`](Self::stop) to end it, then poll
-/// [`done`](Self::done) for the finalized spool path (or an error string).
+/// [`done`](Self::done) for its snapshot of the session file (or an error string).
 pub struct WorkerHandle {
     stop: Arc<AtomicBool>,
-    pub done: Receiver<std::result::Result<PathBuf, String>>,
+    pub done: Receiver<std::result::Result<SpoolSnapshot, String>>,
 }
 
 impl WorkerHandle {
@@ -81,7 +84,8 @@ mod backend {
     use anyhow::{anyhow, Context};
     use lsl::{Pullable, StreamInlet, StreamInfo};
     use crate::data::live::LiveRing;
-    use crate::io::spool::BdfSpooler;
+    use crate::io::xdf::header::StreamId;
+    use crate::io::xdf::write::XdfSpooler;
 
     /// Extract channel labels from a full `StreamInfo`'s XML description, falling
     /// back to `Ch1..ChN` when the stream omits them.
@@ -160,40 +164,62 @@ mod backend {
     }
 
     pub fn spawn_worker(
-        desc:    &StreamDesc,
-        ring:    Arc<Mutex<LiveRing>>,
-        spooler: BdfSpooler,
-        markers: Sender<(f64, String)>,
-        resolve_markers: bool,
+        desc:      &StreamDesc,
+        stream_id: StreamId,
+        ring:      Arc<Mutex<LiveRing>>,
+        spool:     Arc<Mutex<XdfSpooler>>,
+        markers:   Sender<(f64, String)>,
+        marker_id: Option<StreamId>,
     ) -> Result<WorkerHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = mpsc::channel();
         let desc = desc.clone();
         let stop_w = stop.clone();
         std::thread::Builder::new().name("lsl-worker".into()).spawn(move || {
-            let mut spooler = spooler;
-            let res = pump(&desc, &ring, &mut spooler, &markers, resolve_markers, &stop_w);
+            let res = pump(&desc, stream_id, &ring, &spool, &markers, marker_id, &stop_w);
+            // Close this stream either way: an errored worker has still recorded whatever it
+            // got, and a footer is what lets the rest of the session read it back.  Unlike the
+            // BDF spool there is nothing to patch, so nothing is lost by stopping early.
+            let done = finish(&spool, stream_id, marker_id).map_err(|e| e.to_string());
             let done = match res {
-                Ok(())  => spooler.finalize().map_err(|e| e.to_string()),
-                Err(e)  => { let _ = spooler.finalize(); Err(e.to_string()) }
+                Ok(())  => done,
+                // The worker's own failure is the more useful thing to report; the close
+                // still happened above.
+                Err(e)  => Err(e.to_string()),
             };
             let _ = done_tx.send(done);
         }).context("spawning lsl worker")?;
         Ok(WorkerHandle { stop, done: done_rx })
     }
 
+    /// Close this worker's stream (and, for the anchor, the marker stream that dies with it)
+    /// and snapshot the file.
+    fn finish(spool: &Arc<Mutex<XdfSpooler>>, stream_id: StreamId, marker_id: Option<StreamId>)
+        -> anyhow::Result<crate::io::xdf::write::SpoolSnapshot>
+    {
+        let mut g = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only the anchor resolves the marker inlet, so when it stops no more markers can
+        // arrive: the marker stream ends with it.
+        if let Some(m) = marker_id { let _ = g.finish_stream(m); }
+        let len = g.finish_stream(stream_id)?;
+        Ok(crate::io::xdf::write::SpoolSnapshot { path: g.path().to_path_buf(), stream_id, len })
+    }
+
     /// The acquisition loop: open the signal inlet, pull chunks until `stop`, pushing
     /// samples to the ring + spool.  Only the session **anchor** (`resolve_markers`)
     /// co-resolves the shared `Markers` inlet, so N streams don't each duplicate it; its
     /// markers are stamped on the session clock and sent out.
+    #[allow(clippy::too_many_arguments)]
     fn pump(
-        desc:    &StreamDesc,
-        ring:    &Arc<Mutex<LiveRing>>,
-        spooler: &mut BdfSpooler,
-        markers: &Sender<(f64, String)>,
-        resolve_markers: bool,
-        stop:    &Arc<AtomicBool>,
+        desc:      &StreamDesc,
+        stream_id: StreamId,
+        ring:      &Arc<Mutex<LiveRing>>,
+        spool:     &Arc<Mutex<XdfSpooler>>,
+        markers:   &Sender<(f64, String)>,
+        marker_id: Option<StreamId>,
+        stop:      &Arc<AtomicBool>,
     ) -> Result<()> {
+        let resolve_markers = marker_id.is_some();
         let n_ch  = desc.n_channels();
         let sfreq = desc.sfreq.max(1e-6);
         let info  = resolve_one(desc, 5.0)?;
@@ -258,9 +284,20 @@ mod backend {
                                 (first - prev), missing);
                         }
                         ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_gap(n);
-                        // Keep the spool's timeline true as well, so the recorded BDF
-                        // doesn't compress the gap away.
-                        let _ = spooler.push(&vec![vec![0.0; n]; n_ch]);
+                        // Keep the spool's timeline true as well, so the recording doesn't
+                        // compress the gap away.
+                        //
+                        // Written as zero-filled samples at the instants they *would* have
+                        // arrived, rather than simply omitted. XDF could express the gap
+                        // honestly as a hole in the timestamps, but a reader derives time from
+                        // the sample index: a gap under the dejitter break threshold (~2 s at
+                        // 250 Hz) would be absorbed by the fit and silently drag every later
+                        // sample earlier. Filler keeps `index == time`, which is the invariant
+                        // that actually matters. It is what the BDF spool did too.
+                        let fill_ts: Vec<f64> =
+                            (1..=n).map(|k| prev + k as f64 / sfreq as f64).collect();
+                        let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(stream_id, &vec![vec![0.0; n]; n_ch], &fill_ts);
                     }
                 }
                 last_ts = ts.last().copied();
@@ -273,7 +310,11 @@ mod backend {
                     }
                 }
                 ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
-                let _ = spooler.push(&chans);
+                // `ts` is already ClockSync-corrected (see the postprocessing above), which is
+                // exactly why the file carries no ClockOffset chunks — a reader applying them
+                // would correct these a second time.  See `io/xdf/write.rs`.
+                let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(stream_id, &chans, &ts);
             }
 
             // Markers: stamp on the session clock.  The anchor's first sample is session
@@ -283,11 +324,20 @@ mod backend {
             if let Some(mi) = &marker_inlet {
                 if let Ok((sample, t)) = Pullable::<String>::pull_sample(mi, 0.0) {
                     if let Some(text) = sample.into_iter().next().filter(|s| !s.is_empty()) {
+                        let stamped = t + marker_correction;
                         let r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let onset = match r.first_local() {
-                            Some(first) => (t + marker_correction) - first,
+                            Some(first) => stamped - first,
                             None        => r.total() as f64 / sfreq as f64,
                         };
+                        drop(r);
+                        // Into the file on the same clock as the samples, so the recording is
+                        // self-contained — previously markers lived only on the edit overlay
+                        // and a stopped session on disk had no events in it at all.
+                        if let Some(m) = marker_id {
+                            let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push_marker(m, stamped, &text);
+                        }
                         let _ = markers.send((onset.max(0.0), text));
                     }
                 }
@@ -312,28 +362,32 @@ pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
     #[cfg(not(feature = "lsl"))] { let _ = (desc, wait_s); Err(unavailable()) }
 }
 
-/// Start pumping `desc` into `ring` + `spooler`, sending markers `(onset_s, text)`
-/// over `markers`.  `resolve_markers` is `true` only for a session's anchor stream — the
-/// one that co-resolves the shared `Markers` inlet and stamps onsets on the session clock.
-/// Returns a handle to stop it and collect the spool path.
+/// Start pumping `desc` into `ring` + the session's shared `spool` (as stream `stream_id`),
+/// sending markers `(onset_s, text)` over `markers`.
+///
+/// `marker_id` is `Some` only for a session's **anchor** stream — the one that co-resolves the
+/// shared `Markers` inlet, stamps onsets on the session clock, and owns the file's marker
+/// stream. Returns a handle to stop it and collect a [`SpoolSnapshot`].
 #[cfg(feature = "lsl")]
 pub fn spawn_worker(
-    desc:    &StreamDesc,
-    ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
-    spooler: crate::io::spool::BdfSpooler,
-    markers: std::sync::mpsc::Sender<(f64, String)>,
-    resolve_markers: bool,
+    desc:      &StreamDesc,
+    stream_id: crate::io::xdf::header::StreamId,
+    ring:      Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    spool:     Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
+    markers:   std::sync::mpsc::Sender<(f64, String)>,
+    marker_id: Option<crate::io::xdf::header::StreamId>,
 ) -> Result<WorkerHandle> {
-    backend::spawn_worker(desc, ring, spooler, markers, resolve_markers)
+    backend::spawn_worker(desc, stream_id, ring, spool, markers, marker_id)
 }
 
 #[cfg(not(feature = "lsl"))]
 pub fn spawn_worker(
-    _desc:    &StreamDesc,
-    _ring:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
-    _spooler: crate::io::spool::BdfSpooler,
-    _markers: std::sync::mpsc::Sender<(f64, String)>,
-    _resolve_markers: bool,
+    _desc:      &StreamDesc,
+    _stream_id: crate::io::xdf::header::StreamId,
+    _ring:      Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    _spool:     Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
+    _markers:   std::sync::mpsc::Sender<(f64, String)>,
+    _marker_id: Option<crate::io::xdf::header::StreamId>,
 ) -> Result<WorkerHandle> {
     Err(unavailable())
 }

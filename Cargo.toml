@@ -51,6 +51,9 @@ serde      = { version = "1", features = ["derive"] }
 serde_json = "1.0.150"
 # FFT backend for Welch PSD spectral analysis (src/dsp/spectrum.rs).
 rustfft    = "6"
+# XML reader for XDF stream headers (src/io/xdf/header.rs).  Not optional: an XDF file
+# must parse with no features on, and liblsl's own XML walker is behind the `lsl` gate.
+roxmltree  = "0.20"
 # Lab Streaming Layer bindings for real-time ingest — optional, behind the `lsl`
 # feature (see [features]).  Vendors + static-links liblsl via CMake at build time.
 lsl        = { version = "0.1", optional = true }

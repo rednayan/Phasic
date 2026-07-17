@@ -3,7 +3,7 @@
 //!
 //! A live/LSL stream is append-only and unbounded, so unlike a file it keeps only
 //! the last [`RING_SECONDS`] of samples in RAM (the full recording spools to disk
-//! via [`crate::io::spool`]).  The ring is shared `Arc<Mutex<LiveRing>>`: the LSL
+//! via [`crate::io::xdf::write`]).  The ring is shared `Arc<Mutex<LiveRing>>`: the LSL
 //! worker thread `push`es new chunks while the UI thread reads a window through
 //! `LiveSource::read_raw`.  Absolute sample indices grow forever (`n_samples`
 //! keeps climbing); indices that have aged out of the ring read back as `0.0`, so
@@ -328,6 +328,7 @@ impl crate::io::FiniteSource for LiveSource {
             .map(|((ch, samples), name)| {
                 crate::io::ExportChannel {
                     name:    name.clone(),
+                    kind:    self.meta.get(ch).map(|m| m.kind).unwrap_or_default(),
                     // The channel's real unit, not a blanket "uV" — an accelerometer must
                     // not be exported claiming microvolts.
                     unit:    self.meta.get(ch)

@@ -1,16 +1,20 @@
 //! Signal semantics — what a channel actually *is*.
 //!
 //! Everything downstream of decode used to assume EEG in microvolts: the scale bar
-//! printed "µV/div", the exporter stamped `uV`, and the live spooler encoded every
-//! channel on a ±375 000 µV grid.  That is fine while the only modality is EEG, and
-//! quietly wrong the moment an accelerometer arrives — it plots, but it is mislabelled,
-//! and the spool throws away most of its 24 bits quantising ±2 g onto an EEG range.
+//! printed "µV/div", and the exporter stamped `uV`.  That is fine while the only modality
+//! is EEG, and quietly wrong the moment an accelerometer arrives — it plots, but it is
+//! mislabelled, and a BDF export quantises ±2 g onto an EEG range, spending most of its
+//! 24 bits on headroom that can never occur.
 //!
 //! This module is the fix, and the reason a *fourth* modality will be nearly free: a
 //! channel carries its [`ChannelKind`], its `unit`, and its `group`, and the plot,
-//! exporter and spooler read those instead of assuming.  There is deliberately **no plot
+//! exporter and recorder read those instead of assuming.  There is deliberately **no plot
 //! type per modality** — an accelerometer trace is drawn exactly like an EEG trace; only
 //! the unit, the sensible scale and the grouping differ, and those are *data*.
+//!
+//! [`phys_range_for`] exists for BDF, whose fixed-point grid has to be told what range to
+//! cover.  Live recording no longer needs it: an XDF session stores `f32` as it arrived, so
+//! there is no grid, no range to guess, and nothing to clip.
 //!
 //! Semantics are **discovered, not hardcoded**: LSL streams may declare a channel's type
 //! and unit in their XML metadata, and many devices declare nothing useful — so
@@ -254,7 +258,7 @@ pub fn phys_range_for(kind: ChannelKind, unit: &str, declared: bool) -> f64 {
     }
 }
 
-/// One channel's semantics.  Travels with the source, so the plot, exporter and spooler
+/// One channel's semantics.  Travels with the source, so the plot, exporter and recorder
 /// can each ask rather than assume.
 #[derive(Clone, Debug)]
 pub struct ChannelMeta {

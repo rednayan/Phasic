@@ -1,6 +1,6 @@
 //! Writers that serialise an edited document to a new file.  The viewer never
 //! mutates the source; saving re-encodes the effective `ExportData` (signal +
-//! edits) plus annotations into a fresh BDF or CSV.
+//! edits) plus annotations into a fresh BDF, XDF or CSV.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -12,10 +12,85 @@ use super::{Annotation, ExportData};
 pub fn write(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("bdf") => write_bdf(path, data, annotations),
+        Some("xdf") => write_xdf(path, data, annotations),
         Some("csv") => write_csv(path, data, annotations),
-        _ => bail!("unsupported save extension (use .bdf or .csv)"),
+        _ => bail!("unsupported save extension (use .bdf, .xdf or .csv)"),
     }
 }
+
+// ── XDF ───────────────────────────────────────────────────────────────────────
+
+/// Write a single-stream XDF: the signal, plus the annotations as a marker stream.
+///
+/// The format that costs the data nothing. BDF stores fixed-point on a 24-bit grid, so it
+/// needs a physical range guessed per channel and quantises to it; XDF stores the `f32` it
+/// was handed. For a source that *is* XDF — a recorded live session, or a file — a BDF export
+/// would re-quantise samples that never needed a grid in the first place, and drop the LSL
+/// channel metadata on the way.
+///
+/// One stream, because that is what an `ExportData` is: the edits (crop, montage, filters)
+/// have already been baked into one channel set at one rate. A whole multi-stream session is
+/// not exported, it is *recorded* — see [`crate::io::xdf::write::XdfSpooler`], which this
+/// reuses so there is one implementation of the format's framing.
+fn write_xdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
+    use crate::io::xdf::write::XdfSpooler;
+    use crate::signal::ChannelMeta;
+
+    if data.channels.is_empty() { bail!("nothing to write (no channels)"); }
+
+    // The channels' semantics, taken from the export rather than guessed back out of it:
+    // "Fp1" and "µV" do not between them say EEG, so a re-inferred kind would land on Misc
+    // and the exported file would forget what it was recording.
+    let meta: Vec<ChannelMeta> = data.channels.iter()
+        .map(|c| ChannelMeta {
+            name: c.name.clone(),
+            kind: c.kind,
+            unit: c.unit.clone(),
+            unit_declared: !c.unit.trim().is_empty(),
+            group: c.kind.group().to_string(),
+        })
+        .collect();
+    // The stream's type is what its channels are, which for any real recording is all one
+    // thing.
+    let kind = meta.first().map(|m| m.kind).unwrap_or_default();
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("export");
+
+    let mut s = XdfSpooler::create(path)?;
+    s.add_stream(SIGNAL_ID, name, &format!("{kind:?}"), data.sfreq as f64, &meta)?;
+    if !annotations.is_empty() {
+        s.add_marker_stream(MARKER_ID, "Markers")?;
+    }
+
+    // Timestamps are index-derived: by export time the signal *is* a regular grid (the source
+    // was dejittered on load, or was a file to begin with), so `i / sfreq` is the honest
+    // timeline rather than an invention.
+    let inv_sf = if data.sfreq > 0.0 { 1.0 / data.sfreq as f64 } else { 0.0 };
+    let n = data.n_samples.min(data.channels.iter().map(|c| c.samples.len()).min().unwrap_or(0));
+
+    // Chunked, so a long recording doesn't build one enormous buffer to hand the writer —
+    // and so the file's chunking resembles a recorded one's.
+    for start in (0..n).step_by(XDF_EXPORT_CHUNK) {
+        let end = (start + XDF_EXPORT_CHUNK).min(n);
+        let ts: Vec<f64> = (start..end).map(|i| i as f64 * inv_sf).collect();
+        let chans: Vec<Vec<f32>> = data.channels.iter()
+            .map(|c| c.samples[start..end].to_vec())
+            .collect();
+        s.push(SIGNAL_ID, &chans, &ts)?;
+    }
+    for a in annotations {
+        s.push_marker(MARKER_ID, a.onset_s, &a.text)?;
+    }
+    s.finish_stream(SIGNAL_ID)?;
+    if !annotations.is_empty() { s.finish_stream(MARKER_ID)?; }
+    Ok(())
+}
+
+/// Stream ids within an exported XDF. Per-file, so a fresh export always uses these.
+const SIGNAL_ID: crate::io::xdf::header::StreamId = 1;
+const MARKER_ID: crate::io::xdf::header::StreamId = 2;
+
+/// Samples per Samples chunk on export — the same order as a real writer's bursts.
+const XDF_EXPORT_CHUNK: usize = 256;
 
 // ── CSV ───────────────────────────────────────────────────────────────────────
 
@@ -156,9 +231,8 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
 pub(crate) const ANNO_DMIN: i32 = -8_388_608;
 pub(crate) const ANNO_DMAX: i32 =  8_388_607;
 
-/// The fields a BDF+ header needs, shared by the one-shot [`write_bdf`] and the
-/// incremental [`crate::io::spool::BdfSpooler`].  `encoders`/`units`/`names` cover
-/// the `n_sig` data channels; the annotation channel is appended automatically.
+/// The fields a BDF+ header needs.  `encoders`/`units`/`names` cover the `n_sig` data
+/// channels; the annotation channel is appended automatically.
 pub(crate) struct BdfHeader<'a> {
     pub names:     &'a [&'a str],
     pub units:     &'a [&'a str],
@@ -170,9 +244,6 @@ pub(crate) struct BdfHeader<'a> {
     pub n_records: usize,
 }
 
-/// Byte offset of the number-of-data-records field in the main header — the one
-/// value a spooler patches on finalize once the count is known.
-pub(crate) const N_RECORDS_OFFSET: u64 = 236;
 
 /// Write the 256-byte main header + `(n_sig + 1) × 256` signal headers.
 pub(crate) fn write_bdf_header(w: &mut impl Write, h: &BdfHeader) -> std::io::Result<()> {
@@ -277,6 +348,7 @@ mod tests {
     use super::*;
     use crate::io::{BdfEncoding, ExportChannel, ExportData, SignalSource};
     use crate::io::bdf::BdfReader;
+    use crate::signal::ChannelKind;
 
     // ── header/helper unit tests ──────────────────────────────────────────────
 
@@ -342,8 +414,10 @@ mod tests {
         let ch1: Vec<f32> = (0..10).map(|_| 123.5).collect();                   // constant
         ExportData {
             channels: vec![
-                ExportChannel { name: "Fp1".into(), unit: "uV".into(), samples: ch0, bdf: Some(enc) },
-                ExportChannel { name: "Fp2".into(), unit: "uV".into(), samples: ch1, bdf: Some(enc) },
+                ExportChannel { name: "Fp1".into(), unit: "uV".into(), kind: ChannelKind::Eeg,
+                                samples: ch0, bdf: Some(enc) },
+                ExportChannel { name: "Fp2".into(), unit: "uV".into(), kind: ChannelKind::Eeg,
+                                samples: ch1, bdf: Some(enc) },
             ],
             sfreq: 10.0,
             samples_per_record: 10,

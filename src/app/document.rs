@@ -77,6 +77,13 @@ pub(crate) struct Document {
     /// recording and to associate BIDS sidecars).  `None` for docs not backed by
     /// a path.
     pub(crate) path:           Option<PathBuf>,
+    /// Which stream of a multi-stream container this document is, when `path` alone does
+    /// not identify it.  `None` for every one-recording-per-file format.
+    ///
+    /// An XDF opens as several documents off the *same* path, so path-keyed identity
+    /// ("is this file already open?") has to compare this too or the first stream would
+    /// shadow all the others.
+    pub(crate) stream_index:   Option<usize>,
     /// Static file metadata for the info panel; built when the source loads.
     pub(crate) info:           Option<crate::ui::FileInfo>,
     pub(crate) error:          Option<String>,
@@ -210,6 +217,7 @@ impl Document {
             loading:        Some(rx),
             file_name,
             path,
+            stream_index:   None,
             info:           None,
             error:          None,
             edits:            Edits::default(),
@@ -276,6 +284,16 @@ impl Document {
     /// file it becomes once stopped and reopened.
     pub(crate) fn is_live(&self) -> bool {
         self.source.as_ref().is_some_and(|s| s.format() == "LIVE")
+    }
+
+    /// Is this document *the whole file* at `path`?
+    ///
+    /// The question every "already open — focus it instead" check is really asking, and
+    /// the reason it can't just compare paths: one stream of a container shares its file's
+    /// path with all the others, so a plain path match would answer yes for a document
+    /// that holds only a fraction of the recording.
+    pub(crate) fn is_whole_file(&self, path: &std::path::Path) -> bool {
+        self.stream_index.is_none() && self.path.as_deref() == Some(path)
     }
 
     /// The source every decode consumer should read from: the ASR-cleaned in-memory
