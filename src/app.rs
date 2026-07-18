@@ -502,8 +502,12 @@ impl App {
         let mut want_spectrogram: std::collections::HashMap<DocId, usize> = std::collections::HashMap::new();
         let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>)> =
             std::collections::HashMap::new();
+        // Live docs with a Band-mode topomap on screen — their recent-window PSD is refreshed
+        // in place (a live band map, distinct from the frozen whole-recording aggregate).
+        let mut want_live_band: std::collections::HashSet<DocId> = std::collections::HashSet::new();
         for t in self.tree.tiles.tiles() {
             let Tile::Pane(p) = t else { continue };
+            if let Some(d) = p.live_band_doc() { want_live_band.insert(d); }
             match p.data_need() {
                 Some(DataNeed::Spectrum(d))          => { want_spectrum.insert(d); }
                 Some(DataNeed::Ica(d))               => { want_ica.insert(d); }
@@ -653,6 +657,11 @@ impl App {
                 if let Some(doc) = documents.iter_mut().find(|d| d.id == doc_id) {
                     if doc.source.is_some() {
                         view.update_window(doc, now);
+                        // Refresh per-channel live signal quality (throttled internally); a no-op
+                        // for a finite file.  Drives the gutter dots + the live-bar quality badge.
+                        doc.update_live_quality(now);
+                        // Recent-window PSD for a live band-power topomap, only while one is open.
+                        if want_live_band.contains(&doc_id) { doc.update_live_psd(now); }
                         // A live source grows, so it has no whole-file overview and
                         // no source annotations (markers arrive on the edit overlay);
                         // its follow window decodes directly each frame.

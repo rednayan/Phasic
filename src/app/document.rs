@@ -64,6 +64,18 @@ pub(crate) struct Document {
     pub(crate) live_rate:       Option<f64>,
     /// `(n_samples, egui time)` at the previous rate sample, for the delta.
     pub(crate) live_rate_prev:  Option<(usize, f64)>,
+    /// Per-**source**-channel live signal quality (flat / railed / mains noise), recomputed on a
+    /// throttle from the recent raw window.  Empty until first measured; source order (a montage
+    /// changes the *display* set, but quality is always about the raw electrode).
+    pub(crate) live_quality:    Vec<crate::dsp::quality::Quality>,
+    /// Wall-clock (egui time) of the last `live_quality` refresh, for the throttle.
+    pub(crate) live_quality_t:  Option<f64>,
+    /// Per-**source**-channel Welch PSD over the recent live window, recomputed on a throttle —
+    /// feeds a live band-power topomap (it picks the band cheaply off these).  Empty until a
+    /// live topomap in Band mode requests it; source order (a raw-electrode spectrum).
+    pub(crate) live_psd:        Vec<crate::dsp::Psd>,
+    /// Wall-clock of the last `live_psd` refresh, for the throttle.
+    pub(crate) live_psd_t:      Option<f64>,
     /// Desired audio-monitor state for a live audio stream — the UI toggles these; the app
     /// reconciles the actual `cpal` player to match (`App::poll_audio`).  Ignored for a
     /// document with no audio channels.
@@ -254,6 +266,10 @@ impl Document {
             live_scale_ema:  None,
             live_rate:       None,
             live_rate_prev:  None,
+            live_quality:    Vec::new(),
+            live_quality_t:  None,
+            live_psd:        Vec::new(),
+            live_psd_t:      None,
             audio_playing:   false,
             audio_volume:    0.7,
             source:         None,
@@ -338,6 +354,55 @@ impl Document {
         let la = self.asr_live.as_ref()?;
         la.pending_source.as_ref()?;   // installed ⇒ cleaned plot has arrived
         Some(if la.fitting { "Fitting ASR model…" } else { "Starting ASR…" })
+    }
+
+    /// Refresh per-channel live signal quality from the recent raw window, on a throttle so it
+    /// costs a short read + a cheap reduction a couple of times a second, not every frame.  Runs
+    /// only for a live document and always on the **raw** source (quality is an electrode
+    /// property, below any montage/filter — the same reason bad-channel detection uses raw).
+    /// `now` is the egui wall-clock.
+    pub(crate) fn update_live_quality(&mut self, now: f64) {
+        use rayon::prelude::*;
+        const WINDOW_S:   f64 = 2.0;    // enough to resolve a 50 Hz line and average out bursts
+        const INTERVAL_S: f64 = 0.4;    // refresh cadence — quality changes slowly
+        if !self.is_live() { return; }
+        if self.live_quality_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
+        let Some(src) = self.source.clone() else { return };
+        let fs = src.sfreq() as f64;
+        if fs <= 0.0 { return; }
+        let n = src.n_samples();
+        let w = ((WINDOW_S * fs) as usize).max(1);
+        if n < (fs as usize).max(1) { return; }   // need ≳ 1 s before a verdict is meaningful
+        let i0  = n.saturating_sub(w);
+        let raw = src.read_raw(i0, n);             // per source channel, f32
+        self.live_quality = raw.par_iter().map(|ch| {
+            let buf: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
+            crate::dsp::quality::channel_quality(&buf, fs)
+        }).collect();
+        self.live_quality_t = Some(now);
+    }
+
+    /// Refresh the recent-window per-channel PSD for a live band-power topomap, on a throttle.
+    /// A ~4 s window gives enough frequency resolution for the low bands; computed on the **raw**
+    /// source (a per-electrode spectrum, below any montage/filter).  Called only while a live
+    /// Band-mode topomap is on screen (`app.rs` gates it), so the Welch cost isn't paid otherwise.
+    pub(crate) fn update_live_psd(&mut self, now: f64) {
+        const WINDOW_S:   f64 = 4.0;
+        const INTERVAL_S: f64 = 0.5;
+        if !self.is_live() { return; }
+        if self.live_psd_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
+        let Some(src) = self.source.clone() else { return };
+        let fs = src.sfreq() as f64;
+        if fs <= 0.0 { return; }
+        let n = src.n_samples();
+        if n < (fs as usize).max(8) { return; }        // too short for a spectrum yet
+        let w   = ((WINDOW_S * fs) as usize).max(8);
+        let i0  = n.saturating_sub(w);
+        let raw: Vec<Vec<f64>> = src.read_raw(i0, n).into_iter()
+            .map(|ch| ch.into_iter().map(|v| v as f64).collect())
+            .collect();
+        self.live_psd   = crate::dsp::spectrum::psd_set(&raw, fs);
+        self.live_psd_t = Some(now);
     }
 
     /// Is this document *the whole file* at `path`?

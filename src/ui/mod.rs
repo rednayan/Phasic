@@ -77,6 +77,10 @@ pub struct ViewLayout {
     /// holds several groups, so the three axes of a sensor can be told apart; a plain EEG
     /// document keeps one colour throughout.
     pub vis_color:  Vec<eframe::egui::Color32>,
+    /// On-screen rows → a signal-quality dot colour, or `None` for a healthy (or unmeasured)
+    /// channel.  Populated only for a live raw view; a struggling electrode (flat / railed /
+    /// mains-noisy) gets an amber or red dot in the gutter, healthy channels stay unmarked.
+    pub vis_quality: Vec<Option<eframe::egui::Color32>>,
 }
 
 /// Flat command returned by every panel function.

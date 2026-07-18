@@ -141,6 +141,18 @@ impl Pane {
             _ => None,
         }
     }
+
+    /// The document of a **Band-mode topomap**, which — when that document is live — wants its
+    /// recent-window PSD kept fresh (`Document::update_live_psd`).  Any scope: for a live stream
+    /// a band map shows the recent window, not the frozen whole-recording aggregate.  `None` for
+    /// every other pane.  Separate from [`data_need`](Self::data_need) because it drives a live,
+    /// in-place refresh rather than the background whole-recording builders.
+    pub(crate) fn live_band_doc(&self) -> Option<DocId> {
+        match self {
+            Pane::Topo(v) if v.scalar == ScalarMode::Band => Some(v.doc),
+            _ => None,
+        }
+    }
 }
 
 /// A background computation an open pane depends on, collected each frame by the
@@ -354,13 +366,34 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     };
     let label_of = |name: &str| crate::topo::canonical(name).unwrap_or(name).to_string();
 
+    // A **live** band-power map reads the recent-window PSDs kept on the document
+    // (`update_live_psd`), not the frozen whole-recording aggregate nor the min/max-enveloped
+    // current-view cache — so it tracks the stream in real time regardless of the scope toggle.
+    let live_band = doc.is_live() && view.scalar == ScalarMode::Band;
     // Aggregate modes over the whole recording read the cached PSD (stable, and
     // consistent with the spectrum pane); everything else reads the current window.
     let whole = matches!(view.scalar, ScalarMode::Rms | ScalarMode::Band)
         && view.scope == SpectrumScope::WholeRecording;
 
     // One placed electrode per positioned channel, carrying the chosen scalar.
-    let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if whole {
+    let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if live_band {
+        if doc.live_psd.is_empty() {
+            ui::loading::Busy::new("Measuring live band power").centered(ui, rect);
+            return resp.clicked();
+        }
+        let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
+        let (lo, hi) = view.band.range();
+        let mut placed = Vec::new();
+        let mut unplaced = 0usize;
+        for (i, psd) in doc.live_psd.iter().enumerate() {
+            let Some(name) = names.get(i) else { continue };
+            let Some(e) = resolve(name) else { unplaced += 1; continue };
+            // Amplitude (µV), matching the whole-recording map: sqrt of the band's power.
+            let value = psd.band_power(lo, hi).max(0.0).sqrt() as f32;
+            placed.push((i, e, value, label_of(name)));
+        }
+        (placed, unplaced)
+    } else if whole {
         let Some(spec) = doc.spectrum.value.as_ref() else {
             ui::loading::Busy::new("Computing whole-recording map").centered(ui, rect);
             return resp.clicked();
@@ -1174,9 +1207,23 @@ fn render_pane(
                 (group, color)
             })
             .unzip();
+        // Per-row signal-quality dot, live raw views only: map each visible row's source
+        // channel to its measured quality.  Skipped under a montage (the display channels are
+        // derived, so a per-electrode verdict no longer lines up with a row) — quality is a raw
+        // property.  Healthy channels get `None` (no dot), keeping the gutter quiet.
+        let vis_quality: Vec<Option<egui::Color32>> =
+            if doc.is_live() && doc.montage.is_none() && !doc.live_quality.is_empty() {
+                vis_src.iter().map(|&s| doc.live_quality.get(s).and_then(|q| match q.status() {
+                    crate::dsp::quality::QualityStatus::Good => None,
+                    crate::dsp::quality::QualityStatus::Fair => Some(theme::WARN),
+                    crate::dsp::quality::QualityStatus::Bad  => Some(theme::ERROR),
+                })).collect()
+            } else {
+                Vec::new()
+            };
         let y_hi = vis_offset.first().copied().unwrap_or(row_h * 0.6) + row_h * 0.6;
         let y_lo = vis_offset.last().copied().unwrap_or(-row_h * 0.6) - row_h * 0.6;
-        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names, vis_gain, vis_group, vis_color }
+        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names, vis_gain, vis_group, vis_color, vis_quality }
     });
     if let Some(ref l) = layout {
         view.ch_scroll = view.ch_scroll.min(l.max_scroll);
@@ -1237,6 +1284,7 @@ fn render_pane(
                 vis_group:     &l.vis_group,
                 vis_color:     &l.vis_color,
                 vis_names:     &l.vis_names,
+                vis_quality:   &l.vis_quality,
                 n_total:       l.n_total,
                 max_scroll:    l.max_scroll,
                 ch_scroll:     view.ch_scroll,
@@ -1570,6 +1618,27 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 .on_hover_text(
                     "Samples the stream never delivered.  Their time is still reserved, so\n\
                      the timeline stays correct; the trace breaks over the gap.");
+        }
+        // Signal-quality summary: how many electrodes are struggling (flat / railed / mains
+        // noise), with the offending channels named on hover.  Quiet when all are healthy.
+        if !doc.live_quality.is_empty() {
+            use crate::dsp::quality::QualityStatus;
+            let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
+            let (mut bad, mut fair, mut detail) = (0usize, 0usize, String::new());
+            for (i, q) in doc.live_quality.iter().enumerate() {
+                let tag = match q.status() {
+                    QualityStatus::Good => continue,
+                    QualityStatus::Fair => { fair += 1; "mains noise" }
+                    QualityStatus::Bad  => { bad += 1; if q.flat() { "flat / dead" } else { "railed" } }
+                };
+                let name = names.get(i).cloned().unwrap_or_else(|| format!("ch{i}"));
+                detail.push_str(&format!("{name}: {tag}\n"));
+            }
+            if bad + fair > 0 {
+                let col = if bad > 0 { theme::ERROR } else { theme::WARN };
+                ui.label(egui::RichText::new(format!("· {} poor", bad + fair)).small().color(col))
+                    .on_hover_text(format!("Signal quality — struggling channels:\n{}", detail.trim_end()));
+            }
         }
         ui.separator();
         if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))

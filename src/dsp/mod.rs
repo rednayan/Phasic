@@ -19,6 +19,8 @@ pub mod epoch;
 
 pub mod dejitter;
 
+pub mod quality;
+
 use std::f64::consts::PI;
 
 /// One filter's type and its parameters.  `order` is the Butterworth order
@@ -152,6 +154,47 @@ impl FilterChain {
         self.run(buf);
         buf.reverse();
     }
+
+    /// A fresh streaming state for this chain (every section zeroed) — see [`FilterState`].
+    /// Keep one per channel and feed it successive blocks as they arrive.
+    pub fn stream_state(&self) -> FilterState {
+        FilterState { sections: vec![BiquadState::default(); self.sections.len()] }
+    }
+}
+
+/// Persistent per-section state for **streaming (causal, forward-only)** filtering — the
+/// stateful companion to the stateless [`FilterChain`].
+///
+/// [`apply_zero_phase`](FilterChain::apply_zero_phase) is a whole-buffer filtfilt: it looks both
+/// forward and backward to cancel phase, which is only possible with the entire signal in hand —
+/// right for a file, impossible for a stream that has no future yet.  `FilterState` instead
+/// carries `s1/s2` across calls, so a **live** stream can be filtered block by block as samples
+/// arrive.  It is a single forward pass: causal (introduces the usual phase lag, never touches a
+/// future sample) rather than zero-phase.  The coefficients stay in the shared, immutable chain;
+/// only this state advances.
+pub struct FilterState {
+    sections: Vec<BiquadState>,
+}
+
+impl FilterState {
+    /// Filter `buf` in place through `chain`, forward-only, carrying state across calls so that
+    /// splitting a signal into blocks yields exactly the same result as filtering it whole.
+    ///
+    /// Applied section-by-section over the whole block (each section's persistent state advances
+    /// across it) — identical to a per-sample cascade because the sections are linear and in
+    /// series, but cache-friendlier.  A `chain` whose section count no longer matches (its specs
+    /// changed) resets the state to fit, restarting the transient — which a filter change should.
+    /// Empty chain = no-op.
+    pub fn process(&mut self, chain: &FilterChain, buf: &mut [f64]) {
+        if chain.sections.len() != self.sections.len() {
+            self.sections = vec![BiquadState::default(); chain.sections.len()];
+        }
+        for (c, st) in chain.sections.iter().zip(self.sections.iter_mut()) {
+            for x in buf.iter_mut() {
+                *x = st.step(c, *x);
+            }
+        }
+    }
 }
 
 /// Low- vs high-pass selector for the shared Butterworth designer.
@@ -282,6 +325,57 @@ mod tests {
         let orig = buf.clone();
         chain.apply_zero_phase(&mut buf);
         assert_eq!(buf, orig, "empty chain must leave the buffer untouched");
+    }
+
+    /// The load-bearing streaming invariant: filtering a signal in irregular blocks through one
+    /// persistent `FilterState` must be *bit-identical* to filtering it whole — that equivalence
+    /// is what lets a live stream be filtered as chunks arrive without seams.
+    #[test]
+    fn streaming_filter_carries_state_across_blocks() {
+        use std::f64::consts::PI;
+        let fs = 250.0;
+        let chain = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }], fs as f32);
+        // DC offset + a 10 Hz tone, so both a slow section and a fast one are exercised.
+        let sig: Vec<f64> = (0..1000).map(|i| 5.0 + (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+
+        let mut whole = sig.clone();
+        chain.stream_state().process(&chain, &mut whole);
+
+        let mut blk = sig.clone();
+        let mut st = chain.stream_state();
+        let mut i = 0;
+        for &n in &[1usize, 7, 100, 33, 259, 500, 100] {
+            let e = (i + n).min(blk.len());
+            st.process(&chain, &mut blk[i..e]);
+            i = e;
+        }
+        if i < blk.len() { st.process(&chain, &mut blk[i..]); }
+
+        for (a, b) in whole.iter().zip(&blk) {
+            assert!((a - b).abs() < 1e-12, "block-wise streaming must equal one-shot: {a} vs {b}");
+        }
+    }
+
+    /// Streaming is a *causal* forward pass, distinct from zero-phase filtfilt: it passes DC,
+    /// settles to the step, and — unlike filtfilt — output before the step stays exactly zero
+    /// (it can't smear a future sample backward).
+    #[test]
+    fn streaming_is_causal_and_distinct_from_zero_phase() {
+        let fs = 250.0;
+        let chain = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::LowPass { cutoff_hz: 20.0, order: 4 }, enabled: true }], fs as f32);
+        let step: Vec<f64> = (0..500).map(|i| if i < 5 { 0.0 } else { 1.0 }).collect();
+
+        let mut causal = step.clone();
+        chain.stream_state().process(&chain, &mut causal);
+        assert!(causal[3].abs() < 1e-12, "causal: output before the step is zero, got {}", causal[3]);
+        assert!((causal[499] - 1.0).abs() < 1e-3, "low-pass passes DC, settles to 1.0, got {}", causal[499]);
+
+        let mut zero = step.clone();
+        chain.apply_zero_phase(&mut zero);
+        assert!(zero[3].abs() > 1e-6,
+                "zero-phase smears the step backward (acausal) — the two paths are genuinely distinct, got {}", zero[3]);
     }
 
     #[test]

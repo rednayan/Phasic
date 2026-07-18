@@ -357,12 +357,16 @@ impl PlotView {
         // which is correct, just not incremental.
         // The cleaned ASR output is *also* append-only — the online finalizer never
         // rewrites a sample it has emitted — so it envelopes incrementally just like the raw
-        // ring; only a montage/filter (which carries per-sample state) forces the per-frame
-        // decode below.  When the decode source switches (ASR on/off, or a cutoff re-fit) the
-        // scope is reset in `app.rs`'s reprocess pass, so it never mixes raw and cleaned bins.
-        let incremental = doc.chain.is_none() && doc.montage.is_none();
+        // ring.  A **filter** now stays on the incremental path too: `SweepScope` runs each new
+        // bin's samples through a persistent per-channel causal (forward-only) state — an online
+        // filter, distinct from the file path's zero-phase filtfilt.  Only a **montage** (which
+        // reshapes the channel set) still forces the per-frame `decode_view` below.  When the
+        // decode source switches (ASR on/off, cutoff re-fit) or the filter changes, the scope is
+        // reset in `app.rs`'s reprocess pass, so it never mixes raw and cleaned/old-filter bins.
+        let incremental = doc.montage.is_none();
+        let live_filter = doc.chain.as_deref();
         if live && self.follow && incremental {
-            if self.scope.update(src.as_ref(), self.view_width, target) {
+            if self.scope.update(src.as_ref(), self.view_width, target, live_filter) {
                 // The live scale still auto-ranges / holds, exactly as on the decode path.
                 let live_auto = doc.live_scale_auto;
                 let mut cache = self.scope.materialize(
@@ -387,7 +391,9 @@ impl PlotView {
                 self.ghost = None;
                 if doc.asr_source.is_some() {
                     if let Some(raw) = doc.source.clone() {
-                        self.ghost_scope.update_to(raw.as_ref(), self.view_width, target, src.n_samples());
+                        // Same filter as the primary, so raw-vs-cleaned are compared on equal
+                        // footing (its own state — a separate scope — so they don't share it).
+                        self.ghost_scope.update_to(raw.as_ref(), self.view_width, target, src.n_samples(), live_filter);
                         self.ghost = Some(Arc::new(
                             self.ghost_scope.materialize(raw.channel_names(), dur, Some(rh))));
                     }

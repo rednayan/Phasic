@@ -16,13 +16,15 @@
 //! memory.  Materializing a `PlotCache` from that ring is an O(points) copy (~3 k), not
 //! an O(window·sfreq) reduction (~3 M).
 //!
-//! Only the raw path is incremental (no montage, no filter): a filter carries state
-//! across samples, so filtering incrementally needs the *causal* streaming path — which
-//! is the next phase.  Until then a filtered live view simply falls back to the ordinary
-//! per-frame decode, which is correct, just not incremental.
+//! A **filter** rides this incremental path too: each new bin's samples run through a
+//! persistent per-channel [`FilterState`] (an online, forward-only causal filter — distinct
+//! from the file path's zero-phase filtfilt) before the min/max, so a filtered live view stays
+//! incremental and seam-free.  Only a **montage** (which reshapes the channel set) still falls
+//! back to the ordinary per-frame decode.
 
 use rayon::prelude::*;
 use crate::io::SignalSource;
+use crate::dsp::{FilterChain, FilterState};
 use super::PlotCache;
 
 /// A ring of globally-aligned envelope bins covering the live page.
@@ -42,12 +44,18 @@ pub struct SweepScope {
     hi:       Vec<f32>,
     /// Per-bin validity (a bin with any dropped sample is invalid), indexed by slot.
     valid:    Vec<bool>,
+    /// Per-channel **causal** filter state, when a filter is active on the live view.  The state
+    /// advances with the absolute sample index as bins complete, so the incremental envelope
+    /// serves *filtered* samples seamlessly — an online (forward-only) filter, distinct from the
+    /// zero-phase filtfilt the file/decode path uses.  Empty when no filter is active; rebuilt
+    /// on any geometry change (which restarts the transient at the page's left edge).
+    states:   Vec<FilterState>,
 }
 
 impl SweepScope {
     pub fn new() -> Self {
         Self { r: 0, p: 0, n_ch: 0, sfreq: 0.0, window_s: 0.0, next_bin: 0,
-               lo: Vec::new(), hi: Vec::new(), valid: Vec::new() }
+               lo: Vec::new(), hi: Vec::new(), valid: Vec::new(), states: Vec::new() }
     }
 
     /// Bin width and page length for a window/point budget.  `R` is chosen so a page of
@@ -71,8 +79,9 @@ impl SweepScope {
         src:           &S,
         window_s:      f64,
         target_points: usize,
+        filter:        Option<&FilterChain>,
     ) -> bool {
-        self.update_to(src, window_s, target_points, src.n_samples())
+        self.update_to(src, window_s, target_points, src.n_samples(), filter)
     }
 
     /// Like [`update`](Self::update) but envelopes only up to absolute sample `n_samples`
@@ -86,6 +95,7 @@ impl SweepScope {
         window_s:      f64,
         target_points: usize,
         n_samples:     usize,
+        filter:        Option<&FilterChain>,
     ) -> bool {
         let sfreq = src.sfreq();
         let n_ch  = src.channel_names().len();
@@ -106,6 +116,15 @@ impl SweepScope {
             self.valid = vec![false; p];
             let complete = n_samples / r;
             self.next_bin = complete.saturating_sub(p);
+            // Fresh per-channel filter state for the rebuilt page (transient restarts here).
+            self.states = match filter {
+                Some(c) => (0..n_ch).map(|_| c.stream_state()).collect(),
+                None    => Vec::new(),
+            };
+        }
+        // A filter toggled on without a geometry change still needs states to exist.
+        if filter.is_some() && self.states.len() != n_ch {
+            self.states = (0..n_ch).map(|_| filter.unwrap().stream_state()).collect();
         }
 
         // Only *complete* bins are committed: a partial trailing bin would have to be
@@ -125,8 +144,21 @@ impl SweepScope {
         // One read for the whole new span (the padded ring makes this a contiguous copy),
         // then reduce it bin by bin.
         let (i0, i1) = (first * r, complete * r);
-        let raw   = src.read_raw(i0, i1);
-        let valid = src.sample_valid(i0, i1);
+        let mut raw = src.read_raw(i0, i1);
+        let valid   = src.sample_valid(i0, i1);
+
+        // Online causal filter: push each channel's newly-read samples through its persistent
+        // state before enveloping.  The span `[i0, i1)` is contiguous and never re-read (bins are
+        // computed once, forward), so the state advances exactly with the absolute sample index —
+        // seamless block-to-block (proved by `dsp::tests::streaming_filter_carries_state`).  Only
+        // the raw path is filtered here; a montage still routes through the per-frame decode.
+        if let Some(chain) = filter {
+            raw.par_iter_mut().zip(self.states.par_iter_mut()).for_each(|(row, st)| {
+                let mut buf: Vec<f64> = row.iter().map(|&v| v as f64).collect();
+                st.process(chain, &mut buf);
+                for (dst, &v) in row.iter_mut().zip(&buf) { *dst = v as f32; }
+            });
+        }
 
         for b in first..complete {
             let slot = b % p;
@@ -253,6 +285,35 @@ mod tests {
         ring.lock().unwrap().push(&[chunk]);
     }
 
+    /// A live filter is threaded through the incremental envelope: a high-pass removes the DC
+    /// level as bins complete, so a constant input envelopes to ~0 once settled — where the
+    /// unfiltered scope holds the constant.  Confirms the causal `FilterState` runs on the
+    /// newly-read samples before the min/max (and is bin-anchored like the rest of the scope).
+    #[test]
+    fn causal_filter_removes_dc_on_the_live_scope() {
+        use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+        // 200 samples of constant 100 at 100 Hz → window 2 s, budget 40 → R = 10, P = 20 bins.
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], 100.0, 100.0)));
+        let src  = LiveSource::new(ring.clone());
+        ring.lock().unwrap().push(&[vec![100.0f32; 200]]);
+        let hp = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }], 100.0);
+
+        let mut raw = SweepScope::new();
+        raw.update(&src, 2.0, 40, None);
+        assert!((raw.hi[19] - 100.0).abs() < 1e-3 && (raw.lo[19] - 100.0).abs() < 1e-3,
+                "unfiltered scope keeps the DC level, got [{},{}]", raw.lo[19], raw.hi[19]);
+
+        let mut filt = SweepScope::new();
+        filt.update(&src, 2.0, 40, Some(&hp));
+        // The last bin (samples 190..200) is well past the high-pass settle → ~0.
+        assert!(filt.hi[19].abs() < 1.0 && filt.lo[19].abs() < 1.0,
+                "high-passed scope removes DC, got [{},{}]", filt.lo[19], filt.hi[19]);
+        // ...and it is a real filter, not a zeroing bug: the first bin still carries the
+        // transient (the DC level hasn't decayed yet), so it is nowhere near 0.
+        assert!(filt.hi[0] > 50.0, "the transient survives in the first bin, got {}", filt.hi[0]);
+    }
+
     /// Bins are anchored to the absolute sample index, so a bin's value never changes
     /// once computed — that permanence is what makes the incremental update sound.
     ///
@@ -265,7 +326,7 @@ mod tests {
         let (src, ring) = source(40);          // 40 samples, values 0..40
         let mut sc = SweepScope::new();
         // 10 s window at 10 Hz = 100 samples; budget 20 points → 10 bins → R = 10.
-        assert!(sc.update(&src, 10.0, 20));
+        assert!(sc.update(&src, 10.0, 20, None));
         assert_eq!((sc.r, sc.p), (10, 10));
         assert_eq!(sc.next_bin, 4);                       // 4 complete bins so far
 
@@ -277,7 +338,7 @@ mod tests {
         // More samples arrive: the already-computed bins keep their exact values, and
         // only the new ones are added.
         push(&ring, 40, 20);
-        assert!(sc.update(&src, 10.0, 20));
+        assert!(sc.update(&src, 10.0, 20, None));
         assert_eq!(sc.next_bin, 6);
         let after: Vec<f32> = sc.lo[..4].iter().chain(sc.hi[..4].iter()).copied().collect();
         assert_eq!(before, after, "an already-computed bin must never change");
@@ -293,15 +354,15 @@ mod tests {
     fn partial_trailing_bin_is_not_committed() {
         let (src, ring) = source(25);          // R = 10 → 2 complete bins, 5 samples over
         let mut sc = SweepScope::new();
-        sc.update(&src, 10.0, 20);
+        sc.update(&src, 10.0, 20, None);
         assert_eq!(sc.next_bin, 2);
 
         push(&ring, 25, 4);                    // 29 samples → still only 2 complete bins
-        sc.update(&src, 10.0, 20);
+        sc.update(&src, 10.0, 20, None);
         assert_eq!(sc.next_bin, 2, "a partial bin must not be committed");
 
         push(&ring, 29, 1);                    // 30 → the third bin completes
-        sc.update(&src, 10.0, 20);
+        sc.update(&src, 10.0, 20, None);
         assert_eq!(sc.next_bin, 3);
     }
 
@@ -310,7 +371,7 @@ mod tests {
     fn page_holds_only_the_last_p_bins() {
         let (src, _r) = source(250);           // 25 bins of 10, page holds 10
         let mut sc = SweepScope::new();
-        sc.update(&src, 10.0, 20);
+        sc.update(&src, 10.0, 20, None);
         assert_eq!((sc.p, sc.next_bin), (10, 25));
 
         let c = sc.materialize(&["a".into()], 25.0, Some(100.0));
@@ -326,10 +387,10 @@ mod tests {
     fn geometry_change_rebuilds() {
         let (src, _r) = source(100);
         let mut sc = SweepScope::new();
-        sc.update(&src, 10.0, 20);             // R = 10
+        sc.update(&src, 10.0, 20, None);             // R = 10
         assert_eq!(sc.r, 10);
 
-        sc.update(&src, 10.0, 100);            // budget 100 → 50 bins → R = 2
+        sc.update(&src, 10.0, 100, None);            // budget 100 → 50 bins → R = 2
         assert_eq!(sc.r, 2);
         let c = sc.materialize(&["a".into()], 10.0, Some(100.0));
         // 100 samples / R=2 = 50 bins, and the page holds P = 50 → all of them.
@@ -346,7 +407,7 @@ mod tests {
         push(&ring, 20, 10);                   // bin 2: all real
 
         let mut sc = SweepScope::new();
-        sc.update(&src, 10.0, 20);             // R = 10
+        sc.update(&src, 10.0, 20, None);             // R = 10
         let c = sc.materialize(&["a".into()], 3.0, Some(100.0));
         // Two points per bin; bin 1's pair is invalid, its neighbours are fine.
         assert_eq!(c.valid, vec![true, true, false, false, true, true]);

@@ -78,6 +78,10 @@ pub struct PlotState<'a> {
     pub vis_color:  &'a [egui::Color32],
     /// On-screen rows → display name.
     pub vis_names: &'a [String],
+    /// On-screen rows → a signal-quality dot colour in the gutter, or `None` for a healthy /
+    /// unmeasured channel.  Empty on a file view; on a live view a flat / railed / mains-noisy
+    /// electrode gets a coloured dot so a failing channel is spotted at a glance.
+    pub vis_quality: &'a [Option<egui::Color32>],
     pub n_total: usize,
     pub max_scroll: usize,
     pub ch_scroll: usize,
@@ -210,6 +214,11 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 egui::FontId::proportional(theme::text::CHANNEL),
                 s.vis_color.get(k).copied().unwrap_or(theme::TEXT),
             );
+            // Live signal-quality dot at the gutter's left edge — only for a struggling channel
+            // (healthy rows carry no dot, so the gutter stays quiet).
+            if let Some(Some(col)) = s.vis_quality.get(k) {
+                lp.circle_filled(egui::pos2(labels_rect.left() + 5.0, y), 3.0, *col);
+            }
         }
 
         // ── Group headers ────────────────────────────────────────────────────────

@@ -117,6 +117,19 @@ pub fn welch(signal: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> Psd {
     Psd { freqs, psd }
 }
 
+/// Welch PSD of every channel (each a sample buffer at `fs` Hz), segmented identically via
+/// [`default_nperseg`] and computed in parallel — the shared "spectrum for a channel set" the
+/// live band-power map wants (and that the whole-recording aggregates open-code today).  A
+/// channel too short to segment yields an empty [`Psd`], whose [`band_power`](Psd::band_power)
+/// is then 0.
+pub fn psd_set(channels: &[Vec<f64>], fs: f64) -> Vec<Psd> {
+    use rayon::prelude::*;
+    channels.par_iter().map(|ch| {
+        let nperseg = default_nperseg(ch.len());
+        welch(ch, fs, nperseg, nperseg / 2)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +180,25 @@ mod tests {
         let alpha = p.band_power(8.0, 13.0);
         let beta  = p.band_power(13.0, 30.0);
         assert!(alpha > 20.0 * beta, "alpha {alpha} should dominate beta {beta}");
+    }
+
+    /// `psd_set` gives one PSD per channel, each localising to that channel's own tone — the
+    /// per-channel spectra the live band-power map reads.
+    #[test]
+    fn psd_set_is_per_channel() {
+        let fs = 256.0;
+        let n = 4096;
+        let alpha_ch: Vec<f64> = (0..n).map(|i| (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+        let beta_ch:  Vec<f64> = (0..n).map(|i| (2.0 * PI * 22.0 * i as f64 / fs).sin()).collect();
+        let set = psd_set(&[alpha_ch, beta_ch], fs);
+        assert_eq!(set.len(), 2);
+        assert!(set[0].band_power(8.0, 13.0) > 20.0 * set[0].band_power(18.0, 26.0),
+                "channel 0 is an alpha tone");
+        assert!(set[1].band_power(18.0, 26.0) > 20.0 * set[1].band_power(8.0, 13.0),
+                "channel 1 is a beta tone");
+        // A channel too short to segment yields an empty PSD (band power 0), not a panic.
+        let short = psd_set(&[vec![1.0, 2.0, 3.0]], fs);
+        assert_eq!(short[0].band_power(0.0, fs / 2.0), 0.0);
     }
 
     /// White-ish noise spreads power roughly flat, so no single narrow band holds
