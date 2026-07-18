@@ -105,7 +105,7 @@ pub fn body(
                     let text = if row.enabled {
                         egui::RichText::new(label)
                     } else {
-                        egui::RichText::new(label).color(theme::TEXT_MUTED).strikethrough()
+                        egui::RichText::new(label).color(theme::text_muted()).strikethrough()
                     };
                     if ui.selectable_label(selected == Some(idx), text).clicked() {
                         res.select = Some(idx);
@@ -162,8 +162,8 @@ fn add_filter_button(ui: &mut egui::Ui, w: f32, curve: usize, label: &str) -> eg
     let hover = resp.hovered();
     let p = ui.painter();
     let round = egui::Rounding::same(theme::RADIUS);
-    p.rect_filled(rect, round, if hover { theme::ACCENT_WEAK } else { theme::SURFACE });
-    p.rect_stroke(rect, round, egui::Stroke::new(theme::BORDER_W, if hover { theme::ACCENT } else { theme::BORDER }));
+    p.rect_filled(rect, round, if hover { theme::accent_weak() } else { theme::surface() });
+    p.rect_stroke(rect, round, egui::Stroke::new(theme::BORDER_W, if hover { theme::accent() } else { theme::border() }));
 
     // Response curve in the upper area.
     let m = 6.0;
@@ -171,14 +171,14 @@ fn add_filter_button(ui: &mut egui::Ui, w: f32, curve: usize, label: &str) -> eg
         egui::pos2(rect.left() + m, rect.top() + m),
         egui::pos2(rect.right() - m, rect.top() + m + 18.0),
     );
-    draw_response(p, curve_rect, curve, if hover { theme::ACCENT_ACTIVE } else { theme::ACCENT });
+    draw_response(p, curve_rect, curve, if hover { theme::accent_active() } else { theme::accent() });
 
     // Short label beneath.
     p.text(
         egui::pos2(rect.center().x, rect.bottom() - 9.0),
         egui::Align2::CENTER_CENTER, label,
         egui::FontId::proportional(theme::text::SMALL),
-        if hover { theme::ACCENT_ACTIVE } else { theme::TEXT_MUTED },
+        if hover { theme::accent_active() } else { theme::text_muted() },
     );
     resp
 }
@@ -195,7 +195,7 @@ fn draw_response(p: &egui::Painter, r: egui::Rect, curve: usize, color: egui::Co
     // Faint baseline, then the response polyline.
     p.line_segment(
         [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
-        egui::Stroke::new(1.0, theme::BORDER),
+        egui::Stroke::new(1.0, theme::border()),
     );
     let line: Vec<egui::Pos2> = pts.iter()
         .map(|&(fx, fy)| egui::pos2(r.left() + fx * r.width(), r.bottom() - fy * r.height()))
@@ -222,7 +222,7 @@ fn order_row(ui: &mut egui::Ui, order: &mut u32) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized([theme::CAP_W, theme::CONTROL_H],
-            egui::Label::new(egui::RichText::new("Order").color(theme::TEXT_MUTED)));
+            egui::Label::new(egui::RichText::new("Order").color(theme::text_muted())));
         let cur = ORDERS.iter().position(|&o| o == *order).unwrap_or(1);
         let labels: Vec<String> = ORDERS.iter().map(|o| o.to_string()).collect();
         let lref:   Vec<&str>   = labels.iter().map(String::as_str).collect();
@@ -287,7 +287,7 @@ fn editor(
     // Delete on its own row so it never gets clipped in a narrow panel.
     ui.add_space(theme::space::XS);
     if ui.button(egui::RichText::new(format!("{}  Delete filter", icon::TRASH))
-        .color(theme::ERROR)).clicked()
+        .color(theme::error())).clicked()
     {
         res.delete = Some(idx);
     }

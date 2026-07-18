@@ -63,7 +63,7 @@ impl<'a> Busy<'a> {
             egui::Align2::CENTER_CENTER,
             self.text(),
             egui::FontId::proportional(theme::text::BODY),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
         ui.ctx().request_repaint();
     }

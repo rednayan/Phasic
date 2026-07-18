@@ -401,6 +401,9 @@ impl super::App {
         if let Some(v) = storage.get_string(super::SIDEBAR_KEY) {
             self.sidebar_collapsed = v == "1";
         }
+        if let Some(v) = storage.get_string(super::THEME_KEY) {
+            self.theme_mode = crate::ui::theme::ThemeMode::from_key(&v);
+        }
     }
 
     /// Serialise the recent-files list for persistence.

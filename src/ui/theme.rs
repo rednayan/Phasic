@@ -1,137 +1,353 @@
 //! Central UI theme — the single source of truth for colors, spacing, and type.
 //!
-//! Mood: light, technical/dense.  Accent: teal `#14B8A6`.
+//! Mood: technical/dense.  Two grounds — **Bench** (warm light) and **Console**
+//! (cool dark) — sharing one three-role colour vocabulary:
 //!
-//! Three layers:
-//!   1. **Tokens** (this file's `pub const`s) — semantic, never raw hex at call sites.
-//!   2. **`apply`** — pushes tokens into `egui::Style` once at startup, so plain
-//!      `ui.button` / `ui.label` / panels inherit the theme with no per-call work.
-//!   3. **`UiExt`** — thin component helpers for the few cases defaults don't cover.
+//!   * **structure** — chrome & hierarchy (primary action, active tab, selected
+//!     row, section rules).  Navy on Bench, pale steel on Console — same hue
+//!     family, opposite ends of the ramp.  It *inverts* between grounds, it does
+//!     not dim.  Exposed as the `accent*` tokens, which is what call sites already
+//!     name it.
+//!   * **data** — the signal.  Teal.  Traces only.  Exposed as `trace*`.
+//!   * **attention** — "something happened": playhead, calibration edge, stim /
+//!     alarm.  Amber.  Exposed as `warn` / `sweep_head` / `asr_clean` / `calib_*`.
 //!
-//! To retheme the whole app, edit the constants below.  To restyle a default
-//! widget globally, edit `apply`.  Avoid hardcoding a `Color32` anywhere else.
+//! The rule that matters: **data and chrome never share a hue** — teal is data and
+//! nothing else, navy/steel is chrome and nothing else.
 //!
-//! The palette is intentionally complete — some tokens (status colors, the
-//! disabled accent, larger spacing steps) are defined ahead of their first use
-//! so features can reach for them without touching this file.
+//! Four layers:
+//!   1. **[`Palette`]** — one flat struct of `Color32`s; two `const` instances
+//!      ([`BENCH`], [`CONSOLE`]).
+//!   2. **Token accessors** (the free fns below, `bg()`, `accent()`, `trace()`,
+//!      …) — read the *active* palette.  Call sites name these, never raw hex.
+//!   3. **[`apply`]** — pushes the active palette into `egui::Style`; call it at
+//!      startup **and** whenever the ground changes (it swaps at runtime, no
+//!      restart).
+//!   4. **[`UiExt`]** — thin component helpers for cases defaults don't cover.
+//!
+//! To retheme, edit [`BENCH`] / [`CONSOLE`].  To restyle a default widget
+//! globally, edit `apply`.  Avoid hardcoding a `Color32` anywhere else.
 #![allow(dead_code)]
 
 use eframe::egui::{self, Color32};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-// ── Chrome: surfaces & text ──────────────────────────────────────────────────
-/// App window background / faintest surface.
-pub const BG: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xF6);
-/// Side/top panels (toolbar, label gutter).
-pub const PANEL: Color32 = Color32::from_rgb(0xF7, 0xF8, 0xFA);
-/// The plot canvas — the brightest surface, where data lives.
-pub const SURFACE: Color32 = Color32::WHITE;
-/// Strip behind the time axis, just dim enough to separate from the canvas.
-pub const AXIS_BG: Color32 = Color32::from_rgb(0xF1, 0xF3, 0xF5);
-/// Default hairline borders / separators.
-pub const BORDER: Color32 = Color32::from_rgb(0xD9, 0xDC, 0xE0);
-/// Heavier borders for emphasis.
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(0xC2, 0xC7, 0xCE);
+/// The full set of semantic colour tokens for one ground.  All `Color32`, so a
+/// `Palette` is `Copy` and both instances are `const`.  Field names are the token
+/// names call sites use (via the accessor fns of the same name).
+#[derive(Clone, Copy)]
+pub struct Palette {
+    // ── Surfaces & text ──
+    /// App window background / faintest surface.
+    pub bg: Color32,
+    /// Side/top panels (toolbar, label gutter).
+    pub panel: Color32,
+    /// The plot canvas — the extreme surface (lightest on Bench, darkest on
+    /// Console), where data gets maximum headroom.
+    pub surface: Color32,
+    /// Strip behind the time axis, just off the canvas.
+    pub axis_bg: Color32,
+    /// Resting fill of an interactive control (button/input) — a raised step.
+    pub control: Color32,
+    /// A control's fill on hover.
+    pub control_hover: Color32,
+    /// Default hairline borders / separators.
+    pub border: Color32,
+    /// Heavier borders for emphasis.
+    pub border_strong: Color32,
+    /// Primary text.
+    pub text_primary: Color32,
+    /// Secondary text (metadata, captions).
+    pub text_muted: Color32,
+    /// Tertiary text (units, fps, hints).
+    pub text_faint: Color32,
 
-/// Primary text — near-black for a crisp, technical read.
-pub const TEXT: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x21);
-/// Secondary text (metadata, captions).
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5A, 0x60, 0x68);
-/// Tertiary text (units, fps, hints).
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x8A, 0x90, 0x99);
+    // ── Structure role (chrome accent — navy on Bench, steel on Console) ──
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_active: Color32,
+    pub accent_disabled: Color32,
+    /// Faint structure tint for selection / active-row fills.
+    pub accent_weak: Color32,
+    /// Text/icon colour that sits legibly *on* a filled `accent` surface
+    /// (white on navy for Bench, near-black on steel for Console).
+    pub on_accent: Color32,
 
-// ── Accent ramp (teal #0D9488) ───────────────────────────────────────────────
-pub const ACCENT: Color32 = Color32::from_rgb(0x0D, 0x94, 0x88);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x0F, 0x76, 0x6E);
-pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(0x11, 0x5E, 0x59);
-pub const ACCENT_DISABLED: Color32 = Color32::from_rgb(0x99, 0xCF, 0xC8);
-/// Faint accent tint for selection / active-control fills.
-pub const ACCENT_WEAK: Color32 = Color32::from_rgb(0xD3, 0xF1, 0xEC);
+    // ── Status ──
+    pub error: Color32,
+    pub success: Color32,
+    /// Attention amber (also the "busy" LED and the live-readout warning tint).
+    pub warn: Color32,
+    /// A stage status LED that reads "off" — a neutral grey dot (no glow).
+    pub led_off: Color32,
 
-// ── Status ───────────────────────────────────────────────────────────────────
-pub const ERROR: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
-pub const SUCCESS: Color32 = Color32::from_rgb(0x16, 0xA3, 0x4A);
-pub const WARN: Color32 = Color32::from_rgb(0xD9, 0x77, 0x06);
+    // ── Data role (traces) ──
+    /// Signal trace colour.
+    pub trace: Color32,
+    /// Per-axis trace colours for a multi-modal document (IMU and friends).  X/Y/Z
+    /// follow the near-universal red/green/blue convention, muted into the palette;
+    /// W (a quaternion's scalar) takes the data colour.  Used **only** when a
+    /// document holds several channel groups — a plain EEG file keeps [`trace`].
+    pub trace_x: Color32,
+    pub trace_y: Color32,
+    pub trace_z: Color32,
+    pub trace_w: Color32,
+    /// A channel-group boundary (accel → gyro → mag → orientation).
+    pub group_rule: Color32,
+    /// The group's name + scale, drawn in the label gutter atop its block.
+    pub group_label: Color32,
 
-// ── Instrument-panel chrome ──────────────────────────────────────────────────
-/// A stage status LED that reads "off" — a neutral grey dot (no glow).
-pub const LED_OFF: Color32 = Color32::from_rgb(0xB4, 0xB9, 0xC0);
+    // ── ASR / live overlays (attention family) ──
+    /// ASR-cleaned trace colour — warm amber, drawn atop the dimmed original.
+    pub asr_clean: Color32,
+    /// Dimmed "original" ghost trace under the ASR-cleaned trace — the data colour
+    /// at ~38% opacity, clearly subordinate.
+    pub ghost: Color32,
+    /// Translucent band marking the ASR calibration window, behind the traces.
+    pub calib_band: Color32,
+    /// The band while a **live** calibration is actively recording — an amber
+    /// "recording" tint, far more prominent.
+    pub calib_band_active: Color32,
+    /// Leading-edge line + label for the active calibration band.
+    pub calib_edge: Color32,
+    /// Live sweep write head — the oscilloscope cursor at the newest sample.  In
+    /// the attention amber (tracks the *data*), deliberately unlike [`cursor`]
+    /// (grey, tracks the *pointer*) and not red (reserved for annotation markers).
+    pub sweep_head: Color32,
+    /// Soft leading glow behind the sweep head.
+    pub sweep_glow: Color32,
 
-// ── Plot / signal tokens ─────────────────────────────────────────────────────
-// Kept beside the chrome tokens so waveforms stay visually coherent with the UI.
-/// Signal trace color.
-pub const TRACE: Color32 = ACCENT;
-/// Per-axis trace colours for a multi-modal document (IMU and friends).  The three axes of
-/// a sensor are otherwise three identical lines stacked together and impossible to tell
-/// apart — which is the whole difficulty of reading motion data.  X/Y/Z follow the
-/// near-universal convention (red / green / blue), muted to sit in this palette rather than
-/// shouting; W (a quaternion's scalar part) takes the house accent.
-///
-/// Used **only** when a document actually holds several channel groups — a plain EEG file
-/// keeps its single [`TRACE`] colour, unchanged.
-pub const TRACE_X: Color32 = Color32::from_rgb(0xC0, 0x4B, 0x4B);
-pub const TRACE_Y: Color32 = Color32::from_rgb(0x4C, 0x9A, 0x51);
-pub const TRACE_Z: Color32 = Color32::from_rgb(0x3D, 0x77, 0xC2);
-pub const TRACE_W: Color32 = ACCENT;
-/// A channel-group boundary (accel → gyro → mag → orientation): stronger than the
-/// per-channel separator, so the groups read as distinct blocks.
-pub const GROUP_RULE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x7C);
-/// The group's name + scale, drawn in the label gutter at the top of its block.
-pub const GROUP_LABEL: Color32 = TEXT_MUTED;
-/// ASR-cleaned trace color — a warm gold in the same jewel-tone family as the teal
-/// accent, drawn on top of the dimmed original so the cleaned signal reads as the
-/// emphasised layer.
-pub const ASR_CLEAN: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
-/// Dimmed "original" ghost trace drawn under the ASR-cleaned trace for comparison —
-/// the signal's own accent (teal) at ~38% opacity (premultiplied: ACCENT × α), clearly
-/// subordinate so the amber cleaned trace reads as an overlay *on top of* a dim original
-/// rather than the signal merely changing colour.
-pub const GHOST: Color32 = Color32::from_rgba_premultiplied(0x05, 0x38, 0x33, 0x61);
-/// Translucent band marking the ASR calibration window (the clean reference segment
-/// the model was learned from), drawn behind the traces.
-pub const CALIB_BAND: Color32 = Color32::from_rgba_premultiplied(0x1A, 0x1C, 0x20, 0x1C);
-/// The same band while a **live** calibration is actively being recorded — far more
-/// prominent (the user is bracketing a clean window right now), an amber "recording" tint.
-pub const CALIB_BAND_ACTIVE: Color32 = Color32::from_rgba_premultiplied(0x3A, 0x2B, 0x0C, 0x59);
-/// Leading-edge line + label colour for the active calibration band.
-pub const CALIB_EDGE: Color32 = ASR_CLEAN;
-/// Vertical time gridlines.
-pub const GRID: Color32 = Color32::from_rgb(0xDA, 0xDD, 0xE2);
-/// Per-channel zero baseline.
-pub const BASELINE: Color32 = Color32::from_rgb(0xC4, 0xC8, 0xCE);
-/// Inter-channel separator lines.
-pub const SEPARATOR: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xA8);
-/// Axis tick marks.
-pub const TICK: Color32 = Color32::from_rgb(0x96, 0x96, 0x9A);
-/// Axis tick labels.
-pub const TICK_LABEL: Color32 = TEXT_MUTED;
-/// Axis unit glyph ("s").
-pub const UNIT_LABEL: Color32 = TEXT_FAINT;
-/// Hover crosshair cursor (translucent) — follows the *pointer*.
-pub const CURSOR: Color32 = Color32::from_rgba_premultiplied(42, 42, 42, 180);
-/// Live sweep write head — the oscilloscope cursor at the newest sample, with the
-/// stale previous-page ink standing to its right.  Deliberately unlike [`CURSOR`]:
-/// that one tracks the pointer, this one tracks the *data*, so it reads as a bright,
-/// opaque marker in the warm gold (the same jewel-tone counterpoint to the teal trace
-/// as [`ASR_CLEAN`]) rather than a faint grey hairline.  Not red — that's reserved for
-/// annotation markers, which also appear on a live plot.
-pub const SWEEP_HEAD: Color32 = Color32::from_rgb(0xE3, 0xB3, 0x41);
-/// Soft leading glow just behind the sweep head, hinting at the direction of travel.
-pub const SWEEP_GLOW: Color32 = Color32::from_rgba_premultiplied(0x38, 0x2C, 0x10, 0x38);
-/// Annotation / event markers drawn on the plot (themed red).
-pub const ANNOTATION: Color32 = Color32::from_rgb(0xDC, 0x26, 0x26);
-/// Crop boundary lines (the kept range's edges).
-pub const CROP_EDGE: Color32 = ACCENT_ACTIVE;
-/// Translucent dim over the regions a crop would cut.
-pub const CROP_DIM: Color32 = Color32::from_rgba_premultiplied(0x10, 0x12, 0x14, 0x66);
-/// Translucent fill for ranged (duration > 0) annotation spans.
-pub const ANNOTATION_FILL: Color32 = Color32::from_rgba_premultiplied(0x1A, 0x04, 0x04, 0x1E);
+    // ── Plot furniture (derived from the ground, never near trace contrast) ──
+    /// Vertical time gridlines.
+    pub grid: Color32,
+    /// Per-channel zero baseline.
+    pub baseline: Color32,
+    /// Inter-channel separator lines.
+    pub separator: Color32,
+    /// Axis tick marks.
+    pub tick: Color32,
+    /// Axis tick labels.
+    pub tick_label: Color32,
+    /// Axis unit glyph ("s").
+    pub unit_label: Color32,
+    /// Hover crosshair cursor (translucent) — follows the *pointer*.
+    pub cursor: Color32,
+    /// Annotation / event markers drawn on the plot (red — the "bad" hue, kept
+    /// distinct from the amber playhead so both read on a live plot at once).
+    pub annotation: Color32,
+    /// Translucent fill for ranged (duration > 0) annotation spans.
+    pub annotation_fill: Color32,
+    /// Crop boundary lines (the kept range's edges).
+    pub crop_edge: Color32,
+    /// Translucent dim over the regions a crop would cut.
+    pub crop_dim: Color32,
 
-// ── Scrollbar tokens ─────────────────────────────────────────────────────────
-pub const SCROLL_TRACK: Color32 = Color32::from_rgb(0xE4, 0xE6, 0xE9);
-pub const SCROLL_THUMB: Color32 = Color32::from_rgb(0xB4, 0xB9, 0xC0);
-/// Thumb lights up in the accent on hover/drag — ties the chrome together.
-pub const SCROLL_THUMB_HOVER: Color32 = ACCENT;
-pub const SCROLL_THUMB_DISABLED: Color32 = Color32::from_rgb(0xCD, 0xD0, 0xD5);
+    // ── Scrollbars ──
+    pub scroll_track: Color32,
+    pub scroll_thumb: Color32,
+    /// Thumb lights up in `structure` on hover/drag.
+    pub scroll_thumb_hover: Color32,
+    pub scroll_thumb_disabled: Color32,
+}
+
+/// **Bench** — the warm-light ground (default).  Optimised for figure export and
+/// a bright room.  Structure is navy; data is a deep teal; attention is amber.
+pub const BENCH: Palette = Palette {
+    bg:            Color32::from_rgb(0xF3, 0xF1, 0xEA),
+    panel:         Color32::from_rgb(0xFA, 0xF9, 0xF6),
+    surface:       Color32::from_rgb(0xFC, 0xFB, 0xF7),
+    axis_bg:       Color32::from_rgb(0xF3, 0xF1, 0xEA),
+    control:       Color32::from_rgb(0xFC, 0xFB, 0xF7),
+    control_hover: Color32::from_rgb(0xEF, 0xEC, 0xE3),
+    border:        Color32::from_rgb(0xDF, 0xDA, 0xCE),
+    border_strong: Color32::from_rgb(0xC9, 0xC2, 0xB2),
+    text_primary:  Color32::from_rgb(0x23, 0x22, 0x1E),
+    text_muted:    Color32::from_rgb(0x5E, 0x5A, 0x51),
+    text_faint:    Color32::from_rgb(0x8C, 0x88, 0x79),
+
+    accent:          Color32::from_rgb(0x1B, 0x3A, 0x4B),
+    accent_hover:    Color32::from_rgb(0x23, 0x4A, 0x5E),
+    accent_active:   Color32::from_rgb(0x12, 0x30, 0x3E),
+    accent_disabled: Color32::from_rgb(0xA9, 0xBA, 0xC2),
+    accent_weak:     Color32::from_rgb(0xDC, 0xE6, 0xEA),
+    on_accent:       Color32::from_rgb(0xFC, 0xFB, 0xF7),
+
+    error:   Color32::from_rgb(0xB4, 0x43, 0x2F),
+    success: Color32::from_rgb(0x2E, 0x80, 0x5C),
+    warn:    Color32::from_rgb(0xC0, 0x7C, 0x34),
+    led_off: Color32::from_rgb(0xB7, 0xB0, 0xA0),
+
+    trace:       Color32::from_rgb(0x0E, 0x8A, 0x70),
+    trace_x:     Color32::from_rgb(0xC0, 0x4B, 0x4B),
+    trace_y:     Color32::from_rgb(0x4C, 0x9A, 0x51),
+    trace_z:     Color32::from_rgb(0x3D, 0x77, 0xC2),
+    trace_w:     Color32::from_rgb(0x0E, 0x8A, 0x70),
+    group_rule:  Color32::from_rgb(0x8A, 0x84, 0x74),
+    group_label: Color32::from_rgb(0x5E, 0x5A, 0x51),
+
+    asr_clean:         Color32::from_rgb(0xC0, 0x7C, 0x34),
+    ghost:             Color32::from_rgba_premultiplied(0x05, 0x34, 0x2B, 0x61),
+    calib_band:        Color32::from_rgba_premultiplied(0x1A, 0x1C, 0x20, 0x1C),
+    calib_band_active: Color32::from_rgba_premultiplied(0x3A, 0x2B, 0x0C, 0x50),
+    calib_edge:        Color32::from_rgb(0xC0, 0x7C, 0x34),
+    sweep_head:        Color32::from_rgb(0xC0, 0x7C, 0x34),
+    sweep_glow:        Color32::from_rgba_premultiplied(0x38, 0x2C, 0x10, 0x38),
+
+    grid:            Color32::from_rgb(0xEA, 0xE6, 0xDC),
+    baseline:        Color32::from_rgb(0xDA, 0xD5, 0xC8),
+    separator:       Color32::from_rgb(0xC4, 0xBD, 0xAD),
+    tick:            Color32::from_rgb(0xB0, 0xAA, 0x9B),
+    tick_label:      Color32::from_rgb(0x5E, 0x5A, 0x51),
+    unit_label:      Color32::from_rgb(0x8C, 0x88, 0x79),
+    cursor:          Color32::from_rgba_premultiplied(42, 42, 42, 180),
+    annotation:      Color32::from_rgb(0xB4, 0x43, 0x2F),
+    annotation_fill: Color32::from_rgba_premultiplied(0x2E, 0x0C, 0x08, 0x1E),
+    crop_edge:       Color32::from_rgb(0x12, 0x30, 0x3E),
+    crop_dim:        Color32::from_rgba_premultiplied(0x10, 0x12, 0x14, 0x66),
+
+    scroll_track:          Color32::from_rgb(0xEC, 0xE9, 0xE1),
+    scroll_thumb:          Color32::from_rgb(0xC9, 0xC2, 0xB2),
+    scroll_thumb_hover:    Color32::from_rgb(0x1B, 0x3A, 0x4B),
+    scroll_thumb_disabled: Color32::from_rgb(0xDD, 0xD9, 0xCF),
+};
+
+/// **Console** — the cool-dark ground.  Optimised for a long session in a dim
+/// room.  Structure inverts to pale steel; data brightens to a light teal;
+/// attention stays amber.
+pub const CONSOLE: Palette = Palette {
+    bg:            Color32::from_rgb(0x12, 0x17, 0x1B),
+    panel:         Color32::from_rgb(0x17, 0x1D, 0x22),
+    surface:       Color32::from_rgb(0x0D, 0x12, 0x16),
+    axis_bg:       Color32::from_rgb(0x12, 0x17, 0x1B),
+    control:       Color32::from_rgb(0x1E, 0x26, 0x2C),
+    control_hover: Color32::from_rgb(0x26, 0x2F, 0x36),
+    border:        Color32::from_rgb(0x2A, 0x33, 0x3A),
+    border_strong: Color32::from_rgb(0x3B, 0x45, 0x4D),
+    text_primary:  Color32::from_rgb(0xE3, 0xEB, 0xEF),
+    text_muted:    Color32::from_rgb(0x93, 0xA6, 0xB0),
+    text_faint:    Color32::from_rgb(0x6A, 0x7C, 0x86),
+
+    accent:          Color32::from_rgb(0x7F, 0xB2, 0xC9),
+    accent_hover:    Color32::from_rgb(0x96, 0xC3, 0xD7),
+    accent_active:   Color32::from_rgb(0xB0, 0xD6, 0xE6),
+    accent_disabled: Color32::from_rgb(0x4A, 0x60, 0x6C),
+    accent_weak:     Color32::from_rgb(0x21, 0x32, 0x3C),
+    on_accent:       Color32::from_rgb(0x0D, 0x12, 0x16),
+
+    error:   Color32::from_rgb(0xE0, 0x76, 0x5A),
+    success: Color32::from_rgb(0x4F, 0xC7, 0x9A),
+    warn:    Color32::from_rgb(0xE0, 0xA4, 0x58),
+    led_off: Color32::from_rgb(0x4A, 0x58, 0x60),
+
+    trace:       Color32::from_rgb(0x3F, 0xD1, 0xB0),
+    trace_x:     Color32::from_rgb(0xD6, 0x6B, 0x6B),
+    trace_y:     Color32::from_rgb(0x6B, 0xC0, 0x72),
+    trace_z:     Color32::from_rgb(0x6B, 0x9F, 0xD8),
+    trace_w:     Color32::from_rgb(0x3F, 0xD1, 0xB0),
+    group_rule:  Color32::from_rgb(0x56, 0x66, 0x72),
+    group_label: Color32::from_rgb(0x93, 0xA6, 0xB0),
+
+    asr_clean:         Color32::from_rgb(0xE0, 0xA4, 0x58),
+    ghost:             Color32::from_rgba_premultiplied(0x18, 0x4F, 0x43, 0x61),
+    calib_band:        Color32::from_rgba_premultiplied(0x1E, 0x27, 0x2D, 0x40),
+    calib_band_active: Color32::from_rgba_premultiplied(0x4A, 0x37, 0x12, 0x60),
+    calib_edge:        Color32::from_rgb(0xE0, 0xA4, 0x58),
+    sweep_head:        Color32::from_rgb(0xE0, 0xA4, 0x58),
+    sweep_glow:        Color32::from_rgba_premultiplied(0x4A, 0x38, 0x14, 0x40),
+
+    grid:            Color32::from_rgb(0x1A, 0x21, 0x27),
+    baseline:        Color32::from_rgb(0x24, 0x2E, 0x35),
+    separator:       Color32::from_rgb(0x35, 0x40, 0x4A),
+    tick:            Color32::from_rgb(0x46, 0x52, 0x5B),
+    tick_label:      Color32::from_rgb(0x93, 0xA6, 0xB0),
+    unit_label:      Color32::from_rgb(0x6A, 0x7C, 0x86),
+    cursor:          Color32::from_rgba_premultiplied(140, 143, 147, 170),
+    annotation:      Color32::from_rgb(0xE0, 0x76, 0x5A),
+    annotation_fill: Color32::from_rgba_premultiplied(0x3A, 0x14, 0x0E, 0x24),
+    crop_edge:       Color32::from_rgb(0xB0, 0xD6, 0xE6),
+    crop_dim:        Color32::from_rgba_premultiplied(0x00, 0x00, 0x00, 0x70),
+
+    scroll_track:          Color32::from_rgb(0x1A, 0x21, 0x27),
+    scroll_thumb:          Color32::from_rgb(0x3B, 0x45, 0x4D),
+    scroll_thumb_hover:    Color32::from_rgb(0x7F, 0xB2, 0xC9),
+    scroll_thumb_disabled: Color32::from_rgb(0x23, 0x2B, 0x31),
+};
+
+// ── Active palette ───────────────────────────────────────────────────────────
+// A single lock-free byte selects the ground.  Painting is main-thread, but a
+// plain atomic keeps the accessors `Sync` for free and costs nothing to read.
+static ACTIVE: AtomicU8 = AtomicU8::new(0); // 0 = Bench, 1 = Console
+
+/// Select the ground.  Cheap; call from [`apply`] (which also rebuilds `Style`).
+pub fn set_palette(dark: bool) { ACTIVE.store(dark as u8, Ordering::Relaxed); }
+
+/// The user's theme preference.  `Auto` follows the OS; `Light`/`Dark` pin a
+/// ground.  Persisted as a short key so it survives restarts.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum ThemeMode {
+    /// Follow the operating system's light/dark preference.
+    #[default]
+    Auto,
+    /// Bench (warm light), regardless of the OS.
+    Light,
+    /// Console (cool dark), regardless of the OS.
+    Dark,
+}
+
+impl ThemeMode {
+    /// Stable string for persistence.
+    pub fn as_key(self) -> &'static str {
+        match self { ThemeMode::Auto => "auto", ThemeMode::Light => "light", ThemeMode::Dark => "dark" }
+    }
+    /// Parse a persisted key (unknown → `Auto`).
+    pub fn from_key(s: &str) -> Self {
+        match s { "light" => ThemeMode::Light, "dark" => ThemeMode::Dark, _ => ThemeMode::Auto }
+    }
+    /// The next mode in the Auto → Light → Dark → Auto cycle (for a toggle button).
+    pub fn next(self) -> Self {
+        match self { ThemeMode::Auto => ThemeMode::Light, ThemeMode::Light => ThemeMode::Dark, ThemeMode::Dark => ThemeMode::Auto }
+    }
+    /// Human label for tooltips / menus.
+    pub fn label(self) -> &'static str {
+        match self { ThemeMode::Auto => "Auto", ThemeMode::Light => "Light", ThemeMode::Dark => "Dark" }
+    }
+    /// Resolve to a concrete ground — consulting the OS preference for `Auto`.
+    pub fn is_dark(self, ctx: &egui::Context) -> bool {
+        match self {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::Auto => ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Dark),
+        }
+    }
+}
+
+/// `true` when the active ground is Console (dark).
+pub fn is_dark() -> bool { ACTIVE.load(Ordering::Relaxed) == 1 }
+
+/// The active palette — swaps at runtime with [`set_palette`].
+#[inline]
+pub fn palette() -> &'static Palette {
+    if ACTIVE.load(Ordering::Relaxed) == 1 { &CONSOLE } else { &BENCH }
+}
+
+/// Emit one accessor fn per token, reading the active palette.  Fn name == field
+/// name, so call sites read `theme::accent()`, `theme::trace()`, and so on.
+macro_rules! tokens {
+    ($($name:ident),+ $(,)?) => {
+        $( #[inline] pub fn $name() -> Color32 { palette().$name } )+
+    };
+}
+tokens!(
+    bg, panel, surface, axis_bg, control, control_hover, border, border_strong,
+    text_primary, text_muted, text_faint,
+    accent, accent_hover, accent_active, accent_disabled, accent_weak, on_accent,
+    error, success, warn, led_off,
+    trace, trace_x, trace_y, trace_z, trace_w, group_rule, group_label,
+    asr_clean, ghost, calib_band, calib_band_active, calib_edge, sweep_head, sweep_glow,
+    grid, baseline, separator, tick, tick_label, unit_label, cursor,
+    annotation, annotation_fill, crop_edge, crop_dim,
+    scroll_track, scroll_thumb, scroll_thumb_hover, scroll_thumb_disabled,
+);
 
 // ── Spacing & sizing (dense) ─────────────────────────────────────────────────
 pub mod space {
@@ -140,8 +356,9 @@ pub mod space {
     pub const MD: f32 = 8.0;
     pub const LG: f32 = 12.0;
 }
-/// Corner radius — small, for an instrument-panel feel.
-pub const RADIUS: f32 = 2.0;
+/// Corner radius — uniform across buttons and panels.  6 reads as instrument;
+/// 12+ reads as consumer app.
+pub const RADIUS: f32 = 6.0;
 /// Hairline width.
 pub const BORDER_W: f32 = 1.0;
 /// Compact control height.
@@ -169,61 +386,129 @@ pub mod text {
     pub const PLACEHOLDER: f32 = 16.0;
 }
 
-/// Push all tokens into `egui::Style`.  Call **once** at startup
-/// (`theme::apply(&cc.egui_ctx)`), not per frame.
-pub fn apply(ctx: &egui::Context) {
-    use egui::{FontFamily, FontId, Stroke, TextStyle};
+/// The interface + numeric typefaces, embedded in the binary.
+///
+/// **To experiment with a different face:** drop a `.ttf`/`.otf` into
+/// `assets/fonts/` and point the relevant const at it, then rebuild — that's the
+/// whole swap.  `ab_glyph` (egui's rasteriser) reads TrueType/OpenType only, so
+/// `.woff`/`.woff2` won't work; convert to `.ttf` first.
+pub mod font {
+    /// Proportional interface face — labels, buttons, headings.
+    pub const UI: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
+    /// Monospace / numeric face.  Its digits are tabular (fixed width), which is
+    /// mandatory for live readouts — a value repainting at 60fps visibly shudders
+    /// if digit widths differ.
+    pub const MONO: &[u8] = include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf");
+}
 
-    // Register the Phosphor icon font so toolbar buttons can use named icons.
+/// A named font family readouts can pin to guarantee tabular figures, decoupled
+/// from whatever the general [`FontFamily::Monospace`](egui::FontFamily::Monospace)
+/// style becomes.  Request with `egui::FontFamily::Name(theme::NUM_FAMILY.into())`.
+pub const NUM_FAMILY: &str = "num";
+
+/// A [`FontId`](egui::FontId) in the numeric (Plex Mono, tabular) family, for
+/// canvas-painted readouts — axis ticks, the scale bar, live counters.  Digits
+/// are fixed-width so a value repainting at 60fps doesn't shudder.
+#[inline]
+pub fn num_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(NUM_FAMILY.into()))
+}
+
+/// `RichText` extensions for widget-level (non-canvas) text.
+pub trait RichTextExt {
+    /// Render in the tabular numeric family (Plex Mono), keeping the current
+    /// size/style — for live readouts built as `ui.label`s.
+    fn num(self) -> Self;
+}
+
+impl RichTextExt for egui::RichText {
+    fn num(self) -> Self { self.family(egui::FontFamily::Name(NUM_FAMILY.into())) }
+}
+
+/// Register the UI + numeric faces (plus Phosphor icon glyphs).  Call **once** at
+/// startup — the atlas doesn't depend on the ground, so a theme toggle must not
+/// rebuild it.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontFamily};
+
     let mut fonts = egui::FontDefinitions::default();
+    // egui 0.29 takes `FontData` by value (the `Arc<FontData>` wrapping is 0.31+).
+    fonts.font_data.insert("ui".to_owned(), FontData::from_static(font::UI));
+    fonts.font_data.insert("mono".to_owned(), FontData::from_static(font::MONO));
+
+    // Plex leads each stack; egui's bundled defaults stay on as fallback so
+    // glyphs Plex lacks (emoji, exotic scripts) still render.
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".to_owned());
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".to_owned());
+    // The explicit numeric family — Plex Mono, with the UI face as a fallback.
+    fonts.families.insert(
+        FontFamily::Name(NUM_FAMILY.into()),
+        vec!["mono".to_owned(), "ui".to_owned()],
+    );
+
+    // Phosphor icon glyphs, appended as a fallback across the families.
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
+}
+
+/// Push the active palette into `egui::Style`.  Call at startup **and** whenever
+/// the ground changes: it first selects `dark`'s palette, then derives every
+/// `Visuals` colour from the token accessors, so the swap is live (no restart).
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    use egui::{FontFamily, FontId, Stroke, TextStyle};
+
+    set_palette(dark);
 
     let mut style = (*ctx.style()).clone();
-    let mut v = egui::Visuals::light();
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    v.dark_mode = dark;
 
-    v.override_text_color = Some(TEXT);
-    v.panel_fill = PANEL;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = SURFACE;
-    v.faint_bg_color = BG;
-    v.window_stroke = Stroke::new(BORDER_W, BORDER);
+    v.override_text_color = Some(text_primary());
+    v.panel_fill = panel();
+    v.window_fill = panel();
+    v.extreme_bg_color = surface();
+    v.faint_bg_color = bg();
+    v.window_stroke = Stroke::new(BORDER_W, border());
     v.window_rounding = egui::Rounding::same(RADIUS);
-    v.selection.bg_fill = ACCENT_WEAK;
-    v.selection.stroke = Stroke::new(1.0, ACCENT_ACTIVE);
-    v.hyperlink_color = ACCENT_ACTIVE;
+    // Elevation is carried by surface steps alone — shadows smear against dense
+    // traces and cost fill rate for nothing.
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
+    v.selection.bg_fill = accent_weak();
+    v.selection.stroke = Stroke::new(1.0, accent_active());
+    v.hyperlink_color = accent_active();
 
     let rounding = egui::Rounding::same(RADIUS);
     let w = &mut v.widgets;
 
     // Non-interactive: panels, labels, separators.
-    w.noninteractive.bg_fill = PANEL;
-    w.noninteractive.weak_bg_fill = PANEL;
-    w.noninteractive.bg_stroke = Stroke::new(BORDER_W, BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.bg_fill = panel();
+    w.noninteractive.weak_bg_fill = panel();
+    w.noninteractive.bg_stroke = Stroke::new(BORDER_W, border());
+    w.noninteractive.fg_stroke = Stroke::new(1.0, text_primary());
     w.noninteractive.rounding = rounding;
 
     // Inactive: resting buttons & inputs.
-    w.inactive.bg_fill = SURFACE;
-    w.inactive.weak_bg_fill = SURFACE;
-    w.inactive.bg_stroke = Stroke::new(BORDER_W, BORDER);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.bg_fill = control();
+    w.inactive.weak_bg_fill = control();
+    w.inactive.bg_stroke = Stroke::new(BORDER_W, border());
+    w.inactive.fg_stroke = Stroke::new(1.0, text_primary());
     w.inactive.rounding = rounding;
     w.inactive.expansion = 0.0;
 
-    // Hovered: subtle lift, accent outline.
-    w.hovered.bg_fill = BG;
-    w.hovered.weak_bg_fill = BG;
-    w.hovered.bg_stroke = Stroke::new(BORDER_W, ACCENT);
-    w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    // Hovered: subtle lift, structure outline.
+    w.hovered.bg_fill = control_hover();
+    w.hovered.weak_bg_fill = control_hover();
+    w.hovered.bg_stroke = Stroke::new(BORDER_W, accent());
+    w.hovered.fg_stroke = Stroke::new(1.0, text_primary());
     w.hovered.rounding = rounding;
     w.hovered.expansion = 0.0;
 
-    // Active (pressed) & open (menus): accent tint.
-    w.active.bg_fill = ACCENT_WEAK;
-    w.active.weak_bg_fill = ACCENT_WEAK;
-    w.active.bg_stroke = Stroke::new(BORDER_W, ACCENT_ACTIVE);
-    w.active.fg_stroke = Stroke::new(1.0, ACCENT_ACTIVE);
+    // Active (pressed) & open (menus): structure tint.
+    w.active.bg_fill = accent_weak();
+    w.active.weak_bg_fill = accent_weak();
+    w.active.bg_stroke = Stroke::new(BORDER_W, accent_active());
+    w.active.fg_stroke = Stroke::new(1.0, accent_active());
     w.active.rounding = rounding;
     w.active.expansion = 0.0;
 
@@ -266,17 +551,17 @@ pub trait UiExt {
 
 impl UiExt for egui::Ui {
     fn primary_button(&mut self, text: impl Into<String>) -> egui::Response {
-        let label = egui::RichText::new(text).color(Color32::WHITE);
-        let fill = if self.ui_contains_pointer() { ACCENT_HOVER } else { ACCENT };
+        let label = egui::RichText::new(text).color(on_accent());
+        let fill = if self.ui_contains_pointer() { accent_hover() } else { accent() };
         self.add(egui::Button::new(label).fill(fill).stroke(egui::Stroke::NONE))
     }
 
     fn muted_label(&mut self, text: impl Into<String>) -> egui::Response {
-        self.label(egui::RichText::new(text).color(TEXT_MUTED))
+        self.label(egui::RichText::new(text).color(text_muted()))
     }
 
     fn faint_label(&mut self, text: impl Into<String>) -> egui::Response {
-        self.label(egui::RichText::new(text).color(TEXT_FAINT).small())
+        self.label(egui::RichText::new(text).color(text_faint()).small())
     }
 
     fn mono_faint(&mut self, text: impl Into<String>) -> egui::Response {
@@ -284,7 +569,7 @@ impl UiExt for egui::Ui {
             egui::RichText::new(text)
                 .monospace()
                 .size(text::SMALL)
-                .color(TEXT_FAINT),
+                .color(text_faint()),
         )
     }
 }
@@ -292,7 +577,7 @@ impl UiExt for egui::Ui {
 // ── Instrument widgets ───────────────────────────────────────────────────────
 // The processing panels are dressed as lab-instrument "modules": a status LED per
 // stage, tick-marked sliders with a monospace meter readout, and segmented
-// switches for discrete choices.  All monochrome-teal; identity comes from the
+// switches for discrete choices.  Monochrome structure; identity comes from the
 // per-stage glyph in the header, not colour.
 
 /// A processing stage's live state, surfaced as a header LED.
@@ -310,9 +595,9 @@ impl StageStatus {
     /// The LED colour for this state.
     pub fn color(self) -> Color32 {
         match self {
-            StageStatus::Off  => LED_OFF,
-            StageStatus::On   => ACCENT,
-            StageStatus::Busy => WARN,
+            StageStatus::Off  => led_off(),
+            StageStatus::On   => accent(),
+            StageStatus::Busy => warn(),
         }
     }
 }
@@ -364,25 +649,25 @@ fn slider_track(ui: &mut egui::Ui, value: &mut f64, range: &std::ops::RangeInclu
     let mid = rect.center().y;
     let round = egui::Rounding::same(2.0);
     let track = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(rect.right(), mid + 2.0));
-    p.rect_filled(track, round, SURFACE);
-    p.rect_stroke(track, round, egui::Stroke::new(BORDER_W, BORDER));
+    p.rect_filled(track, round, control());
+    p.rect_stroke(track, round, egui::Stroke::new(BORDER_W, border()));
 
     // Evenly-spaced ticks along the track.
     const TICKS: usize = 8;
     for i in 0..=TICKS {
         let x = rect.left() + rect.width() * (i as f32 / TICKS as f32);
-        p.line_segment([egui::pos2(x, mid - 3.0), egui::pos2(x, mid + 3.0)], egui::Stroke::new(1.0, BORDER_STRONG));
+        p.line_segment([egui::pos2(x, mid - 3.0), egui::pos2(x, mid + 3.0)], egui::Stroke::new(1.0, border_strong()));
     }
 
     // Accent fill up to the knob.
     let t = slider_frac(*value, range);
     let hx = rect.left() + rect.width() * t;
     let fill = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(hx, mid + 2.0));
-    p.rect_filled(fill, round, ACCENT.gamma_multiply(0.45));
+    p.rect_filled(fill, round, accent().gamma_multiply(0.45));
 
     let knob = egui::pos2(hx, mid);
-    let ring = if resp.hovered() || resp.dragged() { ACCENT_HOVER } else { ACCENT };
-    p.circle_filled(knob, 5.5, SURFACE);
+    let ring = if resp.hovered() || resp.dragged() { accent_hover() } else { accent() };
+    p.circle_filled(knob, 5.5, control());
     p.circle_stroke(knob, 5.5, egui::Stroke::new(2.0, ring));
     resp
 }
@@ -403,7 +688,7 @@ pub fn tick_slider(
     ui.horizontal(|ui| {
         ui.add_sized(
             [CAP_W, CONTROL_H],
-            egui::Label::new(egui::RichText::new(caption).color(TEXT_MUTED).size(text::BODY)).truncate(),
+            egui::Label::new(egui::RichText::new(caption).color(text_muted()).size(text::BODY)).truncate(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Monospace meter readout on the right, editable as a DragValue.
@@ -434,9 +719,9 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
         for (i, &lbl) in labels.iter().enumerate() {
             let sel = i == selected;
             let text = egui::RichText::new(lbl)
-                .color(if sel { ACCENT_ACTIVE } else { TEXT_MUTED });
-            let fill = if sel { ACCENT_WEAK } else { SURFACE };
-            let stroke = egui::Stroke::new(BORDER_W, if sel { ACCENT } else { BORDER });
+                .color(if sel { accent_active() } else { text_muted() });
+            let fill = if sel { accent_weak() } else { control() };
+            let stroke = egui::Stroke::new(BORDER_W, if sel { accent() } else { border() });
             let btn = egui::Button::new(text)
                 .fill(fill)
                 .stroke(stroke)
@@ -451,6 +736,98 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::{slider_frac, slider_value};
+    use super::{ThemeMode, set_palette, palette, is_dark, BENCH, CONSOLE};
+
+    #[test]
+    fn set_palette_swaps_active_ground() {
+        set_palette(false);
+        assert!(!is_dark());
+        assert_eq!(palette().surface, BENCH.surface);
+        set_palette(true);
+        assert!(is_dark());
+        assert_eq!(palette().surface, CONSOLE.surface);
+        set_palette(false); // leave the global as the default for other tests
+    }
+
+    #[test]
+    fn grounds_are_distinct_and_split_hues() {
+        // Two grounds genuinely differ where it counts.
+        assert_ne!(BENCH.surface, CONSOLE.surface);
+        assert_ne!(BENCH.text_primary, CONSOLE.text_primary);
+        // The rule that matters: data (trace) and chrome (accent) never share a
+        // hue, on either ground.
+        assert_ne!(BENCH.trace, BENCH.accent);
+        assert_ne!(CONSOLE.trace, CONSOLE.accent);
+    }
+
+    #[test]
+    fn install_fonts_makes_plex_the_proportional_face() {
+        use eframe::egui::{self, FontFamily, FontId};
+        let glyph_w = |ctx: &egui::Context| {
+            ctx.fonts(|f| f.glyph_width(&FontId::new(100.0, FontFamily::Proportional), 'W'))
+        };
+        // egui's bundled default, for comparison.
+        let base = egui::Context::default();
+        let _ = base.run(Default::default(), |_| {});
+        let w_default = glyph_w(&base);
+        // The real startup path.
+        let themed = egui::Context::default();
+        super::install_fonts(&themed);
+        let _ = themed.run(Default::default(), |_| {});
+        let w_plex = glyph_w(&themed);
+        assert!(
+            (w_default - w_plex).abs() > 0.5,
+            "install_fonts did not change the proportional face \
+             (W: default {w_default:.3} vs themed {w_plex:.3}) — Plex isn't being applied",
+        );
+    }
+
+    #[test]
+    fn num_font_is_tabular_monospace() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        super::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        // A genuine monospace face advances every glyph equally — that's what
+        // makes live readouts tabular.  If `num_font` fell back to Plex Sans
+        // (proportional), '0' and 'W' would differ markedly.
+        let (w0, ww) = ctx.fonts(|f| (
+            f.glyph_width(&super::num_font(100.0), '0'),
+            f.glyph_width(&super::num_font(100.0), 'W'),
+        ));
+        assert!(
+            (w0 - ww).abs() < 0.5,
+            "num_font is not monospace: '0'={w0:.3} vs 'W'={ww:.3} — Plex Mono isn't being applied",
+        );
+    }
+
+    #[test]
+    fn embedded_fonts_are_valid_sfnt() {
+        // Guards against a swap that points a `font::*` const at a bad file (an
+        // LFS pointer, a 404 page, or a .woff `ab_glyph` can't read): every
+        // TrueType/OpenType file opens with a known sfnt version tag.
+        for (name, bytes) in [("UI", super::font::UI), ("MONO", super::font::MONO)] {
+            assert!(bytes.len() > 4, "{name} font is empty/truncated");
+            let magic = &bytes[..4];
+            let ok = magic == [0x00, 0x01, 0x00, 0x00] // TrueType outlines
+                || magic == b"OTTO"                     // OpenType (CFF) outlines
+                || magic == b"true"                     // legacy Apple TrueType
+                || magic == b"ttcf";                    // TrueType collection
+            assert!(ok, "{name} font is not a TTF/OTF (magic {magic:02X?})");
+        }
+    }
+
+    #[test]
+    fn theme_mode_key_roundtrips_and_cycles() {
+        for m in [ThemeMode::Auto, ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemeMode::from_key(m.as_key()), m);
+        }
+        assert_eq!(ThemeMode::from_key("nonsense"), ThemeMode::Auto);
+        // Auto → Light → Dark → Auto.
+        assert_eq!(ThemeMode::Auto.next(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.next(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.next(), ThemeMode::Auto);
+    }
 
     #[test]
     fn frac_maps_endpoints_and_midpoint() {

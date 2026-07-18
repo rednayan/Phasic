@@ -44,14 +44,14 @@ pub(crate) fn show(
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(file)
-                    .size(theme::text::BODY).strong().color(theme::TEXT));
+                    .size(theme::text::BODY).strong().color(theme::text_primary()));
                 ui.label(egui::RichText::new(format!("· {} streams", streams.len()))
-                    .small().color(theme::TEXT_MUTED));
+                    .small().color(theme::text_muted()));
             });
 
             let openable = streams.iter().filter(|s| s.is_signal()).count();
             if openable == 0 {
-                state_note(ui, icon::WARNING_CIRCLE, theme::ERROR,
+                state_note(ui, icon::WARNING_CIRCLE, theme::error(),
                            "No continuous signal streams in this file.");
                 return;
             }
@@ -87,7 +87,7 @@ pub(crate) fn show(
                 }
                 if n > 1 {
                     ui.label(egui::RichText::new("→ one session, shared clock")
-                        .small().color(theme::TEXT_MUTED));
+                        .small().color(theme::text_muted()));
                 }
             });
         });
@@ -102,15 +102,15 @@ pub(crate) fn show(
 /// leave the user wondering where it went.
 fn stream_card(ui: &mut egui::Ui, s: &StreamInfo, selected: &mut bool) {
     egui::Frame::none()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let title = if s.is_signal() { theme::TEXT } else { theme::TEXT_MUTED };
+                    let title = if s.is_signal() { theme::text_primary() } else { theme::text_muted() };
                     ui.label(egui::RichText::new(&s.name)
                         .size(theme::text::BODY).strong().color(title));
                     let ty   = if s.stream_type.is_empty() { "—" } else { &s.stream_type };
@@ -125,17 +125,17 @@ fn stream_card(ui: &mut egui::Ui, s: &StreamInfo, selected: &mut bool) {
                         // it opens fine, and several shipping devices publish this way.
                         format!("{ty}  ·  rate from timestamps  ·  {} ch", s.channel_count)
                     };
-                    ui.label(egui::RichText::new(meta).small().color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(meta).small().color(theme::text_muted()));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if s.is_signal() {
                         ui.checkbox(selected, "")
                             .on_hover_text("Open this stream — check several to open them as one session");
                     } else if s.is_marker() {
-                        ui.label(egui::RichText::new("markers").small().color(theme::TEXT_FAINT))
+                        ui.label(egui::RichText::new("markers").small().color(theme::text_faint()))
                             .on_hover_text("Events from this stream are added to every opened stream");
                     } else {
-                        ui.label(egui::RichText::new("unsupported").small().color(theme::TEXT_FAINT))
+                        ui.label(egui::RichText::new("unsupported").small().color(theme::text_faint()))
                             .on_hover_text("Only continuous streams with a nominal rate can be opened");
                     }
                 });
@@ -150,7 +150,7 @@ fn state_note(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, msg: &str) {
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(glyph).size(28.0).color(color.gamma_multiply(0.8)));
         ui.add_space(theme::space::SM);
-        ui.label(egui::RichText::new(msg).color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new(msg).color(theme::text_muted()));
     });
     ui.add_space(theme::space::LG);
 }

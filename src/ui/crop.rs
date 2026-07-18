@@ -127,7 +127,7 @@ fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &m
                        ("End",   hrect.left() + TIME_W),
                        ("Name",  hrect.left() + TIME_W * 2.0)] {
         ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, label,
-            head.clone(), theme::TEXT_MUTED);
+            head.clone(), theme::text_muted());
     }
 
     for (idx, row) in rows.iter().enumerate() {
@@ -135,25 +135,25 @@ fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &m
             egui::vec2(ui.available_width(), row_h), egui::Sense::click());
         let sel = selected == Some(row.id);
         if sel {
-            ui.painter().rect_filled(rect, 2.0, theme::ACCENT_WEAK);
+            ui.painter().rect_filled(rect, 2.0, theme::accent_weak());
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 2.0, theme::BG);
+            ui.painter().rect_filled(rect, 2.0, theme::bg());
         } else if idx % 2 == 1 {
-            ui.painter().rect_filled(rect, 0.0, theme::PANEL);
+            ui.painter().rect_filled(rect, 0.0, theme::panel());
         }
 
         let p = ui.painter();
         let cy = rect.center().y;
         let left = rect.left();
         p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.start_s), mono.clone(), theme::TEXT);
+            format_time(row.start_s), mono.clone(), theme::text_primary());
         p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.end_s), mono.clone(), theme::TEXT);
+            format_time(row.end_s), mono.clone(), theme::text_primary());
         let name_rect = egui::Rect::from_min_max(
             egui::pos2(left + TIME_W * 2.0, rect.top()), rect.right_bottom());
         p.with_clip_rect(name_rect).text(
             egui::pos2(name_rect.left(), cy), egui::Align2::LEFT_CENTER,
-            row.name, body.clone(), theme::TEXT);
+            row.name, body.clone(), theme::text_primary());
 
         if resp.clicked() {
             res.select  = Some(row.id);
@@ -181,7 +181,7 @@ fn editor(ui: &mut egui::Ui, row: &CropRow<'_>, duration: f64, bufs: CropBuffers
         if r.lost_focus() { res.set_name = Some((row.id, bufs.name.clone())); }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::ERROR))
+            if ui.button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::error()))
                 .clicked()
             {
                 res.delete = Some(row.id);

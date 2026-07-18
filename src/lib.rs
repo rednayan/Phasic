@@ -23,11 +23,17 @@ pub mod ui;
 /// Launch the GUI: build the eframe app, apply the theme, restore persisted
 /// state.  Blocks until the window closes.
 pub fn run() -> eframe::Result<()> {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Phasic")
+        .with_inner_size([1280.0, 720.0]);
+    // Window / taskbar icon, rasterised from the brand SVG (absent → platform default).
+    if let Some(icon) = ui::window_icon::load() {
+        viewport = viewport.with_icon(icon);
+    }
+
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("G-Signals")
-            .with_inner_size([1280.0, 720.0]),
+        viewport,
         // A depth buffer so the 3D topomap pane can depth-test its head mesh.
         depth_buffer: 24,
         ..Default::default()
@@ -43,11 +49,14 @@ pub fn run() -> eframe::Result<()> {
         "Signals",
         options,
         Box::new(|cc| {
-            ui::theme::apply(&cc.egui_ctx);
+            ui::theme::install_fonts(&cc.egui_ctx);
             let mut app = app::App::default();
             if let Some(storage) = cc.storage {
                 app.load_persisted(storage);
             }
+            // Apply the ground the persisted mode resolves to (consulting the OS
+            // for `Auto`); `App::update` keeps it in sync if either changes.
+            ui::theme::apply(&cc.egui_ctx, app.theme_mode.is_dark(&cc.egui_ctx));
             Ok(Box::new(app))
         }),
     )

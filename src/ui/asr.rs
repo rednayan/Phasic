@@ -102,8 +102,8 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         // monospace readout of the resolved segment ASR actually learns from.
         let auto = *bufs.calib_auto;
         egui::Frame::none()
-            .fill(theme::BG)
-            .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+            .fill(theme::bg())
+            .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
             .rounding(theme::RADIUS)
             .inner_margin(egui::Margin::same(theme::space::MD))
             .show(ui, |ui| {
@@ -117,7 +117,7 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
                     ui.horizontal(|ui| {
                         ui.add_sized(
                             [theme::CAP_W, theme::CONTROL_H],
-                            egui::Label::new(egui::RichText::new("Source").color(theme::TEXT_MUTED).size(theme::text::BODY)).truncate(),
+                            egui::Label::new(egui::RichText::new("Source").color(theme::text_muted()).size(theme::text::BODY)).truncate(),
                         );
                         if let Some(i) = theme::segmented(ui, &["Auto", "Manual"], if auto { 0 } else { 1 }) {
                             *bufs.calib_auto = i == 0;
@@ -152,21 +152,21 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         // can't distinguish — a cleaned buffer being served vs. still computing.
         if view.enabled && view.computing {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::WARN, "●");
+                ui.colored_label(theme::warn(), "●");
                 ui.muted_label("Computing ASR…");
             });
         } else if view.enabled && view.active {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::ACCENT, "●");
+                ui.colored_label(theme::accent(), "●");
                 ui.muted_label("Cleaned — overlay active");
             });
         }
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| {
-            ui.colored_label(theme::GHOST, "▬");
+            ui.colored_label(theme::ghost(), "▬");
             ui.muted_label("original");
             ui.add_space(theme::space::SM);
-            ui.colored_label(theme::ASR_CLEAN, "▬");
+            ui.colored_label(theme::asr_clean(), "▬");
             ui.muted_label("ASR-cleaned");
         });
     });

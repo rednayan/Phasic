@@ -96,7 +96,7 @@ pub fn draw(
 
             // ── Event onset marker (t = 0) ────────────────────────────────────
             pui.vline(VLine::new(0.0)
-                .color(super::theme::BASELINE)
+                .color(super::theme::baseline())
                 .width(1.0));
 
             // ── Channel lines: all when none selected (butterfly), else only the
@@ -118,7 +118,7 @@ pub fn draw(
                 let pts = times.iter().zip(g.iter()).map(|(x, v)| [*x, *v]);
                 if let Some(line) = chart::finite_line(pts) {
                     pui.line(line
-                        .color(super::theme::TEXT)
+                        .color(super::theme::text_primary())
                         .width(2.2)
                         .name("GFP")
                         .id(gfp_id));

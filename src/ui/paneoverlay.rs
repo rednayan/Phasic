@@ -73,7 +73,7 @@ pub fn bar<R>(
         .constrain_to(body)
         .show(ui.ctx(), |ui| {
             let frame = egui::Frame::popup(ui.style())
-                .fill(theme::SURFACE)
+                .fill(theme::surface())
                 .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
                 .show(ui, |ui| {
                     // Scale the overlay's typography + button metrics (scoped here).
@@ -124,7 +124,7 @@ fn grip(ui: &mut egui::Ui, st: &mut OverlayState, default_anchor: egui::Pos2, bo
     ui.painter().rect_filled(
         pill,
         pill_w * 0.5,
-        if active { theme::ACCENT } else { theme::BORDER_STRONG },
+        if active { theme::accent() } else { theme::border_strong() },
     );
 
     // Grab cursor for that tactile "pick me up" feel.
@@ -158,7 +158,7 @@ fn resize_handle(ui: &mut egui::Ui, frame: egui::Rect, st: &mut OverlayState) {
     let resp = ui.interact(hit, ui.id().with("overlay_resize"), egui::Sense::drag());
 
     let active = resp.hovered() || resp.dragged();
-    let color = if active { theme::ACCENT } else { theme::BORDER_STRONG };
+    let color = if active { theme::accent() } else { theme::border_strong() };
     let width = (h * 0.12).clamp(2.5, 4.0);
 
     // A short quarter-arc curving around the bottom-left corner (south → west).

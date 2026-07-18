@@ -55,7 +55,7 @@ pub fn body(ui: &mut egui::Ui, info: Option<&FileInfo>, cache: Option<&PlotCache
 
 /// One "key    value" row in the summary grid.
 fn kv(ui: &mut egui::Ui, key: &str, val: &str) {
-    ui.label(egui::RichText::new(key).color(theme::TEXT_MUTED));
+    ui.label(egui::RichText::new(key).color(theme::text_muted()));
     ui.label(val);
     ui.end_row();
 }
@@ -73,7 +73,7 @@ fn channel_table(ui: &mut egui::Ui, c: &PlotCache) {
                     egui::RichText::new(h)
                         .strong()
                         .size(theme::text::SMALL)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             }
             ui.end_row();
@@ -83,7 +83,7 @@ fn channel_table(ui: &mut egui::Ui, c: &PlotCache) {
                 ui.label(egui::RichText::new(&c.channel_names[i]).monospace());
                 ui.label(format_amp(mn));
                 ui.label(format_amp(mx));
-                ui.label(egui::RichText::new(format_amp(mx - mn)).color(theme::TEXT_MUTED));
+                ui.label(egui::RichText::new(format_amp(mx - mn)).color(theme::text_muted()));
                 ui.end_row();
             }
         });

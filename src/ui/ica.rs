@@ -35,11 +35,11 @@ pub fn mini_map(painter: &egui::Painter, rect: egui::Rect, markers: &[([f32; 2],
     let vmax = vmax.max(1e-6);
 
     scalp::field_mesh(painter, center, r, markers, GRID, |v| chart::diverging(v / vmax));
-    scalp::head_outline(painter, center, r, egui::Stroke::new(1.2, theme::TEXT), false);
+    scalp::head_outline(painter, center, r, egui::Stroke::new(1.2, theme::text_primary()), false);
 
     // Electrode dots.
     for &(p, _) in markers {
-        painter.circle_filled(scalp::to_screen(center, r, p), 1.2, theme::TEXT_MUTED);
+        painter.circle_filled(scalp::to_screen(center, r, p), 1.2, theme::text_muted());
     }
 }
 

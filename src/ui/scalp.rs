@@ -84,5 +84,5 @@ pub fn head_outline(painter: &egui::Painter, center: egui::Pos2, r: f32, stroke:
 /// The empty-state placeholder: a faint disc outline, drawn when there are no
 /// positioned channels to interpolate.
 pub fn empty_disc(painter: &egui::Painter, center: egui::Pos2, r: f32) {
-    painter.circle_stroke(center, r, egui::Stroke::new(1.0, theme::TEXT_FAINT));
+    painter.circle_stroke(center, r, egui::Stroke::new(1.0, theme::text_faint()));
 }

@@ -21,6 +21,7 @@ pub mod spectrogram;
 pub mod spectrum;
 pub mod theme;
 pub mod toolbar;
+pub mod window_icon;
 pub mod topo3d;
 pub mod topomap;
 pub mod tools_panel;
@@ -165,6 +166,8 @@ pub struct AppCmd {
     pub focus_requested: bool,
     /// Toggle the left inspector panel's visibility.
     pub toggle_sidebar: bool,
+    /// Advance the light/dark theme preference (Auto → Light → Dark → Auto).
+    pub cycle_theme: bool,
     /// Export the focused document to a new file.
     pub save: bool,
     /// Export every stream of the focused pane's session into one multi-stream XDF.

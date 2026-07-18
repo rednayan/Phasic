@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
+use crate::ui::theme::RichTextExt;
 use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 use crate::recipe::Recipe;
 
@@ -311,7 +312,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
 fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>) -> bool {
     // ── Control bar: scalar mode, and the band when in band-power mode ─────────
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Show").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Show").small().color(theme::text_muted()));
         egui::ComboBox::from_id_salt(ui.id().with("topo_mode"))
             .selected_text(view.scalar.label())
             .show_ui(ui, |ui| {
@@ -511,7 +512,7 @@ fn render_spectrum(
                     SpectrumScope::CurrentView.label());
             });
         ui.separator();
-        ui.label(egui::RichText::new("Power").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
         ui.selectable_value(&mut view.log_y, true,  "dB");
         ui.selectable_value(&mut view.log_y, false, "Linear");
         ui.separator();
@@ -616,7 +617,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
 
     // ── Control bar ───────────────────────────────────────────────────────────
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Channel").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
         let cur = names.get(view.channel).cloned().unwrap_or_else(|| "—".into());
         egui::ComboBox::from_id_salt(ui.id().with("spectro_ch"))
             .selected_text(cur)
@@ -626,7 +627,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
                 }
             });
         ui.separator();
-        ui.label(egui::RichText::new("Power").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
         ui.selectable_value(&mut view.log, true,  "dB");
         ui.selectable_value(&mut view.log, false, "Linear");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -706,7 +707,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
 
     // ── Control bar ─────────────────────────────────────────────────────────────
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Event").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Event").small().color(theme::text_muted()));
         let cur = view.event.clone().unwrap_or_else(|| "—".into());
         egui::ComboBox::from_id_salt(ui.id().with("erp_event"))
             .selected_text(cur)
@@ -719,7 +720,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
                 }
             });
         ui.separator();
-        ui.label(egui::RichText::new("Channel").small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
         let cur_ch = view.channel.and_then(|i| names.get(i).cloned())
             .unwrap_or_else(|| "All".into());
         egui::ComboBox::from_id_salt(ui.id().with("erp_ch"))
@@ -784,7 +785,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     ui.painter().text(
         rect.left_top() + egui::vec2(48.0, 8.0),
         egui::Align2::LEFT_TOP, cap,
-        egui::FontId::proportional(theme::text::SMALL), theme::TEXT_MUTED);
+        egui::FontId::proportional(theme::text::SMALL), theme::text_muted());
 
     // Floating zoom/pan/fit overlay (time axis).
     let nav_used = analysis_nav_overlay(
@@ -834,10 +835,10 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
 
     // ── Control bar ───────────────────────────────────────────────────────────
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{n} components")).small().color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new(format!("{n} components")).small().color(theme::text_muted()));
         ui.separator();
         ui.label(egui::RichText::new(format!("{} rejected", rejected.len()))
-            .small().color(theme::TEXT_MUTED));
+            .small().color(theme::text_muted()));
         if ui.add_enabled(!rejected.is_empty(), egui::Button::new("Clear").small()).clicked() {
             rejected.clear();
             changed = true;
@@ -869,13 +870,13 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                         }
                         ui::ica::mini_map(&painter, map_rect, &markers, vmax);
                         if view.selected == Some(c) {
-                            painter.rect_stroke(map_rect, 4.0, egui::Stroke::new(2.0, theme::ACCENT));
+                            painter.rect_stroke(map_rect, 4.0, egui::Stroke::new(2.0, theme::accent()));
                         }
                         if resp.clicked() { view.selected = Some(c); interacted = true; }
 
                         ui.horizontal(|ui| {
                             let lbl = egui::RichText::new(format!("IC{c}"))
-                                .small().color(theme::TEXT_MUTED);
+                                .small().color(theme::text_muted());
                             ui.label(lbl);
                             let mut rej = rejected.contains(&c);
                             if ui.checkbox(&mut rej, "✕")
@@ -899,7 +900,7 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
         let color = ui::spectrum::curve_color(c);
         let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
         ui.label(egui::RichText::new(format!("IC{c}  ·  {pct:.1}% of scalp variance"))
-            .small().color(theme::TEXT_MUTED));
+            .small().color(theme::text_muted()));
         let act = data.activations.get(c).map(Vec::as_slice).unwrap_or(&[]);
         let psd = data.spectra.get(c);
         ui.columns(2, |cols| {
@@ -912,7 +913,7 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
         });
     } else {
         ui.label(egui::RichText::new("Select a component to see its time course and spectrum")
-            .small().color(theme::TEXT_FAINT));
+            .small().color(theme::text_faint()));
     }
 
     // Commit a rejection change as one undoable edit (embeds this decomposition).
@@ -1004,7 +1005,7 @@ fn band_tint(i: usize) -> egui::Color32 {
 /// A centred muted message filling `rect` (analysis-pane fallbacks).
 fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg,
-        egui::FontId::proportional(theme::text::BODY), theme::TEXT_MUTED);
+        egui::FontId::proportional(theme::text::BODY), theme::text_muted());
 }
 
 /// Root-mean-square of a (mean-subtracted) trace.  Samples are f32; the sum of squares
@@ -1195,15 +1196,15 @@ fn render_pane(
         let (vis_group, vis_color): (Vec<String>, Vec<egui::Color32>) = vis_src.iter()
             .map(|&s| {
                 if !multi {
-                    return (String::new(), theme::TRACE);
+                    return (String::new(), theme::trace());
                 }
                 let m = doc.ch_meta.get(s);
                 let group = m.map(|m| m.group.clone()).unwrap_or_default();
                 // Colour by axis, so the three lines of a sensor are distinguishable.
                 let color = m
                     .and_then(|m| crate::signal::axis_index(&m.name))
-                    .map(|a| [theme::TRACE_X, theme::TRACE_Y, theme::TRACE_Z, theme::TRACE_W][a.min(3)])
-                    .unwrap_or(theme::TRACE);
+                    .map(|a| [theme::trace_x(), theme::trace_y(), theme::trace_z(), theme::trace_w()][a.min(3)])
+                    .unwrap_or(theme::trace());
                 (group, color)
             })
             .unzip();
@@ -1215,8 +1216,8 @@ fn render_pane(
             if doc.is_live() && doc.montage.is_none() && !doc.live_quality.is_empty() {
                 vis_src.iter().map(|&s| doc.live_quality.get(s).and_then(|q| match q.status() {
                     crate::dsp::quality::QualityStatus::Good => None,
-                    crate::dsp::quality::QualityStatus::Fair => Some(theme::WARN),
-                    crate::dsp::quality::QualityStatus::Bad  => Some(theme::ERROR),
+                    crate::dsp::quality::QualityStatus::Fair => Some(theme::warn()),
+                    crate::dsp::quality::QualityStatus::Bad  => Some(theme::error()),
                 })).collect()
             } else {
                 Vec::new()
@@ -1507,20 +1508,20 @@ fn audio_level_meter(ui: &mut egui::Ui, peak: f64) {
 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 12.0), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, 2.0, theme::SCROLL_TRACK);
+    p.rect_filled(rect, 2.0, theme::scroll_track());
     if frac > 0.0 {
         let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height()));
         // Green through most of the range, amber in the top ~6 dB (frac > ~0.85).
-        let col = if clip { theme::ERROR }
-                  else if frac > 0.85 { theme::ASR_CLEAN }
-                  else { theme::ACCENT };
+        let col = if clip { theme::error() }
+                  else if frac > 0.85 { theme::asr_clean() }
+                  else { theme::accent() };
         p.rect_filled(fill, 2.0, col);
     }
     // A persistent clip pip at the right edge.
     if clip {
         let pip = egui::Rect::from_min_size(
             egui::pos2(rect.right() - 4.0, rect.top()), egui::vec2(4.0, rect.height()));
-        p.rect_filled(pip, 2.0, theme::ERROR);
+        p.rect_filled(pip, 2.0, theme::error());
     }
     let txt = if peak <= 1e-6 { "−∞ dBFS".to_string() } else { format!("{db:.0} dBFS") };
     resp.on_hover_text(format!("Live audio level — {txt}{}", if clip { "  ·  CLIPPING" } else { "" }));
@@ -1553,13 +1554,13 @@ fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) ->
     let mut hit = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} SESSION", icon::LINK_SIMPLE))
-            .color(theme::ACCENT).strong());
+            .color(theme::accent()).strong());
         // Where this stream sits in the session — the reason its pane's time axis doesn't
         // start at zero.  Silent for the stream that anchors it.
         let origin = doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
         if origin.abs() > 1e-6 {
             ui.label(egui::RichText::new(format!("starts +{origin:.2} s"))
-                .small().color(theme::TEXT_MUTED))
+                .small().color(theme::text_muted()))
                 .on_hover_text("This stream began later than the session's first sample");
         }
         hit |= link_toggle(ui, view);
@@ -1597,24 +1598,24 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
 
     let mut hit = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::ERROR).strong());
+        ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::error()).strong());
         ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
-            .small().color(theme::TEXT_MUTED));
+            .small().num().color(theme::text_muted()));
 
         // Delivered rate, warned when it drifts >10% from nominal (the stream is not
         // keeping up, or is not what it claimed to be).
         if let Some(rate) = doc.live_rate {
             let off = sfreq > 0.0 && (rate - sfreq as f64).abs() > sfreq as f64 * 0.1;
             ui.label(egui::RichText::new(format!("· {rate:.0} Hz"))
-                .small()
-                .color(if off { theme::ERROR } else { theme::TEXT_MUTED }))
+                .small().num()
+                .color(if off { theme::error() } else { theme::text_muted() }))
                 .on_hover_text(format!(
                     "Measured throughput — the rate samples are actually arriving.\n\
                      Nominal: {sfreq:.0} Hz"));
         }
         // Lost samples — only shown once there are any, so a healthy link stays quiet.
         if lost > 0 {
-            ui.label(egui::RichText::new(format!("· {lost} lost")).small().color(theme::ERROR))
+            ui.label(egui::RichText::new(format!("· {lost} lost")).small().num().color(theme::error()))
                 .on_hover_text(
                     "Samples the stream never delivered.  Their time is still reserved, so\n\
                      the timeline stays correct; the trace breaks over the gap.");
@@ -1635,8 +1636,8 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 detail.push_str(&format!("{name}: {tag}\n"));
             }
             if bad + fair > 0 {
-                let col = if bad > 0 { theme::ERROR } else { theme::WARN };
-                ui.label(egui::RichText::new(format!("· {} poor", bad + fair)).small().color(col))
+                let col = if bad > 0 { theme::error() } else { theme::warn() };
+                ui.label(egui::RichText::new(format!("· {} poor", bad + fair)).small().num().color(col))
                     .on_hover_text(format!("Signal quality — struggling channels:\n{}", detail.trim_end()));
             }
         }
@@ -1720,18 +1721,18 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 let head  = doc.source.as_ref().map_or(0, |s| s.n_samples());
                 let start = doc.asr_calib_start.unwrap_or(head);
                 let secs  = head.saturating_sub(start) as f64 / fs;
-                (format!("calibrating… {secs:.0}s"), theme::WARN)
+                (format!("calibrating… {secs:.0}s"), theme::warn())
             } else if let Some(la) = &doc.asr_live {
                 if la.fitting {
                     // The model fit runs off-thread; the cleaned trace is briefly absent.
-                    ("fitting model…".to_string(), theme::WARN)
+                    ("fitting model…".to_string(), theme::warn())
                 } else {
-                    (format!("cleaning · ~{:.1}s behind", la.delay as f64 / fs), theme::TEXT_MUTED)
+                    (format!("cleaning · ~{:.1}s behind", la.delay as f64 / fs), theme::text_muted())
                 }
             } else {
-                ("not calibrated".to_string(), theme::TEXT_FAINT)
+                ("not calibrated".to_string(), theme::text_faint())
             };
-            ui.label(egui::RichText::new(txt).small().color(col));
+            ui.label(egui::RichText::new(txt).small().num().color(col));
         }
         // Audio monitor — only for a stream that actually carries audio.  A dBFS level
         // meter with clip indication is always shown; the play/volume controls need the
@@ -1771,7 +1772,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             }
         }
 
-        if ui.button(egui::RichText::new(format!("{}  Stop", icon::STOP)).color(theme::ERROR))
+        if ui.button(egui::RichText::new(format!("{}  Stop", icon::STOP)).color(theme::error()))
             .on_hover_text("Stop recording and reopen this stream as a file")
             .clicked()
         {
@@ -1781,7 +1782,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         // "Stop session" — end every stream of a multi-stream session at once.  Omitted for
         // a lone stream, where the plain Stop already ends the whole session.
         if let Some(sid) = view.link_group.filter(|s| session_multi.contains(s)) {
-            if ui.button(egui::RichText::new(format!("{}  Stop session", icon::STOP_CIRCLE)).color(theme::ERROR))
+            if ui.button(egui::RichText::new(format!("{}  Stop session", icon::STOP_CIRCLE)).color(theme::error()))
                 .on_hover_text("Stop every stream in this live session")
                 .clicked()
             {

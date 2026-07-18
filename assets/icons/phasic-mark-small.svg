@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="64" height="64" role="img" aria-labelledby="phasic-mark-small-title">
+  <title id="phasic-mark-small-title">Phasic</title>
+  <path d="M3 28 H12 C14.5 28 15.5 10 18.5 10 C21.5 10 22.5 21 25.5 25 C28.5 28.5 33 28 37 28"
+        fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+</svg>

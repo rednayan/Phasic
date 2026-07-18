@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-labelledby="phasic-icon-title">
+  <title id="phasic-icon-title">Phasic</title>
+  <rect width="64" height="64" rx="14" fill="#1B3A4B"/>
+  <g transform="translate(12 12)" fill="none" stroke-linecap="round">
+    <path d="M3 8 H22" stroke="#6E8C9B" stroke-width="3.2"/>
+    <path d="M3 17 H31" stroke="#6E8C9B" stroke-width="3.2"/>
+    <path d="M3 36 H17" stroke="#6E8C9B" stroke-width="3.2"/>
+    <path d="M3 27 H13 C15 27 16 13 18.5 13 C21 13 22 22 25 25.5 C27.5 27.5 31 27 37 27" stroke="#3FD1B0" stroke-width="3.8"/>
+  </g>
+</svg>

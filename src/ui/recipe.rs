@@ -193,7 +193,7 @@ pub(crate) fn body(
     let rect = ui.available_rect_before_wrap();
     let bg = ui.interact(rect, ui.id().with("recipe_canvas"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::SURFACE);
+    painter.rect_filled(rect, 0.0, theme::surface());
 
     // Pan/zoom → the inner transform (translation = pan, scaling = zoom); the outer
     // translation shifts canvas-space into the pane's screen position.
@@ -307,7 +307,7 @@ fn header(ui: &mut egui::Ui, recipe: &Recipe, name: &mut String, auto: &mut bool
             .on_hover_text("Load a recipe from a .json file").clicked() { res.load = true; }
         // Auto-arrange highlights when active; clicking re-flows the grid to the pane.
         let tidy = egui::RichText::new(format!("{}  Auto-arrange", icon::SQUARES_FOUR));
-        let tidy = if *auto { tidy.color(theme::ACCENT_ACTIVE) } else { tidy };
+        let tidy = if *auto { tidy.color(theme::accent_active()) } else { tidy };
         if ui.button(tidy).on_hover_text("Re-flow the nodes into a grid that fits the pane").clicked() {
             *auto = true;
         }
@@ -336,8 +336,8 @@ fn node_ui(
     ui.set_clip_rect(clip);          // keep the node inside the canvas (no bleed)
     ui.set_max_width(NODE_W);
     let frame = egui::Frame::none()
-        .fill(if dim { theme::PANEL } else { theme::SURFACE })
-        .stroke(Stroke::new(1.0, if dim { theme::BORDER } else { theme::BORDER_STRONG }))
+        .fill(if dim { theme::panel() } else { theme::surface() })
+        .stroke(Stroke::new(1.0, if dim { theme::border() } else { theme::border_strong() }))
         .rounding(egui::Rounding::same(4.0))
         .shadow(egui::epaint::Shadow {
             offset: vec2(0.0, 2.0), blur: 10.0, spread: 0.0,
@@ -361,7 +361,7 @@ fn node_ui(
 /// Returns the handle's drag response.
 fn node_titlebar(ui: &mut egui::Ui, node: Node, recipe: &Recipe, dim: bool, res: &mut RecipeResult) -> egui::Response {
     egui::Frame::none()
-        .fill(if dim { theme::BG } else { theme::ACCENT_WEAK })
+        .fill(if dim { theme::bg() } else { theme::accent_weak() })
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
         .rounding(egui::Rounding { nw: 4.0, ne: 4.0, sw: 0.0, se: 0.0 })
         .show(ui, |ui| {
@@ -395,7 +395,7 @@ fn node_titlebar(ui: &mut egui::Ui, node: Node, recipe: &Recipe, dim: bool, res:
                 let reserve = if node == Node::Filters { 62.0 } else { 0.0 };
                 let avail = (ui.available_width() - reserve).max(24.0);
                 let (r, drag) = ui.allocate_exact_size(vec2(avail, theme::CONTROL_H), Sense::drag());
-                let tcol = if dim { theme::TEXT_MUTED } else { theme::ACCENT_ACTIVE };
+                let tcol = if dim { theme::text_muted() } else { theme::accent_active() };
                 ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, node_title(node),
                     egui::TextStyle::Body.resolve(ui.style()), tcol);
                 if drag.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
@@ -548,7 +548,7 @@ fn filters_body(
         for (idx, f) in recipe.filters.iter().enumerate() {
             let row = ui.horizontal(|ui| {
                 let handle = ui.add(egui::Label::new(
-                    egui::RichText::new(icon::DOTS_SIX_VERTICAL).color(theme::TEXT_FAINT))
+                    egui::RichText::new(icon::DOTS_SIX_VERTICAL).color(theme::text_faint()))
                     .sense(Sense::drag()));
                 handle.dnd_set_drag_payload(idx);
                 let mut on = f.enabled;
@@ -556,7 +556,7 @@ fn filters_body(
                 let text = if f.enabled {
                     egui::RichText::new(describe(&f.kind))
                 } else {
-                    egui::RichText::new(describe(&f.kind)).color(theme::TEXT_MUTED).strikethrough()
+                    egui::RichText::new(describe(&f.kind)).color(theme::text_muted()).strikethrough()
                 };
                 if ui.selectable_label(selected == Some(idx), text).clicked() {
                     res.filter_select = Some(idx);
@@ -570,7 +570,7 @@ fn filters_body(
             if let (Some(p), Some(_)) = (ptr, resp.dnd_hover_payload::<usize>()) {
                 let before = p.y < rect.center().y;
                 let y = if before { rect.top() } else { rect.bottom() };
-                ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, theme::ACCENT));
+                ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, theme::accent()));
                 if let Some(from) = resp.dnd_release_payload::<usize>() {
                     let to = if before { idx } else { idx + 1 };
                     res.filter_reorder = Some((*from, to));
@@ -600,7 +600,7 @@ fn draw_grid(painter: &egui::Painter, transform: TSTransform, screen: Rect, zoom
     while x <= region.right() {
         let mut y = (region.top() / step).floor() * step;
         while y <= region.bottom() {
-            painter.circle_filled(transform * pos2(x, y), 0.9, theme::BORDER);
+            painter.circle_filled(transform * pos2(x, y), 0.9, theme::border());
             y += step;
         }
         x += step;
@@ -613,7 +613,7 @@ fn draw_grid(painter: &egui::Painter, transform: TSTransform, screen: Rect, zoom
 /// (target to the left — the row-break, or a node dragged back) drops into the row
 /// gutter and arrives horizontally into the input pin, instead of a long diagonal.
 fn wire(painter: &egui::Painter, from: Pos2, to: Pos2, on: bool, zoom: f32) {
-    let col = if on { theme::ACCENT } else { theme::BORDER_STRONG };
+    let col = if on { theme::accent() } else { theme::border_strong() };
     let stroke = Stroke::new(2.0 * zoom, col);
     let pts = if to.x >= from.x - 1.0 {
         // forward: control handles pushed horizontally toward each other
@@ -727,7 +727,7 @@ fn filter_editor(
     }
 
     ui.add_space(theme::space::XS);
-    if ui.button(egui::RichText::new(format!("{}  Delete filter", icon::TRASH)).color(theme::ERROR)).clicked() {
+    if ui.button(egui::RichText::new(format!("{}  Delete filter", icon::TRASH)).color(theme::error())).clicked() {
         res.filter_delete = Some(idx);
     }
 }

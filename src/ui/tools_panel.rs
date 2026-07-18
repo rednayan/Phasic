@@ -132,7 +132,7 @@ pub fn show(
             // egui paints the panel frame only out to the content width, so any
             // surplus would show the (black) window backdrop.  Paint the whole
             // panel rect first; sections draw on top.
-            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANEL);
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::panel());
             // Close bar: a trailing ✕ that hides the whole panel without
             // touching which sections are selected (mirrors the left panel's
             // close affordance).  Sits above the stacked sections.
@@ -280,19 +280,19 @@ fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, open: bool, status
 
     // Measure so the caret + glyph + title read as one centered group.
     let measure = |s: &str, f: &egui::FontId|
-        ui.fonts(|fo| fo.layout_no_wrap(s.to_owned(), f.clone(), theme::TEXT).size().x);
+        ui.fonts(|fo| fo.layout_no_wrap(s.to_owned(), f.clone(), theme::text_primary()).size().x);
     let (cw, gw, tw) = (measure(caret, &font_t), measure(glyph, &font_g), measure(title, &font_t));
     const GAP: f32 = 6.0;
 
     let cy = rect.center().y;
     let mut x = rect.center().x - (cw + GAP + gw + GAP + tw) / 2.0;
     // Subtle click affordance without a filled strip: the title brightens on hover.
-    let title_col = if resp.hovered() { theme::TEXT } else { theme::TEXT_MUTED };
+    let title_col = if resp.hovered() { theme::text_primary() } else { theme::text_muted() };
 
     let p = ui.painter();
-    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, caret, font_t.clone(), theme::TEXT_FAINT);
+    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, caret, font_t.clone(), theme::text_faint());
     x += cw + GAP;
-    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font_g, theme::ACCENT);
+    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font_g, theme::accent());
     x += gw + GAP;
     p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, title, font_t, title_col);
 

@@ -51,6 +51,10 @@ rustfft    = "6"
 # XML reader for XDF stream headers (src/io/xdf/header.rs).  Not optional: an XDF file
 # must parse with no features on, and liblsl's own XML walker is behind the `lsl` gate.
 roxmltree  = "0.20"
+# Pure-Rust SVG rasteriser for the window/taskbar icon (src/ui/window_icon.rs), run
+# once at startup.  `default-features = false` drops text + raster-image support (the
+# brand marks are plain vector paths), which slims the dependency tree considerably.
+resvg      = { version = "0.44", default-features = false }
 # Lab Streaming Layer bindings for real-time ingest — optional, behind the `lsl`
 # feature (see [features]).  Vendors + static-links liblsl via CMake at build time.
 lsl        = { version = "0.1", optional = true }

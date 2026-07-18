@@ -32,6 +32,8 @@ pub struct ToolbarState<'a> {
     pub session_live: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
+    /// Current light/dark preference — drives the theme toggle's icon & tooltip.
+    pub theme_mode: theme::ThemeMode,
 }
 
 pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
@@ -76,7 +78,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 }
                 if !s.recent.is_empty() {
                     ui.menu_button(icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
-                        ui.label(egui::RichText::new("Recent files").color(theme::TEXT_FAINT).small());
+                        ui.label(egui::RichText::new("Recent files").color(theme::text_faint()).small());
                         for (i, path) in s.recent.iter().enumerate() {
                             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                             if ui.button(name).on_hover_text(path.display().to_string()).clicked() {
@@ -100,6 +102,18 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 // Built right-to-left, so each cluster is written in reverse and
                 // reads left→right as: Zoom · Pan · Amp · Ch …
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Theme toggle — cycles Auto → Light → Dark.  Rightmost, and
+                    // always shown (independent of an open file).
+                    let (glyph, tip) = match s.theme_mode {
+                        theme::ThemeMode::Auto  => (icon::CIRCLE_HALF, "Theme: Auto (follows system) — click for Light"),
+                        theme::ThemeMode::Light => (icon::SUN,         "Theme: Light — click for Dark"),
+                        theme::ThemeMode::Dark  => (icon::MOON,        "Theme: Dark — click for Auto"),
+                    };
+                    if ui.add(egui::Button::new(glyph).frame(false)).on_hover_text(tip).clicked() {
+                        cmd.cycle_theme = true;
+                    }
+                    ui.separator();
+
                     // Export the focused document to a new file.
                     if s.has_file {
                         ui.separator();
@@ -108,7 +122,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             ui.add_enabled(false, egui::Button::new(format!("{}  Export", icon::EXPORT)));
                         } else {
                             let label = egui::RichText::new(format!("{}  Export", icon::EXPORT));
-                            let label = if s.dirty { label.color(theme::ACCENT) } else { label };
+                            let label = if s.dirty { label.color(theme::accent()) } else { label };
                             if ui.button(label).on_hover_text("Export to a new file").clicked() {
                                 cmd.save = true;
                             }

@@ -129,7 +129,7 @@ pub fn draw(
                 pui.polygon(poly);
                 pui.text(Text::new(
                     PlotPoint::new((lo + hi) * 0.5, y_hi),
-                    egui::RichText::new(*label).color(super::theme::TEXT_FAINT).small(),
+                    egui::RichText::new(*label).color(super::theme::text_faint()).small(),
                 ));
             }
 

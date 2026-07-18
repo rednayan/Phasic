@@ -44,10 +44,10 @@ pub fn draw(
     let to_screen = |p: [f32; 2]| egui::pos2(center.x + p[0] * r, center.y - p[1] * r);
 
     if markers.is_empty() {
-        painter.circle_stroke(center, r, egui::Stroke::new(1.5, theme::TEXT_FAINT));
+        painter.circle_stroke(center, r, egui::Stroke::new(1.5, theme::text_faint()));
         painter.text(center, egui::Align2::CENTER_CENTER,
             "No channels with standard 10-20 positions",
-            egui::FontId::proportional(theme::text::BODY), theme::TEXT_FAINT);
+            egui::FontId::proportional(theme::text::BODY), theme::text_faint());
         return None;
     }
 
@@ -75,26 +75,26 @@ pub fn draw(
     }
 
     // ── Head outline: disc, nose, ears.
-    super::scalp::head_outline(&painter, center, r, egui::Stroke::new(1.5, theme::TEXT), true);
+    super::scalp::head_outline(&painter, center, r, egui::Stroke::new(1.5, theme::text_primary()), true);
 
     // ── Electrode markers (selected one ringed) + labels.
     for m in markers {
         let p = to_screen(m.pos);
         let sel = selected == Some(m.ch);
-        painter.circle_filled(p, if sel { 3.5 } else { 2.5 }, theme::TEXT);
-        painter.circle_stroke(p, if sel { 3.5 } else { 2.5 }, egui::Stroke::new(1.0, theme::PANEL));
+        painter.circle_filled(p, if sel { 3.5 } else { 2.5 }, theme::text_primary());
+        painter.circle_stroke(p, if sel { 3.5 } else { 2.5 }, egui::Stroke::new(1.0, theme::panel()));
         if sel {
-            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::ACCENT));
+            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
         }
         painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM,
-            &m.label, egui::FontId::proportional(theme::text::SMALL - 1.0), theme::TEXT_MUTED);
+            &m.label, egui::FontId::proportional(theme::text::SMALL - 1.0), theme::text_muted());
     }
 
     // ── Selected-electrode read-out (top-left).
     if let Some(m) = selected.and_then(|s| markers.iter().find(|m| m.ch == s)) {
         painter.text(egui::pos2(avail.left(), avail.top()), egui::Align2::LEFT_TOP,
             format!("{}  {:+.1} µV", m.label, m.value),
-            egui::FontId::proportional(theme::text::BODY), theme::TEXT);
+            egui::FontId::proportional(theme::text::BODY), theme::text_primary());
     }
 
     // ── Colour bar (right edge) with domain labels.
@@ -112,17 +112,17 @@ pub fn draw(
         let col = if signed { super::chart::diverging(2.0 * mid - 1.0) } else { super::chart::sequential(mid) };
         painter.rect_filled(seg, 0.0, col);
     }
-    painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::TEXT_FAINT));
-    let font = egui::FontId::proportional(theme::text::SMALL - 1.0);
+    painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::text_faint()));
+    let num = theme::num_font(theme::text::SMALL - 1.0);
     painter.text(egui::pos2(bar.left() - 3.0, bar.top()), egui::Align2::RIGHT_TOP,
-        format!("{dom_hi:.0}"), font.clone(), theme::TEXT_MUTED);
+        format!("{dom_hi:.0}"), num.clone(), theme::text_muted());
     painter.text(egui::pos2(bar.left() - 3.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,
-        format!("{dom_lo:.0}µV"), font, theme::TEXT_MUTED);
+        format!("{dom_lo:.0}µV"), num, theme::text_muted());
 
     if n_unplaced > 0 {
         painter.text(egui::pos2(avail.left(), avail.bottom()), egui::Align2::LEFT_BOTTOM,
             format!("{n_unplaced} channel(s) without a standard position"),
-            egui::FontId::proportional(theme::text::SMALL), theme::TEXT_FAINT);
+            egui::FontId::proportional(theme::text::SMALL), theme::text_faint());
     }
 
     // ── Hit-test a click against the nearest electrode.

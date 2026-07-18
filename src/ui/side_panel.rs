@@ -163,7 +163,7 @@ pub fn show(
             // stacked sections) would leave the surplus showing the black window
             // backdrop.  Mirrors the right tools panel's fix.
             ui.set_min_width(ui.max_rect().width());
-            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::PANEL);
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::panel());
 
             // Datasets — only when at least one is registered.  Sits above Files.
             if !data.datasets.is_empty() {
@@ -250,7 +250,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
         egui::Button::new(
             egui::RichText::new(format!("{caret}  {title}"))
                 .size(theme::text::SMALL)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         )
         .frame(false),
     );
@@ -295,7 +295,7 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                     let note = |ui: &mut egui::Ui, text: &str| {
                         ui.add_space(2.0);
                         ui.add(egui::Label::new(
-                            egui::RichText::new(text).small().color(theme::TEXT_FAINT),
+                            egui::RichText::new(text).small().color(theme::text_faint()),
                         ).wrap());
                     };
                     if recs.is_empty() {
@@ -333,16 +333,16 @@ fn recording_row(
         if r.supported { egui::Sense::click() } else { egui::Sense::hover() },
     );
     if r.open {
-        ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
+        ui.painter().rect_filled(rect, theme::RADIUS, theme::accent_weak());
     } else if r.supported && resp.hovered() {
-        ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+        ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
     }
     let color = if !r.supported {
-        theme::TEXT_FAINT
+        theme::text_faint()
     } else if r.open {
-        theme::ACCENT
+        theme::accent()
     } else {
-        theme::TEXT
+        theme::text_primary()
     };
     let label = if r.label.is_empty() { "eeg" } else { r.label };
     ui.painter().text(
@@ -359,7 +359,7 @@ fn recording_row(
             egui::Align2::RIGHT_CENTER,
             format!(".{}", r.ext),
             egui::FontId::proportional(theme::text::SMALL),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     if r.supported {
@@ -390,14 +390,14 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                 );
                 let sel = i == data.active_file;
                 if sel {
-                    ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::accent_weak());
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
                 }
                 let mut x = rect.left() + 6.0;
                 let cy = rect.center().y;
                 if f.dirty {
-                    ui.painter().circle_filled(egui::pos2(x + 3.0, cy), 3.5, theme::ACCENT);
+                    ui.painter().circle_filled(egui::pos2(x + 3.0, cy), 3.5, theme::accent());
                     x += 12.0;
                 }
                 // Format tag, right-aligned and faint, like the dataset browser's rows.
@@ -413,15 +413,15 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                     let galley = ui.painter().layout_no_wrap(
                         f.format.to_string(),
                         egui::FontId::proportional(theme::text::SMALL),
-                        theme::TEXT_FAINT,
+                        theme::text_faint(),
                     );
                     let w = galley.size().x;
                     ui.painter().galley(
                         egui::pos2(rect.right() - 6.0 - w, cy - galley.size().y * 0.5),
-                        galley, theme::TEXT_FAINT);
+                        galley, theme::text_faint());
                     w + 12.0
                 };
-                let color = if f.failed { theme::ERROR } else { theme::TEXT };
+                let color = if f.failed { theme::error() } else { theme::text_primary() };
                 // `max(x)` because a narrow sidebar can leave less room than the tag needs, and
                 // an inverted rect clips the name away entirely rather than merely truncating.
                 let clip = egui::Rect::from_min_max(
@@ -460,7 +460,7 @@ fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePa
             egui::Sense::click(),
         );
         if resp.hovered() {
-            ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+            ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
         }
         let cy = rect.center().y;
         ui.painter().text(
@@ -468,14 +468,14 @@ fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePa
             egui::Align2::LEFT_CENTER,
             format!("{}  {}", row.icon, row.name),
             egui::FontId::proportional(theme::text::BODY),
-            if row.active { theme::ACCENT } else { theme::TEXT },
+            if row.active { theme::accent() } else { theme::text_primary() },
         );
         ui.painter().text(
             egui::pos2(rect.right() - 6.0, cy),
             egui::Align2::RIGHT_CENTER,
             &row.summary,
             egui::FontId::proportional(theme::text::SMALL),
-            if row.active { theme::ACCENT } else { theme::TEXT_FAINT },
+            if row.active { theme::accent() } else { theme::text_faint() },
         );
         if resp.on_hover_text(format!("Edit {}", row.name.to_lowercase())).clicked() {
             res.toggle_processing = Some(row.tool);
@@ -493,7 +493,7 @@ fn channels_body(
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     if data.channels.is_empty() {
         ui.add_space(theme::space::SM);
-        ui.label(egui::RichText::new("No file focused.").color(theme::TEXT_FAINT).small());
+        ui.label(egui::RichText::new("No file focused.").color(theme::text_faint()).small());
         return;
     }
 
@@ -506,7 +506,7 @@ fn channels_body(
         {
             res.channel_set_all = Some(true);
         }
-        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+        ui.label(egui::RichText::new("·").color(theme::text_faint()));
         if ui
             .add_enabled(visible_n > 0, egui::Button::new("Hide all").frame(false))
             .clicked()
@@ -516,7 +516,7 @@ fn channels_body(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("{visible_n}/{}", data.channels.len()))
-                    .color(theme::TEXT_FAINT)
+                    .color(theme::text_faint())
                     .small(),
             );
         });
@@ -550,11 +550,11 @@ fn channels_body(
                     egui::Sense::click_and_drag(),
                 );
                 if row.on_screen {
-                    ui.painter().rect_filled(rect, theme::RADIUS, theme::ACCENT_WEAK);
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::accent_weak());
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, theme::RADIUS, theme::BG);
+                    ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
                 }
-                let color = if row.visible { theme::TEXT } else { theme::TEXT_FAINT };
+                let color = if row.visible { theme::text_primary() } else { theme::text_faint() };
                 ui.painter().text(
                     egui::pos2(rect.left() + 6.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -577,7 +577,7 @@ fn channels_body(
                 ) {
                     let before = p.y < rect.center().y;
                     let y = if before { rect.top() } else { rect.bottom() };
-                    ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, theme::ACCENT));
+                    ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, theme::accent()));
                     if let Some(from) = resp.dnd_release_payload::<usize>() {
                         let to = if before { i } else { i + 1 };
                         res.channel_reorder = Some((*from, to));

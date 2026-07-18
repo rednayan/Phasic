@@ -107,6 +107,8 @@ const SYNC_BYTES: usize = 4 << 20;
 const RECENT_KEY: &str = "recent_files";
 /// Storage key for the persisted sidebar collapsed state ("1" / "0").
 const SIDEBAR_KEY: &str = "sidebar_collapsed";
+/// Storage key for the persisted theme preference ("auto" / "light" / "dark").
+const THEME_KEY: &str = "theme_mode";
 
 pub(crate) enum LoadMsg {
     /// An opened signal source (BDF or XDF).  The overview is built afterwards
@@ -156,6 +158,13 @@ pub struct App {
     pub(crate) show_annotations: bool,
     /// Whether the left inspector panel is hidden (persisted).
     pub(crate) sidebar_collapsed: bool,
+    /// Light/dark preference (persisted).  Resolved to a concrete ground each
+    /// frame by [`sync_theme`](App::sync_theme) — `Auto` follows the OS.
+    pub(crate) theme_mode: crate::ui::theme::ThemeMode,
+    /// The ground currently pushed into `egui::Style` — so `sync_theme` only
+    /// rebuilds the style when the resolved ground actually changes.  Not
+    /// persisted (recomputed from `theme_mode` + OS at startup).
+    pub(crate) theme_applied: Option<bool>,
     /// Whether the right tools panel is hidden.  Independent of the `show_*`
     /// flags: the user can hide the panel with its ✕ while keeping their
     /// processing steps selected, and any step click re-opens it.
@@ -359,6 +368,8 @@ impl Default for App {
             show_info: false,
             show_annotations: false,
             sidebar_collapsed: false,
+            theme_mode: crate::ui::theme::ThemeMode::default(),
+            theme_applied: None,
             tools_panel_collapsed: false,
             sections: side_panel::Sections::default(),
             tool_sections: crate::ui::tools_panel::ToolSections::default(),
@@ -436,6 +447,20 @@ struct FocusInfo {
     dirty: bool,
 }
 
+impl App {
+    /// Resolve [`theme_mode`](App::theme_mode) to a concrete ground and, if it
+    /// changed since last frame (mode switched, or the OS flipped under `Auto`),
+    /// rebuild `egui::Style`.  Cheap on the common path — one atomic read and an
+    /// `Option<bool>` compare — so it's safe to call every frame.
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let dark = self.theme_mode.is_dark(ctx);
+        if self.theme_applied != Some(dark) {
+            crate::ui::theme::apply(ctx, dark);
+            self.theme_applied = Some(dark);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(RECENT_KEY, self.recent_blob());
@@ -443,9 +468,11 @@ impl eframe::App for App {
             SIDEBAR_KEY,
             if self.sidebar_collapsed { "1" } else { "0" }.to_string(),
         );
+        storage.set_string(THEME_KEY, self.theme_mode.as_key().to_string());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
         self.poll_background(ctx);
 
         let toolbar_cmd = self.show_toolbar(ctx);
@@ -1260,6 +1287,7 @@ impl App {
                 in_session: self.focused_multi_session().is_some(),
                 session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
                 recent: &self.recent,
+                theme_mode: self.theme_mode,
             },
         )
     }
@@ -1282,6 +1310,11 @@ impl App {
         }
         if cmd.toggle_sidebar {
             self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+        if cmd.cycle_theme {
+            // `sync_theme` (top of `update`) picks up the change and rebuilds the
+            // style; persisted on the next `save`.
+            self.theme_mode = self.theme_mode.next();
         }
         if cmd.save {
             self.request_export();
@@ -1715,7 +1748,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("Open a .bdf, .edf, or .xdf file to get started.")
                             .size(crate::ui::theme::text::PLACEHOLDER)
-                            .color(crate::ui::theme::TEXT_FAINT),
+                            .color(crate::ui::theme::text_faint()),
                     );
                 });
             });
@@ -2123,7 +2156,7 @@ impl App {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     if let Some(e) = self.save_error.as_deref() {
-                        ui.colored_label(crate::ui::theme::ERROR, e);
+                        ui.colored_label(crate::ui::theme::error(), e);
                     }
                 });
             if !open {
@@ -2194,7 +2227,7 @@ impl App {
                 ui.label(egui::RichText::new(
                     "Assign what each channel is.  Leave the unit blank to use the kind's \
                      default; type the real unit (e.g. mg) to record it at full precision.")
-                    .small().color(theme::TEXT_MUTED));
+                    .small().color(theme::text_muted()));
                 ui.add_space(theme::space::SM);
 
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -2202,7 +2235,7 @@ impl App {
                         .striped(true).show(ui, |ui| {
                         for (src, name, kind, u, overridden) in &rows {
                             ui.label(egui::RichText::new(name).color(
-                                if *overridden { theme::ACCENT } else { theme::TEXT }));
+                                if *overridden { theme::accent() } else { theme::text_primary() }));
 
                             egui::ComboBox::from_id_salt(("chkind", src))
                                 .selected_text(kind_name(*kind))
@@ -2309,11 +2342,11 @@ impl App {
                 // ── Header: title + stream count, Refresh on the right ────────────
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Live streams")
-                        .size(theme::text::HEADING).strong().color(theme::TEXT));
+                        .size(theme::text::HEADING).strong().color(theme::text_primary()));
                     if let Ok(streams) = &self.lsl_streams {
                         if !streams.is_empty() {
                             ui.label(egui::RichText::new(format!("({})", streams.len()))
-                                .color(theme::TEXT_FAINT));
+                                .color(theme::text_faint()));
                         }
                     }
                     let scanning = self.lsl_resolving.is_some();
@@ -2326,7 +2359,7 @@ impl App {
                     });
                 });
                 ui.label(egui::RichText::new("Lab Streaming Layer sources on the network")
-                    .small().color(theme::TEXT_MUTED));
+                    .small().color(theme::text_muted()));
                 ui.add_space(theme::space::XS);
                 ui.separator();
                 ui.add_space(theme::space::XS);
@@ -2365,9 +2398,9 @@ impl App {
                     }
                 }
                 match &self.lsl_streams {
-                    Err(e) => lsl_state_note(ui, icon::WARNING_CIRCLE, theme::ERROR, e),
+                    Err(e) => lsl_state_note(ui, icon::WARNING_CIRCLE, theme::error(), e),
                     Ok(streams) if streams.is_empty() => lsl_state_note(
-                        ui, icon::WIFI_SLASH, theme::TEXT_FAINT,
+                        ui, icon::WIFI_SLASH, theme::text_faint(),
                         "No streams found. Start an LSL source, then Refresh.",
                     ),
                     Ok(streams) => {
@@ -2412,7 +2445,7 @@ impl App {
                             }
                             if picked.len() > 1 {
                                 ui.label(egui::RichText::new("→ one session, shared clock")
-                                    .small().color(theme::TEXT_MUTED));
+                                    .small().color(theme::text_muted()));
                             }
                         });
                     }
@@ -2472,7 +2505,7 @@ impl App {
                                     if ui.button("Choose folder…").clicked() { pick_folder = true; }
                                     let f = batch.flat_dir.as_ref()
                                         .map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into());
-                                    ui.label(egui::RichText::new(f).small().color(theme::TEXT_MUTED));
+                                    ui.label(egui::RichText::new(f).small().color(theme::text_muted()));
                                 });
                             }
                             let pipeline = crate::app::batch::sanitize(&batch.pipeline_buf);
@@ -2483,7 +2516,7 @@ impl App {
                                     .unwrap_or_else(|| "(choose a folder)".into())
                             };
                             ui.add_space(theme::space::XS);
-                            ui.label(egui::RichText::new(preview).small().color(theme::TEXT_MUTED));
+                            ui.label(egui::RichText::new(preview).small().color(theme::text_muted()));
                             ui.add_space(theme::space::MD);
                             ui.horizontal(|ui| {
                                 let ready = batch.derivatives || batch.flat_dir.is_some();
@@ -2503,12 +2536,12 @@ impl App {
                                     ui.horizontal(|ui| {
                                         match &s.result {
                                             Ok(_)  => ui.colored_label(ok_color, "✓"),
-                                            Err(_) => ui.colored_label(theme::ERROR, "✗"),
+                                            Err(_) => ui.colored_label(theme::error(), "✗"),
                                         };
                                         ui.label(egui::RichText::new(&s.name).small());
                                     });
                                     if let Err(e) = &s.result {
-                                        ui.label(egui::RichText::new(format!("    {e}")).small().color(theme::ERROR));
+                                        ui.label(egui::RichText::new(format!("    {e}")).small().color(theme::error()));
                                     }
                                 }
                             });
@@ -2519,7 +2552,7 @@ impl App {
                                 ui.label(egui::RichText::new(format!("Done — {ok} ok, {bad} failed.")).strong());
                                 if ui.button("Close").clicked() { close = true; }
                             } else {
-                                ui.label(egui::RichText::new("Processing…").color(theme::TEXT_MUTED));
+                                ui.label(egui::RichText::new("Processing…").color(theme::text_muted()));
                             }
                         }
                     }
@@ -3184,8 +3217,8 @@ fn rest_label(e: &crate::io::bids::Entities) -> String {
 fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: &mut bool) {
     use crate::ui::theme;
     egui::Frame::none()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
@@ -3193,13 +3226,13 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(egui::RichText::new(&s.name)
-                        .size(theme::text::BODY).strong().color(theme::TEXT));
+                        .size(theme::text::BODY).strong().color(theme::text_primary()));
                     let meta = if s.sfreq > 0.0 {
                         format!("{}  ·  {:.0} Hz  ·  {} ch", s.stream_type, s.sfreq, s.n_channels())
                     } else {
                         format!("{}  ·  irregular", s.stream_type)
                     };
-                    ui.label(egui::RichText::new(meta).small().color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(meta).small().color(theme::text_muted()));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Only continuous (rate-bearing) streams can be ingested as a signal.
@@ -3207,7 +3240,7 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
                         ui.checkbox(selected, "")
                             .on_hover_text("Select to record — check several to capture them as one session");
                     } else {
-                        ui.label(egui::RichText::new("markers").small().color(theme::TEXT_FAINT));
+                        ui.label(egui::RichText::new("markers").small().color(theme::text_faint()));
                     }
                 });
             });
@@ -3222,8 +3255,8 @@ fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
     use crate::ui::theme;
     let mut changed = false;
     egui::Frame::none()
-        .fill(theme::SURFACE)
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
@@ -3231,9 +3264,9 @@ fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(egui::RichText::new(&s.name)
-                        .size(theme::text::BODY).strong().color(theme::TEXT));
+                        .size(theme::text::BODY).strong().color(theme::text_primary()));
                     ui.label(egui::RichText::new(format!("{}  ·  markers", s.stream_type))
-                        .small().color(theme::TEXT_MUTED));
+                        .small().color(theme::text_muted()));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     changed = ui.checkbox(selected, "")
@@ -3252,7 +3285,7 @@ fn lsl_state_note(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, msg: &st
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(glyph).size(28.0).color(color.gamma_multiply(0.8)));
         ui.add_space(theme::space::SM);
-        ui.label(egui::RichText::new(msg).color(theme::TEXT_MUTED));
+        ui.label(egui::RichText::new(msg).color(theme::text_muted()));
     });
     ui.add_space(theme::space::LG);
 }
@@ -3263,15 +3296,15 @@ fn lsl_unavailable_note(ui: &mut egui::Ui) {
     use egui_phosphor::regular as icon;
     ui.add_space(theme::space::SM);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(icon::WARNING).size(18.0).color(theme::WARN));
+        ui.label(egui::RichText::new(icon::WARNING).size(18.0).color(theme::warn()));
         ui.label(egui::RichText::new("Built without live-streaming support")
-            .strong().color(theme::TEXT));
+            .strong().color(theme::text_primary()));
     });
     ui.add_space(theme::space::XS);
     ui.label(egui::RichText::new(
         "Rebuild with `cargo run --features lsl` to resolve and stream live Lab Streaming \
          Layer sources (needs CMake + a C++ toolchain).")
-        .small().color(theme::TEXT_MUTED));
+        .small().color(theme::text_muted()));
 }
 
 /// Path a live session records to: a uniquely-named `.xdf` in the OS temp dir.

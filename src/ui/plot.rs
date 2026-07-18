@@ -127,7 +127,7 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new(format!("Error: {msg}"))
-                        .color(theme::ERROR)
+                        .color(theme::error())
                         .size(theme::text::CHANNEL),
                 );
             });
@@ -141,7 +141,7 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
                     ui.label(
                         egui::RichText::new("Open a .bdf or .xdf file to get started.")
                             .size(theme::text::PLACEHOLDER)
-                            .color(theme::TEXT_FAINT),
+                            .color(theme::text_faint()),
                     );
                 });
             }
@@ -179,15 +179,15 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
 
     // ── Backgrounds + gutter separator ────────────────────────────────────────
     let bg = ui.painter_at(full);
-    bg.rect_filled(labels_rect, 0.0, theme::PANEL);
-    bg.rect_filled(plot_rect, 0.0, theme::SURFACE);
-    bg.rect_filled(axis_rect, 0.0, theme::AXIS_BG);
+    bg.rect_filled(labels_rect, 0.0, theme::panel());
+    bg.rect_filled(plot_rect, 0.0, theme::surface());
+    bg.rect_filled(axis_rect, 0.0, theme::axis_bg());
     bg.line_segment(
         [
             egui::pos2(mid_left, full.top()),
             egui::pos2(mid_left, full.bottom()),
         ],
-        egui::Stroke::new(theme::BORDER_W, theme::BORDER),
+        egui::Stroke::new(theme::BORDER_W, theme::border()),
     );
 
     // ── Plot + axis + annotations ─────────────────────────────────────────────
@@ -212,7 +212,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 egui::Align2::RIGHT_CENTER,
                 name,
                 egui::FontId::proportional(theme::text::CHANNEL),
-                s.vis_color.get(k).copied().unwrap_or(theme::TEXT),
+                s.vis_color.get(k).copied().unwrap_or(theme::text_primary()),
             );
             // Live signal-quality dot at the gutter's left edge — only for a struggling channel
             // (healthy rows carry no dot, so the gutter stays quiet).
@@ -236,7 +236,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 egui::Align2::LEFT_CENTER,
                 g.to_uppercase(),
                 egui::FontId::proportional(theme::text::SMALL - 1.0),
-                theme::GROUP_LABEL,
+                theme::group_label(),
             );
         }
     }
@@ -287,7 +287,7 @@ fn draw_plot(
         let x_a = to_px_x(cs).clamp(l, r);
         let x_b = to_px_x(ce).clamp(l, r);
         if x_b > x_a {
-            let fill = if s.calib_active { theme::CALIB_BAND_ACTIVE } else { theme::CALIB_BAND };
+            let fill = if s.calib_active { theme::calib_band_active() } else { theme::calib_band() };
             painter.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(x_a, plot_rect.top()), egui::pos2(x_b, plot_rect.bottom())),
                 0.0, fill,
@@ -295,11 +295,11 @@ fn draw_plot(
             if s.calib_active {
                 painter.line_segment(
                     [egui::pos2(x_a, plot_rect.top()), egui::pos2(x_a, plot_rect.bottom())],
-                    egui::Stroke::new(1.0, theme::CALIB_EDGE));
+                    egui::Stroke::new(1.0, theme::calib_edge()));
                 painter.text(
                     egui::pos2(x_a + 4.0, plot_rect.top() + 3.0),
                     egui::Align2::LEFT_TOP, "CALIBRATING",
-                    egui::FontId::proportional(theme::text::TICK), theme::CALIB_EDGE);
+                    egui::FontId::proportional(theme::text::TICK), theme::calib_edge());
             }
         }
     }
@@ -321,21 +321,21 @@ fn draw_plot(
                 egui::pos2(px, plot_rect.top()),
                 egui::pos2(px, plot_rect.bottom()),
             ],
-            egui::Stroke::new(0.75, theme::GRID),
+            egui::Stroke::new(0.75, theme::grid()),
         );
         painter.line_segment(
             [
                 egui::pos2(px, axis_rect.top()),
                 egui::pos2(px, axis_rect.top() + 5.0),
             ],
-            egui::Stroke::new(1.0, theme::TICK),
+            egui::Stroke::new(1.0, theme::tick()),
         );
         painter.text(
             egui::pos2(px, axis_rect.center().y + 1.0),
             egui::Align2::CENTER_CENTER,
             format_time(tick + s.time_origin),
-            egui::FontId::proportional(theme::text::TICK),
-            theme::TICK_LABEL,
+            theme::num_font(theme::text::TICK),
+            theme::tick_label(),
         );
         tick += interval;
     }
@@ -343,8 +343,8 @@ fn draw_plot(
         egui::pos2(axis_rect.right() - 4.0, axis_rect.center().y + 1.0),
         egui::Align2::RIGHT_CENTER,
         "s",
-        egui::FontId::proportional(theme::text::UNIT),
-        theme::UNIT_LABEL,
+        theme::num_font(theme::text::UNIT),
+        theme::unit_label(),
     );
 
     // Channel baselines + inter-channel separators (over the projected rows).
@@ -357,7 +357,7 @@ fn draw_plot(
                 egui::pos2(plot_rect.left(), cy),
                 egui::pos2(plot_rect.right(), cy),
             ],
-            egui::Stroke::new(1.0, theme::BASELINE),
+            egui::Stroke::new(1.0, theme::baseline()),
         );
         if k + 1 < n_vis {
             let sy = to_px_y((off + s.vis_offset[k + 1]) * 0.5);
@@ -369,9 +369,9 @@ fn draw_plot(
                 .zip(s.vis_group.get(k + 1))
                 .is_some_and(|(a, b)| !a.is_empty() && a != b);
             let stroke = if boundary {
-                egui::Stroke::new(2.0, theme::GROUP_RULE)
+                egui::Stroke::new(2.0, theme::group_rule())
             } else {
-                egui::Stroke::new(1.5, theme::SEPARATOR)
+                egui::Stroke::new(1.5, theme::separator())
             };
             painter.line_segment(
                 [
@@ -396,7 +396,7 @@ fn draw_plot(
                         egui::pos2(hover_pos.x, plot_rect.top()),
                         egui::pos2(hover_pos.x, plot_rect.bottom()),
                     ],
-                    egui::Stroke::new(1.0, theme::CURSOR),
+                    egui::Stroke::new(1.0, theme::cursor()),
                 );
                 ctx.request_repaint();
             }
@@ -407,7 +407,7 @@ fn draw_plot(
     // Both paths draw the same min/max-envelope points over the visible window;
     // only the *draw* differs.  Ghost (ASR original) underneath, cleaned/plain
     // trace on top.  `drew_gl == false` when GL is absent/failed → CPU below.
-    let main_color = if s.ghost.is_some() { theme::ASR_CLEAN } else { theme::TRACE };
+    let main_color = if s.ghost.is_some() { theme::asr_clean() } else { theme::trace() };
     let ts = &cache.timestamps;
     let win = |t: &[f64]| -> (usize, usize) {
         let i0 = t.partition_point(|&v| v < x0).saturating_sub(1);
@@ -484,7 +484,7 @@ fn draw_plot(
                     emit(&mut verts, &mut chans, &g.timestamps, gt, &g.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
                 }
             }
-            passes.push(super::plot_gl::Pass { color: rgba(theme::GHOST), verts, chans });
+            passes.push(super::plot_gl::Pass { color: rgba(theme::ghost()), verts, chans });
         }
         // Main traces, batched by colour — one pass per distinct colour (a plain EEG
         // document has exactly one, so this collapses to what it always did; a multi-modal
@@ -572,7 +572,7 @@ fn draw_plot(
                 if let Some(gtrace) = g.trace(src) {
                     let (i0, i1) = if s.sweep { (0, g.timestamps.len()) } else { win(&g.timestamps) };
                     line(&g.timestamps, gtrace, &g.valid, i0, i1, offset, gain,
-                        egui::Stroke::new(1.0, theme::GHOST));
+                        egui::Stroke::new(1.0, theme::ghost()));
                 }
             }
 
@@ -603,12 +603,12 @@ fn draw_plot(
                             egui::pos2(glow_r, plot_rect.bottom()),
                         ),
                         0.0,
-                        theme::SWEEP_GLOW,
+                        theme::sweep_glow(),
                     );
                 }
                 painter.line_segment(
                     [egui::pos2(hx, plot_rect.top()), egui::pos2(hx, plot_rect.bottom())],
-                    egui::Stroke::new(1.5, theme::SWEEP_HEAD),
+                    egui::Stroke::new(1.5, theme::sweep_head()),
                 );
             }
         }
@@ -632,16 +632,16 @@ fn draw_plot(
             painter.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(px, top), egui::pos2(end_px, bot)),
                 0.0,
-                theme::ANNOTATION_FILL,
+                theme::annotation_fill(),
             );
             painter.line_segment(
                 [egui::pos2(end_px, top), egui::pos2(end_px, bot)],
-                egui::Stroke::new(width, theme::ANNOTATION),
+                egui::Stroke::new(width, theme::annotation()),
             );
         }
         painter.line_segment(
             [egui::pos2(px, top), egui::pos2(px, bot)],
-            egui::Stroke::new(width, theme::ANNOTATION),
+            egui::Stroke::new(width, theme::annotation()),
         );
 
         if m.text.is_empty() {
@@ -652,9 +652,9 @@ fn draw_plot(
             continue;
         }
         let galley =
-            painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), theme::ANNOTATION);
+            painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), theme::annotation());
         let lw = galley.size().x;
-        painter.galley(egui::pos2(label_x, top + 2.0), galley, theme::ANNOTATION);
+        painter.galley(egui::pos2(label_x, top + 2.0), galley, theme::annotation());
         last_label_right = label_x + lw + 4.0;
     }
 
@@ -687,7 +687,7 @@ fn draw_plot(
                 painter.rect_filled(
                     egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(a, bot)),
                     0.0,
-                    theme::CROP_DIM,
+                    theme::crop_dim(),
                 );
             }
             x = x.max(b);
@@ -696,7 +696,7 @@ fn draw_plot(
             painter.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(r, bot)),
                 0.0,
-                theme::CROP_DIM,
+                theme::crop_dim(),
             );
         }
         // Edge lines per region (selected region drawn thicker).
@@ -707,7 +707,7 @@ fn draw_plot(
                 let px = to_px_x(t).clamp(l, r);
                 painter.line_segment(
                     [egui::pos2(px, top), egui::pos2(px, bot)],
-                    egui::Stroke::new(w, theme::CROP_EDGE),
+                    egui::Stroke::new(w, theme::crop_edge()),
                 );
             }
         }
@@ -726,7 +726,7 @@ fn draw_plot(
         let div_px = (cache.row_height_uv / (y_hi - y_lo) * ph) as f32;
         let bar_bot = plot_rect.bottom();
         let bar_top = bar_bot - div_px;
-        let stroke = egui::Stroke::new(1.5, theme::TEXT);
+        let stroke = egui::Stroke::new(1.5, theme::text_primary());
         // Vertical bar + end caps (I-beam).
         painter.line_segment(
             [egui::pos2(bar_x, bar_top), egui::pos2(bar_x, bar_bot)],
@@ -747,22 +747,23 @@ fn draw_plot(
             stroke,
         );
         // Label to the right of the bar's midpoint — faux-bold by double drawing.
+        // A live readout → the tabular numeric face (doc §3).
         let sb_text = s.scale_label;
-        let sb_font = egui::FontId::proportional(theme::text::SCALE_BAR);
+        let sb_font = theme::num_font(theme::text::SCALE_BAR);
         let lbl = egui::pos2(bar_x + cap + 4.0, (bar_top + bar_bot) * 0.5);
         painter.text(
             lbl + egui::vec2(0.7, 0.0),
             egui::Align2::LEFT_CENTER,
             sb_text,
             sb_font.clone(),
-            theme::TEXT,
+            theme::text_primary(),
         );
         painter.text(
             lbl,
             egui::Align2::LEFT_CENTER,
             sb_text,
             sb_font,
-            theme::TEXT,
+            theme::text_primary(),
         );
     }
 
@@ -773,14 +774,14 @@ fn draw_plot(
         let font = egui::FontId::proportional(theme::text::TICK);
         let x_r  = plot_rect.right() - 8.0;
         let mut y = plot_rect.top() + 5.0;
-        for (label, color) in [("ASR cleaned", theme::ASR_CLEAN), ("Original", theme::GHOST)] {
-            let galley = painter.layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
+        for (label, color) in [("ASR cleaned", theme::asr_clean()), ("Original", theme::ghost())] {
+            let galley = painter.layout_no_wrap(label.to_string(), font.clone(), theme::text_primary());
             let tw = galley.size().x;
             let sw = x_r - tw - 6.0;                          // swatch right edge
             painter.line_segment(
                 [egui::pos2(sw - 16.0, y + 6.0), egui::pos2(sw, y + 6.0)],
                 egui::Stroke::new(2.5, color));
-            painter.galley(egui::pos2(x_r - tw, y), galley, theme::TEXT);
+            painter.galley(egui::pos2(x_r - tw, y), galley, theme::text_primary());
             y += 15.0;
         }
     }
@@ -860,7 +861,7 @@ fn draw_plot(
                     egui::pos2(hi, plot_rect.bottom()),
                 ),
                 0.0,
-                theme::ANNOTATION_FILL,
+                theme::annotation_fill(),
             );
             for x in [lo, hi] {
                 painter.line_segment(
@@ -868,7 +869,7 @@ fn draw_plot(
                         egui::pos2(x, plot_rect.top()),
                         egui::pos2(x, plot_rect.bottom()),
                     ],
-                    egui::Stroke::new(1.0, theme::ANNOTATION),
+                    egui::Stroke::new(1.0, theme::annotation()),
                 );
             }
         }
@@ -983,15 +984,15 @@ fn draw_ch_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd
     let active = resp.hovered() || resp.dragged();
     let pad = if active { 1.0_f32 } else { 2.0 };
     let thumb_color = if s.max_scroll == 0 {
-        theme::SCROLL_THUMB_DISABLED
+        theme::scroll_thumb_disabled()
     } else if active {
-        theme::SCROLL_THUMB_HOVER
+        theme::scroll_thumb_hover()
     } else {
-        theme::SCROLL_THUMB
+        theme::scroll_thumb()
     };
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::SCROLL_TRACK);
+    painter.rect_filled(rect, 0.0, theme::scroll_track());
 
     let thumb_frac_top = s.ch_scroll as f32 / s.n_total as f32;
     let thumb_frac_h = N_VISIBLE.min(s.n_total) as f32 / s.n_total as f32;
@@ -1028,13 +1029,13 @@ fn draw_h_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd:
     let active = resp.hovered() || resp.dragged();
     let pad = if active { 1.0_f32 } else { 2.0 };
     let thumb_color = if active {
-        theme::SCROLL_THUMB_HOVER
+        theme::scroll_thumb_hover()
     } else {
-        theme::SCROLL_THUMB
+        theme::scroll_thumb()
     };
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::SCROLL_TRACK);
+    painter.rect_filled(rect, 0.0, theme::scroll_track());
 
     let thumb_frac_left = (s.view_x0 / s.duration_s) as f32;
     let thumb_frac_w = (s.view_width / s.duration_s) as f32;

@@ -130,7 +130,7 @@ pub fn show(
     if markers.is_empty() {
         ui.painter_at(rect).text(rect.center(), egui::Align2::CENTER_CENTER,
             "No channels with standard 10-20 positions",
-            egui::FontId::proportional(theme::text::BODY), theme::TEXT_FAINT);
+            egui::FontId::proportional(theme::text::BODY), theme::text_faint());
         return None;
     }
 
@@ -207,13 +207,13 @@ pub fn show(
         }
         let Some(p) = project(sp) else { continue };
         let sel = selected == Some(m.ch);
-        painter.circle_filled(p, if sel { 3.5 } else { 2.5 }, theme::TEXT);
-        painter.circle_stroke(p, if sel { 3.5 } else { 2.5 }, egui::Stroke::new(1.0, theme::PANEL));
+        painter.circle_filled(p, if sel { 3.5 } else { 2.5 }, theme::text_primary());
+        painter.circle_stroke(p, if sel { 3.5 } else { 2.5 }, egui::Stroke::new(1.0, theme::panel()));
         if sel {
-            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::ACCENT));
+            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
         }
         painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM, &m.label,
-            egui::FontId::proportional(theme::text::SMALL - 1.0), theme::TEXT_MUTED);
+            egui::FontId::proportional(theme::text::SMALL - 1.0), theme::text_muted());
         if let Some(cp) = click {
             let d = p.distance(cp);
             if d <= 9.0 && hit.map_or(true, |(_, bd)| d < bd) {
@@ -226,12 +226,12 @@ pub fn show(
     if let Some(m) = selected.and_then(|s| markers.iter().find(|m| m.ch == s)) {
         painter.text(egui::pos2(rect.left() + 4.0, rect.top() + 2.0), egui::Align2::LEFT_TOP,
             format!("{}  {:+.1} µV", m.label, m.value),
-            egui::FontId::proportional(theme::text::BODY), theme::TEXT);
+            egui::FontId::proportional(theme::text::BODY), theme::text_primary());
     }
     // Hint.
     painter.text(egui::pos2(rect.left() + 4.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM,
         "drag to rotate · scroll to zoom",
-        egui::FontId::proportional(theme::text::SMALL), theme::TEXT_FAINT);
+        egui::FontId::proportional(theme::text::SMALL), theme::text_faint());
 
     hit.map(|(ch, _)| ch)
 }

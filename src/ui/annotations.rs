@@ -113,7 +113,7 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
                        ("Dur",  hrect.left() + TIME_W),
                        ("Label", hrect.left() + TIME_W + DUR_W)] {
         ui.painter().text(
-            egui::pos2(x, cy), egui::Align2::LEFT_CENTER, label, head.clone(), theme::TEXT_MUTED,
+            egui::pos2(x, cy), egui::Align2::LEFT_CENTER, label, head.clone(), theme::text_muted(),
         );
     }
 
@@ -124,21 +124,21 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
         );
         let sel = selected == Some(row.id);
         if sel {
-            ui.painter().rect_filled(rect, 2.0, theme::ACCENT_WEAK);
+            ui.painter().rect_filled(rect, 2.0, theme::accent_weak());
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 2.0, theme::BG);
+            ui.painter().rect_filled(rect, 2.0, theme::bg());
         } else if idx % 2 == 1 {
-            ui.painter().rect_filled(rect, 0.0, theme::PANEL);
+            ui.painter().rect_filled(rect, 0.0, theme::panel());
         }
 
         let p  = ui.painter();
         let cy = rect.center().y;
         let left = rect.left();
         p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.onset_s), mono.clone(), theme::TEXT);
+            format_time(row.onset_s), mono.clone(), theme::text_primary());
         if row.duration_s > 0.0 {
             p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
-                format!("{:.2}s", row.duration_s), mono.clone(), theme::TEXT_MUTED);
+                format!("{:.2}s", row.duration_s), mono.clone(), theme::text_muted());
         }
         // Clip the label to its column so long text doesn't overflow.
         let label_rect = egui::Rect::from_min_max(
@@ -147,7 +147,7 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
         );
         p.with_clip_rect(label_rect).text(
             egui::pos2(label_rect.left(), cy), egui::Align2::LEFT_CENTER,
-            row.text, body.clone(), theme::TEXT,
+            row.text, body.clone(), theme::text_primary(),
         );
 
         if resp.clicked() {
@@ -188,7 +188,7 @@ fn editor(ui: &mut egui::Ui, row: &AnnRow<'_>, bufs: EditBuffers<'_>, res: &mut 
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::ERROR))
+                .button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::error()))
                 .clicked()
             {
                 res.delete = Some(row.id);
