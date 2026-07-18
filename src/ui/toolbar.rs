@@ -24,6 +24,12 @@ pub struct ToolbarState<'a> {
     pub dirty:      bool,
     /// Whether an export is currently running.
     pub saving:     bool,
+    /// Whether the focused pane is part of a multi-stream session (shows the "Export session"
+    /// control alongside the single-stream Export).
+    pub in_session: bool,
+    /// Whether that session is still live (recording) — the control is shown but disabled until
+    /// the session is stopped, so it's discoverable with a reason rather than absent.
+    pub session_live: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
 }
@@ -105,6 +111,21 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             let label = if s.dirty { label.color(theme::ACCENT) } else { label };
                             if ui.button(label).on_hover_text("Export to a new file").clicked() {
                                 cmd.save = true;
+                            }
+                            // For a multi-stream session, offer exporting the whole thing as one
+                            // aligned XDF (every stream's edits baked, on the shared clock).
+                            // Shown while live too, but disabled until Stop so it's discoverable.
+                            if s.in_session {
+                                let btn = egui::Button::new(format!("{}  Export session", icon::STACK));
+                                let resp = ui.add_enabled(!s.session_live, btn);
+                                let resp = if s.session_live {
+                                    resp.on_disabled_hover_text(
+                                        "Stop the session first, then export all its streams as one aligned XDF")
+                                } else {
+                                    resp.on_hover_text("Export all streams of this session into one \
+                                                        aligned XDF (edits baked, shared clock preserved)")
+                                };
+                                if resp.clicked() { cmd.save_session = true; }
                             }
                         }
                     }

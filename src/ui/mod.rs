@@ -163,4 +163,6 @@ pub struct AppCmd {
     pub toggle_sidebar: bool,
     /// Export the focused document to a new file.
     pub save: bool,
+    /// Export every stream of the focused pane's session into one multi-stream XDF.
+    pub save_session: bool,
 }

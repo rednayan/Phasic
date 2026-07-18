@@ -438,7 +438,8 @@ impl super::App {
     pub(crate) fn do_export(&mut self, mode: super::ExportMode) {
         if self.saving.is_some() { return; }
         let Some(doc) = self.focused_doc() else { return };
-        let Some(source) = doc.source.clone() else { return };
+        let Some(plan) = doc.export_plan() else { return };
+        let source = plan.source.clone();
         let id = doc.id;
         // Default to the format that costs this source the least. XDF keeps `f32` exactly, so
         // an XDF source (a recorded live session, or a file) exports as XDF rather than being
@@ -464,44 +465,15 @@ impl super::App {
             })
             .unwrap_or_else(|| format!("export.{ext}"));
         let annotations = doc.edits.annotations_io();
-        let filters = doc.edits.filters.clone();
-        let preprocess = doc.edits.preprocess;
-        // ASR-cleaned samples to bake in (below interp/montage/filter), if the
-        // materialized buffer is ready; matches what the on-screen overlay shows.
-        let asr_clean = doc.asr_clean.clone();
-        // Compile the channel-derivation plan(s) to bake.  With ICA cleaning
-        // active it owns the display channel set: fold the whole `ica ∘ montage ∘
-        // interp ∘ projection` into one composite plan (identical to the decode
-        // path's `compile_channel_plan`) and apply it as the montage, so the
-        // separate interp / montage / projection steps are subsumed.  Otherwise use
-        // the usual montage + interp + projection.
-        let (montage, interp, proj) = if let Some(ica) = doc.edits.ica.as_ref().filter(|s| !s.is_empty()) {
-            let base = doc.compile_display_base(source.channel_names());
-            let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-            let ica_plan = ica.compile(&disp);
-            let composite = crate::interp::compose(&ica_plan, &base);
-            (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
-        } else {
-            // Montage: when active it owns the channel set, so the hide/reorder/
-            // rename projection is skipped.
-            let montage = doc.edits.montage.as_ref()
-                .map(|spec| spec.compile(source.channel_names()));
-            // Bad-channel interpolation, compiled to a full N-channel plan applied
-            // before the montage (raw → interpolate → montage); channel-preserving.
-            let interp = doc.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
-                let positions = crate::interp::positions_for(source.channel_names(), doc.electrodes.as_deref());
-                spec.compile(source.channel_names(), &positions)
-            });
-            let proj: Option<Vec<(usize, String)>> = if montage.is_some() {
-                None
-            } else {
-                doc.edits.visible_projection(usize::MAX)
-            };
-            (montage, interp, proj)
-        };
         // Crop regions with names (for per-region filenames).
         let regions: Vec<(f64, f64, String)> = doc.edits.crops.iter()
             .map(|c| (c.start_s, c.end_s, c.name.clone())).collect();
+        // The effective processing plan (ASR → interp/montage/ICA → filter → resample/
+        // normalize → projection), compiled once and shared with session export.
+        let super::document::ExportPlan {
+            asr_clean, interp, montage, proj, filters, resample_hz, normalize, ..
+        } = plan;
+        let preprocess = (resample_hz, normalize);
 
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export to a new file")
@@ -527,8 +499,8 @@ impl super::App {
                 interp.as_deref(),
                 montage.as_deref(),
                 &filters,
-                preprocess.resample_hz,
-                preprocess.normalize,
+                preprocess.0,
+                preprocess.1,
                 proj.as_deref(),
             );
 
@@ -560,6 +532,131 @@ impl super::App {
         });
         self.save_error = None;
         self.saving = Some((id, rx));
+    }
+
+    /// Unique documents making up the session `sid` (its `link_group`), in pane order.  A
+    /// session's membership lives on the panes, not the documents, so this reads the tree —
+    /// covering a live session, a stopped one, and an opened multi-stream XDF alike.
+    pub(crate) fn session_doc_ids(&self, sid: super::SessionId) -> Vec<super::DocId> {
+        let mut ids = Vec::new();
+        for (_, tile) in self.tree.tiles.iter() {
+            if let egui_tiles::Tile::Pane(p) = tile {
+                if let Some(v) = p.as_plot() {
+                    if v.link_group == Some(sid) && !ids.contains(&v.doc) { ids.push(v.doc); }
+                }
+            }
+        }
+        ids
+    }
+
+    /// The focused pane's session id, if it belongs to a **multi-stream** (≥2 document)
+    /// session.  A lone stream is a plain single-file export, so it gets no "Export session".
+    pub(crate) fn focused_multi_session(&self) -> Option<super::SessionId> {
+        let sid = self.focused_view().and_then(|v| v.link_group)?;
+        (self.session_doc_ids(sid).len() >= 2).then_some(sid)
+    }
+
+    /// Whether session `sid` still has a live (growing) stream — session export must wait for
+    /// Stop (baking a growing source is racy, live-ASR cleaning isn't in the offline bake, and
+    /// the recording already exists on disk).  Drives the control's disabled state so the button
+    /// is *visible* during recording with a reason, rather than mysteriously absent.
+    pub(crate) fn session_is_live(&self, sid: super::SessionId) -> bool {
+        self.session_doc_ids(sid).iter().any(|id|
+            self.documents.iter().find(|d| d.id == *id).is_some_and(Document::is_live))
+    }
+
+    /// Export every stream of the focused pane's session into ONE multi-stream XDF: each
+    /// stream's edits baked (via the shared [`Document::export_plan`]) and its samples placed on
+    /// the shared session clock (`time_origin_s`), so the file keeps the cross-stream alignment
+    /// the panes show — what the single-stream [`do_export`](Self::do_export) can't express.
+    ///
+    /// Crop is deliberately not applied: per-stream crops can't share one timeline, so the
+    /// aligned whole streams are written (use single-stream export for cropped output).  Live
+    /// sessions are gated out by [`focused_session_exportable`](Self::focused_session_exportable).
+    pub(crate) fn do_export_session(&mut self) {
+        if self.saving.is_some() { return; }
+        let Some(sid) = self.focused_view().and_then(|v| v.link_group) else { return };
+        let doc_ids = self.session_doc_ids(sid);
+        if doc_ids.len() < 2 { return; }
+
+        // One bake job per stream.
+        let mut jobs: Vec<(super::document::ExportPlan, f64, String)> = Vec::new();
+        let mut lead_id: Option<super::DocId> = None;
+        for id in &doc_ids {
+            let Some(doc) = self.documents.iter().find(|d| d.id == *id) else { continue };
+            if doc.is_live() {
+                self.save_error = Some("stop the session before exporting it".into());
+                return;
+            }
+            let Some(plan) = doc.export_plan() else { continue };
+            let origin = plan.source.time_origin_s();
+            let name = doc.file_name.clone().unwrap_or_else(|| format!("stream {id}"));
+            jobs.push((plan, origin, name));
+            lead_id.get_or_insert(*id);
+        }
+        let Some(lead_id) = lead_id else { return };
+
+        // Markers are session-global — the anchor's marker stream is fanned identically onto
+        // *every* stream's overlay — so take them from ONE stream, not all.  Unioning across
+        // streams duplicated each marker per stream; and because a stopped session reopens each
+        // stream in isolation (its origin reset independently), a marker's stored local time no
+        // longer reconstructs to one shared onset, so the duplicates landed at mismatched times
+        // rather than collapsing.  The session **anchor** (t = 0) is the canonical source: it's
+        // origin 0 in every reopen, so its stored onsets are already the true session onsets —
+        // and being origin 0 it is the stream whose markers sit at the *largest* onsets, which
+        // picks it out even when other streams' reopened origins collapse to 0 too.
+        let annotations: Vec<Annotation> = doc_ids.iter()
+            .filter_map(|id| self.documents.iter().find(|d| d.id == *id))
+            .map(|d| d.edits.annotations_io())
+            .filter(|anns| !anns.is_empty())
+            .max_by(|a, b| {
+                let key = |v: &[Annotation]| v.iter().map(|x| x.onset_s).fold(f64::NEG_INFINITY, f64::max);
+                key(a).total_cmp(&key(b))
+            })
+            .unwrap_or_default();
+
+        // XDF only: a session is multi-stream (and usually multi-rate), which BDF can't hold.
+        let default_name = self.documents.iter().find(|d| d.id == lead_id)
+            .and_then(|d| d.file_name.as_deref())
+            .map(|n| {
+                let stem = Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or(n);
+                format!("{stem}-session.xdf")
+            })
+            .unwrap_or_else(|| "session.xdf".into());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export session to a new file")
+            .set_file_name(&default_name)
+            .add_filter("XDF", &["xdf"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Bake each stream off-thread (same core as single export), then write them all into
+            // one file on their session-clock timestamps.
+            let streams: Vec<crate::io::writer::SessionStream> = jobs.into_iter()
+                .map(|(plan, origin_s, name)| {
+                    let data = crate::io::bake::bake(
+                        &*plan.source,
+                        plan.asr_clean.as_ref().map(|c| c.channels.as_slice()),
+                        plan.interp.as_deref(),
+                        plan.montage.as_deref(),
+                        &plan.filters,
+                        plan.resample_hz,
+                        plan.normalize,
+                        plan.proj.as_deref(),
+                    );
+                    crate::io::writer::SessionStream { data, origin_s, name }
+                })
+                .collect();
+            let res = crate::io::writer::write_session(&path, &streams, &annotations)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.save_error = None;
+        self.saving = Some((lead_id, rx));
     }
 
     /// Poll the in-flight export; on success, clear the document's dirty flag.

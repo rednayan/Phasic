@@ -177,6 +177,21 @@ pub(crate) struct Document {
     pub(crate) asr_calib_start: Option<usize>,
 }
 
+/// The compiled processing plan for baking a document's signal on export — everything but the
+/// per-region crop, which the caller applies afterward.  Produced by [`Document::export_plan`]
+/// and consumed by [`crate::io::bake::bake`]; shared by single-file and session export so both
+/// paths bake identically.
+pub(crate) struct ExportPlan {
+    pub(crate) source:      Arc<dyn crate::io::FiniteSource>,
+    pub(crate) asr_clean:   Option<Arc<crate::asr::AsrClean>>,
+    pub(crate) interp:      Option<Vec<crate::montage::MontageChannel>>,
+    pub(crate) montage:     Option<Vec<crate::montage::MontageChannel>>,
+    pub(crate) proj:        Option<Vec<(usize, String)>>,
+    pub(crate) filters:     Vec<crate::dsp::FilterSpec>,
+    pub(crate) resample_hz: Option<f32>,
+    pub(crate) normalize:   bool,
+}
+
 /// Live-ASR working state — a **handle** to a background worker.  The online finalizer runs
 /// off the render thread (a 256-channel window reconstruction is O(n³) and would freeze the
 /// UI if run per frame), reading the raw ring and pushing cleaned samples into the shared
@@ -340,6 +355,47 @@ impl Document {
     /// substitution in one place (raw → ASR sits *below* montage/filter/ICA).
     pub(crate) fn decode_source(&self) -> Option<Arc<dyn crate::io::FiniteSource>> {
         self.asr_source.clone().or_else(|| self.source.clone())
+    }
+
+    /// The effective processing plan for baking this document's signal on export — ASR →
+    /// interp/montage/ICA → filter → resample/normalize → projection, compiled against the
+    /// source.  Shared by single-file [`do_export`](Self::do_export) and session export so both
+    /// bake byte-identically.  `None` when the document has no source yet.  Crop is **not** part
+    /// of the plan: it is a per-region tail the caller applies via [`crate::io::ExportData::with_regions`]
+    /// (and session export skips it, as per-stream crops can't share one timeline).
+    pub(crate) fn export_plan(&self) -> Option<ExportPlan> {
+        let source = self.source.clone()?;
+        let asr_clean = self.asr_clean.clone();
+        // With ICA cleaning active it owns the display channel set: fold the whole
+        // `ica ∘ montage ∘ interp ∘ projection` into one composite plan (identical to the decode
+        // path's `compile_channel_plan`) applied as the montage.  Otherwise the usual
+        // montage + interp + projection.
+        let (montage, interp, proj) = if let Some(ica) = self.edits.ica.as_ref().filter(|s| !s.is_empty()) {
+            let base = self.compile_display_base(source.channel_names());
+            let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+            let ica_plan = ica.compile(&disp);
+            let composite = crate::interp::compose(&ica_plan, &base);
+            (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
+        } else {
+            // Montage: when active it owns the channel set, so the hide/reorder/rename
+            // projection is skipped.
+            let montage = self.edits.montage.as_ref()
+                .map(|spec| spec.compile(source.channel_names()));
+            // Bad-channel interpolation, a full N-channel plan applied before the montage
+            // (raw → interpolate → montage); channel-preserving.
+            let interp = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+                let positions = crate::interp::positions_for(source.channel_names(), self.electrodes.as_deref());
+                spec.compile(source.channel_names(), &positions)
+            });
+            let proj = if montage.is_some() { None } else { self.edits.visible_projection(usize::MAX) };
+            (montage, interp, proj)
+        };
+        Some(ExportPlan {
+            source, asr_clean, interp, montage, proj,
+            filters:     self.edits.filters.clone(),
+            resample_hz: self.edits.preprocess.resample_hz,
+            normalize:   self.edits.preprocess.normalize,
+        })
     }
 
     /// The live-ASR calibration window to shade on the plot, in local seconds

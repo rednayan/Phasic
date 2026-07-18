@@ -837,6 +837,25 @@ mod tests {
         assert!(f.markers.iter().all(|m| m.onset_s >= -1e-9), "no marker may precede t=0");
     }
 
+    /// Reopening one stopped stream must read the **whole** file, not just that stream: `t = 0`
+    /// is session-wide, so an isolated read mis-anchors a late-joining stream (1.5 s above,
+    /// against its true 2.0 s offset — the marker, not EEG's start, becomes its baseline).
+    /// `app::App::finish_live` therefore reopens with `&[]` and keeps the one stream it stopped;
+    /// this pins the correctly-aligned origin that then feeds linked panes and session export.
+    #[test]
+    fn reopening_a_stream_via_the_whole_file_keeps_its_session_origin() {
+        let bytes = two_stream_file();
+        // Isolated read (what a single-stream reopen would do): ORN drifts to 1.5 s.
+        let isolated = read_bytes(&bytes, &[2]).unwrap();
+        assert!((isolated.streams[0].time_origin_s() - 1.5).abs() < 1e-6,
+                "isolated read mis-anchors, got {}", isolated.streams[0].time_origin_s());
+        // Whole-file read, then keep ORN (what finish_live does): its real 2.0 s offset.
+        let orn = read_bytes(&bytes, &[]).unwrap().streams.into_iter()
+            .find(|s| s.id() == 2).expect("ORN present");
+        assert!((orn.time_origin_s() - 2.0).abs() < 1e-6,
+                "whole-file reopen keeps the real offset, got {}", orn.time_origin_s());
+    }
+
     #[test]
     fn channel_semantics_come_through_the_shared_signal_layer() {
         let f = read_bytes(&two_stream_file(), &[]).unwrap();

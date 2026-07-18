@@ -91,6 +91,87 @@ const MARKER_ID: crate::io::xdf::header::StreamId = 2;
 /// Samples per Samples chunk on export — the same order as a real writer's bursts.
 const XDF_EXPORT_CHUNK: usize = 256;
 
+/// One stream of a multi-stream session export: its baked signal, the offset of its `t = 0`
+/// on the session's shared clock (`origin_s`), and the name to record it under.
+pub struct SessionStream {
+    pub data:     ExportData,
+    /// Session-clock offset (seconds): sample `i` lands at `origin_s + i / sfreq`, so several
+    /// streams recorded at different times stay aligned.  This is each source's
+    /// [`time_origin_s`](crate::io::SignalSource::time_origin_s).
+    pub origin_s: f64,
+    pub name:     String,
+}
+
+/// Write a whole session — several streams that share one clock — into ONE multi-stream XDF.
+///
+/// Unlike [`write_xdf`] (a single stream re-based to `t = 0`), each stream's samples are placed
+/// at their **absolute** session time `origin_s + i / sfreq`, so the file preserves the
+/// cross-stream alignment the panes show.  Each stream keeps its own rate and channel set (the
+/// edits are already baked into each `ExportData`); XDF is natively multi-rate.  `annotations`
+/// are the merged session markers, already on the session clock, written once as a marker
+/// stream.  This is the file the plain [`write`]/[`write_xdf`] path can't produce: it exports
+/// one stream, whereas a session is several on one timeline.
+pub fn write_session(path: &Path, streams: &[SessionStream], annotations: &[Annotation]) -> Result<()> {
+    use crate::io::xdf::write::XdfSpooler;
+    use crate::signal::ChannelMeta;
+
+    if streams.is_empty() { bail!("nothing to write (no streams)"); }
+    if streams.iter().all(|s| s.data.channels.is_empty()) {
+        bail!("nothing to write (no channels)");
+    }
+
+    let mut s = XdfSpooler::create(path)?;
+    // Signal streams get ids 1..=N; the marker stream (if any) follows them, so ids never
+    // collide however many streams the session has.
+    let marker_id = SIGNAL_ID + streams.len() as crate::io::xdf::header::StreamId;
+
+    // Declare every signal stream up front (a reader needs each header before its samples).
+    for (k, ss) in streams.iter().enumerate() {
+        let id = SIGNAL_ID + k as crate::io::xdf::header::StreamId;
+        let meta: Vec<ChannelMeta> = ss.data.channels.iter()
+            .map(|c| ChannelMeta {
+                name: c.name.clone(),
+                kind: c.kind,
+                unit: c.unit.clone(),
+                unit_declared: !c.unit.trim().is_empty(),
+                group: c.kind.group().to_string(),
+            })
+            .collect();
+        let kind = meta.first().map(|m| m.kind).unwrap_or_default();
+        s.add_stream(id, &ss.name, &format!("{kind:?}"), ss.data.sfreq as f64, &meta)?;
+    }
+    if !annotations.is_empty() {
+        s.add_marker_stream(marker_id, "Markers")?;
+    }
+
+    // Then the samples, each stream on its own absolute timeline.
+    for (k, ss) in streams.iter().enumerate() {
+        let id = SIGNAL_ID + k as crate::io::xdf::header::StreamId;
+        let data = &ss.data;
+        let inv_sf = if data.sfreq > 0.0 { 1.0 / data.sfreq as f64 } else { 0.0 };
+        let n = data.n_samples.min(data.channels.iter().map(|c| c.samples.len()).min().unwrap_or(0));
+        for start in (0..n).step_by(XDF_EXPORT_CHUNK) {
+            let end = (start + XDF_EXPORT_CHUNK).min(n);
+            // Absolute session time: the stream's origin plus its within-stream offset.
+            let ts: Vec<f64> = (start..end).map(|i| ss.origin_s + i as f64 * inv_sf).collect();
+            let chans: Vec<Vec<f32>> = data.channels.iter()
+                .map(|c| c.samples[start..end].to_vec())
+                .collect();
+            s.push(id, &chans, &ts)?;
+        }
+    }
+    // Markers are already on the session clock (the caller converted each to absolute onset).
+    for a in annotations {
+        s.push_marker(marker_id, a.onset_s, &a.text)?;
+    }
+
+    for k in 0..streams.len() {
+        s.finish_stream(SIGNAL_ID + k as crate::io::xdf::header::StreamId)?;
+    }
+    if !annotations.is_empty() { s.finish_stream(marker_id)?; }
+    Ok(())
+}
+
 
 // ── BDF (BioSemi 24-bit; BDF+ continuous with an annotation channel) ───────────
 
@@ -396,6 +477,84 @@ mod tests {
         let empty = ExportData { channels: vec![], ..ramp_export() };
         let p = std::env::temp_dir().join(format!("gsig_writer_empty_{}.bdf", std::process::id()));
         assert!(write(&p, &empty, &[]).is_err(), "no channels must error");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // ── multi-stream session export (XDF, absolute clock) ─────────────────────
+
+    /// A single-channel `ExportData` of `n` ramp samples at `sfreq`, values `base + i`.
+    fn ramp_stream(name: &str, n: usize, sfreq: f32, base: f32) -> ExportData {
+        let ch: Vec<f32> = (0..n).map(|i| base + i as f32).collect();
+        ExportData {
+            channels: vec![ExportChannel {
+                name: name.into(), unit: "uV".into(), kind: ChannelKind::Eeg,
+                samples: ch, bdf: None,
+            }],
+            sfreq, samples_per_record: 0, record_duration_s: 0.0, start: None, n_samples: n,
+        }
+    }
+
+    /// A session export writes every stream into one XDF, each on its own rate, and preserves
+    /// the inter-stream clock offset — the alignment `write_xdf` (single stream, re-based to 0)
+    /// cannot express.  Markers on the session clock survive as a marker stream.
+    #[test]
+    fn session_export_preserves_streams_rates_and_relative_offset() {
+        // Stream A anchors the session (origin 100.0); stream B starts 2 s later, at a
+        // different rate — the exact multi-rate, staggered case a real session is.
+        let streams = vec![
+            SessionStream { data: ramp_stream("Fp1", 100, 100.0, 0.0),  origin_s: 100.0, name: "EEG".into() },
+            SessionStream { data: ramp_stream("Ax",   50,  50.0, 500.0), origin_s: 102.0, name: "IMU".into() },
+        ];
+        // Two session-clock markers (absolute onsets, as the caller supplies them).
+        let anns = vec![
+            crate::io::Annotation { onset_s: 100.5, duration_s: 0.0, text: "cue".into() },
+            crate::io::Annotation { onset_s: 103.0, duration_s: 0.0, text: "resp".into() },
+        ];
+
+        let path = std::env::temp_dir().join(format!("gsig_session_{}.xdf", std::process::id()));
+        write_session(&path, &streams, &anns).expect("write session");
+
+        let f = crate::io::xdf::read(&path, &[]).expect("reopen session");
+        assert_eq!(f.streams.len(), 2, "both signal streams present (markers are not opened)");
+
+        let eeg = &f.streams[0];
+        assert_eq!(eeg.channel_names(), &["Fp1"]);
+        assert_eq!(SignalSource::n_samples(eeg), 100);
+        assert!((SignalSource::sfreq(eeg) - 100.0).abs() < 0.01);
+        assert_eq!(eeg.read_raw(0, 3)[0], vec![0.0, 1.0, 2.0], "EEG samples intact");
+
+        let imu = &f.streams[1];
+        assert_eq!(imu.channel_names(), &["Ax"]);
+        assert_eq!(SignalSource::n_samples(imu), 50);
+        assert!((SignalSource::sfreq(imu) - 50.0).abs() < 0.01);
+        assert_eq!(imu.read_raw(0, 3)[0], vec![500.0, 501.0, 502.0], "IMU samples intact");
+
+        // The reader normalises the earliest stream to t=0, so the *relative* 2 s stagger is
+        // what must survive — that's the whole point of writing absolute timestamps.
+        assert!(SignalSource::time_origin_s(eeg).abs() < 1e-6,
+                "earliest stream anchors at 0, got {}", SignalSource::time_origin_s(eeg));
+        assert!((SignalSource::time_origin_s(imu) - 2.0).abs() < 1e-6,
+                "the 2 s inter-stream offset survives, got {}", SignalSource::time_origin_s(imu));
+
+        // Markers land relative to the same origin (100.0): 100.5 → 0.5, 103.0 → 3.0.
+        assert_eq!(f.markers.len(), 2);
+        assert_eq!(f.markers[0].text, "cue");
+        assert!((f.markers[0].onset_s - 0.5).abs() < 1e-6, "got {}", f.markers[0].onset_s);
+        assert_eq!(f.markers[1].text, "resp");
+        assert!((f.markers[1].onset_s - 3.0).abs() < 1e-6, "got {}", f.markers[1].onset_s);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_export_rejects_empty() {
+        let p = std::env::temp_dir().join(format!("gsig_session_empty_{}.xdf", std::process::id()));
+        assert!(write_session(&p, &[], &[]).is_err(), "no streams must error");
+        let only_empty = vec![SessionStream {
+            data: ExportData { channels: vec![], ..ramp_stream("x", 0, 100.0, 0.0) },
+            origin_s: 0.0, name: "e".into(),
+        }];
+        assert!(write_session(&p, &only_empty, &[]).is_err(), "all-empty channels must error");
         let _ = std::fs::remove_file(&p);
     }
 }

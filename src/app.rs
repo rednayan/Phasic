@@ -41,15 +41,51 @@ pub(crate) type DocId = u64;
 /// the `link_group` id its panes sync through.  See [`crate::data::session_clock`].
 pub(crate) type SessionId = u64;
 
+/// Which marker streams a new live session's anchor pulls events from, chosen in the connect
+/// browser.  Several may be captured at once — each recorded as its own XDF marker stream and
+/// fanned (tagged by source) onto every signal stream's annotations.
+#[derive(Clone, PartialEq, Default)]
+pub(crate) enum MarkerSel {
+    /// Every marker stream found on the network — the default, so an unattended connect still
+    /// records all markers (and matches the prior auto behaviour when there's just one).
+    #[default]
+    All,
+    /// Only these marker streams, by [`StreamDesc::key`] (`source_id`, or name if unset); an
+    /// empty set records no markers.
+    Only(std::collections::HashSet<String>),
+}
+
+impl MarkerSel {
+    /// Whether the marker stream with `key` is selected, given the full set of `all` marker
+    /// keys currently on the network (needed to expand [`MarkerSel::All`]).
+    fn contains(&self, key: &str) -> bool {
+        match self {
+            MarkerSel::All        => true,
+            MarkerSel::Only(keys) => keys.contains(key),
+        }
+    }
+    /// Toggle `key` on/off, materialising [`All`](MarkerSel::All) against `all` first so an
+    /// unchecked box drops just that one.
+    fn toggle(&mut self, key: &str, on: bool, all: &[String]) {
+        let mut set: std::collections::HashSet<String> = match self {
+            MarkerSel::All        => all.iter().cloned().collect(),
+            MarkerSel::Only(keys) => std::mem::take(keys),
+        };
+        if on { set.insert(key.to_string()); } else { set.remove(key); }
+        *self = MarkerSel::Only(set);
+    }
+}
+
 /// The anchor stream's id inside a session's XDF file.
 ///
 /// Per-file, not global: ids only have to be unique within one recording, and starting each
 /// file at 1 keeps them readable.
 pub(crate) const ANCHOR_STREAM_ID: crate::io::xdf::header::StreamId = 1;
 
-/// The marker stream's id inside a session's XDF file. Declared by the anchor, which is the
-/// only stream that resolves the shared `Markers` inlet.
-pub(crate) const MARKER_STREAM_ID: crate::io::xdf::header::StreamId = 2;
+/// The id of the anchor's **first** marker stream inside a session's XDF file (`ANCHOR + 1`).
+/// A session captures one marker stream per selected source, so they take a contiguous run of
+/// ids starting here; signal joiners then continue past the last marker id.
+pub(crate) const FIRST_MARKER_STREAM_ID: crate::io::xdf::header::StreamId = 2;
 
 /// Each rendered view targets ~this many plot points per channel (min/max
 /// envelope, so ~half this many time bins).
@@ -219,6 +255,9 @@ pub struct App {
     pub(crate) lsl_new_session: bool,
     /// Streams (by `source_id`) checked in the browser for a multi-stream connect.
     pub(crate) lsl_selected: std::collections::HashSet<String>,
+    /// Which marker streams the session's anchor pulls events from (chosen in the browser).
+    /// The default captures every marker stream found.
+    pub(crate) lsl_marker: MarkerSel,
     /// Streams queued to connect one after another (a multi-select batch); the connect
     /// path is one-at-a-time, so they're drained sequentially and join into one session.
     pub(crate) lsl_connect_queue: Vec<crate::io::lsl::StreamDesc>,
@@ -374,6 +413,7 @@ impl Default for App {
             xdf_pick: None,
             xdf_scanning: Vec::new(),
             lsl_selected: std::collections::HashSet::new(),
+            lsl_marker: MarkerSel::default(),
             lsl_connect_queue: Vec::new(),
             show_lsl: false,
             lsl_streams: Ok(Vec::new()),
@@ -868,7 +908,16 @@ impl App {
         let join = (!self.lsl_new_session).then_some(self.active_session).flatten()
             .filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
 
-        let (spool, stream_id, marker_id, new_sid) = match join {
+        // Marker sources a *new* session's anchor records: the streams the user selected in the
+        // browser (default: all found).  Resolved from the current scan so the worker can
+        // re-resolve each by its own id/name on its thread.  Joiners never pull markers.
+        let selected_markers: Vec<crate::io::lsl::StreamDesc> = self.lsl_streams.as_ref().ok()
+            .map(|v| v.iter()
+                .filter(|s| s.is_marker() && self.lsl_marker.contains(s.key()))
+                .cloned().collect())
+            .unwrap_or_default();
+
+        let (spool, stream_id, marker_streams, new_sid, next_id) = match join {
             Some(sid) => {
                 let sess = self.live_sessions.iter_mut().find(|s| s.id == sid).unwrap();
                 let stream_id = sess.next_stream_id;
@@ -880,7 +929,7 @@ impl App {
                     self.live_notice(&format!("spool: {e:#}"));
                     return;
                 }
-                (spool, stream_id, None, None)
+                (spool, stream_id, Vec::new(), None, 0)
             }
             None => {
                 let sid  = self.next_session_id;
@@ -889,24 +938,32 @@ impl App {
                     Ok(s)  => s,
                     Err(e) => { self.live_notice(&format!("spool: {e:#}")); return; }
                 };
-                // Ids are per-file: the anchor is 1, its marker stream 2, joiners 3 upward.
-                let declared = sp.add_stream(ANCHOR_STREAM_ID, &desc.name, &desc.stream_type,
-                                             sfreq as f64, &meta)
-                    .and_then(|_| sp.add_marker_stream(MARKER_STREAM_ID, "Markers"));
-                if let Err(e) = declared {
+                // Ids are per-file: anchor = 1, one marker stream per selected source at 2…,
+                // then signal joiners continue past the last marker id.
+                if let Err(e) = sp.add_stream(ANCHOR_STREAM_ID, &desc.name, &desc.stream_type,
+                                              sfreq as f64, &meta) {
                     self.live_notice(&format!("spool: {e:#}"));
                     return;
                 }
+                let mut marker_streams = Vec::new();
+                let mut next = FIRST_MARKER_STREAM_ID;
+                for md in &selected_markers {
+                    if let Err(e) = sp.add_marker_stream(next, &md.name) {
+                        self.live_notice(&format!("spool: {e:#}"));
+                        return;
+                    }
+                    marker_streams.push(crate::io::lsl::MarkerStream { spool_id: next, desc: md.clone() });
+                    next += 1;
+                }
                 self.next_session_id += 1;
-                (Arc::new(std::sync::Mutex::new(sp)), ANCHOR_STREAM_ID, Some(MARKER_STREAM_ID),
-                 Some(sid))
+                (Arc::new(std::sync::Mutex::new(sp)), ANCHOR_STREAM_ID, marker_streams, Some(sid), next)
             }
         };
         let is_anchor = new_sid.is_some();
 
         let (mtx, mrx) = std::sync::mpsc::channel();
         let worker = match crate::io::lsl::spawn_worker(
-            &desc, stream_id, ring.clone(), Arc::clone(&spool), mtx, marker_id) {
+            &desc, stream_id, ring.clone(), Arc::clone(&spool), mtx, marker_streams) {
             Ok(w)  => w,
             Err(e) => { self.live_notice(&format!("LSL: {e}")); return; }
         };
@@ -926,7 +983,7 @@ impl App {
             (None, Some(sid)) => {
                 self.live_sessions.push(LiveSession {
                     id: sid, streams: vec![stream], origin_local: None, spool,
-                    next_stream_id: MARKER_STREAM_ID + 1,
+                    next_stream_id: next_id,   // past the anchor + its marker streams
                 });
                 sid
             }
@@ -1005,13 +1062,20 @@ impl App {
         // when the stream stopped.  The snapshot's length is what makes that safe while the
         // session's *other* streams keep appending: XDF only ever appends, so the prefix
         // below `len` is final.  See `xdf::read_prefix`.
+        //
+        // Read the prefix with *every* stream present (`&[]`), not just this one, then keep the
+        // stream we stopped.  The session's `t = 0` is computed across all streams — the earliest
+        // moment anything was recorded — so a single-stream reopen would anchor it to that
+        // stream's own start (or the first marker) instead, shifting a later-starting stream's
+        // whole timeline out of alignment with its session partners (visible when linked, and in
+        // a session export).  This matches exactly what an opened-from-disk read of the finished
+        // file computes; the extra streams are decoded as a cheap index and dropped here.
         let reopened = res.and_then(|snap| {
-            crate::io::xdf::read_prefix(&snap.path, snap.len, &[snap.stream_id])
+            crate::io::xdf::read_prefix(&snap.path, snap.len, &[])
                 .map_err(|e| format!("reopen recording: {e:#}"))
-                .and_then(|mut f| match f.streams.pop() {
-                    Some(s) => Ok((snap.path, s)),
-                    None    => Err(format!("stream {} is not in the recording", snap.stream_id)),
-                })
+                .and_then(|f| f.streams.into_iter().find(|s| s.id() == snap.stream_id)
+                    .map(|s| (snap.path, s))
+                    .ok_or_else(|| format!("stream {} is not in the recording", snap.stream_id)))
         });
         match reopened {
             Ok((path, reader)) => {
@@ -1184,6 +1248,8 @@ impl App {
                 crop_mode: self.plot_mode == PlotMode::Crop,
                 dirty: fi.dirty,
                 saving: self.saving.is_some(),
+                in_session: self.focused_multi_session().is_some(),
+                session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
                 recent: &self.recent,
             },
         )
@@ -1210,6 +1276,9 @@ impl App {
         }
         if cmd.save {
             self.request_export();
+        }
+        if cmd.save_session {
+            self.do_export_session();
         }
         // Explicitly toggling any section from the toolbar reveals the tools
         // panel if it was hidden by its ✕.
@@ -2207,6 +2276,7 @@ impl App {
         // Selected streams (mirrored so the render closure can toggle without borrowing
         // `self`), and the batch to connect when the footer button is pressed.
         let mut selected = self.lsl_selected.clone();
+        let mut marker_pick = self.lsl_marker.clone();
         let mut connect_batch: Vec<crate::io::lsl::StreamDesc> = Vec::new();
         // Additive join: a new connect joins the active session unless the user opts out.
         // Only offered once a session actually exists to join.
@@ -2292,14 +2362,25 @@ impl App {
                         "No streams found. Start an LSL source, then Refresh.",
                     ),
                     Ok(streams) => {
+                        // The marker stream currently in effect (for the radios' selected
+                        // state): every selected marker stream is recorded (default: all).
+                        let marker_keys: Vec<String> = streams.iter()
+                            .filter(|s| s.is_marker()).map(|s| s.key().to_string()).collect();
                         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(340.0)
                             .show(ui, |ui| {
                                 for s in streams {
-                                    let mut sel = selected.contains(&s.source_id);
-                                    lsl_stream_card(ui, s, &mut sel);
                                     if s.is_signal() {
+                                        let mut sel = selected.contains(&s.source_id);
+                                        lsl_stream_card(ui, s, &mut sel);
                                         if sel { selected.insert(s.source_id.clone()); }
                                         else   { selected.remove(&s.source_id); }
+                                    } else {
+                                        // Marker stream: a checkbox includes it in the session's
+                                        // markers (several may be captured, all on the anchor).
+                                        let mut sel = marker_pick.contains(s.key());
+                                        if lsl_marker_card(ui, s, &mut sel) {
+                                            marker_pick.toggle(s.key(), sel, &marker_keys);
+                                        }
                                     }
                                 }
                             });
@@ -2331,6 +2412,7 @@ impl App {
 
         self.lsl_new_session = new_session;
         self.lsl_selected = selected;
+        self.lsl_marker = marker_pick;
         if refresh { self.resolve_lsl(); }
         // Queue the batch and kick off the first; the rest join it via additive join.
         if !connect_batch.is_empty() {
@@ -3122,6 +3204,36 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
             });
         });
     ui.add_space(theme::space::SM);
+}
+
+/// A marker-stream row in the connect browser: like [`lsl_stream_card`], with a checkbox that
+/// includes this marker stream in the session (several may be captured at once).  Mutates
+/// `selected` and returns whether it changed.
+fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: &mut bool) -> bool {
+    use crate::ui::theme;
+    let mut changed = false;
+    egui::Frame::none()
+        .fill(theme::SURFACE)
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::BORDER))
+        .rounding(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(egui::RichText::new(&s.name)
+                        .size(theme::text::BODY).strong().color(theme::TEXT));
+                    ui.label(egui::RichText::new(format!("{}  ·  markers", s.stream_type))
+                        .small().color(theme::TEXT_MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed = ui.checkbox(selected, "")
+                        .on_hover_text("Record this stream's markers with the session").changed();
+                });
+            });
+        });
+    ui.add_space(theme::space::SM);
+    changed
 }
 
 /// A centered icon + message for the browser's empty / error states.

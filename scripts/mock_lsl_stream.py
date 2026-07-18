@@ -253,6 +253,28 @@ class EegSim:
         return sig.astype(np.float32)
 
 
+class SineSim:
+    """Plain sine-wave generator (µV) — the simple counterpart to `EegSim`.
+
+    Every channel gets a clean sine at `freq` Hz; channels are spread evenly in
+    phase so a bank of them stays visually distinct rather than overlapping into
+    one line.  No noise, no artifacts, no calibration phase — just a reference
+    waveform for eyeballing scaling, rate, and the live sweep."""
+
+    def __init__(self, chans, sfreq, freq, amp=20.0):
+        self.sfreq = float(sfreq)
+        self.n = len(chans)
+        self.freq = float(freq)
+        self.amp = float(amp)
+        self.phase = np.linspace(0.0, 2 * np.pi, self.n, endpoint=False)  # (n,)
+
+    def chunk(self, n0, count):
+        """Return a (count, n_chan) float32 array starting at sample index n0."""
+        t = (n0 + np.arange(count)) / self.sfreq
+        sig = self.amp * np.sin(2 * np.pi * self.freq * t[:, None] + self.phase)
+        return sig.astype(np.float32)
+
+
 def stream_audio(path, stop):
     """Decode `path` and push it as the "MockAudio" LSL stream on this thread, looping
     forever (paced to real time) until `stop` is set.  Runs independently of the EEG loop
@@ -322,6 +344,11 @@ def parse_args():
     p.add_argument("--calib", type=float, default=CALIB_SECONDS, metavar="SEC",
                    help=f"clean ASR-calibration window before artifacts start "
                         f"(default {CALIB_SECONDS:.0f})")
+    p.add_argument("--sine", action="store_true",
+                   help="emit plain sine waves instead of the realistic pseudo-EEG "
+                        "(no noise/artifacts/calibration); rate at --sine-freq")
+    p.add_argument("--sine-freq", type=float, default=10.0, metavar="HZ",
+                   help="frequency of the --sine waveform in Hz (default 10)")
     a = p.parse_args()
     if a.channels < 1:
         p.error("--channels must be >= 1")
@@ -329,6 +356,8 @@ def parse_args():
         p.error(f"--channels must be <= {BANK * len(string.ascii_uppercase)} (A1..Z{BANK})")
     if not a.rate > 0.0:
         p.error("--rate must be > 0")
+    if not a.sine_freq > 0.0:
+        p.error("--sine-freq must be > 0")
     return a
 
 
@@ -343,11 +372,12 @@ def main():
     # exactly 1/sfreq apart and timestamped as such — only *delivery* is bursty.  This was
     # ~8/s, which is ~4x coarser than any real device and made the live sweep look far
     # jerkier than hardware would.
-    chunk_n = max(1, round(sfreq / 40.0))
+    chunk_n = max(1, round(sfreq / 150.0))
 
     eeg = make_eeg_outlet(chans, sfreq, chunk_n)
     markers = make_marker_outlet()
-    sim = EegSim(chans, sfreq, args.calib)
+    sim = SineSim(chans, sfreq, args.sine_freq) if args.sine \
+        else EegSim(chans, sfreq, args.calib)
 
     # Optional audio stream from a local file, on its own thread.
     stop = threading.Event()
@@ -357,8 +387,11 @@ def main():
         audio_thread.start()
 
     print(f"Streaming MockEEG ({len(chans)} ch @ {sfreq:.0f} Hz) + MockMarkers. Ctrl-C to stop.")
-    print(f"  first {args.calib:.0f}s are clean (ASR calibration); "
-          f"blinks/EMG/pops start after.")
+    if args.sine:
+        print(f"  plain {args.sine_freq:.1f} Hz sine waves (no noise/artifacts).")
+    else:
+        print(f"  first {args.calib:.0f}s are clean (ASR calibration); "
+              f"blinks/EMG/pops start after.")
 
     t0 = local_clock()
     n = 0
@@ -373,7 +406,7 @@ def main():
             eeg.push_chunk(chunk.tolist())
             n += chunk_n
 
-            if not artifacts_live and n / sfreq >= args.calib:
+            if not args.sine and not artifacts_live and n / sfreq >= args.calib:
                 artifacts_live = True
                 print(f"  calibration window over ({args.calib:.0f}s) — "
                       f"injecting artifacts now.")
