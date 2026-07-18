@@ -13,7 +13,7 @@
 //!   the plot pane's decoded cache).  Useful for deliberately inspecting one
 //!   segment, at the cost of a noisier, view-dependent curve.
 
-use crate::dsp::{FilterSpec, Psd};
+use crate::dsp::{FilterSpec, Psd, SpectrumMethod};
 use crate::montage::MontageSpec;
 
 /// Which slice of the recording the spectrum is estimated over.
@@ -23,6 +23,9 @@ pub(crate) enum SpectrumScope {
     WholeRecording,
     /// Only the currently-visible plot window (noisier, follows pan/zoom).
     CurrentView,
+    /// A live recording's recent trailing window, refreshed on a throttle so the
+    /// spectrum tracks the incoming signal.  Live documents default to this.
+    LiveRolling,
 }
 
 impl SpectrumScope {
@@ -30,6 +33,7 @@ impl SpectrumScope {
         match self {
             SpectrumScope::WholeRecording => "Whole recording",
             SpectrumScope::CurrentView    => "Current view",
+            SpectrumScope::LiveRolling    => "Live (recent)",
         }
     }
 }
@@ -58,6 +62,10 @@ pub(crate) struct SpectrumKey {
     /// The visible-channel projection `(source_index, display_name)`; `None` when
     /// a montage owns the channel set (matching the export pipeline).
     pub(crate) proj:    Option<Vec<(usize, String)>>,
+    /// Welch PSD vs raw single-window magnitude — a different estimator produces a
+    /// different spectrum, so switching it invalidates the cached whole-recording
+    /// build.  A Band/RMS topomap always requests [`SpectrumMethod::Welch`].
+    pub(crate) method:  SpectrumMethod,
 }
 
 /// A viewport-less pane rendering the PSD spectrum for `doc`.
@@ -66,6 +74,8 @@ pub(crate) struct SpectrumView {
     pub(crate) doc:        super::DocId,
     /// Whole-recording (stable) vs current-view (segment) estimate.
     pub(crate) scope:      SpectrumScope,
+    /// Welch PSD (smooth, averaged) vs raw single-window magnitude (sharp, noisy).
+    pub(crate) method:     SpectrumMethod,
     /// Logarithmic (dB) vs linear power on the y-axis.
     pub(crate) log_y:      bool,
     /// Shade the canonical EEG bands (δ/θ/α/β/γ) behind the curves.
@@ -84,6 +94,7 @@ impl SpectrumView {
         Self {
             doc,
             scope:      SpectrumScope::WholeRecording,
+            method:     SpectrumMethod::Welch,
             log_y:      true,
             show_bands: true,
             fmax:       45.0,

@@ -130,11 +130,12 @@ impl Pane {
     pub(crate) fn data_need(&self) -> Option<DataNeed> {
         match self {
             Pane::Spectrum(v) if v.scope == SpectrumScope::WholeRecording =>
-                Some(DataNeed::Spectrum(v.doc)),
-            // A topomap in an aggregate mode + whole-recording scope reads the same PSD.
+                Some(DataNeed::Spectrum(v.doc, v.method)),
+            // A topomap in an aggregate mode + whole-recording scope reads the same PSD;
+            // band/RMS power needs Welch's power density, never the raw magnitude.
             Pane::Topo(v) if v.scope == SpectrumScope::WholeRecording
                 && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) =>
-                Some(DataNeed::Spectrum(v.doc)),
+                Some(DataNeed::Spectrum(v.doc, crate::dsp::SpectrumMethod::Welch)),
             Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel)),
             Pane::Erp(v) => v.event.clone().map(|e|
                 DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline)),
@@ -154,12 +155,24 @@ impl Pane {
             _ => None,
         }
     }
+
+    /// The document (and estimator) of a **live rolling spectrum** pane, whose recent-window
+    /// spectrum wants keeping fresh (`Document::update_live_spectrum`).  `None` for every other
+    /// pane / scope.  Like [`live_band_doc`](Self::live_band_doc), separate from
+    /// [`data_need`](Self::data_need) because it drives an in-place live refresh, not a background
+    /// whole-recording build.
+    pub(crate) fn live_spectrum_doc(&self) -> Option<(DocId, crate::dsp::SpectrumMethod)> {
+        match self {
+            Pane::Spectrum(v) if v.scope == SpectrumScope::LiveRolling => Some((v.doc, v.method)),
+            _ => None,
+        }
+    }
 }
 
 /// A background computation an open pane depends on, collected each frame by the
 /// scheduler in `app.rs` and dispatched to the owning document's `ensure_*`.
 pub(crate) enum DataNeed {
-    Spectrum(DocId),
+    Spectrum(DocId, crate::dsp::SpectrumMethod),
     Spectrogram(DocId, usize),
     Erp(DocId, String, f64, f64, Option<(f64, f64)>),
     Ica(DocId),
@@ -506,10 +519,26 @@ fn render_spectrum(
         egui::ComboBox::from_id_salt(ui.id().with("spec_scope"))
             .selected_text(view.scope.label())
             .show_ui(ui, |ui| {
+                // A live recording offers the rolling recent window (its natural default) plus the
+                // frozen whole-recording aggregate; a file offers whole-recording + visible window.
+                if doc.is_live() {
+                    ui.selectable_value(&mut view.scope, SpectrumScope::LiveRolling,
+                        SpectrumScope::LiveRolling.label());
+                }
                 ui.selectable_value(&mut view.scope, SpectrumScope::WholeRecording,
                     SpectrumScope::WholeRecording.label());
-                ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
-                    SpectrumScope::CurrentView.label());
+                if !doc.is_live() {
+                    ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
+                        SpectrumScope::CurrentView.label());
+                }
+            });
+        ui.separator();
+        egui::ComboBox::from_id_salt(ui.id().with("spec_method"))
+            .selected_text(view.method.label())
+            .show_ui(ui, |ui| {
+                use crate::dsp::SpectrumMethod;
+                ui.selectable_value(&mut view.method, SpectrumMethod::Welch, SpectrumMethod::Welch.label());
+                ui.selectable_value(&mut view.method, SpectrumMethod::Raw,   SpectrumMethod::Raw.label());
             });
         ui.separator();
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
@@ -558,22 +587,41 @@ fn render_spectrum(
                 return note_focus(ui, rect, "Zoom in on the plot to compute the spectrum");
             }
             let fs = cache.sfreq as f64;
+            let raw = view.method == dsp::SpectrumMethod::Raw;
             let nperseg = dsp::default_nperseg(cache.n_points());
-            if nperseg == 0 {
+            // Welch needs a valid segment; raw just FFTs the whole window (≥ 8 samples).
+            if if raw { cache.n_points() < 8 } else { nperseg == 0 } {
                 return note_focus(ui, rect, "Window too short for a spectrum — zoom in a little");
             }
-            // Projected (visible / renamed) channels, mirroring the plot's channel
-            // map; one Welch PSD each, computed in parallel across channels.
+            // Projected (visible / renamed) channels, mirroring the plot's channel map;
+            // one spectrum each (Welch PSD or raw magnitude), computed in parallel.
             let proj = doc.edits.channel_projection(&cache.channel_names);
             let psds: Vec<(usize, String, Psd)> = proj.par_iter().map(|(src, name)| {
-                let psd = cache.trace(*src)
-                    .map(|t| dsp::welch(&crate::data::stats::to_f64(t), fs, nperseg, nperseg / 2))
-                    .unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() });
+                let psd = cache.trace(*src).map(|t| {
+                    let sig = crate::data::stats::to_f64(t);
+                    if raw { dsp::magnitude_spectrum(&sig, fs) }
+                    else   { dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+                }).unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() });
                 (*src, name.clone(), psd)
             }).collect();
             let curves: Vec<ui::spectrum::Curve> = psds.iter().enumerate()
                 .map(|(i, (src, name, psd))| ui::spectrum::Curve {
                     ch: *src, label: name, color: ui::spectrum::curve_color(i), psd,
+                })
+                .collect();
+            finish_spectrum(ui, view, rect, &curves, nav)
+        }
+        // ── Live rolling: the recent-window spectrum refreshed on the document ──
+        SpectrumScope::LiveRolling => {
+            if !doc.is_live() {
+                return note_focus(ui, rect, "Not a live recording — pick another scope");
+            }
+            if doc.live_spectrum.is_empty() {
+                return ui::loading::Busy::new("Waiting for live data").centered_focus(ui, rect);
+            }
+            let curves: Vec<ui::spectrum::Curve> = doc.live_spectrum.iter().enumerate()
+                .map(|(i, (name, psd))| ui::spectrum::Curve {
+                    ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
             finish_spectrum(ui, view, rect, &curves, nav)
@@ -600,7 +648,7 @@ fn finish_spectrum(
     } else {
         Vec::new()
     };
-    let resp = ui::spectrum::draw(ui, curves, &bands, view.log_y, view.fmax, nav);
+    let resp = ui::spectrum::draw(ui, curves, &bands, view.method, view.log_y, view.fmax, nav);
     // Floating zoom/pan/fit overlay (frequency axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("specnav"), &mut view.pending_nav, false);

@@ -13,7 +13,7 @@ mod resample;
 pub use resample::{resample, resample_poly};
 
 pub mod spectrum;
-pub use spectrum::{default_nperseg, welch, Psd};
+pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
 
 pub mod epoch;
 

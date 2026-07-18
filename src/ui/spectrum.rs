@@ -64,14 +64,23 @@ pub fn draw(
     ui:     &mut egui::Ui,
     curves: &[Curve],
     bands:  &[BandSpan],
+    method: crate::dsp::SpectrumMethod,
     log_y:  bool,
     fmax:   f64,
     nav:    Option<Nav>,
 ) -> egui::Response {
     let fmax = fmax.max(1.0);
 
-    // Peak power (µV²/Hz) over the shown range → sets the display y domain and,
-    // in log mode, the noise floor.
+    // Welch curves are power density (µV²/Hz, 10·log₁₀ for dB); raw curves are
+    // magnitude (µV, 20·log₁₀ — a field quantity).  Everything below is written in
+    // these terms so the two estimators share one drawing path.
+    let (db, kind, unit) = match method {
+        crate::dsp::SpectrumMethod::Welch => (10.0, "Power",     "µV²/Hz"),
+        crate::dsp::SpectrumMethod::Raw   => (20.0, "Magnitude", "µV"),
+    };
+
+    // Peak value over the shown range → sets the display y domain and, in log mode,
+    // the noise floor.
     let mut peak = 0.0f64;
     for c in curves {
         for (k, &f) in c.psd.freqs.iter().enumerate() {
@@ -83,16 +92,16 @@ pub fn draw(
     }
 
     // Display transform + y domain (band rectangles span this).
-    let floor_lin = peak * 10f64.powf(-DYN_DB / 10.0);
-    let to_disp = move |p: f64| if log_y { 10.0 * p.max(floor_lin).max(1e-30).log10() } else { p };
+    let floor_lin = peak * 10f64.powf(-DYN_DB / db);
+    let to_disp = move |p: f64| if log_y { db * p.max(floor_lin).max(1e-30).log10() } else { p };
     let (y_lo, y_hi) = if log_y {
-        let hi = if peak > 0.0 { 10.0 * peak.log10() } else { 0.0 };
+        let hi = if peak > 0.0 { db * peak.log10() } else { 0.0 };
         (hi - DYN_DB, hi + 2.0)
     } else {
         (0.0, (peak * 1.05).max(1e-9))
     };
 
-    let y_label = if log_y { "Power (dB µV²/Hz)" } else { "Power (µV²/Hz)" };
+    let y_label = if log_y { format!("{kind} (dB {unit})") } else { format!("{kind} ({unit})") };
 
     // Snapshot band spans (owned) so the closure doesn't borrow `bands`.
     let band_rects: Vec<(f64, f64, &'static str, Color32)> = bands.iter()
@@ -105,13 +114,13 @@ pub fn draw(
     let plot_response = Chart::new("psd_plot")
         .legend()
         .x_label("Frequency (Hz)")
-        .y_label(y_label)
+        .y_label(&y_label)
         .include_x(0.0, fmax)
         .include_y(y_lo, y_hi)
         .nav(nav)
         .tooltip(move |name, p| {
-            // `p.y` is already in display units (dB or µV²/Hz).
-            let unit = if log_y { "dB" } else { "µV²/Hz" };
+            // `p.y` is already in display units (dB, or the linear unit).
+            let unit = if log_y { "dB" } else { unit };
             if name.is_empty() {
                 format!("{:.1} Hz\n{:.2} {unit}", p.x, p.y)
             } else {

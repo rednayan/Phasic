@@ -13,9 +13,34 @@
 
 use rustfft::{num_complex::Complex, FftPlanner};
 
-/// A one-sided power spectral density: `psd[k]` (µV²/Hz) at frequency `freqs[k]`
-/// (Hz).  Length is `nperseg / 2 + 1`; `freqs` runs from 0 (DC) to the Nyquist
-/// frequency `fs / 2`.
+/// How a spectrum is estimated from a channel's samples.  The shared seam for the
+/// spectrum pane (and, later, the live rolling spectrum + band-power path), so both
+/// the offline caches and the online updater agree on what "the spectrum" means.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SpectrumMethod {
+    /// Welch: overlapping Hann segments, power-averaged → a smooth, low-variance
+    /// power-spectral-density (µV²/Hz).  The default.
+    #[default]
+    Welch,
+    /// Raw: a single Hann-windowed FFT over the whole analysed window → a sharp,
+    /// higher-variance magnitude spectrum (µV).  Good for spotting line noise and
+    /// exact tones that averaging would smear.
+    Raw,
+}
+
+impl SpectrumMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpectrumMethod::Welch => "Welch PSD",
+            SpectrumMethod::Raw   => "Raw FFT",
+        }
+    }
+}
+
+/// A one-sided spectrum: `psd[k]` at frequency `freqs[k]` (Hz).  `freqs` runs from
+/// 0 (DC) to the Nyquist frequency `fs / 2`.  The `psd` values are **power density**
+/// (µV²/Hz) when produced by [`welch`], or **magnitude** (µV) when produced by
+/// [`magnitude_spectrum`] — the caller tracks which via [`SpectrumMethod`].
 pub struct Psd {
     pub freqs: Vec<f64>,
     pub psd:   Vec<f64>,
@@ -65,6 +90,14 @@ pub fn default_nperseg(len: usize) -> usize {
     n
 }
 
+/// The length-`n` Hann window `0.5 - 0.5·cos(2πi/(n-1))`.  Shared by [`welch`]
+/// (per segment) and [`magnitude_spectrum`] (one window) so they taper identically.
+fn hann(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos())
+        .collect()
+}
+
 /// Welch PSD of `signal` (µV) sampled at `fs` Hz, using Hann-windowed segments of
 /// `nperseg` samples overlapping by `noverlap`.  Each segment is mean-detrended
 /// before windowing.  Returns an empty PSD when the inputs are degenerate
@@ -76,9 +109,7 @@ pub fn welch(signal: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> Psd {
     }
 
     // Hann window and its power (∑w²) — the density normalisation divisor.
-    let window: Vec<f64> = (0..n)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos())
-        .collect();
+    let window = hann(n);
     let win_power: f64 = window.iter().map(|w| w * w).sum();
     let scale = 1.0 / (fs * win_power);
 
@@ -113,6 +144,44 @@ pub fn welch(signal: &[f64], fs: f64, nperseg: usize, noverlap: usize) -> Psd {
 
     let inv = 1.0 / n_seg.max(1) as f64;
     let psd: Vec<f64> = acc.into_iter().map(|p| p * inv).collect();
+    let freqs: Vec<f64> = (0..n_bins).map(|k| k as f64 * fs / n as f64).collect();
+    Psd { freqs, psd }
+}
+
+/// Raw magnitude spectrum of `signal` (µV) sampled at `fs` Hz: a **single**
+/// Hann-windowed FFT over the *entire* buffer (no segmenting, no averaging), so the
+/// caller controls the frequency resolution purely by how much it passes.  Sharper
+/// but noisier than [`welch`] — the tool for spotting line noise and exact tones.
+///
+/// The signal is mean-detrended, then normalised by the window's coherent gain
+/// (∑w) and doubled for the one-sided fold (except DC and, for even length, the
+/// Nyquist bin), so a pure tone of amplitude `A` reads ≈ `A` µV at its bin.  Returns
+/// an empty spectrum for degenerate inputs (`fs <= 0` or fewer than 2 samples).
+pub fn magnitude_spectrum(signal: &[f64], fs: f64) -> Psd {
+    let n = signal.len();
+    if fs <= 0.0 || n < 2 {
+        return Psd { freqs: Vec::new(), psd: Vec::new() };
+    }
+
+    // Hann window; coherent gain (∑w) is the amplitude normalisation divisor.
+    let window  = hann(n);
+    let win_sum: f64 = window.iter().sum();
+    let scale   = if win_sum > 0.0 { 1.0 / win_sum } else { 0.0 };
+
+    let mean = signal.iter().sum::<f64>() / n as f64;
+    let mut buf: Vec<Complex<f64>> = signal.iter().zip(window.iter())
+        .map(|(&x, &w)| Complex { re: (x - mean) * w, im: 0.0 })
+        .collect();
+
+    let mut planner = FftPlanner::<f64>::new();
+    planner.plan_fft_forward(n).process(&mut buf);
+
+    let n_bins = n / 2 + 1;
+    let psd: Vec<f64> = (0..n_bins).map(|k| {
+        // One-sided: double every bin except DC and (for even n) Nyquist.
+        let one_sided = if k == 0 || (n % 2 == 0 && k == n / 2) { 1.0 } else { 2.0 };
+        buf[k].norm() * scale * one_sided
+    }).collect();
     let freqs: Vec<f64> = (0..n_bins).map(|k| k as f64 * fs / n as f64).collect();
     Psd { freqs, psd }
 }
@@ -224,6 +293,45 @@ mod tests {
         assert!(welch(&[], 256.0, 512, 256).psd.is_empty());
         assert!(welch(&[1.0; 10], 0.0, 8, 4).psd.is_empty());   // fs <= 0
         assert!(welch(&[1.0; 4], 256.0, 512, 256).psd.is_empty()); // shorter than a segment
+    }
+
+    /// The raw magnitude spectrum peaks at a tone's frequency and — thanks to the
+    /// coherent-gain normalisation — reads back that tone's amplitude in µV.  This
+    /// is the property that makes the raw view an interpretable amplitude readout.
+    #[test]
+    fn magnitude_reads_tone_amplitude() {
+        let fs = 256.0;
+        let n = 4096;          // f0 lands on a bin: 40 = 640·256/4096
+        let f0 = 40.0;
+        let amp = 7.0;
+        let sig: Vec<f64> = (0..n).map(|i| amp * (2.0 * PI * f0 * i as f64 / fs).sin()).collect();
+
+        let m = magnitude_spectrum(&sig, fs);
+        let (kmax, &peak) = m.psd.iter().enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap();
+        assert!((m.freqs[kmax] - f0).abs() < 1.0, "peak at {} Hz, want {f0}", m.freqs[kmax]);
+        assert!((peak - amp).abs() / amp < 0.02, "peak magnitude {peak} µV, want ≈ {amp}");
+    }
+
+    /// Raw is *sharper* than Welch on the same buffer: one FFT over the whole window
+    /// gives a finer frequency grid than Welch's capped segments.
+    #[test]
+    fn raw_grid_is_finer_than_welch() {
+        let fs = 256.0;
+        let n = 8192;
+        let sig: Vec<f64> = (0..n).map(|i| (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+        let raw = magnitude_spectrum(&sig, fs);
+        let w   = welch(&sig, fs, default_nperseg(n), default_nperseg(n) / 2);
+        assert!(raw.freqs.len() > w.freqs.len(), "raw {} bins should exceed welch {}",
+                raw.freqs.len(), w.freqs.len());
+    }
+
+    #[test]
+    fn magnitude_degenerate_inputs_are_empty() {
+        assert!(magnitude_spectrum(&[], 256.0).psd.is_empty());
+        assert!(magnitude_spectrum(&[1.0; 8], 0.0).psd.is_empty()); // fs <= 0
+        assert!(magnitude_spectrum(&[1.0], 256.0).psd.is_empty());  // < 2 samples
     }
 
     #[test]

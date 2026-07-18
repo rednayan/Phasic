@@ -76,6 +76,15 @@ pub(crate) struct Document {
     pub(crate) live_psd:        Vec<crate::dsp::Psd>,
     /// Wall-clock of the last `live_psd` refresh, for the throttle.
     pub(crate) live_psd_t:      Option<f64>,
+    /// The rolling recent-window spectrum for a live spectrum pane: one estimate per **displayed**
+    /// channel (projection / montage order, with names), decoded through the current processing so
+    /// it mirrors the plot.  Empty until a live `LiveRolling` spectrum pane requests it.
+    pub(crate) live_spectrum:   Vec<(String, crate::dsp::Psd)>,
+    /// Wall-clock of the last `live_spectrum` refresh, for the throttle.
+    pub(crate) live_spectrum_t: Option<f64>,
+    /// The estimator `live_spectrum` was built with; a change forces an immediate rebuild (past
+    /// the throttle) so toggling Welch/Raw is responsive.
+    pub(crate) live_spectrum_method: crate::dsp::SpectrumMethod,
     /// Desired audio-monitor state for a live audio stream — the UI toggles these; the app
     /// reconciles the actual `cpal` player to match (`App::poll_audio`).  Ignored for a
     /// document with no audio channels.
@@ -270,6 +279,9 @@ impl Document {
             live_quality_t:  None,
             live_psd:        Vec::new(),
             live_psd_t:      None,
+            live_spectrum:   Vec::new(),
+            live_spectrum_t: None,
+            live_spectrum_method: crate::dsp::SpectrumMethod::Welch,
             audio_playing:   false,
             audio_volume:    0.7,
             source:         None,
@@ -403,6 +415,50 @@ impl Document {
             .collect();
         self.live_psd   = crate::dsp::spectrum::psd_set(&raw, fs);
         self.live_psd_t = Some(now);
+    }
+
+    /// Refresh the rolling recent-window spectrum for a live spectrum pane, on a throttle.
+    /// Unlike [`update_live_psd`](Self::update_live_psd) (raw electrodes, for the band map), this
+    /// decodes the recent window through the **current processing** (montage + filter, projected to
+    /// the displayed channels) so the spectrum mirrors the plot — you can watch a notch filter kill
+    /// the line peak live.  Honors the pane's [`SpectrumMethod`](crate::dsp::SpectrumMethod);
+    /// switching it rebuilds immediately (past the throttle).  Called only while a live spectrum
+    /// pane in `LiveRolling` scope is on screen (`app.rs` gates it).
+    pub(crate) fn update_live_spectrum(&mut self, now: f64, method: crate::dsp::SpectrumMethod) {
+        use rayon::prelude::*;
+        const WINDOW_S:   f64 = 4.0;    // enough resolution for the low EEG bands
+        const INTERVAL_S: f64 = 0.2;    // ~5 Hz refresh — live but cheap (bounded window)
+        if !self.is_live() { return; }
+        // Throttle, but rebuild at once when the estimator changed so the toggle feels instant.
+        if self.live_spectrum_method == method
+            && self.live_spectrum_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
+        let Some(src) = self.source.clone() else { return };
+        let fs = src.sfreq() as f64;
+        if fs <= 0.0 { return; }
+        let dur   = src.duration_s();
+        let t0    = (dur - WINDOW_S).max(0.0);
+        let wsamp = ((dur - t0) * fs) as usize;
+        if wsamp < 8 { return; }                       // too short for a spectrum yet
+        // Force a raw (non-enveloped) decode of the recent window: bins ≥ raw samples.
+        let target = wsamp * 2 + 16;
+        let cache  = src.decode_view(t0, dur, target, None,
+            self.montage.as_deref().map(Vec::as_slice), self.chain.as_deref(), self.montage_fast.as_ref());
+
+        let raw     = method == crate::dsp::SpectrumMethod::Raw;
+        let nperseg = crate::dsp::default_nperseg(cache.n_points());
+        if !raw && nperseg == 0 { return; }            // window shorter than a Welch segment
+        // Displayed (visible / renamed) channels, mirroring the plot; one spectrum each.
+        let proj = self.edits.channel_projection(&cache.channel_names);
+        self.live_spectrum = proj.par_iter().map(|(ci, name)| {
+            let psd = cache.trace(*ci).map(|t| {
+                let sig = crate::data::stats::to_f64(t);
+                if raw { crate::dsp::magnitude_spectrum(&sig, fs) }
+                else   { crate::dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+            }).unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
+            (name.clone(), psd)
+        }).collect();
+        self.live_spectrum_t      = Some(now);
+        self.live_spectrum_method = method;
     }
 
     /// Is this document *the whole file* at `path`?

@@ -524,7 +524,7 @@ impl App {
         // per-doc want-maps: sets for the pane-agnostic caches, last-writer-wins maps
         // for the parameterised ones (spectrogram channel, ERP event/window).
         use crate::app::panes::DataNeed;
-        let mut want_spectrum:    std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        let mut want_spectrum:    std::collections::HashMap<DocId, crate::dsp::SpectrumMethod> = std::collections::HashMap::new();
         let mut want_ica:         std::collections::HashSet<DocId> = std::collections::HashSet::new();
         let mut want_spectrogram: std::collections::HashMap<DocId, usize> = std::collections::HashMap::new();
         let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>)> =
@@ -532,11 +532,16 @@ impl App {
         // Live docs with a Band-mode topomap on screen — their recent-window PSD is refreshed
         // in place (a live band map, distinct from the frozen whole-recording aggregate).
         let mut want_live_band: std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        // Live docs with a rolling-spectrum pane on screen — their recent-window spectrum is
+        // refreshed in place, per that pane's chosen estimator (Welch / raw magnitude).
+        let mut want_live_spectrum: std::collections::HashMap<DocId, crate::dsp::SpectrumMethod> =
+            std::collections::HashMap::new();
         for t in self.tree.tiles.tiles() {
             let Tile::Pane(p) = t else { continue };
             if let Some(d) = p.live_band_doc() { want_live_band.insert(d); }
+            if let Some((d, m)) = p.live_spectrum_doc() { want_live_spectrum.insert(d, m); }
             match p.data_need() {
-                Some(DataNeed::Spectrum(d))          => { want_spectrum.insert(d); }
+                Some(DataNeed::Spectrum(d, method))  => { want_spectrum.insert(d, method); }
                 Some(DataNeed::Ica(d))               => { want_ica.insert(d); }
                 Some(DataNeed::Spectrogram(d, ch))   => { want_spectrogram.insert(d, ch); }
                 Some(DataNeed::Erp(d, e, pre, post, bl)) => { want_erp.insert(d, (e, pre, post, bl)); }
@@ -576,8 +581,8 @@ impl App {
             // error (and tears the cleaned source down → the views must re-decode as raw).
             if let Some(e) = doc.poll_live_asr(ctx) { asr_errors.push(e); asr_changed = true; }
             if asr_changed { asr_dirty.push(doc.id); }
-            if want_spectrum.contains(&doc.id) {
-                doc.ensure_spectrum();
+            if let Some(&method) = want_spectrum.get(&doc.id) {
+                doc.ensure_spectrum(method);
             }
             if let Some(&ch) = want_spectrogram.get(&doc.id) {
                 doc.ensure_spectrogram(ch);
@@ -689,6 +694,8 @@ impl App {
                         doc.update_live_quality(now);
                         // Recent-window PSD for a live band-power topomap, only while one is open.
                         if want_live_band.contains(&doc_id) { doc.update_live_psd(now); }
+                        // Rolling recent-window spectrum for a live spectrum pane, only while one is open.
+                        if let Some(&m) = want_live_spectrum.get(&doc_id) { doc.update_live_spectrum(now, m); }
                         // A live source grows, so it has no whole-file overview and
                         // no source annotations (markers arrive on the edit overlay);
                         // its follow window decodes directly each frame.
@@ -1943,8 +1950,15 @@ impl App {
     /// current content (not a new tab), focusing an existing one instead of
     /// duplicating.  Mirrors `add_topo_pane`.
     pub(crate) fn add_spectrum_pane(&mut self, doc_id: DocId) {
+        // A live recording defaults to the rolling recent-window scope; an ordinary
+        // file to the stable whole-recording estimate.
+        let live = self.documents.iter().any(|d| d.id == doc_id && d.is_live());
         self.open_or_focus_pane(|p| matches!(p, Pane::Spectrum(v) if v.doc == doc_id),
-                                || Pane::Spectrum(SpectrumView::new(doc_id)));
+                                || {
+                                    let mut v = SpectrumView::new(doc_id);
+                                    if live { v.scope = SpectrumScope::LiveRolling; }
+                                    Pane::Spectrum(v)
+                                });
     }
 
     /// Open a spectrogram pane for `doc_id` as a right-split, focusing an existing

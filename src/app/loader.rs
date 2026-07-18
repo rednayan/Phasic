@@ -748,7 +748,7 @@ impl Document {
     /// The processing signature that determines the whole-recording PSD (filters,
     /// montage, and — when no montage — the visible-channel projection), matching
     /// the export pipeline so the spectrum reflects what the plot shows.
-    fn spectrum_key(&self) -> super::SpectrumKey {
+    fn spectrum_key(&self, method: crate::dsp::SpectrumMethod) -> super::SpectrumKey {
         let montage = self.edits.montage.clone();
         let interp = self.edits.interp.clone().filter(|s| !s.is_empty());
         let ica = self.edits.ica.clone().filter(|s| !s.is_empty());
@@ -759,7 +759,7 @@ impl Document {
         let proj = (!self.edits.montage_owns_channels())
             .then(|| self.edits.visible_projection(usize::MAX))
             .flatten();
-        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, ica, proj }
+        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, ica, proj, method }
     }
 
     /// Ensure a fresh whole-recording PSD is built (or building) for the current
@@ -770,9 +770,9 @@ impl Document {
     /// it's short enough), applies the same montage + filter as the plot, Welch-
     /// estimates each window, and averages — bounding cost regardless of file
     /// length.  Called only for documents shown by a whole-recording spectrum pane.
-    pub(crate) fn ensure_spectrum(&mut self) {
+    pub(crate) fn ensure_spectrum(&mut self, method: crate::dsp::SpectrumMethod) {
         let Some(src) = self.decode_source() else { return };
-        let key = self.spectrum_key();
+        let key = self.spectrum_key(method);
         // Already have — or are already building — the right one.
         if self.spectrum.is_current(&key) { return; }
 
@@ -795,11 +795,24 @@ impl Document {
             /// Length of each spread window when the file exceeds the budget.
             const SPEC_WINDOW_S: f64 = 25.0;
 
-            let windows = crate::dsp::spread_windows(dur, SPEC_BUDGET_S, SPEC_WINDOW_S);
-            // Fix nperseg once (from the nominal window length) so every window's
-            // PSD shares a frequency grid and they can be averaged bin-for-bin.
-            let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
-            let nperseg   = crate::dsp::default_nperseg((nominal_s * sfreq as f64) as usize);
+            /// Length of the single raw-FFT window: one centred stretch, long enough
+            /// for a fine (sharp) frequency grid but bounded so the lone FFT stays cheap.
+            const RAW_WINDOW_S: f64 = 30.0;
+
+            // Welch averages many spread windows on a shared (capped) grid; Raw takes a
+            // single centred window and FFTs the whole thing, no averaging.
+            let raw = method == crate::dsp::SpectrumMethod::Raw;
+            let (windows, nperseg) = if raw {
+                let wlen = dur.min(RAW_WINDOW_S);
+                let t0   = ((dur - wlen) / 2.0).max(0.0);
+                (vec![(t0, t0 + wlen)], 0)
+            } else {
+                let windows   = crate::dsp::spread_windows(dur, SPEC_BUDGET_S, SPEC_WINDOW_S);
+                // Fix nperseg once (from the nominal window length) so every window's
+                // PSD shares a frequency grid and they can be averaged bin-for-bin.
+                let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
+                (windows, crate::dsp::default_nperseg((nominal_s * sfreq as f64) as usize))
+            };
             let chain     = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice   = montage.as_deref();
 
@@ -809,10 +822,11 @@ impl Document {
             let mut freqs: Vec<f64>        = Vec::new();
             let mut n_win = 0usize;
 
-            if nperseg > 0 {
+            // Welch needs a valid segment length; Raw only needs ≥ 2 samples per window.
+            if raw || nperseg > 0 {
                 for (t0, t1) in windows {
                     let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
-                    if wsamp < nperseg { continue; }
+                    if wsamp < if raw { 2 } else { nperseg } { continue; }
                     // Force a raw (non-enveloped) decode: bins ≥ raw samples.
                     let target = wsamp * 2 + 16;
                     let cache = src.decode_view(
@@ -827,10 +841,12 @@ impl Document {
                     };
                     let fs = sfreq as f64;
                     let win: Vec<(String, crate::dsp::Psd)> = display.par_iter().map(|(ci, name)| {
-                        let psd = cache.trace(*ci)
-                            .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
-                                                       fs, nperseg, nperseg / 2))
-                            .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
+                        let empty = crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() };
+                        let psd = cache.trace(*ci).map(|t| {
+                            let sig = crate::data::stats::to_f64(t);
+                            if raw { crate::dsp::magnitude_spectrum(&sig, fs) }
+                            else   { crate::dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+                        }).unwrap_or(empty);
                         (name.clone(), psd)
                     }).collect();
 
@@ -932,7 +948,9 @@ impl Document {
     /// `channel` indexes the *displayed* channels (projection / montage order).
     pub(crate) fn ensure_spectrogram(&mut self, channel: usize) {
         let Some(src) = self.decode_source() else { return };
-        let super::SpectrumKey { filters, montage, interp, ica, proj } = self.spectrum_key();
+        // The spectrogram is always Welch-based, so the key's method is irrelevant here.
+        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+            self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         let key = super::SpectrogramKey { channel, filters, montage, interp, ica, proj };
         if self.spectrogram.is_current(&key) { return; }
 
@@ -1027,7 +1045,9 @@ impl Document {
         baseline: Option<(f64, f64)>,
     ) {
         let Some(src) = self.decode_source() else { return };
-        let super::SpectrumKey { filters, montage, interp, ica, proj } = self.spectrum_key();
+        // The spectrogram is always Welch-based, so the key's method is irrelevant here.
+        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+            self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         // Onsets of every event whose label matches (annotations are the source
         // of truth, so edits flow through the key).
         let onsets: Vec<f64> = self.edits.annotations.iter()
