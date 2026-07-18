@@ -427,7 +427,15 @@ impl PlotView {
                 (true, false) => doc.row_height, // manual: hold the frozen scale
                 (false, _)    => row_h,          // finite file: fixed scale
             };
+            // Times only the *synchronous* decode — the one that lands on the render
+            // thread.  The async branch below hands the same work to a worker, where it
+            // costs latency rather than frame time, so counting it here would misattribute.
+            #[cfg(feature = "dev-profiler")]
+            let dec_t0 = std::time::Instant::now();
             let mut cache = src.decode_view(ws, we, target, decode_rh, montage, doc.chain.as_deref(), fast);
+            #[cfg(feature = "dev-profiler")]
+            crate::profiler::DECODE_NS.fetch_add(
+                dec_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             let rh = if live_auto {
                 let (committed, ema) = crate::data::step_auto_scale(
                     doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, SCALE_TAU, SCALE_HYST);

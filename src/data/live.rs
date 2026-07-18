@@ -126,6 +126,15 @@ impl LiveRing {
     pub fn push(&mut self, chunk: &[Vec<f32>]) {
         let n = chunk.first().map_or(0, Vec::len);
         if n == 0 { return; }
+        // One `push` == one delivered chunk, so this is where the *transport's* cadence is
+        // observable — distinct from the sample rate, and the thing the live sweep's
+        // motion is actually quantised to.  See `profiler::LIVE_CHUNKS`.
+        #[cfg(feature = "dev-profiler")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::profiler::LIVE_CHUNKS.fetch_add(1, Relaxed);
+            crate::profiler::LIVE_CHUNK_SAMPLES.fetch_add(n as u64, Relaxed);
+        }
         self.write(n, true, |ch, k| chunk.get(ch).and_then(|c| c.get(k)).copied().unwrap_or(0.0));
     }
 

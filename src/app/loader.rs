@@ -1211,10 +1211,18 @@ impl Document {
         Ok(())
     }
 
-    /// End the calibration bracket: fit the ASR model on the recorded `[start, head]`
-    /// window and start cleaning forward from the live edge.  Driven by "Stop calibration".
-    /// Returns an error for the notice (too short / degenerate reference).
-    pub(crate) fn stop_live_calibration(&mut self) -> Result<(), String> {
+    /// End the calibration bracket: fit the ASR model on the recorded `[start, head]` window
+    /// and start cleaning forward from the live edge — both on a background worker.  Driven by
+    /// "Stop calibration".  Returns the *synchronous* errors only (not calibrating / disabled
+    /// / too short); a degenerate reference is caught by the off-thread fit and surfaced later
+    /// through [`poll_live_asr`](Self::poll_live_asr).
+    ///
+    /// The fit is deliberately **not** run here: a 256-channel `calibrate` is O(n³)+ and doing
+    /// it on the render thread is what froze the UI the instant the button was clicked.  We
+    /// install the cleaned source optimistically (its un-written slots read invalid, so the
+    /// cleaned trace is simply absent until the fit lands) and let the worker take over.  `ctx`
+    /// lets the worker wake the UI when the fit lands and as cleaned samples arrive.
+    pub(crate) fn stop_live_calibration(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let Some(start) = self.asr_calib_start else { return Ok(()) };  // not calibrating
         let Some(spec)  = self.edits.asr.filter(|s| !s.is_empty()) else {
             self.asr_calib_start = None;
@@ -1226,14 +1234,6 @@ impl Document {
         if total.saturating_sub(start) < fs as usize {   // need ≳ 1 s of reference
             return Err("calibration too short — hold it for at least a second".into());
         }
-        let cal: Vec<Vec<f64>> = src.read_raw(start, total).into_iter()
-            .map(|row| row.into_iter().map(|v| v as f64).collect())
-            .collect();
-        let state = match crate::asr::calibrate(&cal, fs, spec.cutoff) {
-            Some(s) => s,
-            None => { self.asr_calib_start = None;
-                      return Err("calibration failed — the reference window is too flat".into()); }
-        };
 
         // Cleaned samples grow into their own ring, index-aligned with the raw ring (skip
         // the un-cleaned prefix) so the raw ghost overlay lines up; wrapped as a normal
@@ -1243,21 +1243,38 @@ impl Document {
         let mut ring = crate::data::live::LiveRing::new(names, src.sfreq(), crate::data::live::RING_SECONDS);
         ring.skip_to(total);
         let clean = Arc::new(std::sync::Mutex::new(ring));
-        let proc  = crate::asr::AsrLive::new(state, fs, crate::asr::AsrParams::default(), total);
-        self.asr_source      = Some(Arc::new(crate::data::live::LiveSource::with_meta(clean.clone(), meta)));
-        self.asr_live        = Some(super::document::LiveAsr { proc, clean, for_spec: spec, calib: (start, total) });
+
+        // Fit + clean on the worker: it reads the reference window `[start, total]` itself,
+        // calibrates off-thread, reports the outcome on `out_tx`, then finalizes forward.
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        spawn_live_asr(src, clean.clone(), (start, total), fs, spec.cutoff, cmd_rx, out_tx, ctx.clone());
+
+        // Held pending (not installed as `asr_source`) until the worker's first cleaned push,
+        // so the live view keeps decoding raw — and moving — through the off-thread fit
+        // instead of freezing on the not-yet-growing cleaned length.  `install_live_asr_when_
+        // ready` swaps it in once samples exist.
+        let pending: Arc<dyn crate::io::FiniteSource> =
+            Arc::new(crate::data::live::LiveSource::with_meta(clean, meta));
+        self.asr_source      = None;
+        self.asr_live        = Some(super::document::LiveAsr {
+            for_spec: spec, calib: (start, total),
+            delay:   crate::asr::live_delay(fs, crate::asr::AsrParams::default()),
+            fitting: true, cmd: cmd_tx, outcome: out_rx, pending_source: Some(pending) });
         self.asr_calib_start = None;
         self.invalidate_asr_dependents();
         Ok(())
     }
 
-    /// Per-frame live-ASR step (the `is_live` branch of `ensure_asr`): tear the finalizer
-    /// down when ASR is switched off or a model-affecting param (`cutoff`/`enabled`) changes
-    /// — recalibration is manual — otherwise advance it, cleaning newly-settled samples into
-    /// the cleaned ring.  Returns `true` only when the active decode source changed.
+    /// Per-frame live-ASR step (the `is_live` branch of `ensure_asr`): steer the background
+    /// worker.  Tear it down when ASR is switched off or re-fit it when a model-affecting
+    /// param (`cutoff`) changes — recalibration is otherwise manual.  Steady-state cleaning
+    /// is entirely the worker's job (it fills the cleaned ring off-thread), so this does *no*
+    /// per-frame signal work.  Returns `true` only when the active decode source changed.
     fn ensure_live_asr(&mut self) -> bool {
         let want = self.edits.asr.filter(|s| !s.is_empty());
-        // ASR switched off: drop any cleaning *and* any in-progress calibration bracket.
+        // ASR switched off: drop the handle (its `cmd` sender falls with it → the worker
+        // sees a disconnect and exits) plus any in-progress calibration bracket.
         if want.is_none() {
             if self.asr_live.is_some() || self.asr_calib_start.is_some() {
                 self.asr_live        = None;
@@ -1280,40 +1297,82 @@ impl Document {
             }
             return true;
         }
-        // Advance the finalizer: clean newly-settled samples into the cleaned ring.
-        let Some(src) = self.source.clone() else { return false };
-        let Some(la)  = self.asr_live.as_mut() else { return false };
-        let head    = src.n_samples();
-        let cleaned = la.proc.advance(head, |i0, i1| src.read_raw(i0, i1));
-        if cleaned.first().is_some_and(|r| !r.is_empty()) {
-            la.clean.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&cleaned);
-        }
+        // Steady state: nothing to do here — the worker is already cleaning off-thread and
+        // waking the UI (via its `ctx`) as samples land.  The decode source is unchanged.
         false
     }
 
     /// Re-fit the live ASR model on its existing reference window with the current spec's
-    /// cutoff — a cleaning-strength tweak shouldn't force re-bracketing a clean window.
-    /// Cleaning continues from where it is now (already-emitted samples keep their prior
-    /// cutoff; new samples use the new model).  Returns `false` if the reference window has
-    /// aged out of the ring (reads back as zeros ⇒ degenerate calibration).
+    /// cutoff — a cleaning-strength tweak shouldn't force re-bracketing a clean window.  Just
+    /// hands the new cutoff to the worker (via [`AsrCmd::Refit`]); the worker re-reads its own
+    /// reference window and recalibrates **off-thread**, then swaps the model in at its exact
+    /// cursor, so cleaning continues seamlessly (already-emitted samples keep the prior cutoff,
+    /// new ones use the new model).  The refit's own success/failure lands on `outcome`.
+    /// Returns `false` only if the worker is already gone (→ the caller falls back to raw).
     fn refit_live_asr(&mut self, spec: super::edits::AsrSpec) -> bool {
-        let Some(src) = self.source.clone() else { return false };
-        let (a, b, finalized) = match self.asr_live.as_ref() {
-            Some(la) => (la.calib.0, la.calib.1, la.proc.finalized()),
-            None => return false,
-        };
-        let fs = src.sfreq() as f64;
-        let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
-            .map(|row| row.into_iter().map(|v| v as f64).collect())
-            .collect();
-        let Some(state) = crate::asr::calibrate(&cal, fs, spec.cutoff) else { return false };
-        let proc = crate::asr::AsrLive::new(state, fs, crate::asr::AsrParams::default(), finalized);
-        if let Some(la) = self.asr_live.as_mut() {
-            la.proc     = proc;
-            la.for_spec = spec;
+        let Some(la) = self.asr_live.as_mut() else { return false };
+        if la.cmd.send(super::document::AsrCmd::Refit(spec.cutoff)).is_err() {
+            return false;   // worker gone
         }
+        la.for_spec = spec;
+        la.fitting  = true;
         self.invalidate_asr_dependents();
         true
+    }
+
+    /// Install the pending cleaned source once the live-ASR worker has actually produced its
+    /// first cleaned samples (see [`LiveAsr::pending_source`]).  Until then the live view keeps
+    /// decoding raw and moving, so finishing calibration no longer freezes the plot for the
+    /// off-thread fit's duration.  Returns `true` on the frame it installs, so the caller
+    /// invalidates the decoded views (the raw→cleaned swap, handled like any source change).
+    pub(crate) fn install_live_asr_when_ready(&mut self, ctx: &egui::Context) -> bool {
+        // Ready ⇔ a pending source exists and has grown past its skip-to seed (`calib.1`), i.e.
+        // the worker pushed at least one cleaned sample.
+        let ready = self.asr_live.as_ref().is_some_and(|la| {
+            la.pending_source.as_ref().is_some_and(|p| p.n_samples() > la.calib.1)
+        });
+        if !ready {
+            // Keep the frame loop alive while a fit is pending so we notice the first push.
+            if self.asr_live.as_ref().is_some_and(|la| la.pending_source.is_some()) {
+                ctx.request_repaint();
+            }
+            return false;
+        }
+        self.asr_source = self.asr_live.as_mut().and_then(|la| la.pending_source.take());
+        self.invalidate_asr_dependents();
+        ctx.request_repaint();
+        true
+    }
+
+    /// Drain the live-ASR worker's fit outcome (initial calibration or a re-fit).  On success
+    /// it just clears the "fitting" state; on a degenerate reference it tears the handle down
+    /// (dropping `cmd` stops the worker) and reverts to the raw source, returning the message
+    /// for the caller to surface as a notice.  Returns `None` when there's nothing to report.
+    pub(crate) fn poll_live_asr(&mut self, ctx: &egui::Context) -> Option<String> {
+        let outcome = self.asr_live.as_ref()?.outcome.try_recv();
+        match outcome {
+            Ok(Ok(())) => {
+                if let Some(la) = self.asr_live.as_mut() { la.fitting = false; }
+                ctx.request_repaint();
+                None
+            }
+            Ok(Err(e)) => {
+                self.asr_live   = None;   // drops `cmd` → the worker exits
+                self.asr_source = None;
+                self.invalidate_asr_dependents();
+                ctx.request_repaint();
+                Some(e)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            // Worker vanished without a word (it only drops `out_tx` after sending) — should
+            // not happen, but fall back to raw quietly rather than wedge on a dead handle.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.asr_live   = None;
+                self.asr_source = None;
+                self.invalidate_asr_dependents();
+                None
+            }
+        }
     }
 
     /// Receive a finished ASR pass: wrap it as the in-memory decode source and drop
@@ -1343,6 +1402,14 @@ impl Document {
         self.overview_orig = None;
         self.overview_rx   = None;
         self.row_height    = None;
+        // An ASR source swap (raw→cleaned, teardown, or a cutoff re-fit) is a *step* change in
+        // amplitude — ASR removes bursts, so the cleaned trace is much smaller.  The live
+        // auto-range EMA (`SCALE_TAU` ≈ 4 s) is built to smooth continuous drift, not a discrete
+        // source change, so leaving it would drag the old (raw-artifact-sized) scale for many
+        // seconds — and with `row_height` cleared to `None`, `step_auto_scale` would even
+        // re-commit a round level from that stale EMA first.  Reset it so the first frame on the
+        // new source snaps straight to its own amplitude (fresh EMA ⇒ correct round scale).
+        self.live_scale_ema = None;
         self.spectrum.invalidate();
         self.spectrogram.invalidate();
         self.erp.invalidate();
@@ -1455,4 +1522,119 @@ impl Document {
         self.loading = None;
         ctx.request_repaint();
     }
+}
+
+/// Background live-ASR worker: owns the online finalizer and runs it off the render thread.
+///
+/// Reads the raw `src` and pushes cleaned samples into `clean` — both shared with the UI,
+/// which only ever *displays* the ring, so a 256-channel O(n³) window reconstruction can no
+/// longer stall a frame (the freeze this whole change fixes).  Gated on
+/// `head − finalized ≥ delay + hop` so each `advance` finalises ≈ a hop of output instead of
+/// a frame's handful: the fixed look-back reprocessing is then amortised over a hop —
+/// roughly an order of magnitude fewer eigendecompositions per second — which is what lets
+/// the worker keep pace in real time.  The cadence is coarser (the cleaned edge steps ~hop
+/// at a time; the raw ghost still flows smoothly beneath it) but stays bit-identical to the
+/// offline kernel: `advance` is untouched, and `asr::live_finalizer_hop_batched_matches_batch`
+/// pins exactly this gating cadence to `process`.
+///
+/// The **fit** runs here too: a 256-channel `calibrate` is O(n³)+, so doing it on the render
+/// thread (as "Stop calibration" used to) is what froze the UI.  The worker reads its own
+/// reference window `calib = [a, b)`, calibrates, and reports the result on `outcome`
+/// (`Ok(())` once cleaning can begin, `Err` for a degenerate reference — the caller then
+/// tears the handle down).  A [`AsrCmd::Refit`] recalibrates the same window at a new cutoff,
+/// again off-thread, and swaps the model in at the thread's exact cursor.
+///
+/// Lifetime: loops until `cmd` disconnects — i.e. the [`super::document::LiveAsr`] handle
+/// (and with it the `cmd` sender) was dropped on disable / stop / fit-failure — then exits.
+/// Detached: a stray final `advance` at teardown only touches Arc-kept buffers, so there is
+/// nothing to join.
+#[allow(clippy::too_many_arguments)]
+fn spawn_live_asr(
+    src:     Arc<dyn crate::io::FiniteSource>,
+    clean:   Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
+    calib:   (usize, usize),
+    fs:      f64,
+    cutoff:  f64,
+    cmd:     std::sync::mpsc::Receiver<super::document::AsrCmd>,
+    outcome: std::sync::mpsc::Sender<Result<(), String>>,
+    ctx:     egui::Context,
+) {
+    use std::sync::mpsc::TryRecvError;
+    // Poll granularity while the gate is closed; also the smallest interval between cleaned-edge
+    // updates.  Small so the write-head glides rather than stepping (see the gate below).
+    const IDLE: std::time::Duration = std::time::Duration::from_millis(8);
+    let params = crate::asr::AsrParams::default();
+    // Finalize once ~15 ms of new output has settled, not a whole hop (~0.25 s).  The
+    // reconstruction is grid-aligned and deterministic, so the *output* is bit-identical to any
+    // chunking (proved by `asr::tests::live_finalizer_matches_batch`); the hop-sized gate only
+    // controlled how far the cleaned write-head jumped each update — a hop made the sweep leap
+    // ~0.25 s at a time.  A small step keeps it smooth; each call still reprocesses the fixed
+    // look-back (~delay/hop window recons), so this trades a little worker CPU — off the render
+    // thread, and the profile shows ample headroom — for a gliding edge.
+    let step = ((fs * 0.015) as usize).max(1);
+    std::thread::spawn(move || {
+        // Fit on the reference window `[a, b)` — the O(n³)+ work, off the render thread.
+        let fit = |cutoff: f64| -> Option<crate::asr::AsrState> {
+            let (a, b) = calib;
+            let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
+                .map(|row| row.into_iter().map(|v| v as f64).collect())
+                .collect();
+            crate::asr::calibrate(&cal, fs, cutoff)
+        };
+        let mut proc = match fit(cutoff) {
+            Some(state) => {
+                let _ = outcome.send(Ok(()));
+                ctx.request_repaint();
+                crate::asr::AsrLive::new(state, fs, params, calib.1)
+            }
+            None => {
+                let _ = outcome.send(Err(
+                    "calibration failed — the reference window is too flat".into()));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        loop {
+            // Steering first: a re-fit recalibrates (off-thread) and swaps the model in at
+            // this thread's exact cursor; a disconnect means the handle is gone → exit.
+            match cmd.try_recv() {
+                Ok(super::document::AsrCmd::Refit(c)) => match fit(c) {
+                    Some(state) => { proc.refit(state); let _ = outcome.send(Ok(())); ctx.request_repaint(); }
+                    None => {
+                        let _ = outcome.send(Err(
+                            "re-fit failed — the reference window aged out".into()));
+                        ctx.request_repaint();
+                        return;
+                    }
+                },
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty)        => {}
+            }
+            // Wait until a small step of new output can be finalised (see `step` above); this
+            // paces the cleaned write-head to glide instead of leaping a hop at a time.
+            let head = src.n_samples();
+            if head.saturating_sub(proc.finalized()) < proc.delay() + step {
+                std::thread::sleep(IDLE);
+                continue;
+            }
+            #[cfg(feature = "dev-profiler")]
+            let adv_t0 = std::time::Instant::now();
+            let cleaned = proc.advance(head, |i0, i1| src.read_raw(i0, i1));
+            if cleaned.first().is_some_and(|r| !r.is_empty()) {
+                #[cfg(feature = "dev-profiler")]
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    crate::profiler::ASR_PUSHES.fetch_add(1, Relaxed);
+                    crate::profiler::ASR_PUSH_SAMPLES.fetch_add(cleaned[0].len() as u64, Relaxed);
+                    crate::profiler::ASR_ADVANCE_NS.fetch_add(adv_t0.elapsed().as_nanos() as u64, Relaxed);
+                }
+                clean.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&cleaned);
+                ctx.request_repaint();      // wake the UI to draw the newly-cleaned edge
+            } else {
+                // Gate was open but nothing came back — the raw window aged out of the ring
+                // (the worker fell behind its retained history).  Back off rather than spin.
+                std::thread::sleep(IDLE);
+            }
+        }
+    });
 }

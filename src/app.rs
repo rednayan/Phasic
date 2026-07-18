@@ -483,6 +483,7 @@ impl App {
         // Documents whose active decode source changed this frame (ASR built,
         // rebuilt, or toggled off) — their plot views must re-decode.
         let mut asr_dirty: Vec<DocId> = Vec::new();
+        let mut asr_errors: Vec<String> = Vec::new();
         for doc in &mut self.documents {
             doc.poll_loader(ctx);
             doc.poll_overview(ctx);
@@ -496,6 +497,13 @@ impl App {
             // sync every frame, and invalidate on landing / rebuild / toggle-off.
             let mut asr_changed = doc.poll_asr(ctx);
             asr_changed |= doc.ensure_asr();
+            // Live cleaned source is installed lazily (once the worker's first push lands), so
+            // the plot keeps moving on raw through the off-thread fit; the install is a source
+            // swap and invalidates views like any other.
+            asr_changed |= doc.install_live_asr_when_ready(ctx);
+            // The live-ASR model fit runs off-thread; a degenerate reference lands here as an
+            // error (and tears the cleaned source down → the views must re-decode as raw).
+            if let Some(e) = doc.poll_live_asr(ctx) { asr_errors.push(e); asr_changed = true; }
             if asr_changed { asr_dirty.push(doc.id); }
             if want_spectrum.contains(&doc.id) {
                 doc.ensure_spectrum();
@@ -526,6 +534,10 @@ impl App {
             }
         }
         if clear_pending_bc { self.pending_badchan_apply = None; }
+        // Surface an off-thread live-ASR fit failure (degenerate reference) as a notice.
+        if let Some(e) = asr_errors.into_iter().next() {
+            self.notice = Some((format!("ASR: {e}"), std::time::Instant::now()));
+        }
 
         // Rebuild filter chains / montages whose specs changed (commit / undo /
         // redo) and invalidate every decoded cache of the affected documents so
@@ -1688,7 +1700,7 @@ impl App {
             // One button toggles the calibration bracket: start recording the clean
             // reference, or stop it and fit the model + begin cleaning.
             let err = self.documents.iter_mut().find(|d| d.id == doc_id).and_then(|doc| {
-                if doc.asr_calib_start.is_some() { doc.stop_live_calibration().err() }
+                if doc.asr_calib_start.is_some() { doc.stop_live_calibration(ctx).err() }
                 else                             { doc.start_live_calibration().err() }
             });
             if let Some(e) = err {

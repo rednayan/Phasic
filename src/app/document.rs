@@ -177,15 +177,43 @@ pub(crate) struct Document {
     pub(crate) asr_calib_start: Option<usize>,
 }
 
-/// Live-ASR working state: the online finalizer, the cleaned ring it fills (index-aligned
-/// with the raw ring so the raw ghost lines up), the spec it was calibrated under (a
-/// `cutoff`/`enabled` change tears it down), and the raw index window `[a, b)` the model was
-/// learned from (shaded on the plot so the user sees which data was the reference).
+/// Live-ASR working state — a **handle** to a background worker.  The online finalizer runs
+/// off the render thread (a 256-channel window reconstruction is O(n³) and would freeze the
+/// UI if run per frame), reading the raw ring and pushing cleaned samples into the shared
+/// `clean` ring served as `asr_source`; this struct is what the main thread keeps to steer it.
+///
+/// Holds the spec it was calibrated under (a `cutoff`/`enabled` change re-fits or tears it
+/// down), the raw index window `[a, b)` the model was learned from (shaded on the plot), the
+/// fixed look-ahead `delay` (for the "~Xs behind" readout, since `proc` now lives in the
+/// worker), whether the model fit is still running (`fitting` — the fit itself is off-thread,
+/// so this drives a "fitting model…" state while the cleaned trace is briefly absent), the
+/// command channel (**dropping `cmd` signals the worker to stop**), and the `outcome` channel
+/// the worker reports fit success/failure on (a degenerate reference tears the handle down).
 pub(crate) struct LiveAsr {
-    pub(crate) proc:     crate::asr::AsrLive,
-    pub(crate) clean:    Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     pub(crate) for_spec: super::edits::AsrSpec,
     pub(crate) calib:    (usize, usize),
+    pub(crate) delay:    usize,
+    pub(crate) fitting:  bool,
+    pub(crate) cmd:      std::sync::mpsc::Sender<AsrCmd>,
+    pub(crate) outcome:  std::sync::mpsc::Receiver<Result<(), String>>,
+    /// The cleaned source, held here until the worker's first push rather than installed as
+    /// `asr_source` immediately.  The off-thread fit takes seconds during which the cleaned
+    /// ring can't grow, so installing eagerly would freeze the sweep head (it follows the
+    /// cleaned length) for the whole fit.  Kept pending, the live view decodes raw and keeps
+    /// moving until real cleaned samples exist; [`install_live_asr_when_ready`] then swaps it
+    /// in as one clean raw→cleaned transition.  `None` once installed (or during a re-fit,
+    /// which keeps the already-flowing cleaned source).
+    pub(crate) pending_source: Option<Arc<dyn crate::io::FiniteSource>>,
+}
+
+/// A steering message to the live-ASR worker.  The only non-terminal command is a re-fit —
+/// the worker re-reads its own reference window and recalibrates **off the render thread**
+/// (a 256-channel `calibrate` is O(n³)+ and would freeze the UI on the spot), then swaps the
+/// model in via [`crate::asr::AsrLive::refit`], keeping its exact cursor.  Stopping is
+/// signalled by dropping the [`LiveAsr::cmd`] sender, which the worker sees as a disconnect.
+pub(crate) enum AsrCmd {
+    /// Re-fit on the same reference window at a new cutoff (standard deviations).
+    Refit(f64),
 }
 
 impl Document {
@@ -284,6 +312,17 @@ impl Document {
     /// file it becomes once stopped and reopened.
     pub(crate) fn is_live(&self) -> bool {
         self.source.as_ref().is_some_and(|s| s.format() == "LIVE")
+    }
+
+    /// While a live-ASR model is loading — from "Stop calibration" until the cleaned trace
+    /// actually arrives — the label for a plot loading indicator; `None` once cleaning is live.
+    /// Spans exactly [`LiveAsr::pending_source`] being held (the off-thread fit, then the
+    /// look-ahead warmup before the first cleaned push), so the overlay covers the whole gap
+    /// the raw-fallback view is bridging.
+    pub(crate) fn live_asr_loading_label(&self) -> Option<&'static str> {
+        let la = self.asr_live.as_ref()?;
+        la.pending_source.as_ref()?;   // installed ⇒ cleaned plot has arrived
+        Some(if la.fitting { "Fitting ASR model…" } else { "Starting ASR…" })
     }
 
     /// Is this document *the whole file* at `path`?

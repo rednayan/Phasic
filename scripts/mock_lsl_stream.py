@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mock EEG + marker (+ optional audio) LSL streams for verifying g-signals live ingest.
 
-Emits a 64-channel 256 Hz "EEG" stream (10-10 labelled, in µV) and an irregular
+Emits an "EEG" stream (256 channels @ 256 Hz by default, in µV) and an irregular
 "Markers" stream firing a label every ~3 s, so you can watch the live follow view,
 channel labels, and live annotations.  The EEG is a mix of per-channel band
 oscillations (delta/theta/alpha/beta/gamma) with region-dependent amplitudes, pink
@@ -13,6 +13,12 @@ clean so ASR can learn an uncontaminated calibration baseline, after which it
 injects the artifacts ASR removes — big frontal eye-blinks, lateral EMG bursts, and
 single-channel electrode pops.  Calibrate on the initial segment, enable ASR, and
 watch the later bursts get reconstructed.
+
+Channel count and sample rate are options — `-c/--channels`, `-r/--rate` (and
+`--calib` for the clean window).  Up to 64 channels use the 10-10 labels below; above
+that it switches to the BioSemi-style A1..H32 bank naming that high-density caps use:
+
+    /tmp/lslenv/bin/python scripts/mock_lsl_stream.py -c 64 -r 512
 
 Pass a local .mp3 (or .wav/.flac/.ogg) as an argument and it *also* opens a "MockAudio"
 stream carrying the decoded waveform — a second, higher-rate modality to test the
@@ -28,18 +34,22 @@ Setup (once):
     # or libsndfile dependency — it is only needed if you pass an audio file.
 
 Run:
-    /tmp/lslenv/bin/python scripts/mock_lsl_stream.py [audio_file]
+    /tmp/lslenv/bin/python scripts/mock_lsl_stream.py [-c N] [-r HZ] [audio_file]
 Then in g-signals (built with `cargo run --features lsl`):
     toolbar broadcast icon  ->  Refresh  ->  Connect "MockEEG" (and/or "MockAudio").
 """
+import argparse
 import math
+import string
 import sys
 import threading
 import time
 import numpy as np
 from pylsl import StreamInfo, StreamOutlet, local_clock
 
-SFREQ = 256.0
+SFREQ = 256.0     # default EEG rate (Hz)   — override with --rate
+N_CHANS = 256     # default EEG channels    — override with --channels
+BANK = 32         # channels per lettered bank in the high-density naming
 # Canonical BioSemi/10-10 64-channel layout (A1..A32 then B1..B32 order).
 CHANS = [
     "Fp1", "AF7", "AF3", "F1", "F3", "F5", "F7", "FT7", "FC5", "FC3", "FC1",
@@ -49,7 +59,6 @@ CHANS = [
     "FC6", "FC4", "FC2", "FCz", "Cz", "C2", "C4", "C6", "T8", "TP8", "CP6",
     "CP4", "CP2", "P2", "P4", "P6", "P8", "P10", "PO8", "PO4", "O2",
 ]
-CHUNK = 32  # EEG samples pushed per burst
 
 # The first CALIB_SECONDS of the EEG stream are kept deliberately clean (band
 # oscillations + pink noise only) so ASR can learn an uncontaminated baseline; the
@@ -63,15 +72,25 @@ CALIB_SECONDS = 60.0
 # cares what it is.
 
 
-def make_eeg_outlet():
-    info = StreamInfo("MockEEG", "EEG", len(CHANS), SFREQ, "float32", "mockeeg-001")
-    chans = info.desc().append_child("channels")
-    for name in CHANS:
-        c = chans.append_child("channel")
+def make_chans(n):
+    """`n` EEG channel labels.  Up to 64 these are the canonical 10-10 names above —
+    the ones the region weighting, and g-signals' topomap, actually recognise.  Beyond
+    that no standard name set exists, so fall back to the lettered banks high-density
+    caps ship with (A1..A32, B1..B32, … — BioSemi's 256-channel convention)."""
+    if n <= len(CHANS):
+        return CHANS[:n]
+    return [f"{string.ascii_uppercase[i // BANK]}{i % BANK + 1}" for i in range(n)]
+
+
+def make_eeg_outlet(chans, sfreq, chunk):
+    info = StreamInfo("MockEEG", "EEG", len(chans), sfreq, "float32", "mockeeg-001")
+    chan_desc = info.desc().append_child("channels")
+    for name in chans:
+        c = chan_desc.append_child("channel")
         c.append_child_value("label", name)
         c.append_child_value("unit", "microvolts")
         c.append_child_value("type", "EEG")
-    return StreamOutlet(info, chunk_size=CHUNK, max_buffered=360)
+    return StreamOutlet(info, chunk_size=chunk, max_buffered=360)
 
 
 def make_marker_outlet():
@@ -101,12 +120,12 @@ class EegSim:
         m = np.random.default_rng(7)          # fixed → stable per-channel layout
         self.rng = np.random.default_rng()    # free-running → live noise/artifacts
 
-        y = np.array([self._ap(c) for c in chans])
+        y = np.array([self._ap(c, i, self.n) for i, c in enumerate(chans)])
         post = (1.0 - y) / 2.0                 # 0 frontal … 1 occipital
         front = (1.0 + y) / 2.0                # 1 frontal … 0 occipital
         self.front = front
         # lateral/temporal weighting — where EMG/muscle bursts land hardest
-        self.temporal = np.array([self._temporal(c) for c in chans])
+        self.temporal = np.array([self._temporal(c, i, self.n) for i, c in enumerate(chans)])
 
         jit = lambda: m.uniform(0.7, 1.3, self.n)
         pha = lambda: m.uniform(0.0, 2 * np.pi, self.n)
@@ -141,20 +160,28 @@ class EegSim:
         self.art_amp  = 0.0
 
     @classmethod
-    def _ap(cls, name):
+    def _ap(cls, name, i, n):
         s = "".join(ch for ch in name if ch.isalpha()).upper().rstrip("Z")
-        return cls._AP.get(s, 0.0)
+        if s in cls._AP:
+            return cls._AP[s]
+        # Non-10-10 label (the A1..H32 banks): no name carries a position, so sweep the
+        # index anterior→posterior.  Not a real cap geometry — just enough spatial
+        # structure that the traces and artifacts don't all look alike.
+        return 1.0 - 2.0 * i / max(1, n - 1)
 
     @staticmethod
-    def _temporal(name):
+    def _temporal(name, i, n):
         """Weight (0–1) for how strongly muscle/EMG bursts hit this electrode —
         lateral temporal/frontal sites the most, midline the least."""
         grp = "".join(c for c in name if c.isalpha()).upper().rstrip("Z")
         num = "".join(c for c in name if c.isdigit())
-        base = 1.0 if grp in ("T", "FT", "TP") else \
-               0.5 if grp in ("F", "FC", "C", "CP", "P") else 0.2
-        lat = min(int(num), 10) / 10.0 if num else 0.3   # bigger index → more lateral
-        return base * (0.4 + 0.6 * lat)
+        if grp in ("T", "FT", "TP", "F", "FC", "C", "CP", "P", "FP", "AF", "PO", "O", "I"):
+            base = 1.0 if grp in ("T", "FT", "TP") else \
+                   0.5 if grp in ("F", "FC", "C", "CP", "P") else 0.2
+            lat = min(int(num), 10) / 10.0 if num else 0.3   # bigger index → more lateral
+            return base * (0.4 + 0.6 * lat)
+        # Banked label: treat position within its bank as the lateral coordinate.
+        return 0.3 + 0.7 * ((i % BANK) / (BANK - 1.0))
 
     def _spawn_artifact(self):
         """Pick and arm the next artifact (mutually exclusive — one at a time)."""
@@ -282,20 +309,55 @@ def stream_audio(path, stop):
         time.sleep(max(0.0, target - local_clock()))
 
 
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="Mock EEG + marker (+ optional audio) LSL streams for g-signals.")
+    p.add_argument("audio", nargs="?", metavar="AUDIO_FILE",
+                   help="optional .mp3/.wav/.flac/.ogg to also stream as 'MockAudio'")
+    p.add_argument("-c", "--channels", type=int, default=N_CHANS, metavar="N",
+                   help=f"EEG channel count (default {N_CHANS}); <=64 uses 10-10 labels, "
+                        "above that the A1..H32 banks")
+    p.add_argument("-r", "--rate", type=float, default=SFREQ, metavar="HZ",
+                   help=f"EEG sample rate in Hz (default {SFREQ:.0f})")
+    p.add_argument("--calib", type=float, default=CALIB_SECONDS, metavar="SEC",
+                   help=f"clean ASR-calibration window before artifacts start "
+                        f"(default {CALIB_SECONDS:.0f})")
+    a = p.parse_args()
+    if a.channels < 1:
+        p.error("--channels must be >= 1")
+    if a.channels > BANK * len(string.ascii_uppercase):
+        p.error(f"--channels must be <= {BANK * len(string.ascii_uppercase)} (A1..Z{BANK})")
+    if not a.rate > 0.0:
+        p.error("--rate must be > 0")
+    return a
+
+
 def main():
-    eeg = make_eeg_outlet()
+    args  = parse_args()
+    sfreq = args.rate
+    chans = make_chans(args.channels)
+    # ~40 pushes/s, whatever the rate — a realistic transport cadence, not an arbitrary
+    # one.  Real amps don't push per sample: a wireless headset is bounded by its BLE
+    # connection interval (7.5 ms floor, 25-50 ms typical for power), so a 250 Hz stream
+    # arrives ~25-40 times a second in bursts of several samples.  The samples are still
+    # exactly 1/sfreq apart and timestamped as such — only *delivery* is bursty.  This was
+    # ~8/s, which is ~4x coarser than any real device and made the live sweep look far
+    # jerkier than hardware would.
+    chunk_n = max(1, round(sfreq / 40.0))
+
+    eeg = make_eeg_outlet(chans, sfreq, chunk_n)
     markers = make_marker_outlet()
-    sim = EegSim(CHANS, SFREQ)
+    sim = EegSim(chans, sfreq, args.calib)
 
     # Optional audio stream from a local file, on its own thread.
     stop = threading.Event()
     audio_thread = None
-    if len(sys.argv) > 1:
-        audio_thread = threading.Thread(target=stream_audio, args=(sys.argv[1], stop), daemon=True)
+    if args.audio:
+        audio_thread = threading.Thread(target=stream_audio, args=(args.audio, stop), daemon=True)
         audio_thread.start()
 
-    print(f"Streaming MockEEG ({len(CHANS)} ch @ {SFREQ:.0f} Hz) + MockMarkers. Ctrl-C to stop.")
-    print(f"  first {CALIB_SECONDS:.0f}s are clean (ASR calibration); "
+    print(f"Streaming MockEEG ({len(chans)} ch @ {sfreq:.0f} Hz) + MockMarkers. Ctrl-C to stop.")
+    print(f"  first {args.calib:.0f}s are clean (ASR calibration); "
           f"blinks/EMG/pops start after.")
 
     t0 = local_clock()
@@ -306,14 +368,14 @@ def main():
 
     try:
         while True:
-            # One chunk of CHUNK samples, each a list of len(CHANS) floats (µV).
-            chunk = sim.chunk(n, CHUNK)
+            # One chunk of chunk_n samples, each a list of len(chans) floats (µV).
+            chunk = sim.chunk(n, chunk_n)
             eeg.push_chunk(chunk.tolist())
-            n += CHUNK
+            n += chunk_n
 
-            if not artifacts_live and n / SFREQ >= CALIB_SECONDS:
+            if not artifacts_live and n / sfreq >= args.calib:
                 artifacts_live = True
-                print(f"  calibration window over ({CALIB_SECONDS:.0f}s) — "
+                print(f"  calibration window over ({args.calib:.0f}s) — "
                       f"injecting artifacts now.")
 
             now = local_clock()
@@ -324,7 +386,7 @@ def main():
                 next_marker += 3.0
 
             # Pace to real time.
-            target = t0 + n / SFREQ
+            target = t0 + n / sfreq
             time.sleep(max(0.0, target - local_clock()))
     except KeyboardInterrupt:
         stop.set()

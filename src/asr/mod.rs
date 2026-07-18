@@ -293,7 +293,8 @@ pub fn process(state: &AsrState, data: &[Vec<f64>], fs: f64, p: AsrParams) -> Ve
     let hop = (win / 2).max(1);
     let blend = (win / 4).max(1);
     let hp = highpass_rows(data, fs);
-    let corr = chunk_correction(&hp, state, 0, t, t, win, hop, blend);
+    let corr = chunk_correction(&hp, |s, e| window_recon(&hp, s, e, &state.mixing, &state.threshold),
+                                0, t, t, win, hop, blend);
 
     // `clean = X + correction`, so a clean window (R = I ⇒ correction 0) is untouched.
     let mut out = data.to_vec();
@@ -357,7 +358,8 @@ pub fn clean_streaming(
             // Correction for [start, end) in this segment's local index space.
             let (ls, le) = (start - rs, end - rs);
             let proc_e = (le + win).min(re - rs);
-            let corr = chunk_correction(&hp, state, ls, le, proc_e, win, hop, blend);
+            let corr = chunk_correction(&hp, |s, e| window_recon(&hp, s, e, &state.mixing, &state.threshold),
+                                        ls, le, proc_e, win, hop, blend);
             let cleaned: Vec<Vec<f32>> = (0..n).map(|i| {
                 (0..(le - ls)).map(|o| (seg[i][ls + o] + corr[i][o]) as f32).collect()
             }).collect();
@@ -405,6 +407,35 @@ pub struct AsrLive {
     blend:     usize,
     margin:    usize,
     finalized: usize,   // absolute count of cleaned samples emitted so far
+    /// Memoized window reconstructions keyed by **absolute** window-start index (always
+    /// hop-aligned).  Each [`advance`](Self::advance) re-processes a fixed look-back for
+    /// crossfade continuity, so without this every tick recomputed ~`delay/hop` full-window
+    /// eigensolves that a previous tick already produced — the redundancy that saturated the
+    /// worker.  A window's recon is a pure function of its settled `hp` samples and the
+    /// (fixed-until-refit) model, so caching it is exact.  Pruned to the live look-back each
+    /// call, so it holds only ~`delay/hop` entries; cleared on [`refit`](Self::refit).
+    recon:     std::collections::HashMap<usize, Mat>,
+}
+
+/// The live windowing geometry `(win, hop, blend, margin)` for a rate/params — a function of
+/// `fs` and the window length alone, *not* of the calibration.  Shared by [`AsrLive::new`]
+/// and [`live_delay`] so the two can't drift (a cutoff re-fit leaves all of it unchanged,
+/// which is what lets [`AsrLive::refit`] swap only the state).
+fn live_geometry(fs: f64, p: AsrParams) -> (usize, usize, usize, usize) {
+    let mut win = ((p.window_s * fs) as usize).max(2);
+    if win % 2 == 1 { win += 1; }
+    let hop    = (win / 2).max(1);
+    let blend  = (win / 4).max(1);
+    let margin = ((CHUNK_MARGIN_S * fs) as usize).max(win);
+    (win, hop, blend, margin)
+}
+
+/// The live look-ahead delay (samples), `win + margin` — how far the cleaned edge trails the
+/// raw write head.  Exposed so the UI can show the "~Xs behind" figure while the (now
+/// off-thread) model fit is still running and no [`AsrLive`] exists yet.
+pub fn live_delay(fs: f64, p: AsrParams) -> usize {
+    let (win, _, _, margin) = live_geometry(fs, p);
+    win + margin
 }
 
 impl AsrLive {
@@ -414,13 +445,10 @@ impl AsrLive {
     /// (there's no fixed length to clamp `win` against, so a live stream just uses the
     /// nominal window).
     pub fn new(state: AsrState, fs: f64, p: AsrParams, start: usize) -> Self {
-        let mut win = ((p.window_s * fs) as usize).max(2);
-        if win % 2 == 1 { win += 1; }
-        let hop    = (win / 2).max(1);
-        let blend  = (win / 4).max(1);
-        let margin = ((CHUNK_MARGIN_S * fs) as usize).max(win);
-        let n      = state.mixing.len();
-        AsrLive { state, fs, n, win, hop, blend, margin, finalized: start }
+        let (win, hop, blend, margin) = live_geometry(fs, p);
+        let n = state.mixing.len();
+        AsrLive { state, fs, n, win, hop, blend, margin, finalized: start,
+                  recon: std::collections::HashMap::new() }
     }
 
     /// Absolute number of cleaned samples finalized so far (the cleaned edge, `win+margin`
@@ -429,6 +457,23 @@ impl AsrLive {
 
     /// The fixed look-ahead delay (samples) between the raw write head and the cleaned edge.
     pub fn delay(&self) -> usize { self.win + self.margin }
+
+    /// The window hop (samples) — the grid corrections are aligned to.  The worker finalizes
+    /// in much smaller (~15 ms) steps than this for a smooth write-head; hop-sized batching is
+    /// still exercised as a correctness invariant by `tests::live_finalizer_hop_batched_matches_batch`.
+    pub fn hop(&self) -> usize { self.hop }
+
+    /// Swap in a re-fitted model (a cutoff tweak) **without disturbing the cursor**.  The
+    /// windowing (`win`/`hop`/`blend`/`margin`) depends only on `fs` and the window length,
+    /// not on the calibration, so a cutoff change touches nothing but `state`: cleaning
+    /// continues from exactly where it is, already-emitted samples keeping the prior model
+    /// and everything from here using the new one.  Applied by the worker itself (which
+    /// holds the authoritative `finalized`), so no cross-thread cursor can drift.
+    pub fn refit(&mut self, state: AsrState) {
+        debug_assert_eq!(state.mixing.len(), self.n, "re-fit changed the channel count");
+        self.state = state;
+        self.recon.clear();   // cached recons were computed under the old model
+    }
 
     /// Finalize cleaned samples up to `head − (win + margin)`, reading raw samples via
     /// `read(i0, i1)` (kept-channel `f32`, `n` rows each `i1 − i0` long — e.g. a live ring
@@ -464,7 +509,23 @@ impl AsrLive {
         let ls     = proc_start - rs;
         let le     = target - rs;
         let proc_e = (le + self.win).min(re - rs);
-        let corr   = chunk_correction(&hp, &self.state, ls, le, proc_e, self.win, self.hop, self.blend);
+        // Reconstruct through the memoized cache: a window is keyed by its absolute start
+        // (`rs + s`, hop-aligned), so the look-back this tick shares with the last is a hit
+        // and only the newly-settled window is actually computed.  Truncated frontier windows
+        // (`e - s < win`) are never cached — they become full once more data arrives.  Disjoint
+        // borrows: `mixing`/`thr` read `self.state`, `cache` is `&mut self.recon`.
+        let (win, mixing, thr) = (self.win, &self.state.mixing, &self.state.threshold);
+        let cache = &mut self.recon;
+        let corr   = chunk_correction(&hp, |s, e| {
+            if e - s != win { return window_recon(&hp, s, e, mixing, thr); }
+            let key = rs + s;
+            if let Some(r) = cache.get(&key) { return r.clone(); }
+            let r = window_recon(&hp, s, e, mixing, thr);
+            cache.insert(key, r.clone());
+            r
+        }, ls, le, proc_e, self.win, self.hop, self.blend);
+        // Drop windows older than this tick's look-back start (the oldest ever referenced).
+        cache.retain(|&k, _| k >= proc_start);
 
         // Emit only [finalized, target): raw + correction, offset into the grid-aligned corr.
         let emit_off = self.finalized - proc_start;
@@ -483,9 +544,14 @@ impl AsrLive {
 /// tail is covered by full windows), each applying its full correction with a
 /// raised-cosine crossfade over the first `blend` samples of the overlap with the
 /// previous window.  Returns `n × (keep_end − start)` corrections.
+/// The window reconstruction `window_recon(hp, s, e, …)` is the expensive part (an
+/// eigensolve + pinv, ~17 ms at 64 ch), so it is supplied as a closure rather than called
+/// directly: the batch callers pass one that just computes it, while the live finalizer
+/// passes one that memoizes by absolute grid position (a window's recon is stable once its
+/// settle margin has arrived, so the look-back it re-processes every tick is computed once).
 #[allow(clippy::too_many_arguments)]
 fn chunk_correction(
-    hp: &[Vec<f64>], state: &AsrState,
+    hp: &[Vec<f64>], mut recon: impl FnMut(usize, usize) -> Vec<Vec<f64>>,
     start: usize, keep_end: usize, proc_end: usize,
     win: usize, hop: usize, blend: usize,
 ) -> Vec<Vec<f64>> {
@@ -496,7 +562,7 @@ fn chunk_correction(
     let mut s = start;
     while s < keep_end {
         let e = (s + win).min(proc_end);
-        let r = window_recon(hp, s, e, &state.mixing, &state.threshold);
+        let r = recon(s, e);
         for off in 0..(e - s) {
             let tt = s + off;
             if tt >= keep_end { break; }
@@ -734,4 +800,59 @@ mod tests {
         assert!(clean_diff < 5e-2, "live vs batch clean-region drift: {clean_diff}");
         assert!(burst_diff < 1.2,  "live vs batch burst divergence: {burst_diff}");
     }
+
+    /// The background worker gates `advance` on `head − finalized ≥ delay + hop`, so each
+    /// call finalises ≈ a hop of output rather than a frame's worth — the redundancy cut
+    /// that lets it keep up at high channel counts.  That gating is just a coarser head
+    /// cadence, so the finalised region must still reproduce offline [`process`] exactly
+    /// (the invariant that keeps the worker bit-identical to the tested kernel).
+    #[test]
+    fn live_finalizer_hop_batched_matches_batch() {
+        let (n, fs) = (4, 200.0);
+        let t = 6000; // 30 s @ 200 Hz
+        let clean_sig = clean_data(n, t, fs);
+        let st = calibrate(&clean_sig, fs, 10.0).unwrap();
+
+        let mut x = clean_sig.clone();
+        for i in 3000..3080 { x[0][i] += 12.0 * ((i - 3000) as f64 * 0.6).sin(); }
+        let batch = process(&st, &x, fs, AsrParams::default());
+
+        let live_st = calibrate(&clean_sig, fs, 10.0).unwrap();
+        let mut live = AsrLive::new(live_st, fs, AsrParams::default(), 0);
+        let read = |i0: usize, i1: usize| -> Vec<Vec<f32>> {
+            x.iter().map(|r| r[i0..i1].iter().map(|&v| v as f32).collect()).collect()
+        };
+        // The head grows a few samples at a time (a realistic delivery cadence), but the
+        // worker only calls advance once at least `delay + hop` are unfinalised — exactly
+        // the gate `app::loader::spawn_live_asr` applies.
+        let (delay, hop) = (live.delay(), live.hop());
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut head = 0usize;
+        while head < t {
+            head = (head + 11).min(t);              // bursty arrival, not hop-aligned
+            if head - live.finalized() < delay + hop { continue; }   // gate closed
+            let rows = live.advance(head, &read);
+            for i in 0..n { out[i].extend_from_slice(&rows[i]); }
+        }
+        // Flush the tail the gate is still holding back (the real worker keeps ticking).
+        let rows = live.advance(t, &read);
+        for i in 0..n { out[i].extend_from_slice(&rows[i]); }
+
+        let m = live.finalized();
+        assert!(m >= t - (delay + hop + 200), "finalized too little: {m}/{t}");
+
+        let mut clean_diff = 0.0f64;
+        let mut burst_diff = 0.0f64;
+        for c in 0..n {
+            for i in 0..m {
+                let d = (out[c][i] as f64 - batch[c][i]).abs();
+                if (2800..3300).contains(&i) { burst_diff = burst_diff.max(d); }
+                else                         { clean_diff = clean_diff.max(d); }
+            }
+        }
+        assert!(clean_diff < 5e-2, "hop-batched clean-region drift: {clean_diff}");
+        assert!(burst_diff < 1.2,  "hop-batched burst divergence: {burst_diff}");
+    }
 }
+
+

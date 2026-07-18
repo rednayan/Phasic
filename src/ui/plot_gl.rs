@@ -35,17 +35,23 @@
 //! which fills the joint rather than gapping it; the slight extra density there is
 //! invisible next to the artefact it replaces.
 
-use std::sync::{Arc, Mutex};
 use eframe::egui;
 use eframe::glow::{self, HasContext};
+use std::sync::{Arc, Mutex};
 
 /// Lazily-initialised, shared GL resources for the trace layer.  Tri-state so a
 /// failed init (broken driver / lost context) is cached as `Failed` — the plot
 /// falls back to the CPU painter rather than crashing, and we don't retry (or log)
 /// every frame.  Mirrors `topo3d::GlState`.
-pub enum GlState { Untried, Failed, Ready(TraceGl) }
+pub enum GlState {
+    Untried,
+    Failed,
+    Ready(TraceGl),
+}
 pub type GlCell = Arc<Mutex<GlState>>;
-pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(GlState::Untried)) }
+pub fn new_gl_cell() -> GlCell {
+    Arc::new(Mutex::new(GlState::Untried))
+}
 
 /// Phosphor "trail" intensity for the live-following view — how strongly older ink is
 /// dimmed toward the write head, an oscilloscope look.  Purely a GPU render knob (the
@@ -53,7 +59,12 @@ pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(GlState::Untried)) }
 /// full brightness (what files and paused views always get); `Subtle` is a gentle fade
 /// across the whole window; `Dramatic` is a short bright trail behind a mostly-dark page.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub enum Phosphor { Off, #[default] Subtle, Dramatic }
+pub enum Phosphor {
+    Off,
+    #[default]
+    Subtle,
+    Dramatic,
+}
 
 impl Phosphor {
     /// `(floor, decay_frac)`: the minimum brightness fully-aged ink keeps (`1.0` = no
@@ -61,8 +72,8 @@ impl Phosphor {
     /// at `floor`, everything older stays there.  Consumed by the shader via [`Xform`].
     pub fn params(self) -> (f32, f32) {
         match self {
-            Phosphor::Off      => (1.0, 1.0),   // floor 1 → mix() is a no-op
-            Phosphor::Subtle   => (0.55, 1.0),  // dims to 55% across the whole page
+            Phosphor::Off => (1.0, 1.0),        // floor 1 → mix() is a no-op
+            Phosphor::Subtle => (0.30, 1.0),    // dims to 55% across the whole page
             Phosphor::Dramatic => (0.10, 0.40), // bright only in the trailing 40%
         }
     }
@@ -70,16 +81,28 @@ impl Phosphor {
     /// Width (px) of the sweep write-head's leading glow — widens with the trail drama so
     /// the cursor reads as brighter when the fade behind it is stronger.
     pub fn glow_px(self) -> f32 {
-        match self { Phosphor::Off => 8.0, Phosphor::Subtle => 10.0, Phosphor::Dramatic => 16.0 }
+        match self {
+            Phosphor::Off => 8.0,
+            Phosphor::Subtle => 10.0,
+            Phosphor::Dramatic => 16.0,
+        }
     }
 
     /// Cycle Off → Subtle → Dramatic → Off (for a one-click toggle, if ever wanted).
     pub fn next(self) -> Self {
-        match self { Phosphor::Off => Phosphor::Subtle, Phosphor::Subtle => Phosphor::Dramatic, Phosphor::Dramatic => Phosphor::Off }
+        match self {
+            Phosphor::Off => Phosphor::Subtle,
+            Phosphor::Subtle => Phosphor::Dramatic,
+            Phosphor::Dramatic => Phosphor::Off,
+        }
     }
 
     pub fn label(self) -> &'static str {
-        match self { Phosphor::Off => "Off", Phosphor::Subtle => "Subtle", Phosphor::Dramatic => "Dramatic" }
+        match self {
+            Phosphor::Off => "Off",
+            Phosphor::Subtle => "Subtle",
+            Phosphor::Dramatic => "Dramatic",
+        }
     }
 }
 
@@ -98,12 +121,12 @@ pub const VERT_STRIDE: usize = 2;
 /// the points, so a channel can be re-stacked without re-uploading.  `count` is a
 /// *point* count; the draw issues `count - 1` segment instances.
 pub struct Chan {
-    pub first:  i32,
-    pub count:  i32,
+    pub first: i32,
+    pub count: i32,
     pub offset: f32,
     /// Per-channel display gain (its group's vertical scale).  Multiplies the global gain;
     /// `1.0` for a single-modality document.
-    pub gain:   f32,
+    pub gain: f32,
 }
 
 /// One draw pass: a colour plus a flat interleaved vertex buffer (see
@@ -120,32 +143,41 @@ pub struct Pass {
 /// precision even on long recordings.
 pub struct Xform {
     /// Window start, relative to the vertex epoch (s).
-    pub x0:     f32,
+    pub x0: f32,
     /// Window width (s).
     pub x_span: f32,
     /// Plot's µV extent (already includes the channel stack).
-    pub y_lo:   f32,
-    pub y_hi:   f32,
+    pub y_lo: f32,
+    pub y_hi: f32,
     /// Vertical gain applied to the raw µV samples.
-    pub amp:    f32,
+    pub amp: f32,
     /// Live write-head position (s, relative to the vertex epoch): the newest ink, which
     /// the phosphor fade brightens toward.  Ignored when `floor == 1.0`.
-    pub head:     f32,
+    pub head: f32,
     /// Phosphor decay length (s): ink `head - phosphor` seconds old reaches `floor`
     /// brightness; anything older stays there.  `<= 0` disables the fade.
     pub phosphor: f32,
     /// Minimum brightness of fully-aged ink (`0..=1`).  `1.0` = no fade — the default for
     /// files and paused views, where every trace stays uniformly lit as before.
-    pub floor:    f32,
+    pub floor: f32,
 }
 
 /// Submit the trace paint-callback to `painter`, drawing into `rect` (the plot
 /// body).  Returns `false` when GL is known-failed — the caller must then draw the
 /// traces with the CPU painter instead.  Returns `true` when the callback was
 /// submitted (including the first-frame lazy-init attempt).
-pub fn draw(painter: &egui::Painter, rect: egui::Rect, cell: &GlCell, xf: Xform, passes: Vec<Pass>) -> bool {
+pub fn draw(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    cell: &GlCell,
+    xf: Xform,
+    passes: Vec<Pass>,
+) -> bool {
     // Known-failed → let the caller fall back to CPU this frame.
-    if matches!(*cell.lock().unwrap_or_else(|e| e.into_inner()), GlState::Failed) {
+    if matches!(
+        *cell.lock().unwrap_or_else(|e| e.into_inner()),
+        GlState::Failed
+    ) {
         return false;
     }
     let cell = cell.clone();
@@ -156,14 +188,17 @@ pub fn draw(painter: &egui::Painter, rect: egui::Rect, cell: &GlCell, xf: Xform,
         if matches!(*guard, GlState::Untried) {
             *guard = match TraceGl::new(gl) {
                 Some(o) => GlState::Ready(o),
-                None    => GlState::Failed,
+                None => GlState::Failed,
             };
         }
         if let GlState::Ready(o) = &*guard {
             o.paint(gl, &info, &xf, &passes);
         }
     });
-    painter.add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+    painter.add(egui::PaintCallback {
+        rect,
+        callback: Arc::new(cb),
+    });
     true
 }
 
@@ -171,12 +206,12 @@ pub fn draw(painter: &egui::Painter, rect: egui::Rect, cell: &GlCell, xf: Xform,
 /// is re-uploaded per pass per frame (small — just the visible window).
 pub struct TraceGl {
     program: glow::Program,
-    vao:     glow::VertexArray,
+    vao: glow::VertexArray,
     /// The static unit quad every segment instances over (kept alive; the VAO holds
     /// the binding, so nothing reads it again).
-    _quad:   glow::Buffer,
+    _quad: glow::Buffer,
     /// The dynamic point buffer (`(t, µV)` pairs), re-uploaded per pass.
-    vbo:     glow::Buffer,
+    vbo: glow::Buffer,
     /// Diagnostic only (see `profiler::ablating_upload`): the vertex count last uploaded,
     /// so the ablation can recognise a size-identical buffer and skip re-sending it.
     #[cfg(feature = "dev-profiler")]
@@ -187,7 +222,7 @@ pub struct TraceGl {
 /// pixel within `CORE_HALF_PX` of the segment is fully covered; coverage then ramps to
 /// zero over the next `FEATHER_PX`.
 const CORE_HALF_PX: f32 = 0.75; // → ~1.5px solid line, matching the old CPU stroke.
-const FEATHER_PX:   f32 = 1.0;  // AA falloff.
+const FEATHER_PX: f32 = 1.0; // AA falloff.
 
 /// The unit quad each segment is instanced over: `x` runs along the segment (0 → 1),
 /// `y` across it (−1 / +1).  The shader expands it by the capsule half-extent in both
@@ -294,7 +329,10 @@ impl TraceGl {
                 gl.shader_source(sh, src);
                 gl.compile_shader(sh);
                 if !gl.get_shader_compile_status(sh) {
-                    eprintln!("[plot_gl] shader compile failed: {}", gl.get_shader_info_log(sh));
+                    eprintln!(
+                        "[plot_gl] shader compile failed: {}",
+                        gl.get_shader_info_log(sh)
+                    );
                     return None;
                 }
                 gl.attach_shader(program, sh);
@@ -302,13 +340,16 @@ impl TraceGl {
             }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
-                eprintln!("[plot_gl] program link failed: {}", gl.get_program_info_log(program));
+                eprintln!(
+                    "[plot_gl] program link failed: {}",
+                    gl.get_program_info_log(program)
+                );
                 return None;
             }
 
-            let vao  = gl.create_vertex_array().ok()?;
+            let vao = gl.create_vertex_array().ok()?;
             let quad = gl.create_buffer().ok()?;
-            let vbo  = gl.create_buffer().ok()?;
+            let vbo = gl.create_buffer().ok()?;
             gl.bind_vertex_array(Some(vao));
 
             // The unit quad, one instance per segment (divisor 0 → same for every one).
@@ -331,24 +372,38 @@ impl TraceGl {
             gl.bind_vertex_array(None);
 
             Some(TraceGl {
-                program, vao, _quad: quad, vbo,
+                program,
+                vao,
+                _quad: quad,
+                vbo,
                 #[cfg(feature = "dev-profiler")]
                 last_len: std::cell::Cell::new(0),
             })
         }
     }
 
-    fn paint(&self, gl: &glow::Context, info: &egui::PaintCallbackInfo, xf: &Xform, passes: &[Pass]) {
+    fn paint(
+        &self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        xf: &Xform,
+        passes: &[Pass],
+    ) {
         unsafe {
             let vp = info.viewport_in_pixels();
             gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
             let clip = info.clip_rect_in_pixels();
             gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
+            gl.scissor(
+                clip.left_px,
+                clip.from_bottom_px,
+                clip.width_px,
+                clip.height_px,
+            );
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE); // ribbon winding alternates in the strip.
-            // Premultiplied-alpha blend (same convention as egui / theme colours) so
-            // the AA-feathered edges and the translucent ASR ghost composite right.
+                                         // Premultiplied-alpha blend (same convention as egui / theme colours) so
+                                         // the AA-feathered edges and the translucent ASR ghost composite right.
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
 
@@ -390,8 +445,8 @@ impl TraceGl {
                 gl.uniform_1_f32(Some(&l), xf.floor);
             }
             let color_loc = gl.get_uniform_location(self.program, "u_color");
-            let row_loc   = gl.get_uniform_location(self.program, "u_row");
-            let gain_loc  = gl.get_uniform_location(self.program, "u_gain");
+            let row_loc = gl.get_uniform_location(self.program, "u_row");
+            let gain_loc = gl.get_uniform_location(self.program, "u_gain");
 
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
@@ -413,16 +468,21 @@ impl TraceGl {
                 // the draw stays in bounds; the pixels are stale, which is the point.
                 #[cfg(feature = "dev-profiler")]
                 let skip = crate::profiler::ablating_upload()
-                        && passes.len() == 1
-                        && self.last_len.get() == pass.verts.len();
+                    && passes.len() == 1
+                    && self.last_len.get() == pass.verts.len();
                 #[cfg(not(feature = "dev-profiler"))]
                 let skip = false;
                 if !skip {
-                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&pass.verts), glow::DYNAMIC_DRAW);
+                    gl.buffer_data_u8_slice(
+                        glow::ARRAY_BUFFER,
+                        bytes(&pass.verts),
+                        glow::DYNAMIC_DRAW,
+                    );
                 }
                 #[cfg(feature = "dev-profiler")]
                 if skip {
-                    crate::profiler::GL_UPLOADS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::profiler::GL_UPLOADS_SKIPPED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 #[cfg(feature = "dev-profiler")]
                 self.last_len.set(pass.verts.len());
@@ -476,26 +536,32 @@ mod tests {
     fn drama_increases_monotonically() {
         // More dramatic → darker fully-aged ink (lower floor) and a shorter bright trail
         // (smaller decay fraction).  Off keeps everything lit.
-        let (off_floor, _)          = Phosphor::Off.params();
-        let (sub_floor, sub_frac)   = Phosphor::Subtle.params();
+        let (off_floor, _) = Phosphor::Off.params();
+        let (sub_floor, sub_frac) = Phosphor::Subtle.params();
         let (dram_floor, dram_frac) = Phosphor::Dramatic.params();
-        assert!(off_floor > sub_floor && sub_floor > dram_floor, "floor must drop with drama");
-        assert!(sub_frac  > dram_frac, "bright trail must shorten with drama");
+        assert!(
+            off_floor > sub_floor && sub_floor > dram_floor,
+            "floor must drop with drama"
+        );
+        assert!(sub_frac > dram_frac, "bright trail must shorten with drama");
         for (_, frac) in [Phosphor::Off, Phosphor::Subtle, Phosphor::Dramatic].map(|p| p.params()) {
-            assert!(frac > 0.0, "decay fraction must be positive to avoid a divide-by-zero fade");
+            assert!(
+                frac > 0.0,
+                "decay fraction must be positive to avoid a divide-by-zero fade"
+            );
         }
     }
 
     #[test]
     fn next_cycles_through_all_three() {
-        assert_eq!(Phosphor::Off.next(),      Phosphor::Subtle);
-        assert_eq!(Phosphor::Subtle.next(),   Phosphor::Dramatic);
+        assert_eq!(Phosphor::Off.next(), Phosphor::Subtle);
+        assert_eq!(Phosphor::Subtle.next(), Phosphor::Dramatic);
         assert_eq!(Phosphor::Dramatic.next(), Phosphor::Off);
     }
 
     #[test]
     fn glow_widens_with_drama() {
         assert!(Phosphor::Dramatic.glow_px() > Phosphor::Subtle.glow_px());
-        assert!(Phosphor::Subtle.glow_px()   > Phosphor::Off.glow_px());
+        assert!(Phosphor::Subtle.glow_px() > Phosphor::Off.glow_px());
     }
 }

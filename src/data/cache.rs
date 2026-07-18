@@ -133,6 +133,8 @@ pub fn assemble_cache(
         return empty_cache(channel_names, sfreq, duration_s, fixed_row_height.unwrap_or(100.0));
     }
     let need_range = fixed_row_height.is_none();
+    #[cfg(feature = "dev-profiler")]
+    let asm_t0 = std::time::Instant::now();
 
     // One pass per channel, in parallel over the flat buffer's own chunks: stats first
     // (they need the raw values), then the mean subtraction rewrites that same chunk.
@@ -177,6 +179,9 @@ pub fn assemble_cache(
         let base = sr.get(p90).map_or(10.0, |&r| (r * 1.25).max(10.0));
         super::pick_round_scale(base)
     });
+    #[cfg(feature = "dev-profiler")]
+    crate::profiler::ASSEMBLE_NS.fetch_add(
+        asm_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     PlotCache {
         timestamps,
         // Empty = all valid.  Only a live source with dropouts fills this in (it sets

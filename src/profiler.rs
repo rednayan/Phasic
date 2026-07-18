@@ -99,6 +99,95 @@ pub static GL_VERT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// invalid, not that the upload is cheap.
 pub static GL_UPLOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+// ── Live decode stage timers ─────────────────────────────────────────────────
+// The live raw frame is: scope.update (incremental) → materialize (full-page copy,
+// which calls assemble_cache) → the vertex build (GL_BUILD_NS, above) → upload.
+// These four counters cover all of it but the upload, which cannot be timed from
+// here (the driver may defer the copy — that is what the ablation flag is for).
+//
+// Same contract as the GL counters: written at the call site behind a `cfg`,
+// accumulated across every pane painted, taken-and-reset by the HUD once a frame.
+
+/// Nanoseconds `SweepScope::update`/`update_to` spent this frame — the *incremental*
+/// envelope, which reduces only newly-completed bins.  Expected to be small; if it
+/// isn't, a geometry change (pane resize → new bin width) is forcing a full page
+/// rebuild, which is a different bug from a slow steady state.
+pub static SCOPE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds `SweepScope::materialize` spent this frame — the full-page copy out of
+/// the bin ring, the timestamp rebuild, **and** the [`ASSEMBLE_NS`] work below it.
+/// Subtract `ASSEMBLE_NS` to get the copy+timestamps alone.
+pub static MATERIALIZE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds `assemble_cache` spent this frame — the mean / min-max / p2-p98 passes
+/// over every point of every channel.  On the live path this is a *subset* of
+/// [`MATERIALIZE_NS`]; a background file decode would also land here, so read it
+/// against `MATERIALIZE_NS` rather than alone.
+pub static ASSEMBLE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds the **non-incremental** `decode_view` path spent this frame — the
+/// filter/montage fallback (`view.rs` falls off the scope path when a chain or montage
+/// is set): re-read the window, widen to f64, filtfilt, re-envelope.  Zero on a raw
+/// live view; if it is non-zero, that is the frame's story and the rest is noise.
+pub static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+// ── Live transport cadence ───────────────────────────────────────────────────
+// Written by the LSL worker thread (`LiveRing::push`), read by the HUD.  Unlike the
+// timers above, these are only meaningful over a *window* — a frame sees 0 or 1 chunks —
+// so the HUD accumulates them for a second and holds the result between updates.
+
+/// Chunks delivered since the HUD last looked — i.e. `LiveRing::push` calls.  Over a
+/// second this is the transport's **arrival rate** (pushes/s), which is NOT the sample
+/// rate and is not `Document::live_rate` (that measures samples/s, ~256 Hz, and answers
+/// "is the link keeping up?").  This answers "how often does new ink exist at all?".
+///
+/// Why it earns HUD space: the live sweep's motion is quantised to *this*, not to the
+/// frame rate.  At ~40 pushes/s a 167 fps render draws ~4 identical frames between
+/// jumps — so if the sweep looks steppy, this number is the explanation, and no amount
+/// of fps will change it.  A real headset is bounded by its BLE connection interval
+/// (7.5 ms floor, 25–50 ms typical for power), so 20–40 Hz is normal, not a fault.
+pub static LIVE_CHUNKS: AtomicU64 = AtomicU64::new(0);
+
+/// Samples delivered since the HUD last looked.  `LIVE_CHUNK_SAMPLES / LIVE_CHUNKS` is the
+/// mean burst size — the other half of the cadence (6 samples × 40/s ≈ 256 Hz).
+pub static LIVE_CHUNK_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+// ── Live-ASR finalizer cadence ─────────────────────────────────────────────────
+// Written by the ASR worker thread (`app::loader::spawn_live_asr`), read by the HUD.
+// The sweep head is driven by the *cleaned* length while ASR is active, so the sweep's
+// motion is quantised to how often the finalizer pushes — a separate cadence from the
+// raw transport's `LIVE_CHUNKS` (which the head no longer follows once ASR is on).  This
+// is what disambiguates the two: if the cleaned trace paints in chunks, `ASR_PUSHES/s`
+// is the number that explains it, and `ASR_ADVANCE_NS / ASR_PUSHES` says whether the
+// worker is push-limited by its own per-call cost (a heavy `advance`) rather than by the
+// gate — the decision point for cheapening `advance` vs just tightening the gate.
+
+/// Non-empty `AsrLive::advance` emits since the HUD last looked — i.e. cleaned-ring pushes.
+pub static ASR_PUSHES: AtomicU64 = AtomicU64::new(0);
+/// Cleaned samples finalized since the HUD last looked (`/ASR_PUSHES` = mean burst).
+pub static ASR_PUSH_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds spent in `AsrLive::advance` since the HUD last looked (`/ASR_PUSHES` = mean
+/// per-call cost — the ~4 s look-back reprocess, the thing that caps the push rate).
+pub static ASR_ADVANCE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `GSIG_NO_VSYNC=1` — build the window with `vsync: false`, so the frame loop runs as
+/// fast as it can instead of sleeping until vblank.
+///
+/// **Why it exists:** with vsync on, `frame_ms` is the refresh period and nothing else —
+/// it reads ~16.65 at 60 Hz whether the real work is 4 ms or 15 ms, because the app
+/// finishes and waits.  So the HUD cannot answer "how much of the budget am I using?",
+/// which is the only question that says whether a stage is worth optimising.  Uncapped,
+/// `frame_ms` becomes actual work, and `1000/frame_ms` is the headroom multiple against
+/// the refresh rate you need to hold.
+///
+/// In the code, not an env var of one platform's driver (`vblank_mode` is Mesa-only), so
+/// the same measurement reproduces on every platform eframe supports.  Like
+/// [`ablating_upload`], this only exists in a `dev-profiler` build.
+pub fn no_vsync() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("GSIG_NO_VSYNC").as_deref() == Ok("1"))
+}
+
 /// `GSIG_GL_NO_UPLOAD=1` — the upload ablation (see [`GL_BUILD_NS`]).  When set,
 /// `ui::plot_gl` skips the per-frame vertex re-upload whenever the resident buffer is
 /// already the same size, which is the steady live state: the traces then freeze at
@@ -160,6 +249,19 @@ pub struct ProfilerHud {
     acc_bytes:      u64,
     acc_gl_ns:      u64,
     acc_gl_bytes:   u64,
+    acc_scope_ns:   u64,
+    acc_mat_ns:     u64,
+    acc_asm_ns:     u64,
+    acc_dec_ns:     u64,
+    // Transport cadence: measured over the 1 s log window (a single frame sees 0 or 1
+    // chunks, so a per-frame reading would be noise), then held for display until the
+    // next window closes.
+    disp_chunk_hz:  f32,
+    disp_chunk_n:   f32,
+    // Live-ASR finalizer cadence, same 1 s-window/hold treatment as the transport above.
+    disp_asr_hz:    f32,
+    disp_asr_n:     f32,
+    disp_asr_ms:    f32,
 }
 
 impl Default for ProfilerHud {
@@ -177,6 +279,15 @@ impl Default for ProfilerHud {
             acc_bytes:      0,
             acc_gl_ns:      0,
             acc_gl_bytes:   0,
+            acc_scope_ns:   0,
+            acc_mat_ns:     0,
+            acc_asm_ns:     0,
+            acc_dec_ns:     0,
+            disp_chunk_hz:  0.0,
+            disp_chunk_n:   0.0,
+            disp_asr_hz:    0.0,
+            disp_asr_n:     0.0,
+            disp_asr_ms:    0.0,
         }
     }
 }
@@ -205,6 +316,14 @@ impl ProfilerHud {
         let gl_ns      = GL_BUILD_NS.swap(0, Ordering::Relaxed);
         let gl_bytes   = GL_VERT_BYTES.swap(0, Ordering::Relaxed);
         let gl_skipped = GL_UPLOADS_SKIPPED.swap(0, Ordering::Relaxed);
+        let scope_ns   = SCOPE_NS.swap(0, Ordering::Relaxed);
+        let mat_ns     = MATERIALIZE_NS.swap(0, Ordering::Relaxed);
+        let asm_ns     = ASSEMBLE_NS.swap(0, Ordering::Relaxed);
+        let dec_ns     = DECODE_NS.swap(0, Ordering::Relaxed);
+        // `materialize` calls `assemble_cache`, so the copy+timestamp half is the
+        // difference.  Saturating: a background file decode can add to `asm` without a
+        // matching `mat`, which would otherwise underflow into a nonsense huge number.
+        let copy_ns    = mat_ns.saturating_sub(asm_ns);
 
         let (last_ms, mean_ms, p95_ms, max_ms) = self.frame_stats();
         let fps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
@@ -218,18 +337,43 @@ impl ProfilerHud {
         self.acc_bytes      += d_bytes;
         self.acc_gl_ns      += gl_ns;
         self.acc_gl_bytes   += gl_bytes;
+        self.acc_scope_ns   += scope_ns;
+        self.acc_mat_ns     += mat_ns;
+        self.acc_asm_ns     += asm_ns;
+        self.acc_dec_ns     += dec_ns;
         let now = ctx.input(|i| i.time);
         if now - self.last_log_t >= 1.0 {
             let f = self.acc_frames.max(1) as u64;
+            // Take-and-reset over the *actual* elapsed window: the block fires on `>= 1.0`,
+            // not at exactly 1.0, so dividing by a hardcoded 1.0 would read low.
+            let win = (now - self.last_log_t) as f32;
+            let chunks  = LIVE_CHUNKS.swap(0, Ordering::Relaxed);
+            let csamps  = LIVE_CHUNK_SAMPLES.swap(0, Ordering::Relaxed);
+            self.disp_chunk_hz = if win > 0.0 { chunks as f32 / win } else { 0.0 };
+            self.disp_chunk_n  = if chunks > 0 { csamps as f32 / chunks as f32 } else { 0.0 };
+            let apush   = ASR_PUSHES.swap(0, Ordering::Relaxed);
+            let asamps  = ASR_PUSH_SAMPLES.swap(0, Ordering::Relaxed);
+            let ans     = ASR_ADVANCE_NS.swap(0, Ordering::Relaxed);
+            self.disp_asr_hz = if win > 0.0  { apush as f32 / win } else { 0.0 };
+            self.disp_asr_n  = if apush > 0  { asamps as f32 / apush as f32 } else { 0.0 };
+            self.disp_asr_ms = if apush > 0  { ans as f32 / apush as f32 / 1e6 } else { 0.0 };
             let (ch, pts) = stats.focus.as_ref().map_or((0, 0), |x| (x.channels, x.points));
             eprintln!(
                 "[hud] fps={fps:.1} frame_ms mean={mean_ms:.2} p95={p95_ms:.2} max={max_ms:.2} \
                  alloc/frame mean={} peak={} bytes/frame={} heap={} cache={} ch={ch} pts={pts} \
-                 gl_build_ms={:.3} gl_verts/frame={}",
+                 gl_build_ms={:.3} gl_verts/frame={} \
+                 arrive={:.0}/s x{:.1} asr={:.0}/s burst{:.1} adv={:.2}ms \
+                 live_ms scope={:.3} copy={:.3} assemble={:.3} decode={:.3}",
                 self.acc_alloc / f, self.acc_alloc_peak,
                 fmt_bytes((self.acc_bytes / f) as usize), fmt_bytes(live),
                 fmt_bytes(stats.cache_bytes),
                 (self.acc_gl_ns / f) as f64 / 1e6, fmt_bytes((self.acc_gl_bytes / f) as usize),
+                self.disp_chunk_hz, self.disp_chunk_n,
+                self.disp_asr_hz, self.disp_asr_n, self.disp_asr_ms,
+                (self.acc_scope_ns / f) as f64 / 1e6,
+                (self.acc_mat_ns.saturating_sub(self.acc_asm_ns) / f) as f64 / 1e6,
+                (self.acc_asm_ns / f) as f64 / 1e6,
+                (self.acc_dec_ns / f) as f64 / 1e6,
             );
             self.last_log_t     = now;
             self.acc_frames     = 0;
@@ -238,6 +382,10 @@ impl ProfilerHud {
             self.acc_bytes      = 0;
             self.acc_gl_ns      = 0;
             self.acc_gl_bytes   = 0;
+            self.acc_scope_ns   = 0;
+            self.acc_mat_ns     = 0;
+            self.acc_asm_ns     = 0;
+            self.acc_dec_ns     = 0;
         }
 
         if !self.visible { return; }
@@ -259,6 +407,45 @@ impl ProfilerHud {
                         row(ui, "frame mean", &format!("{mean_ms:6.2} ms"));
                         row(ui, "frame p95",  &format!("{p95_ms:6.2} ms"));
                         row(ui, "frame max",  &format!("{max_ms:6.2} ms"));
+
+                        // The live raw frame, stage by stage, in the order it runs.
+                        // `scope` is the incremental part; `copy`/`assemble` are the
+                        // full-page part below it; `decode` is the filter/montage
+                        // fallback that skips the scope entirely (zero on a raw view).
+                        // Sited directly under the frame rows on purpose: the sweep's motion
+                        // is quantised to `arrive`, not to `fps`, and the two being adjacent
+                        // is the whole point — `fps 167 / arrive 40` says "4 identical frames
+                        // between jumps" at a glance.  `frames/chunk` states it outright.
+                        if self.disp_chunk_hz > 0.0 {
+                            heading(ui, "live transport");
+                            row(ui, "arrive", &format!("{:6.0} /s", self.disp_chunk_hz));
+                            row(ui, "burst",  &format!("{:6.1} smp", self.disp_chunk_n));
+                            let per = if self.disp_chunk_hz > 0.0 { fps / self.disp_chunk_hz } else { 0.0 };
+                            row(ui, "frames/chunk", &format!("{per:6.1}"));
+                        }
+
+                        // Live-ASR finalizer cadence — only while cleaning.  With ASR on the
+                        // sweep head follows the *cleaned* length, so `asr push/s` (not
+                        // `arrive`) is what its motion is quantised to; `advance ms` is the
+                        // per-push cost that caps that rate.  A low push rate with a high
+                        // advance cost = worker push-limited (cheapen `advance`); a low rate
+                        // with a cheap advance = the gate (loosen it).
+                        if self.disp_asr_hz > 0.0 {
+                            heading(ui, "live ASR");
+                            row(ui, "push",     &format!("{:6.0} /s", self.disp_asr_hz));
+                            row(ui, "burst",    &format!("{:6.1} smp", self.disp_asr_n));
+                            row(ui, "advance",  &format!("{:6.2} ms", self.disp_asr_ms));
+                            let per = if self.disp_asr_hz > 0.0 { fps / self.disp_asr_hz } else { 0.0 };
+                            row(ui, "frames/push", &format!("{per:6.1}"));
+                        }
+
+                        heading(ui, "live decode");
+                        row(ui, "scope",    &format!("{:6.3} ms", scope_ns as f64 / 1e6));
+                        row(ui, "copy",     &format!("{:6.3} ms", copy_ns  as f64 / 1e6));
+                        row(ui, "assemble", &format!("{:6.3} ms", asm_ns   as f64 / 1e6));
+                        row(ui, "decode",   &format!("{:6.3} ms", dec_ns   as f64 / 1e6));
+                        row(ui, "  = sum",  &format!("{:6.3} ms",
+                            (scope_ns + mat_ns + dec_ns) as f64 / 1e6));
 
                         heading(ui, "gl trace layer");
                         row(ui, "build/frame", &format!("{:6.3} ms", gl_ns as f64 / 1e6));

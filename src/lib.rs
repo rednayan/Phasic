@@ -23,7 +23,8 @@ pub mod ui;
 /// Launch the GUI: build the eframe app, apply the theme, restore persisted
 /// state.  Blocks until the window closes.
 pub fn run() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("G-Signals")
             .with_inner_size([1280.0, 720.0]),
@@ -31,6 +32,13 @@ pub fn run() -> eframe::Result<()> {
         depth_buffer: 24,
         ..Default::default()
     };
+    // `GSIG_NO_VSYNC=1` uncaps the frame loop so the HUD's `frame_ms` reads real work
+    // rather than the refresh period — see `profiler::no_vsync`.  A measurement mode:
+    // it exists only in a `dev-profiler` build, and vsync stays on for everyone else.
+    #[cfg(feature = "dev-profiler")]
+    if profiler::no_vsync() {
+        options.vsync = false;
+    }
     eframe::run_native(
         "Signals",
         options,

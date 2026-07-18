@@ -21,6 +21,7 @@
 //! is the next phase.  Until then a filtered live view simply falls back to the ordinary
 //! per-frame decode, which is correct, just not incremental.
 
+use rayon::prelude::*;
 use crate::io::SignalSource;
 use super::PlotCache;
 
@@ -118,6 +119,9 @@ impl SweepScope {
             return self.next_bin > 0;
         }
 
+        #[cfg(feature = "dev-profiler")]
+        let scope_t0 = std::time::Instant::now();
+
         // One read for the whole new span (the padded ring makes this a contiguous copy),
         // then reduce it bin by bin.
         let (i0, i1) = (first * r, complete * r);
@@ -145,19 +149,31 @@ impl SweepScope {
                 .is_none_or(|v| v[off..(off + r).min(v.len())].iter().all(|&ok| ok));
         }
         self.next_bin = complete;
+        #[cfg(feature = "dev-profiler")]
+        crate::profiler::SCOPE_NS.fetch_add(
+            scope_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         self.next_bin > 0
     }
 
     /// Materialize the page as an ordinary `PlotCache` — ascending in time, min/max pair
     /// per bin, exactly the shape the normal decode produces, so `ui::plot` and every
-    /// analysis consumer stay unchanged.  This is the cheap part: an O(points) copy of
-    /// the already-computed bins, not a reduction over the raw window.
+    /// analysis consumer stay unchanged.  An O(points) copy of the already-computed bins,
+    /// not a reduction over the raw window.
+    ///
+    /// This was long commented as "the cheap part".  It is not: at 256 ch it measured
+    /// **4.4 ms/frame** — the largest single cost in the live frame, and ~150× the
+    /// incremental `update` above it (0.03 ms).  `update` is cheap; everything below it
+    /// still touches the whole page every frame.  Do not trust that intuition here
+    /// without a number — see the gather loop's comment for what the 4.4 ms actually was.
     pub fn materialize(
         &self,
         names:            &[String],
         duration_s:       f64,
         fixed_row_height: Option<f64>,
     ) -> PlotCache {
+        #[cfg(feature = "dev-profiler")]
+        let mat_t0 = std::time::Instant::now();
+
         let (r, p) = (self.r, self.p);
         let count  = self.next_bin.min(p);              // bins actually on the page
         let first  = self.next_bin - count;             // oldest bin still held
@@ -180,16 +196,27 @@ impl SweepScope {
         // Straight from the ring into the cache's flat buffer: same width (both f32), same
         // channel-major layout, one allocation for the lot.  This runs every frame while
         // following a live stream, so it is deliberately a copy and nothing else.
+        //
+        // Two things this loop must not do, both measured at 256 ch (see below).  The slot
+        // walk is `(first + j) % p`, but `p` is not a constant, so that is a *hardware
+        // integer divide per point* — and it does not depend on `ch`, so it was also being
+        // recomputed identically for every channel.  The ring wraps at most once across the
+        // page, so walking it with an increment-and-wrap costs a predictable branch instead.
+        // And the channels are independent, so the gather goes wide over the flat buffer's
+        // own chunks — the same shape `assemble_cache` already uses.
         let n_points = count * 2;
         let mut samples = vec![0.0f32; self.n_ch * n_points];
-        for ch in 0..self.n_ch {
-            let dst = &mut samples[ch * n_points..(ch + 1) * n_points];
+        // `max(1)`: `par_chunks_mut(0)` panics, and a zero-width page legitimately has
+        // `n_points == 0` — the buffer is then empty, so this yields no chunks either way.
+        samples.par_chunks_mut(n_points.max(1)).enumerate().for_each(|(ch, dst)| {
+            let mut slot = first % p;
             for j in 0..count {
-                let slot = (first + j) % p;
                 dst[j * 2]     = self.lo[ch * p + slot];
                 dst[j * 2 + 1] = self.hi[ch * p + slot];
+                slot += 1;
+                if slot == p { slot = 0; }
             }
-        }
+        });
 
         let mut cache = super::assemble_cache(
             names, timestamps, samples, n_points, self.sfreq, duration_s, fixed_row_height);
@@ -197,6 +224,9 @@ impl SweepScope {
         if any_gap {
             cache.valid = valid;
         }
+        #[cfg(feature = "dev-profiler")]
+        crate::profiler::MATERIALIZE_NS.fetch_add(
+            mat_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         cache
     }
 }

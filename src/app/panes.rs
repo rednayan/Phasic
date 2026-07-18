@@ -1283,6 +1283,23 @@ fn render_pane(
             });
     }
 
+    // ── Live-ASR loading indicator ────────────────────────────────────────────
+    // The live model fits off-thread and the cleaned edge trails by the look-ahead, so the
+    // plot rides raw for a moment after "Stop calibration".  Surface a spinner over that gap
+    // (the raw trace stays live underneath) so the wait reads as "loading", not stalled.
+    if let Some(label) = doc.live_asr_loading_label() {
+        egui::Area::new(egui::Id::new(("asr_live_loading", doc.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(body.center().x - 80.0, body.top() + 12.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui::loading::Busy::new(label).inline(ui, 16.0, true);
+                    });
+                });
+            });
+    }
+
     // ── Apply viewport commands to this pane's view ───────────────────────────
     // Latch the hovered time (for a topomap of this file to sample); `None` clears
     // it when the pointer leaves, so the topomap falls back to the view centre.
@@ -1636,7 +1653,12 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 let secs  = head.saturating_sub(start) as f64 / fs;
                 (format!("calibrating… {secs:.0}s"), theme::WARN)
             } else if let Some(la) = &doc.asr_live {
-                (format!("cleaning · ~{:.1}s behind", la.proc.delay() as f64 / fs), theme::TEXT_MUTED)
+                if la.fitting {
+                    // The model fit runs off-thread; the cleaned trace is briefly absent.
+                    ("fitting model…".to_string(), theme::WARN)
+                } else {
+                    (format!("cleaning · ~{:.1}s behind", la.delay as f64 / fs), theme::TEXT_MUTED)
+                }
             } else {
                 ("not calibrated".to_string(), theme::TEXT_FAINT)
             };

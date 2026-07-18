@@ -45,11 +45,22 @@ pub fn jacobi_eigen(a_in: &[Vec<f64>]) -> (Vec<f64>, Mat) {
     let mut v = identity(n);
     if n == 1 { return (vec![a[0][0]], v); }
 
+    // Convergence is measured *relative to the matrix scale*, not against an absolute
+    // floor.  Jacobi preserves the Frobenius norm, so the off-diagonal norm can only fall
+    // to ~`ε·‖A‖` before it's pure round-off — for a matrix whose entries are µV² (1e2–1e4,
+    // as EEG covariance is) that plateau sits around 1e-11, far above any fixed `1e-14`.
+    // An absolute test never trips there, so every call ran all 100 sweeps (~10× the ~8–10
+    // it actually needs); at two eigensolves per `window_recon` that dominated live ASR.
+    // The converged eigenvectors are identical either way — the extra sweeps only churned
+    // floating-point noise.
+    let scale: f64 = a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt();
+    let eps = 1e-13 * scale.max(f64::MIN_POSITIVE);
+
     for _ in 0..100 {
-        // Largest remaining off-diagonal magnitude — stop once negligible.
+        // Largest remaining off-diagonal magnitude — stop once negligible vs the scale.
         let off: f64 = (0..n).flat_map(|p| (p + 1..n).map(move |q| (p, q)))
             .map(|(p, q)| a[p][q] * a[p][q]).sum::<f64>().sqrt();
-        if off < 1e-14 { break; }
+        if off < eps { break; }
 
         for p in 0..n {
             for q in (p + 1)..n {
