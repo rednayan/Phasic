@@ -53,7 +53,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
             }
 
             ui.horizontal(|ui| {
-                // ── Left: file actions ────────────────────────────────────────
+                // ── Left: grouped by hairline dividers — file · stream · view ──
                 if ui
                     .add(egui::Button::new(icon::SIDEBAR_SIMPLE).frame(false))
                     .on_hover_text("Toggle inspector panel")
@@ -61,6 +61,9 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 {
                     cmd.toggle_sidebar = true;
                 }
+                ui.separator();
+
+                // File group: the single primary action + dataset + recent history.
                 if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
                     cmd.open_file = true;
                 }
@@ -69,12 +72,6 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     .clicked()
                 {
                     cmd.open_dataset = true;
-                }
-                if ui.button(icon::BROADCAST)
-                    .on_hover_text("Connect a live LSL stream")
-                    .clicked()
-                {
-                    cmd.open_lsl = true;
                 }
                 if !s.recent.is_empty() {
                     ui.menu_button(icon::CLOCK_COUNTER_CLOCKWISE, |ui| {
@@ -90,12 +87,26 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     .response
                     .on_hover_text("Recent files");
                 }
-                if s.has_file && tool(ui, icon::INFO, "File information").clicked() {
-                    cmd.toggle_info = true;
+
+                // Stream group: connect a live source.
+                ui.separator();
+                if ui.button(icon::BROADCAST)
+                    .on_hover_text("Connect a live LSL stream")
+                    .clicked()
+                {
+                    cmd.open_lsl = true;
                 }
-                if s.has_file && tool(ui, icon::SLIDERS_HORIZONTAL,
-                    "Channel types — label a stream's channels (accel / gyro / EEG …)").clicked() {
-                    cmd.open_channel_types = true;
+
+                // View group: inspect the focused file.
+                if s.has_file {
+                    ui.separator();
+                    if tool(ui, icon::INFO, "File information").clicked() {
+                        cmd.toggle_info = true;
+                    }
+                    if tool(ui, icon::SLIDERS_HORIZONTAL,
+                        "Channel types — label a stream's channels (accel / gyro / EEG …)").clicked() {
+                        cmd.open_channel_types = true;
+                    }
                 }
 
                 // ── Right: annotations + edit controls + view tools ───────────

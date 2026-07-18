@@ -245,14 +245,19 @@ pub fn show(
 /// A full-width clickable section header; returns whether it was clicked.
 fn section_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
-    let resp = ui.add_sized(
-        [ui.available_width(), HEADER_H],
-        egui::Button::new(
-            egui::RichText::new(format!("{caret}  {title}"))
-                .size(theme::text::SMALL)
-                .color(theme::text_muted()),
-        )
-        .frame(false),
+    // Left-aligned (a full-width Button centres its text, which reads as off for a
+    // section rule).  Hand-painted so the caret + label sit against the left edge.
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), HEADER_H),
+        egui::Sense::click(),
+    );
+    let color = if resp.hovered() { theme::text_primary() } else { theme::text_muted() };
+    ui.painter().text(
+        egui::pos2(rect.left() + theme::space::SM, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{caret}  {title}"),
+        egui::FontId::proportional(theme::text::SMALL),
+        color,
     );
     resp.clicked()
 }
@@ -549,8 +554,15 @@ fn channels_body(
                     egui::vec2(ui.available_width(), ROW_H),
                     egui::Sense::click_and_drag(),
                 );
+                // Rows are plain text by default so the list stays lighter than
+                // the data it indexes.  A row currently scrolled into the plot is
+                // the meaningful "active" state: a 2px structure left border + a
+                // subtle fill.  A merely-hovered row gets the subtle fill alone.
                 if row.on_screen {
                     ui.painter().rect_filled(rect, theme::RADIUS, theme::accent_weak());
+                    let border = egui::Rect::from_min_max(
+                        rect.left_top(), egui::pos2(rect.left() + 2.0, rect.bottom()));
+                    ui.painter().rect_filled(border, 0.0, theme::accent());
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
                 }

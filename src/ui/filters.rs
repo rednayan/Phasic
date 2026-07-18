@@ -102,10 +102,13 @@ pub fn body(
                         res.toggle = Some(idx);
                     }
                     let label = describe(&row.kind);
+                    // Disabled = the unchecked box + muted text.  Strikethrough is
+                    // reserved for genuinely *excluded* things (bad channels), where
+                    // it means "dropped", not merely "off".
                     let text = if row.enabled {
                         egui::RichText::new(label)
                     } else {
-                        egui::RichText::new(label).color(theme::text_muted()).strikethrough()
+                        egui::RichText::new(label).color(theme::text_muted())
                     };
                     if ui.selectable_label(selected == Some(idx), text).clicked() {
                         res.select = Some(idx);

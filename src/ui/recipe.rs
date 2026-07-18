@@ -553,10 +553,12 @@ fn filters_body(
                 handle.dnd_set_drag_payload(idx);
                 let mut on = f.enabled;
                 if ui.checkbox(&mut on, "").changed() { res.filter_toggle = Some(idx); }
+                // Disabled = unchecked box + muted text (not strikethrough, which
+                // is reserved for genuinely excluded things).
                 let text = if f.enabled {
                     egui::RichText::new(describe(&f.kind))
                 } else {
-                    egui::RichText::new(describe(&f.kind)).color(theme::text_muted()).strikethrough()
+                    egui::RichText::new(describe(&f.kind)).color(theme::text_muted())
                 };
                 if ui.selectable_label(selected == Some(idx), text).clicked() {
                     res.filter_select = Some(idx);

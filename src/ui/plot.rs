@@ -239,6 +239,19 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 theme::group_label(),
             );
         }
+
+        // Amplitude scale — the I-beam's label, moved out of the plot (where it
+        // overlapped the traces) into the empty gutter strip below the channel
+        // names, aligned with their right-hand column.  Tabular numeric face.
+        if !s.scale_label.is_empty() {
+            lp.text(
+                egui::pos2(labels_rect.right() - 6.0, plot_rect.bottom() + 3.0),
+                egui::Align2::RIGHT_TOP,
+                s.scale_label,
+                theme::num_font(theme::text::SMALL),
+                theme::text_muted(),
+            );
+        }
     }
 
     // ── Scrollbars ────────────────────────────────────────────────────────────
@@ -714,14 +727,14 @@ fn draw_plot(
     }
 
     // Scale bar — a vertical I-beam exactly one division (one channel row) tall,
-    // labelled with that division's amplitude in µV.  One division is a fixed
-    // screen height, so the bar stays put while the label tracks the amplitude.
-    // Drawn in the plot painter so it bakes into a future PNG export, and kept at
-    // the bottom-left so the floating nav overlay (bottom-right) never covers it.
-    // Skipped when nothing is visible.
+    // a fixed screen height that reads as the amplitude reference.  Hugged to the
+    // plot's left edge so it barely touches the traces; its *label* lives in the
+    // left gutter (drawn by the caller) so text never overlaps the signal.  Drawn
+    // in the plot painter so it bakes into a future PNG export.  Skipped when
+    // nothing is visible.
     if n_vis > 0 && (y_hi - y_lo) > 0.0 {
         let cap = 4.0;
-        let bar_x = plot_rect.left() + 12.0 + cap;
+        let bar_x = plot_rect.left() + cap + 1.0;
         // Pinned to the bottom of the plot, one division tall.
         let div_px = (cache.row_height_uv / (y_hi - y_lo) * ph) as f32;
         let bar_bot = plot_rect.bottom();
@@ -733,37 +746,12 @@ fn draw_plot(
             stroke,
         );
         painter.line_segment(
-            [
-                egui::pos2(bar_x - cap, bar_top),
-                egui::pos2(bar_x + cap, bar_top),
-            ],
+            [egui::pos2(bar_x - cap, bar_top), egui::pos2(bar_x + cap, bar_top)],
             stroke,
         );
         painter.line_segment(
-            [
-                egui::pos2(bar_x - cap, bar_bot),
-                egui::pos2(bar_x + cap, bar_bot),
-            ],
+            [egui::pos2(bar_x - cap, bar_bot), egui::pos2(bar_x + cap, bar_bot)],
             stroke,
-        );
-        // Label to the right of the bar's midpoint — faux-bold by double drawing.
-        // A live readout → the tabular numeric face (doc §3).
-        let sb_text = s.scale_label;
-        let sb_font = theme::num_font(theme::text::SCALE_BAR);
-        let lbl = egui::pos2(bar_x + cap + 4.0, (bar_top + bar_bot) * 0.5);
-        painter.text(
-            lbl + egui::vec2(0.7, 0.0),
-            egui::Align2::LEFT_CENTER,
-            sb_text,
-            sb_font.clone(),
-            theme::text_primary(),
-        );
-        painter.text(
-            lbl,
-            egui::Align2::LEFT_CENTER,
-            sb_text,
-            sb_font,
-            theme::text_primary(),
         );
     }
 
