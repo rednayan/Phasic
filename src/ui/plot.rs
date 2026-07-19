@@ -5,7 +5,6 @@
 
 use super::{theme, AppCmd, N_VISIBLE};
 use crate::data::PlotCache;
-use crate::format::format_time;
 use eframe::egui;
 
 /// A marker as handed to the plot for drawing + hit-testing (id-carrying so the
@@ -317,7 +316,11 @@ fn draw_plot(
         }
     }
 
-    // Time grid + X-axis tick labels (target ~8 ticks; always in seconds).
+    // ── Time grid + X-axis tick labels ────────────────────────────────────────
+    // Ticks target ~8 across the view, snapped to a 1/2/5 × 10ⁿ interval.  Labels are
+    // always decimal seconds; precision follows the *interval* (not the value's
+    // magnitude), so a zoomed-in view of a long recording never prints colliding
+    // "3600 3600 3601"s.  `time_origin` shifts the numbers onto the shared session clock.
     let raw_interval = (x1 - x0) / 8.0;
     let exp = raw_interval.log10().floor();
     let base = 10f64.powf(exp);
@@ -326,6 +329,36 @@ fn draw_plot(
         .map(|&m| m * base)
         .find(|&v| v >= raw_interval)
         .unwrap_or(10.0 * base);
+    let decimals = crate::format::tick_decimals(interval);
+    // In sweep mode the page slot right of the write head holds the *previous* page's
+    // ink, standing one page later on screen than it truly occurred.  The same
+    // correction `time_at` applies to clicks (annotation / crop placement) is applied to
+    // the tick labels, so a label always names the true time of the ink beneath it.
+    let sweep_head = s.sweep.then(|| cache.timestamps.last().copied()).flatten();
+    let true_time = |t: f64| -> f64 {
+        match sweep_head {
+            Some(h) if t > h => t - (x1 - x0),   // stale ink: one page back
+            _ => t,
+        }
+    };
+    // Seconds label for a local data-time `t`.  `readout` resolves finer than the grid so
+    // a hovered / "now" instant isn't rounded to the nearest tick.
+    let axis_label    = |t: f64| crate::format::format_seconds_fixed(t + s.time_origin, decimals);
+    let readout_label = |t: f64| crate::format::format_seconds_fixed(t + s.time_origin, decimals.max(3));
+
+    // Minor ticks — 5 subdivisions per major, short marks in the axis strip only (full
+    // gridlines here would clutter), for reading positions between the labels.
+    let minor = interval / 5.0;
+    let mut mt = (x0 / minor).ceil() * minor;
+    while mt <= x1 {
+        let px = to_px_x(mt);
+        painter.line_segment(
+            [egui::pos2(px, axis_rect.top()), egui::pos2(px, axis_rect.top() + 3.0)],
+            egui::Stroke::new(1.0, theme::grid()),
+        );
+        mt += minor;
+    }
+
     let mut tick = (x0 / interval).ceil() * interval;
     while tick <= x1 {
         let px = to_px_x(tick);
@@ -346,12 +379,13 @@ fn draw_plot(
         painter.text(
             egui::pos2(px, axis_rect.center().y + 1.0),
             egui::Align2::CENTER_CENTER,
-            format_time(tick + s.time_origin),
+            axis_label(true_time(tick)),
             theme::num_font(theme::text::TICK),
             theme::tick_label(),
         );
         tick += interval;
     }
+    // Unit label at the far right — the axis is always in seconds.
     painter.text(
         egui::pos2(axis_rect.right() - 4.0, axis_rect.center().y + 1.0),
         egui::Align2::RIGHT_CENTER,
@@ -411,6 +445,11 @@ fn draw_plot(
                     ],
                     egui::Stroke::new(1.0, theme::cursor()),
                 );
+                // Time read-out chip at the cursor — the value the axis rounds away.
+                let t = x0 + (hover_pos.x as f64 - plot_rect.left() as f64) / pw * (x1 - x0);
+                draw_chip(painter, hover_pos.x, plot_rect.top() + 2.0,
+                          (plot_rect.left(), plot_rect.right()),
+                          &readout_label(t), theme::tick_label());
                 ctx.request_repaint();
             }
         }
@@ -623,6 +662,10 @@ fn draw_plot(
                     [egui::pos2(hx, plot_rect.top()), egui::pos2(hx, plot_rect.bottom())],
                     egui::Stroke::new(1.5, theme::sweep_head()),
                 );
+                // "now" time at the write head — the sweep otherwise labels no instant.
+                draw_chip(painter, hx, plot_rect.top() + 2.0,
+                          (plot_rect.left(), plot_rect.right()),
+                          &format!("now {}", readout_label(head)), theme::sweep_head());
             }
         }
     }
@@ -725,6 +768,12 @@ fn draw_plot(
             }
         }
     }
+    // Duration read-out on the crop drag in progress, centred over the previewed band.
+    if let Some((cs, ce)) = preview {
+        let mid = (to_px_x(cs) + to_px_x(ce)) * 0.5;
+        draw_chip(painter, mid, top + 2.0, (l, r),
+                  &crate::format::format_duration(ce - cs), theme::text_primary());
+    }
 
     // Scale bar — a vertical I-beam exactly one division (one channel row) tall,
     // a fixed screen height that reads as the amplitude reference.  Hugged to the
@@ -782,8 +831,8 @@ fn draw_plot(
     // the data time: everything to the right of the write head is the previous page's
     // ink, standing one page (`x1 - x0`) later on screen than it actually occurred.  So
     // pixels past the head map back a page.  Every consumer below (hover→topomap,
-    // annotation placement, crop edges) goes through here, so they all agree.
-    let sweep_head = s.sweep.then(|| ts.last().copied()).flatten();
+    // annotation placement, crop edges) goes through here, so they all agree — and the
+    // axis tick labels (via `true_time`) agree with it too.
     let time_at = |sx: f32| -> f64 {
         let t = x0 + (sx as f64 - plot_rect.left() as f64) / pw * (x1 - x0);
         match sweep_head {
@@ -860,6 +909,11 @@ fn draw_plot(
                     egui::Stroke::new(1.0, theme::annotation()),
                 );
             }
+            // Span length read-out while dragging the annotation.
+            draw_chip(painter, (lo + hi) * 0.5, plot_rect.top() + 2.0,
+                      (plot_rect.left(), plot_rect.right()),
+                      &crate::format::format_duration(time_at(p.x).max(0.0) - onset),
+                      theme::text_primary());
         }
 
         if resp.drag_started() {
@@ -915,6 +969,30 @@ fn draw_plot(
             }
         }
     }
+}
+
+/// A small rounded read-out chip centred horizontally on `cx`, its top at `top_y`,
+/// kept within the `clamp` = (left, right) x-bounds.  Floats over the plot for the
+/// hover-time, sweep-"now", and span-duration labels — a filled axis-toned box so the
+/// figures stay legible over any trace ink underneath.
+fn draw_chip(
+    painter: &egui::Painter,
+    cx: f32,
+    top_y: f32,
+    clamp: (f32, f32),
+    text: &str,
+    fg: egui::Color32,
+) {
+    let galley = painter.layout_no_wrap(
+        text.to_string(), theme::num_font(theme::text::TICK), fg);
+    let pad  = egui::vec2(5.0, 2.0);
+    let size = galley.size() + pad * 2.0;
+    let (lo, hi) = clamp;
+    let left = (cx - size.x * 0.5).clamp(lo, (hi - size.x).max(lo));
+    let rect = egui::Rect::from_min_size(egui::pos2(left, top_y), size);
+    painter.rect_filled(rect, 3.0, theme::axis_bg());
+    painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, theme::border()));
+    painter.galley(rect.min + pad, galley, fg);
 }
 
 /// Append one channel's window slice to the shared GL pass buffers as **raw points**,

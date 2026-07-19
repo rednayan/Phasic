@@ -15,6 +15,38 @@ pub fn format_time(t: f64) -> String {
     }
 }
 
+/// Number of decimal places a time-axis tick label needs so adjacent ticks — spaced
+/// `interval` seconds apart — never render identically.  Precision follows the tick
+/// *spacing*, not the value's magnitude: a 0.5 s grid at t≈3600 s still resolves to
+/// "…:00.5" instead of three colliding "3600"s.  Intervals are always 1/2/5 × 10ⁿ.
+pub fn tick_decimals(interval: f64) -> usize {
+    if interval.is_nan() || interval <= 0.0 { return 0; }   // guard 0 / NaN / negative
+    // Nudge exact powers of ten (which land at 0.999… in f64) up before flooring.
+    let exp = (interval * (1.0 + 1e-9)).log10().floor() as i32;
+    if exp >= 0 { 0 } else { (-exp) as usize }
+}
+
+/// Format `t` seconds as a fixed-precision decimal — the plain-seconds axis style,
+/// with the decimal count chosen by [`tick_decimals`] so a whole axis reads uniformly.
+pub fn format_seconds_fixed(t: f64, decimals: usize) -> String {
+    format!("{t:.decimals$}")
+}
+
+/// Compact duration read-out for a selected span (annotation / crop drag), always in
+/// seconds with adaptive precision so it reads on the same units as the time axis.
+pub fn format_duration(dt: f64) -> String {
+    let a = dt.abs();
+    if a >= 100.0 {
+        format!("{a:.0} s")
+    } else if a >= 10.0 {
+        format!("{a:.1} s")
+    } else if a >= 1.0 {
+        format!("{a:.2} s")
+    } else {
+        format!("{a:.3} s")
+    }
+}
+
 /// Format an amplitude in µV for tables — adaptive unit, compact precision.
 pub fn format_amp(uv: f64) -> String {
     let a = uv.abs();
@@ -74,6 +106,40 @@ mod tests {
         // Branch chosen by |t|, but the sign is preserved in the output.
         assert_eq!(format_time(-123.4), "-123");
         assert_eq!(format_time(-0.0123), "-0.0123");
+    }
+
+    #[test]
+    fn tick_decimals_from_interval_not_magnitude() {
+        // Whole-second (and coarser) grids need no decimals…
+        assert_eq!(tick_decimals(1.0),  0);
+        assert_eq!(tick_decimals(2.0),  0);
+        assert_eq!(tick_decimals(5.0),  0);
+        assert_eq!(tick_decimals(10.0), 0);
+        // …sub-second grids need exactly enough to separate adjacent ticks.
+        assert_eq!(tick_decimals(0.5),  1);
+        assert_eq!(tick_decimals(0.2),  1);
+        assert_eq!(tick_decimals(0.1),  1);
+        assert_eq!(tick_decimals(0.05), 2);
+        assert_eq!(tick_decimals(0.02), 2);
+        assert_eq!(tick_decimals(0.01), 2);
+        // Degenerate spacing never panics.
+        assert_eq!(tick_decimals(0.0),  0);
+        assert_eq!(tick_decimals(f64::NAN), 0);
+    }
+
+    #[test]
+    fn duration_is_seconds_with_adaptive_precision() {
+        assert_eq!(format_duration(0.5),   "0.500 s");
+        assert_eq!(format_duration(1.25),  "1.25 s");
+        assert_eq!(format_duration(12.3),  "12.3 s");
+        assert_eq!(format_duration(65.0),  "65.0 s");
+        assert_eq!(format_duration(700.0), "700 s");
+    }
+
+    #[test]
+    fn duration_and_seconds_never_panic_on_nonfinite() {
+        let _ = format_duration(f64::NAN);
+        let _ = format_seconds_fixed(f64::NAN, 2);
     }
 
     #[test]
