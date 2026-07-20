@@ -25,6 +25,34 @@ pub(crate) fn read_sample(b: &[u8], bps: usize) -> i32 {
     if bps == 3 { read_i24_le(b) } else { read_i16_le(b) }
 }
 
+/// One raw digital sample for a channel at *master-grid* index `j`, upsampling a
+/// lower-rate channel to the master grid by linear interpolation.
+///
+/// A channel already at the master rate (`nsr == n_master`) reads sample `j`
+/// verbatim (the common case — no interpolation). A lower-rate channel maps `j`
+/// to the fractional native position `j·nsr/n_master` and interpolates between the
+/// two bracketing native samples *within this record* — only ever upsampling, so
+/// no aliasing is introduced. `base` is the channel's sample offset within the
+/// record; the returned value is still in raw digital units (apply gain/offset
+/// after). The trailing master samples clamp to the record's last native sample
+/// rather than reading across the record boundary.
+#[inline]
+fn interp_raw(rec: &[u8], base: usize, nsr: usize, n_master: usize, bps: usize, j: usize) -> f64 {
+    if nsr == n_master {
+        let b = (base + j) * bps;
+        return read_sample(&rec[b..b + bps], bps) as f64;
+    }
+    let p    = j as f64 * nsr as f64 / n_master as f64;
+    let p0   = p.floor() as usize;
+    let p1   = (p0 + 1).min(nsr - 1);
+    let frac = p - p0 as f64;
+    let b0 = (base + p0) * bps;
+    let b1 = (base + p1) * bps;
+    let a = read_sample(&rec[b0..b0 + bps], bps) as f64;
+    let z = read_sample(&rec[b1..b1 + bps], bps) as f64;
+    a + (z - a) * frac
+}
+
 /// Convert a bin's raw integer min/max to µV and push them in ascending order
 /// (gain may be negative, which swaps which raw extreme is the larger µV value).
 #[inline]
@@ -99,7 +127,16 @@ pub(crate) struct BdfMeta {
     pub(crate) scales:        Vec<f64>,
     pub(crate) sample_starts: Vec<usize>,
     pub(crate) n_ch:          usize,
+    /// Master-grid samples/record — the highest native rate among kept channels.
+    /// Every kept channel is presented on this uniform grid, so the single-rate
+    /// `SignalSource`/`PlotCache` contract holds even for heterogeneous PSG files.
     pub(crate) n_per:         usize,
+    /// Native samples/record for each *kept* channel (in `keep` order). Equals
+    /// `n_per` for a uniform file; lower for a channel upsampled to the master grid.
+    pub(crate) src_nsr:       Vec<usize>,
+    /// True when every kept channel is already at the master rate — lets the hot
+    /// decode paths skip the interpolating branch entirely (the common EEG case).
+    pub(crate) uniform_rate:  bool,
     pub(crate) rec_bytes:     usize,
     /// Bytes per sample: 3 for BDF (i24), 2 for EDF (i16).  The two formats share
     /// this reader — the header layout is identical ASCII; only the sample width
@@ -187,12 +224,19 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
         .filter(|&i| !labels[i].contains("Annotations") && labels[i] != "TimeStamp")
         .collect();
 
-    if keep.is_empty() { bail!("no valid EEG channels found in BDF"); }
+    // A recording is first-class regardless of modality (it need not be EEG): reject
+    // only when there is no *signal* channel at all — i.e. the file is nothing but
+    // annotation / timestamp channels.
+    if keep.is_empty() { bail!("no signal channels found in BDF/EDF (only annotation/timestamp channels present)"); }
 
-    let n_per = nsr[keep[0]];
-    if keep.iter().any(|&i| nsr[i] != n_per) {
-        bail!("non-uniform sample rates across channels — not supported");
-    }
+    // Heterogeneous per-signal rates are legal EDF (real PSG files mix them: EEG
+    // 256 Hz, respiration ~32, SpO2 1). Rather than reject them, present a uniform
+    // MASTER grid = the highest kept rate; lower-rate channels are upsampled on
+    // decode (interpolation only — no downsampling, so no aliasing). Native rates
+    // are retained per kept channel (`src_nsr`) for display / round-trip.
+    let n_per = keep.iter().map(|&i| nsr[i]).max().unwrap(); // keep non-empty (checked)
+    let src_nsr: Vec<usize> = keep.iter().map(|&i| nsr[i]).collect();
+    let uniform_rate = src_nsr.iter().all(|&n| n == n_per);
 
     let rec_samples: usize = nsr.iter().sum();
     let rec_bytes = rec_samples * bps;
@@ -230,7 +274,8 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
         .map(|i| (sample_starts[i] * bps, nsr[i] * bps));
 
     Ok(BdfMeta { channel_names, keep, gains, phys_offsets, scales,
-                 sample_starts, n_ch, n_per, rec_bytes, bps, sfreq, header_bytes, start, anno,
+                 sample_starts, n_ch, n_per, src_nsr, uniform_rate, rec_bytes, bps, sfreq,
+                 header_bytes, start, anno,
                  dims, phys_min: pmin, phys_max: pmax, dig_min: dmin, dig_max: dmax, rec_dur })
 }
 
@@ -241,6 +286,10 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
 pub struct BdfReader {
     pub(crate) mmap: Mmap,
     pub(crate) meta: BdfMeta,
+    /// Per-kept-channel semantics inferred from the channel name + declared unit, so a
+    /// PSG file's SpO2 / airflow / ECG channels are typed correctly instead of every
+    /// channel defaulting to EEG.  Serves `SignalSource::channel_meta`.
+    pub(crate) ch_meta: Vec<crate::signal::ChannelMeta>,
     pub n_records: usize,
     pub duration_s: f64,
     pub file_size: u64,
@@ -274,11 +323,17 @@ impl BdfReader {
         // Compute file duration from number of records and samples-per-record.
         let duration_s = n_records as f64 * meta.n_per as f64 / meta.sfreq as f64;
 
+        // Infer each kept channel's kind/unit from its name + declared dimension.
+        // `channel_names` is keep-filtered (`ch`-indexed); `dims` is source-indexed.
+        let ch_meta: Vec<crate::signal::ChannelMeta> = meta.channel_names.iter().enumerate()
+            .map(|(ch, name)| crate::signal::ChannelMeta::resolve_file(name, &meta.dims[meta.keep[ch]]))
+            .collect();
+
         eprintln!("[{}] opened {:.1}s ({} ch × {} records) in {:.0} ms",
             fmt_tag(meta.bps), duration_s, meta.n_ch, n_records,
             t0.elapsed().as_secs_f64() * 1000.0);
 
-        Ok(Self { mmap, meta, n_records, duration_s, file_size: file_bytes })
+        Ok(Self { mmap, meta, ch_meta, n_records, duration_s, file_size: file_bytes })
     }
 
     /// Estimated number of data bytes the records overlapping [t_start, t_end]
@@ -351,7 +406,43 @@ impl BdfReader {
         let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
         let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
 
-        let traces_uv: Vec<Vec<f64>> = if envelope {
+        let traces_uv: Vec<Vec<f64>> = if !meta.uniform_rate {
+            // ── Heterogeneous rates: upsample low-rate channels to the master ──
+            //
+            // The interleaved i32 fast path assumes every channel has `n_per`
+            // samples per record; here they differ, so decode channel-parallel via
+            // `interp_raw` (exact — no interpolation — for channels already at the
+            // master rate). Isolated to this rare PSG case so the common EEG path
+            // above stays untouched. Min/max is tracked in µV space (values already
+            // carry gain/offset, so lo ≤ hi holds even for a negative gain).
+            let n_per_m = meta.n_per;
+            meta.keep.par_iter().enumerate().map(|(ch, &si)| {
+                let base   = meta.sample_starts[si];
+                let nsr    = meta.src_nsr[ch];
+                let (g, o) = (gs[ch], os[ch]);
+                let rec_at = |r: usize| &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
+                if envelope {
+                    let mut out = Vec::with_capacity((n_raw / raw_per_bin + 1) * 2);
+                    let (mut lo, mut hi, mut cnt) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
+                    for gj in 0..n_raw {
+                        let v = interp_raw(rec_at(gj / n_per_m), base, nsr, n_per_m, bps, gj % n_per_m) * g + o;
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                        cnt += 1;
+                        if cnt == raw_per_bin {
+                            out.push(lo); out.push(hi);
+                            lo = f64::INFINITY; hi = f64::NEG_INFINITY; cnt = 0;
+                        }
+                    }
+                    if cnt > 0 { out.push(lo); out.push(hi); }
+                    out
+                } else {
+                    (0..n_raw)
+                        .map(|gj| interp_raw(rec_at(gj / n_per_m), base, nsr, n_per_m, bps, gj % n_per_m) * g + o)
+                        .collect()
+                }
+            }).collect()
+        } else if envelope {
             // ── Envelope decode, parallel across CONTIGUOUS record ranges ─────
             //
             // Each thread owns a whole number of output bins (so no bin straddles
@@ -507,12 +598,14 @@ impl BdfReader {
             let base   = m.sample_starts[si];
             let gain   = m.gains[si];
             let offset = m.phys_offsets[si];
+            let nsr    = m.src_nsr[ch];
+            // Upsampled channels export on the master grid (a valid uniform-rate EDF);
+            // native-rate-preserving round-trip is a follow-up (see preprocessing-plan).
             let mut samples = Vec::with_capacity(n_samples);
             for r in 0..self.n_records {
                 let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
                 for j in 0..m.n_per {
-                    let b = (base + j) * bps;
-                    let dig = read_sample(&rec[b..b + bps], bps) as f64;
+                    let dig = interp_raw(rec, base, nsr, m.n_per, bps, j);
                     samples.push((dig * gain + offset) as f32);
                 }
             }
@@ -520,9 +613,9 @@ impl BdfReader {
                 name: m.channel_names[ch].clone(),
                 unit: m.dims[si].clone(),
                 // BDF has no notion of a channel kind, so this is the best available answer:
-                // what the name and the declared dimension imply.
-                kind: crate::signal::ChannelMeta::resolve(
-                          &m.channel_names[ch], "", "", &m.dims[si]).kind,
+                // what the name and the declared dimension imply (same rule as the loaded
+                // document's `channel_meta`, so display and export agree).
+                kind: self.ch_meta[ch].kind,
                 samples,
                 bdf: Some(crate::io::BdfEncoding {
                     phys_min: m.phys_min[si],
@@ -548,6 +641,7 @@ impl crate::io::SignalSource for BdfReader {
     fn duration_s(&self) -> f64 { self.duration_s }
     fn sfreq(&self) -> f32 { self.meta.sfreq }
     fn channel_names(&self) -> &[String] { &self.meta.channel_names }
+    fn channel_meta(&self) -> Option<&[crate::signal::ChannelMeta]> { Some(&self.ch_meta) }
     fn format(&self) -> &'static str { if self.meta.bps == 2 { "EDF" } else { "BDF" } }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
@@ -565,16 +659,17 @@ impl crate::io::SignalSource for BdfReader {
         let rec0 = i0 / m.n_per;
         let rec1 = i1.div_ceil(m.n_per).min(self.n_records);
         let bps = m.bps;
-        m.keep.par_iter().map(|&si| {
+        m.keep.par_iter().enumerate().map(|(ch, &si)| {
             let base   = m.sample_starts[si];
             let gain   = m.gains[si];
             let offset = m.phys_offsets[si];
+            let nsr    = m.src_nsr[ch];
             let mut out = Vec::with_capacity((rec1 - rec0) * m.n_per);
             for r in rec0..rec1 {
                 let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
                 for j in 0..m.n_per {
-                    let b = (base + j) * bps;
-                    out.push((read_sample(&rec[b..b + bps], bps) as f64 * gain + offset) as f32);
+                    let dig = interp_raw(rec, base, nsr, m.n_per, bps, j);
+                    out.push((dig * gain + offset) as f32);
                 }
             }
             out[(i0 - rec0 * m.n_per)..(i1 - rec0 * m.n_per)].to_vec()
@@ -805,5 +900,164 @@ mod edf_tests {
         let _ = std::fs::remove_file(&path);
         assert!(cache.data_min_uv.iter().all(|v| v.is_finite()), "no ±inf from degenerate gain");
         assert!(cache.data_max_uv.iter().all(|v| v.is_finite()));
+    }
+
+    /// A 2-channel EDF with **heterogeneous** rates in a 1 s record: "Fast" at
+    /// 4 samples/record, "Slow" at 2 samples/record. Both span ±1000 µV over the
+    /// full i16 range. Fast = [−32768, 0, 0, 32767] (−1000, 0, 0, +1000 µV);
+    /// Slow = [−32768, 32767] (−1000 µV, +1000 µV) — a linear ramp when upsampled.
+    fn tiny_edf_hetero() -> Vec<u8> {
+        let ns = 2usize;
+        let mut buf = Vec::new();
+        // ── main header ──
+        field(&mut buf, "0", 8);
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);
+        field(&mut buf, "12.00.00", 8);
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);
+        field(&mut buf, "1", 8);              // 1 data record
+        field(&mut buf, "1", 8);              // 1 s record duration
+        field(&mut buf, &format!("{ns}"), 4);
+        // ── signal headers ──
+        field(&mut buf, "Fast", 16); field(&mut buf, "Slow", 16);    // labels
+        for _ in 0..ns { field(&mut buf, "", 80); }                  // transducer
+        field(&mut buf, "uV", 8);   field(&mut buf, "uV", 8);        // dim
+        field(&mut buf, "-1000", 8); field(&mut buf, "-1000", 8);    // pmin
+        field(&mut buf, "1000", 8);  field(&mut buf, "1000", 8);     // pmax
+        field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8);  // dmin
+        field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);   // dmax
+        for _ in 0..ns { field(&mut buf, "", 80); }                  // prefilter
+        field(&mut buf, "4", 8); field(&mut buf, "2", 8);            // samples/record — DIFFER
+        for _ in 0..ns { field(&mut buf, "", 32); }                  // reserved
+        // ── one data record: Fast (4×i16) then Slow (2×i16) ──
+        for v in [-32768i16, 0, 0, 32767] { buf.extend_from_slice(&v.to_le_bytes()); }
+        for v in [-32768i16, 32767]       { buf.extend_from_slice(&v.to_le_bytes()); }
+        buf
+    }
+
+    /// Heterogeneous rates load (no bail) and present a uniform master grid = the
+    /// highest rate; the header exposes the master rate and the per-channel natives.
+    #[test]
+    fn hetero_rates_present_master_grid() {
+        let bytes = tiny_edf_hetero();
+        let meta = parse_header(&mut Cursor::new(&bytes)).expect("hetero rates must parse, not bail");
+        assert_eq!(meta.n_per, 4, "master grid = highest kept rate");
+        assert_eq!(meta.sfreq, 4.0, "4 master samples / 1 s record");
+        assert_eq!(meta.src_nsr, vec![4, 2], "native samples/record retained per kept channel");
+        assert!(!meta.uniform_rate, "file is heterogeneous");
+    }
+
+    /// The low-rate channel is linearly upsampled onto the master grid: `read_raw`
+    /// returns master-length traces for every channel, and the upsampled channel
+    /// interpolates between its native samples.
+    #[test]
+    fn hetero_read_raw_upsamples_low_rate_channel() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("gsig_edf_hetero_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf_hetero()).unwrap();
+        let reader = BdfReader::open(&path).expect("open hetero EDF");
+        let total  = SignalSource::n_samples(&reader);
+        let raw    = reader.read_raw(0, total);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(total, 4, "master grid: 1 record × 4 samples");
+        assert_eq!(raw.len(), 2, "two channels");
+        assert_eq!(raw[0].len(), 4, "Fast channel at master rate");
+        assert_eq!(raw[1].len(), 4, "Slow channel upsampled to master rate");
+
+        // Fast = native [−1000, 0, 0, +1000] µV (physical unit is µV here).
+        let fast = &raw[0];
+        assert!((fast[0] + 1000.0).abs() < 1.0, "fast[0] = {}", fast[0]);
+        assert!((fast[3] - 1000.0).abs() < 1.0, "fast[3] = {}", fast[3]);
+
+        // Slow native [−1000, +1000] upsampled to 4 pts: master j→native j·2/4, so
+        // j=0→−1000 (idx0), j=1→0 (½ between −1000 and +1000), j=2→+1000 (idx1),
+        // j=3→+1000 (p=1.5 clamps to the record's last native sample).
+        let slow = &raw[1];
+        assert!((slow[0] + 1000.0).abs() < 1.0, "slow[0] = {}", slow[0]);
+        assert!( slow[1].abs()          < 1.0, "slow[1] (midpoint) = {}", slow[1]);
+        assert!((slow[2] - 1000.0).abs() < 1.0, "slow[2] = {}", slow[2]);
+        assert!((slow[3] - 1000.0).abs() < 1.0, "slow[3] (clamped) = {}", slow[3]);
+    }
+
+    /// The display decode path (`decode_view` → `decode_view_fast`) handles the
+    /// heterogeneous branch: both channels resolve to finite µV with the correct
+    /// per-channel extents (Fast and Slow both span ±1000 µV).
+    #[test]
+    fn hetero_decode_view_extents_are_correct() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("gsig_edf_hdec_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf_hetero()).unwrap();
+        let reader = BdfReader::open(&path).expect("open hetero EDF");
+        let cache = reader.decode_view(0.0, 1.0, 10_000, None, None, None, None);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(cache.data_min_uv.iter().all(|v| v.is_finite()));
+        assert!(cache.data_max_uv.iter().all(|v| v.is_finite()));
+        for ch in 0..2 {
+            assert!((cache.data_min_uv[ch] + 1000.0).abs() < 1.0, "ch{ch} min = {}", cache.data_min_uv[ch]);
+            assert!((cache.data_max_uv[ch] - 1000.0).abs() < 1.0, "ch{ch} max = {}", cache.data_max_uv[ch]);
+        }
+    }
+
+    /// A 2-channel EDF whose channels are a named SpO2 (dim "%") and a bare EEG
+    /// electrode "C4" (dim "uV"), 1 sample/record each.
+    fn tiny_edf_named(n0: &str, d0: &str, n1: &str, d1: &str) -> Vec<u8> {
+        let ns = 2usize;
+        let mut buf = Vec::new();
+        field(&mut buf, "0", 8);
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);
+        field(&mut buf, "12.00.00", 8);
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);
+        field(&mut buf, "1", 8);
+        field(&mut buf, "1", 8);
+        field(&mut buf, &format!("{ns}"), 4);
+        field(&mut buf, n0, 16); field(&mut buf, n1, 16);           // labels
+        for _ in 0..ns { field(&mut buf, "", 80); }                 // transducer
+        field(&mut buf, d0, 8);  field(&mut buf, d1, 8);            // physical dim
+        field(&mut buf, "0", 8);     field(&mut buf, "-1000", 8);   // pmin
+        field(&mut buf, "100", 8);   field(&mut buf, "1000", 8);    // pmax
+        field(&mut buf, "0", 8);     field(&mut buf, "-32768", 8);  // dmin
+        field(&mut buf, "32767", 8); field(&mut buf, "32767", 8);   // dmax
+        for _ in 0..ns { field(&mut buf, "", 80); }                 // prefilter
+        field(&mut buf, "1", 8); field(&mut buf, "1", 8);           // samples/record
+        for _ in 0..ns { field(&mut buf, "", 32); }                 // reserved
+        for v in [16000i16] { buf.extend_from_slice(&v.to_le_bytes()); }  // ch0
+        for v in [0i16]     { buf.extend_from_slice(&v.to_le_bytes()); }  // ch1
+        buf
+    }
+
+    /// A file's channels are typed from their names/units at load: a "SpO2" channel is
+    /// `Spo2`, and a bare "C4" electrode in µV falls back to `Eeg` (not `Misc`), so the
+    /// inferred meta reaches the app through `channel_meta`.
+    #[test]
+    fn channel_meta_infers_kinds_at_load() {
+        use crate::io::SignalSource;
+        use crate::signal::ChannelKind;
+        let path = std::env::temp_dir().join(format!("gsig_edf_named_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf_named("SpO2", "%", "C4", "uV")).unwrap();
+        let reader = BdfReader::open(&path).expect("open named EDF");
+        let meta = SignalSource::channel_meta(&reader).expect("BDF now reports channel_meta");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].kind, ChannelKind::Spo2, "named SpO2 channel");
+        assert_eq!(meta[0].unit, "%");
+        assert_eq!(meta[1].kind, ChannelKind::Eeg, "bare µV electrode ⇒ EEG");
+        assert!(meta[1].kind.is_electrophys());
+    }
+
+    /// A homogeneous file still reports `uniform_rate` — the flag that keeps the hot
+    /// decode path on its micro-optimized branch.
+    #[test]
+    fn uniform_file_flags_uniform_rate() {
+        let meta = parse_header(&mut Cursor::new(&tiny_edf())).expect("parse uniform EDF");
+        assert!(meta.uniform_rate, "equal rates ⇒ uniform");
+        assert_eq!(meta.src_nsr, vec![2, 2]);
     }
 }

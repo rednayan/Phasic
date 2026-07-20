@@ -153,7 +153,7 @@ mod tests {
         e.add_filter(lp(40.0));
         e.montage = Some(MontageSpec::Average);
         e.asr = Some(AsrSpec { enabled: true, cutoff: 8.0, ..AsrSpec::default() });
-        e.preprocess = Preprocess { resample_hz: Some(128.0), normalize: true };
+        e.preprocess = Preprocess { resample_hz: Some(128.0), normalize: crate::io::Normalize::Robust };
         e.set_bad_channels(vec![3, 17]);            // file-specific indices
 
         let r = Recipe::from_edits(&e);
@@ -161,7 +161,7 @@ mod tests {
         assert!(r.montage == Some(MontageSpec::Average));
         assert!(r.asr.enabled && (r.asr.cutoff - 8.0).abs() < 1e-9);
         assert_eq!(r.preprocess.resample_hz, Some(128.0));
-        assert!(r.preprocess.normalize);
+        assert_eq!(r.preprocess.normalize, crate::io::Normalize::Robust);
         // Bad channels captured as *intent* only — the [3, 17] indices are dropped.
         assert!(r.wants_auto_badchan());
     }
@@ -172,7 +172,7 @@ mod tests {
         r.add_filter(hp(0.5));
         r.montage = Some(MontageSpec::Average);
         r.asr = AsrSpec { enabled: true, ..AsrSpec::default() };
-        r.preprocess = Preprocess { resample_hz: Some(256.0), normalize: false };
+        r.preprocess = Preprocess { resample_hz: Some(256.0), normalize: crate::io::Normalize::Off };
         r.bad_channels.enabled = true;
 
         // A target document that already has a (file-specific) bad-channel set.
@@ -218,7 +218,7 @@ mod tests {
         r.add_filter(lp(35.0));
         r.montage = Some(MontageSpec::Reference { refs: vec![0, 1] });
         r.asr = AsrSpec { enabled: true, cutoff: 12.0, calib_len_s: 20.0, calib_start_s: Some(5.0) };
-        r.preprocess = Preprocess { resample_hz: Some(200.0), normalize: true };
+        r.preprocess = Preprocess { resample_hz: Some(200.0), normalize: crate::io::Normalize::Robust };
         r.bad_channels.enabled = true;
 
         let json = serde_json::to_string_pretty(&r).unwrap();

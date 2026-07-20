@@ -40,15 +40,46 @@ impl MontageSpec {
     /// channel are merged and (near-)zero terms dropped, so a self-referenced
     /// channel ends up with empty `terms` (drawn flat).
     pub fn compile(&self, names: &[String]) -> Vec<MontageChannel> {
+        self.compile_refs(names, None)
+    }
+
+    /// Like [`compile`](Self::compile), but restricts a **Common Average Reference**
+    /// to the channels flagged in `ref_eligible` (typically the EEG/scalp channels).
+    ///
+    /// This is the modality-aware form: a scalp CAR must average over EEG electrodes
+    /// only — folding an ECG, SpO2 or respiration trace into the reference is
+    /// meaningless.  An eligible channel is re-referenced to the eligible mean; a
+    /// non-eligible one **passes through unchanged** (identity), so the channel set is
+    /// preserved.  `None` (or an all-`true` mask) reproduces the plain all-channel CAR.
+    /// `Reference`/`Bipolar` use explicit user-chosen channels, so they ignore the mask.
+    pub fn compile_refs(&self, names: &[String], ref_eligible: Option<&[bool]>) -> Vec<MontageChannel> {
         let n = names.len();
         match self {
             MontageSpec::Average => {
                 if n == 0 { return Vec::new(); }
-                let w = 1.0 / n as f64;
+                // The reference set: eligible channels (or all, when unmasked).
+                let refs: Vec<usize> = (0..n)
+                    .filter(|&j| ref_eligible.is_none_or(|m| m.get(j).copied().unwrap_or(false)))
+                    .collect();
+                if refs.is_empty() {
+                    // No eligible reference (e.g. a file with no EEG) ⇒ CAR is a no-op.
+                    return names.iter().enumerate()
+                        .map(|(i, name)| MontageChannel { name: name.clone(), terms: vec![(i, 1.0)] })
+                        .collect();
+                }
+                let w = 1.0 / refs.len() as f64;
+                let eligible = |i: usize| ref_eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false));
                 (0..n).map(|i| {
-                    // chᵢ − mean: weight on i is (1 − 1/n), every other is −1/n.
-                    let acc: Vec<f64> = (0..n).map(|j| if j == i { 1.0 - w } else { -w }).collect();
-                    MontageChannel { name: names[i].clone(), terms: nonzero_terms(&acc) }
+                    // Eligible chᵢ − mean(refs); a non-eligible channel is passed through.
+                    let terms = if eligible(i) {
+                        let mut acc = vec![0.0; n];
+                        acc[i] += 1.0;
+                        for &r in &refs { acc[r] -= w; }
+                        nonzero_terms(&acc)
+                    } else {
+                        vec![(i, 1.0)]
+                    };
+                    MontageChannel { name: names[i].clone(), terms }
                 }).collect()
             }
             MontageSpec::Reference { refs } => {
@@ -99,6 +130,11 @@ pub struct CommonRef {
     /// Source channels averaged into the shared reference; empty = no
     /// subtraction (identity).
     pub refs:  Vec<usize>,
+    /// Whether output `k` subtracts the shared reference.  A modality-scoped CAR
+    /// leaves non-eligible channels (ECG/SpO2/resp) untouched — `subtract[k] =
+    /// false` passes `bases[k]` straight through.  Empty = subtract from every base
+    /// (the plain all-channel case).
+    pub subtract: Vec<bool>,
 }
 
 impl MontageSpec {
@@ -107,13 +143,28 @@ impl MontageSpec {
     /// same per-channel result as `compile` + `apply_channel`, in the same
     /// channel order, so the two are interchangeable in the decode path.
     pub fn common_ref(&self, n: usize) -> Option<CommonRef> {
+        self.common_ref_refs(n, None)
+    }
+
+    /// Like [`common_ref`](Self::common_ref) but restricts a CAR's reference to the
+    /// `ref_eligible` (EEG) channels, matching [`compile_refs`](Self::compile_refs):
+    /// the reference is the eligible mean and only eligible channels subtract it.
+    pub fn common_ref_refs(&self, n: usize, ref_eligible: Option<&[bool]>) -> Option<CommonRef> {
         match self {
             MontageSpec::Average => {
-                Some(CommonRef { bases: (0..n).collect(), refs: (0..n).collect() })
+                let refs: Vec<usize> = (0..n)
+                    .filter(|&j| ref_eligible.is_none_or(|m| m.get(j).copied().unwrap_or(false)))
+                    .collect();
+                // Only eligible channels are re-referenced; the rest pass through.
+                let subtract: Vec<bool> = (0..n)
+                    .map(|i| ref_eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false)))
+                    .collect();
+                Some(CommonRef { bases: (0..n).collect(), refs, subtract })
             }
             MontageSpec::Reference { refs } => Some(CommonRef {
                 bases: (0..n).collect(),
                 refs:  refs.iter().copied().filter(|&r| r < n).collect(),
+                subtract: Vec::new(),   // Reference re-refs every channel (user-chosen refs)
             }),
             MontageSpec::Bipolar { .. } => None,
         }
@@ -121,7 +172,9 @@ impl MontageSpec {
 }
 
 /// Apply a `CommonRef` plan: compute the shared reference (mean of `refs`) once,
-/// then each output is `source[baseₖ] − reference`.  Parallel across outputs.
+/// then each output is `source[baseₖ] − reference` — except a base flagged
+/// `subtract[k] == false`, which passes through unchanged (a modality-scoped CAR
+/// leaves non-EEG channels alone).  Parallel across outputs.
 pub fn apply_common(plan: &CommonRef, source: &[Vec<f64>]) -> Vec<Vec<f64>> {
     use rayon::prelude::*;
     let len = source.first().map_or(0, |c| c.len());
@@ -135,9 +188,13 @@ pub fn apply_common(plan: &CommonRef, source: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let inv = 1.0 / plan.refs.len() as f64;
         for v in reference.iter_mut() { *v *= inv; }
     }
-    plan.bases.par_iter().map(|&b| match source.get(b) {
-        Some(buf) => buf.iter().zip(&reference).map(|(&x, &r)| x - r).collect(),
-        None => vec![0.0; len],
+    plan.bases.par_iter().enumerate().map(|(k, &b)| {
+        let sub = plan.subtract.get(k).copied().unwrap_or(true);
+        match source.get(b) {
+            Some(buf) if sub => buf.iter().zip(&reference).map(|(&x, &r)| x - r).collect(),
+            Some(buf)        => buf.clone(),
+            None             => vec![0.0; len],
+        }
     }).collect()
 }
 
@@ -269,6 +326,61 @@ mod tests {
         // First pair has an out-of-range index ⇒ dropped; only (1,0) survives.
         assert_eq!(chans.len(), 1);
         assert_eq!(chans[0].name, "b-a");
+    }
+
+    /// A modality-scoped CAR averages over the eligible (EEG) channels only and
+    /// leaves the rest untouched — the fix for "don't fold ECG/SpO2 into the EEG
+    /// common average".  ch0,ch1 are EEG (eligible); ch2 is not.
+    #[test]
+    fn scoped_average_references_eligible_only_and_passes_rest_through() {
+        let source = vec![
+            vec![1.0, 1.0],   // EEG a
+            vec![3.0, 3.0],   // EEG b
+            vec![100.0, 100.0], // ECG — must not enter the average, nor be re-referenced
+        ];
+        let elig = [true, true, false];
+        let chans = MontageSpec::Average.compile_refs(&names(&["a", "b", "ecg"]), Some(&elig));
+        let out = apply(&chans, &source);
+
+        // Reference = mean(a, b) = 2.  a→−1, b→+1.  ECG passes through at 100.
+        assert_eq!(out[0], vec![-1.0, -1.0]);
+        assert_eq!(out[1], vec![ 1.0,  1.0]);
+        assert_eq!(out[2], vec![100.0, 100.0], "non-EEG channel passes through untouched");
+    }
+
+    /// No eligible reference channel (a file with no EEG) ⇒ CAR degrades to identity
+    /// rather than dividing by zero or blanking the signal.
+    #[test]
+    fn scoped_average_with_no_eligible_is_identity() {
+        let source = vec![vec![5.0], vec![7.0]];
+        let elig = [false, false];
+        let chans = MontageSpec::Average.compile_refs(&names(&["ecg", "spo2"]), Some(&elig));
+        let out = apply(&chans, &source);
+        assert_eq!(out[0], vec![5.0]);
+        assert_eq!(out[1], vec![7.0]);
+    }
+
+    /// The scoped fast path (`common_ref_refs` + `apply_common`) matches the scoped
+    /// generic path, so the decode path can still pick either.
+    #[test]
+    fn scoped_common_ref_matches_generic() {
+        let nm = names(&["a", "b", "c", "d"]);
+        let n = nm.len();
+        let elig = [true, false, true, false];   // a,c EEG; b,d not
+        let source: Vec<Vec<f64>> = (0..n)
+            .map(|c| (0..24).map(|i| (i as f64 * 0.3 + c as f64).sin() + c as f64).collect())
+            .collect();
+
+        let generic = apply(&MontageSpec::Average.compile_refs(&nm, Some(&elig)), &source);
+        let fast = apply_common(&MontageSpec::Average.common_ref_refs(n, Some(&elig)).unwrap(), &source);
+        for (gc, fc) in generic.iter().zip(&fast) {
+            for (g, f) in gc.iter().zip(fc) {
+                assert!((g - f).abs() < 1e-9, "{g} vs {f}");
+            }
+        }
+        // The non-eligible channels are untouched in both.
+        assert_eq!(fast[1], source[1]);
+        assert_eq!(fast[3], source[3]);
     }
 
     /// The O(N) common-reference fast path must produce the same result as the

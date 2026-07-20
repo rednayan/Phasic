@@ -29,14 +29,28 @@ use crate::montage::MontageChannel;
 
 /// A fitted decomposition: the unmixing `U` (`S = U·(X−mean)`), the mixing matrix
 /// `A = U⁻¹` (column `i` is component `i`'s scalp projection — its topomap), the
-/// per-channel `mean` removed at fit time, and the display-channel `names` it was
-/// fit on (used to guard a stale spec against a changed channel set).  All
-/// matrices are `n×n` with `n = names.len()`.
+/// per-channel `mean` removed at fit time, and the `names` of the channels it was
+/// fit on.  All matrices are `k×k` with `k = names.len()`.
+///
+/// ICA is a spatial op scoped to **electrophysiology** (Phase 3): in a mixed PSG
+/// recording it decomposes only the EEG/EOG/ECG/EMG channels, never SpO2 / respiration
+/// / position.  So the fit channels (`names`, `k` of them) are a *subset* of the full
+/// display set: `display` records that full set and `cols[m]` is fit channel `m`'s index
+/// within it, which lets the reconstruction be placed back at full width with the
+/// non-electrophys channels passed through untouched (see [`IcaSpec::compile`]).  For an
+/// all-electrophys document (every EEG file) the subset is the whole set and this is a
+/// no-op.
 pub struct IcaModel {
     pub unmixing: Vec<Vec<f64>>,
     pub mixing:   Vec<Vec<f64>>,
     pub mean:     Vec<f64>,
     pub names:    Vec<String>,
+    /// The full display-channel set at fit time — the reconstruction preserves it, and a
+    /// changed set makes the spec stale (falls back to identity).
+    pub display:  Vec<String>,
+    /// For each fit channel `m` (0..k), its index in `display`.  Empty ⇒ identity map
+    /// (fit == full display), the common all-electrophys case.
+    pub cols:     Vec<usize>,
 }
 
 impl IcaModel {
@@ -87,36 +101,61 @@ impl IcaSpec {
         self.rejected.is_empty()
     }
 
-    /// Compile into a full N-channel linear plan (same count/order/names as the
-    /// fit channels): the reconstruction `R = I − Σ_{i∈reject} A[:,i]·W[i,:]`,
-    /// with each row emitted as a [`MontageChannel`]'s weighted-sum terms.  A
-    /// `display_names` mismatch (the channel set changed since the fit) or an
-    /// empty rejected set yields the identity plan, so the op is always safe.
+    /// Compile into a full display-width linear plan (same count/order/names as the
+    /// display channels): the reconstruction `R = I − Σ_{i∈reject} A[:,i]·W[i,:]`
+    /// applied to the fitted (electrophys) channels and placed back at their display
+    /// columns, with every **non-fitted** display channel (SpO2 / respiration / …)
+    /// passed through unchanged.  A `display_names` mismatch (the channel set changed
+    /// since the fit) or an empty rejected set yields the identity plan, so the op is
+    /// always safe and channel-preserving.
     pub fn compile(&self, display_names: &[String]) -> Vec<MontageChannel> {
-        let n = self.model.n_channels();
-        let stale = display_names.len() != n
-            || display_names.iter().zip(&self.model.names).any(|(a, b)| a != b);
+        let k = self.model.names.len();                       // fitted (electrophys) channels
+        // The full display set at fit time; older/degenerate models leave it empty and
+        // are then implicitly all-electrophys (fit == display).
+        let fit_display: &[String] = if self.model.display.is_empty() {
+            &self.model.names
+        } else {
+            &self.model.display
+        };
+        let stale = display_names != fit_display;
         if self.rejected.is_empty() || stale {
             return display_names.iter().enumerate()
                 .map(|(i, name)| MontageChannel { name: name.clone(), terms: vec![(i, 1.0)] })
                 .collect();
         }
 
-        let a = &self.model.mixing;   // A[ch][comp]
-        let w = &self.model.unmixing; // W[comp][ch]
-        let rej: Vec<usize> = self.rejected.iter().copied().filter(|&i| i < n).collect();
+        // Fit channel m → its display column.  Empty `cols` ⇒ identity (fit == display).
+        let cols: Vec<usize> = if self.model.cols.is_empty() {
+            (0..k).collect()
+        } else {
+            self.model.cols.clone()
+        };
+        let full = display_names.len();
+        let mut fit_of = vec![None; full];                    // display col → fit index
+        for (m, &d) in cols.iter().enumerate() {
+            if d < full { fit_of[d] = Some(m); }
+        }
 
-        (0..n).map(|row| {
-            // R[row][col] = δ − Σ_{i∈rej} A[row][i]·W[i][col].
-            let mut r: Vec<f64> = (0..n).map(|col| if row == col { 1.0 } else { 0.0 }).collect();
-            for &i in &rej {
-                let a_ri = a[row][i];
-                for (col, rc) in r.iter_mut().enumerate() { *rc -= a_ri * w[i][col]; }
+        let a = &self.model.mixing;   // A[fit][comp]  (k×k)
+        let w = &self.model.unmixing; // W[comp][fit]  (k×k)
+        let rej: Vec<usize> = self.rejected.iter().copied().filter(|&i| i < k).collect();
+
+        (0..full).map(|d| {
+            let name = display_names[d].clone();
+            match fit_of[d] {
+                // A fitted channel: R[m][kp] = δ(m,kp) − Σ_{i∈rej} A[m][i]·W[i][kp],
+                // each weight placed at fit channel kp's display column `cols[kp]`.
+                Some(m) => {
+                    let terms: Vec<(usize, f64)> = (0..k).filter_map(|kp| {
+                        let mut r = if m == kp { 1.0 } else { 0.0 };
+                        for &i in &rej { r -= a[m][i] * w[i][kp]; }
+                        (r.abs() > 1e-12).then_some((cols[kp], r))
+                    }).collect();
+                    MontageChannel { name, terms }
+                }
+                // A non-fitted (non-electrophys) channel passes through untouched.
+                None => MontageChannel { name, terms: vec![(d, 1.0)] },
             }
-            let terms: Vec<(usize, f64)> = r.into_iter().enumerate()
-                .filter(|&(_, v)| v.abs() > 1e-12)
-                .collect();
-            MontageChannel { name: self.model.names[row].clone(), terms }
         }).collect()
     }
 }
@@ -140,7 +179,10 @@ mod tests {
             vec![0.1, -0.2, 0.9],
         ];
         let a = fastica::tests_inverse(&w); // exposed for tests
-        Arc::new(IcaModel { unmixing: w, mixing: a, mean: vec![0.0; 3], names: names(&["A", "B", "C"]) })
+        // display/cols left empty ⇒ implicit all-electrophys (fit == display), the
+        // common case; the scoped case is covered by `non_fit_channels_pass_through`.
+        Arc::new(IcaModel { unmixing: w, mixing: a, mean: vec![0.0; 3],
+                            names: names(&["A", "B", "C"]), display: Vec::new(), cols: Vec::new() })
     }
 
     /// No rejected components ⇒ identity plan (each channel maps to itself).
@@ -196,6 +238,47 @@ mod tests {
             assert!((cleaned[ch][i] - expect[ch][i]).abs() < 1e-9,
                 "ch{ch}[{i}] = {} vs {}", cleaned[ch][i], expect[ch][i]);
         }}
+    }
+
+    /// Modality-scoped ICA: a model fit on a *subset* of display channels (the
+    /// electrophys ones) reconstructs those and passes every non-fitted channel
+    /// (e.g. SpO2) through untouched, keeping the full display width.
+    #[test]
+    fn non_fit_channels_pass_through() {
+        let w = vec![
+            vec![0.6, 0.2, -0.1],
+            vec![-0.3, 0.8, 0.2],
+            vec![0.1, -0.2, 0.9],
+        ];
+        let a = fastica::tests_inverse(&w);
+        // Fit channels A,B,C at display cols 0,1,2; SpO2 is display col 3, not fit.
+        let model = Arc::new(IcaModel {
+            unmixing: w, mixing: a, mean: vec![0.0; 3],
+            names: names(&["A", "B", "C"]),
+            display: names(&["A", "B", "C", "SpO2"]),
+            cols: vec![0, 1, 2],
+        });
+        let spec = IcaSpec { model: model.clone(), rejected: vec![1] };
+        let plan = spec.compile(&names(&["A", "B", "C", "SpO2"]));
+
+        assert_eq!(plan.len(), 4, "full display width preserved");
+        assert_eq!(plan[3].name, "SpO2");
+        assert_eq!(plan[3].terms, vec![(3, 1.0)], "non-fitted channel passes through");
+        // The fitted channels only ever reference fitted columns (0..3), never SpO2.
+        for ch in &plan[0..3] {
+            assert!(ch.terms.iter().all(|&(c, _)| c < 3), "{}: leaked into SpO2", ch.name);
+        }
+
+        // Applied: SpO2 is bit-identical to its input; the EEG channels are cleaned
+        // (component 1 removed) exactly as in the all-electrophys case.
+        let t = 16;
+        let acts: Vec<Vec<f64>> = (0..3).map(|c|
+            (0..t).map(|i| ((i as f64) * 0.3 + c as f64).sin() * (c as f64 + 1.0)).collect()).collect();
+        let mut source: Vec<Vec<f64>> = (0..3).map(|ch|
+            (0..t).map(|i| (0..3).map(|c| model.mixing[ch][c] * acts[c][i]).sum()).collect()).collect();
+        source.push((0..t).map(|i| 95.0 + i as f64).collect()); // SpO2 %
+        let cleaned = apply(&plan, &source);
+        assert_eq!(cleaned[3], source[3], "SpO2 untouched");
     }
 
     /// Compile preserves channel count, order, and names.

@@ -10,6 +10,7 @@ pub mod data;
 pub mod dsp;
 pub mod format;
 pub mod ica;
+pub mod infer;
 pub mod interp;
 pub mod io;
 pub mod montage;

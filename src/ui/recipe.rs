@@ -96,7 +96,7 @@ pub(crate) struct RecipeResult {
     pub filter_reorder:  Option<(usize, usize)>,
     /// `Some(None)` disables resampling; `Some(Some(hz))` sets the target rate.
     pub set_resample:  Option<Option<f32>>,
-    pub set_normalize: Option<bool>,
+    pub set_normalize: Option<crate::io::Normalize>,
 }
 
 /// Selectable Butterworth orders (matches the filters panel).
@@ -154,7 +154,7 @@ fn stage_enabled(node: Node, r: &Recipe) -> bool {
         Node::BadChan   => r.bad_channels.enabled,
         Node::Montage   => r.montage.is_some(),
         Node::Resample  => r.preprocess.resample_hz.is_some(),
-        Node::Normalize => r.preprocess.normalize,
+        Node::Normalize => r.preprocess.normalize.is_on(),
     }
 }
 
@@ -385,8 +385,20 @@ fn node_titlebar(ui: &mut egui::Ui, node: Node, recipe: &Recipe, dim: bool, res:
                         }
                     }
                     Node::Normalize => {
-                        let mut on = recipe.preprocess.normalize;
-                        if ui.checkbox(&mut on, "").changed() { res.set_normalize = Some(on); }
+                        use crate::io::Normalize;
+                        let cur = recipe.preprocess.normalize;
+                        let label = |m: Normalize| match m {
+                            Normalize::Off => "Off", Normalize::Robust => "Robust", Normalize::ZScore => "Z-score",
+                        };
+                        egui::ComboBox::from_id_salt("recipe_normalize")
+                            .selected_text(label(cur))
+                            .show_ui(ui, |ui| {
+                                for m in [Normalize::Off, Normalize::Robust, Normalize::ZScore] {
+                                    if ui.selectable_label(cur == m, label(m)).clicked() {
+                                        res.set_normalize = Some(m);
+                                    }
+                                }
+                            });
                     }
                     _ => {}
                 }

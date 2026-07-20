@@ -17,8 +17,8 @@ pub struct PreprocessView {
     pub source_hz:   f64,
     /// Active resample target (Hz), or `None` when resampling is off.
     pub resample_hz: Option<f32>,
-    /// Whether robust normalization is enabled.
-    pub normalize:   bool,
+    /// Active per-channel normalization mode (`Off` / `Robust` / `ZScore`).
+    pub normalize:   crate::io::Normalize,
 }
 
 /// Working edit buffer for the section, owned by the caller: the pending resample
@@ -33,8 +33,8 @@ pub struct PreprocessResult {
     /// Set the resample target: `Some(None)` turns it off, `Some(Some(hz))` sets
     /// the rate.  `None` = no change this frame.
     pub set_resample:  Option<Option<f32>>,
-    /// Toggle robust normalization.
-    pub set_normalize: Option<bool>,
+    /// Change the normalization mode.
+    pub set_normalize: Option<crate::io::Normalize>,
 }
 
 /// Render the preprocess section into `ui`.
@@ -80,14 +80,22 @@ pub fn body(ui: &mut egui::Ui, view: PreprocessView, bufs: PreprocessBuffers<'_>
         ui.add_space(theme::space::SM);
 
         // ── Normalize ─────────────────────────────────────────────────────────────
-        let mut norm = view.normalize;
-        if ui
-            .checkbox(&mut norm, "Robust normalize (±16)")
-            .on_hover_text("Per-channel (x − median) / IQR, clamped to ±16 — discards physical units")
-            .changed()
-        {
-            res.set_normalize = Some(norm);
+        // Per-channel, unit-discarding model-input normalization; the mode matches a
+        // target model's contract (robust IQR ↔ DANCE, z-score ↔ SleepFM).
+        use crate::io::Normalize;
+        ui.muted_label("Normalize (±16)");
+        let modes = [
+            (Normalize::Off,    "Off",    "No normalization"),
+            (Normalize::Robust, "Robust", "Per-channel (x − median) / IQR — scikit-learn RobustScaler (DANCE)"),
+            (Normalize::ZScore, "Z-score","Per-channel (x − mean) / std, zero-variance-safe (SleepFM)"),
+        ];
+        let labels: Vec<&str> = modes.iter().map(|(_, l, _)| *l).collect();
+        let sel = modes.iter().position(|(m, _, _)| *m == view.normalize).unwrap_or(0);
+        if let Some(i) = theme::segmented(ui, &labels, sel) {
+            res.set_normalize = Some(modes[i].0);
         }
+        // Hover hint for the active mode.
+        ui.muted_label(modes[sel].2);
 
         ui.add_space(theme::space::SM);
         ui.muted_label("Applied on export.");

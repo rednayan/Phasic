@@ -53,6 +53,44 @@ pub struct ExportData {
     pub n_samples:          usize,
 }
 
+/// Which model-input normalization to bake in (a per-channel, unit-discarding
+/// transform chosen to match a target model's contract).  Off by default; the mode
+/// is carried by [`crate::app::edits::Preprocess`] and applied in `io::bake`.
+///
+/// Serializes as a string (`"Off"` / `"Robust"` / `"ZScore"`) but **also deserializes
+/// from the legacy boolean** a v1 recipe stored (`false` → `Off`, `true` → `Robust`),
+/// so old saved recipes keep loading.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize)]
+pub enum Normalize {
+    #[default]
+    Off,
+    /// scikit-learn `RobustScaler`: (x − median) / IQR, clamped.  DANCE protocol.
+    Robust,
+    /// Per-channel z-score: (x − mean) / std, clamped.  Zero-variance-safe.  SleepFM.
+    ZScore,
+}
+
+impl Normalize {
+    /// Whether any normalization is applied (a step is active).
+    pub fn is_on(self) -> bool { self != Normalize::Off }
+}
+
+impl<'de> serde::Deserialize<'de> for Normalize {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Accept either the modern string tag or a legacy bool (`normalize: true`).
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr { Legacy(bool), Tag(Tag) }
+        #[derive(serde::Deserialize)]
+        enum Tag { Off, Robust, ZScore }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Legacy(false) | Repr::Tag(Tag::Off)    => Normalize::Off,
+            Repr::Legacy(true)  | Repr::Tag(Tag::Robust) => Normalize::Robust,
+            Repr::Tag(Tag::ZScore)                       => Normalize::ZScore,
+        })
+    }
+}
+
 impl ExportData {
     /// Apply a channel projection `(source_index, display_name)` — selecting,
     /// reordering, and renaming channels — by moving channels into the new order
@@ -210,6 +248,45 @@ impl ExportData {
                 phys_min: -(clamp as f64), phys_max: clamp as f64, dig_min: dmin, dig_max: dmax,
             });
         });
+    }
+
+    /// Per-channel z-score normalisation: subtract the channel mean and divide by its
+    /// standard deviation (population, `N`), then clamp to `[-clamp, clamp]`.  Like
+    /// [`normalize_robust`](Self::normalize_robust) this is a *model-input* transform —
+    /// it discards physical units — but standardises on mean/std rather than
+    /// median/IQR (the contract SleepFM and similar foundation models expect).  A flat
+    /// channel (std ≈ 0) is only centred, not scaled, so it can never divide by zero.
+    pub fn normalize_zscore(&mut self, clamp: f32) {
+        use rayon::prelude::*;
+        self.channels.par_iter_mut().for_each(|ch| {
+            if ch.samples.is_empty() {
+                return;
+            }
+            let n = ch.samples.len() as f64;
+            let mean = ch.samples.iter().map(|&v| v as f64).sum::<f64>() / n;
+            let var = ch.samples.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n;
+            let std = var.sqrt();
+            let (mean, scale) = (mean as f32, if std > 1e-12 { std as f32 } else { 1.0 });
+            for v in ch.samples.iter_mut() {
+                *v = ((*v - mean) / scale).clamp(-clamp, clamp);
+            }
+            // Unitless in [−clamp, clamp] now: clear the physical unit and give a
+            // matching BDF encoding, reusing the source digital range (mirrors robust).
+            let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
+            ch.unit = String::new();
+            ch.bdf = Some(BdfEncoding {
+                phys_min: -(clamp as f64), phys_max: clamp as f64, dig_min: dmin, dig_max: dmax,
+            });
+        });
+    }
+
+    /// Apply the selected [`Normalize`] mode (a no-op for [`Normalize::Off`]).
+    pub fn normalize(&mut self, mode: Normalize, clamp: f32) {
+        match mode {
+            Normalize::Off    => {}
+            Normalize::Robust => self.normalize_robust(clamp),
+            Normalize::ZScore => self.normalize_zscore(clamp),
+        }
     }
 
     /// Rebuild an `ExportData` with new per-channel samples but this one's
@@ -813,6 +890,72 @@ mod export_filter_tests {
         let max = data.channels[0].samples.iter().cloned().fold(0.0f32, f32::max);
         assert!(max <= 16.0 + 1e-6, "outlier not clamped: {max}");
         assert!((max - 16.0).abs() < 1e-6, "outlier should hit the clamp: {max}");
+    }
+
+    /// `normalize_zscore` centres each channel on its mean and scales by its
+    /// standard deviation: after the transform the samples have ~0 mean and ~1 std.
+    #[test]
+    fn normalize_zscore_standardises_channel() {
+        // A ramp 0..100: mean 50; population std = sqrt(mean((i−50)²)).
+        let ramp: Vec<f32> = (0..=100).map(|i| i as f32).collect();
+        let mut data = data_with(ramp);
+        data.normalize_zscore(16.0);
+        let s = &data.channels[0].samples;
+        let n = s.len() as f64;
+        let mean = s.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let std  = (s.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();
+        assert!(mean.abs() < 1e-4, "z-scored mean should be ~0: {mean}");
+        assert!((std - 1.0).abs() < 1e-4, "z-scored std should be ~1: {std}");
+        // The unit is cleared (unitless model input).
+        assert_eq!(data.channels[0].unit, "");
+    }
+
+    /// A flat (zero-variance) channel z-scores to all-zeros rather than dividing by
+    /// zero — the zero-variance-safety guarantee.
+    #[test]
+    fn normalize_zscore_flat_channel_is_safe() {
+        let mut data = data_with(vec![7.0; 32]);
+        data.normalize_zscore(16.0);
+        assert!(data.channels[0].samples.iter().all(|&v| v.abs() < 1e-6),
+                "flat channel must centre to 0, not divide by ~0");
+    }
+
+    /// `normalize_zscore` clamps standardised outliers to `±clamp`.
+    #[test]
+    fn normalize_zscore_clamps_outliers() {
+        let mut samples: Vec<f32> = (-2..=2).map(|i| i as f32).collect();
+        samples.push(10_000.0);
+        let mut data = data_with(samples);
+        data.normalize_zscore(16.0);
+        let max = data.channels[0].samples.iter().cloned().fold(0.0f32, f32::max);
+        assert!(max <= 16.0 + 1e-6, "outlier not clamped: {max}");
+    }
+
+    /// The mode dispatcher routes to each transform (and `Off` is a no-op).
+    #[test]
+    fn normalize_mode_dispatch() {
+        let ramp: Vec<f32> = (0..=100).map(|i| i as f32).collect();
+        let mut off = data_with(ramp.clone());
+        off.normalize(Normalize::Off, 16.0);
+        assert_eq!(off.channels[0].samples, ramp, "Off leaves samples untouched");
+
+        let mut z = data_with(ramp.clone());
+        z.normalize(Normalize::ZScore, 16.0);
+        let mut z_direct = data_with(ramp);
+        z_direct.normalize_zscore(16.0);
+        assert_eq!(z.channels[0].samples, z_direct.channels[0].samples);
+    }
+
+    /// The legacy boolean a v1 recipe stored still deserialises (`true` → Robust,
+    /// `false` → Off), while the modern string form round-trips.
+    #[test]
+    fn normalize_deserialises_from_legacy_bool_and_string() {
+        assert_eq!(serde_json::from_str::<Normalize>("true").unwrap(),  Normalize::Robust);
+        assert_eq!(serde_json::from_str::<Normalize>("false").unwrap(), Normalize::Off);
+        assert_eq!(serde_json::from_str::<Normalize>("\"ZScore\"").unwrap(), Normalize::ZScore);
+        // Round-trip through the modern (string) form.
+        let json = serde_json::to_string(&Normalize::ZScore).unwrap();
+        assert_eq!(serde_json::from_str::<Normalize>(&json).unwrap(), Normalize::ZScore);
     }
 
     /// A montage-derived BDF channel gets an encoding wide enough that its values

@@ -1157,11 +1157,15 @@ impl Document {
         let key = self.ica_key();
         if self.ica.is_current(&key) { return; }
 
-        // Base display plan (montage ∘ interp ∘ projection) — the channel set ICA
-        // is fit on; compiled fresh from the specs, WITHOUT ICA cleaning.
+        // Base display plan (montage ∘ interp ∘ projection) — the full display channel
+        // set; compiled fresh from the specs, WITHOUT ICA cleaning.
         let names = src.channel_names().to_vec();
         let base = self.compile_display_base(&names);
         let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+        // Scope the decomposition to electrophysiology (Phase 3): fit only the EEG/EOG/
+        // ECG/EMG display channels; SpO2 / respiration / position pass through cleaning.
+        // For an all-electrophys document this is every channel (unchanged behaviour).
+        let cols = self.ica_fit_cols(&base, &names);
         let filters = key.filters.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -1177,7 +1181,7 @@ impl Document {
             /// Contiguous window (from the start) used for the activation preview.
             const PREVIEW_S: f64 = 20.0;
 
-            let n = base.len();
+            let n = base.len();                 // full display width
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = Some(base.as_slice());
 
@@ -1188,12 +1192,19 @@ impl Document {
                 (0..n).map(|ci| cache.trace(ci).map(crate::data::stats::to_f64)
                                 .unwrap_or_default()).collect()
             };
+            // Subset a full-width decode to the fitted (electrophys) channels.
+            let pick = |full: &[Vec<f64>]| -> Vec<Vec<f64>> {
+                cols.iter().map(|&c| full.get(c).cloned().unwrap_or_default()).collect()
+            };
+            let k = cols.len();                 // fitted (electrophys) channels
+            let fit_names: Vec<String> = cols.iter().map(|&c| disp_names[c].clone()).collect();
 
-            // Fit matrix X (n × T): concatenate evenly-spread windows along time.
+            // Fit matrix X (k × T): concatenate evenly-spread windows along time, keeping
+            // only the electrophys rows.
             let windows = crate::dsp::spread_windows(dur, ICA_BUDGET_S, ICA_WINDOW_S);
-            let mut x: Vec<Vec<f64>> = vec![Vec::new(); n];
+            let mut x: Vec<Vec<f64>> = vec![Vec::new(); k];
             for (t0, t1) in windows {
-                let w = decode_window(t0, t1);
+                let w = pick(&decode_window(t0, t1));
                 for (ci, col) in w.into_iter().enumerate() {
                     if let Some(row) = x.get_mut(ci) { row.extend(col); }
                 }
@@ -1203,25 +1214,28 @@ impl Document {
             // model so the pane can report it instead of spinning.
             let empty = super::IcaData {
                 model: std::sync::Arc::new(crate::ica::IcaModel {
-                    unmixing: Vec::new(), mixing: Vec::new(), mean: Vec::new(), names: Vec::new(),
+                    unmixing: Vec::new(), mixing: Vec::new(), mean: Vec::new(),
+                    names: Vec::new(), display: Vec::new(), cols: Vec::new(),
                 }),
                 times: Vec::new(), activations: Vec::new(), spectra: Vec::new(), var_explained: Vec::new(),
             };
             let Some(f) = crate::ica::fastica::fit(&x, opts) else { let _ = tx.send(empty); return; };
             let model = std::sync::Arc::new(crate::ica::IcaModel {
-                unmixing: f.unmixing, mixing: f.mixing, mean: f.mean, names: disp_names,
+                unmixing: f.unmixing, mixing: f.mixing, mean: f.mean,
+                names: fit_names, display: disp_names, cols: cols.clone(),
             });
 
             // Contiguous preview window → per-component activation (U·preview) and
             // its Welch PSD.  Preview data is already ~centred, so apply the
-            // unmixing directly (no second mean subtraction).
-            let preview = decode_window(0.0, PREVIEW_S.min(dur));
+            // unmixing directly (no second mean subtraction).  Preview is subset to the
+            // fitted rows so it aligns with the k×k model.
+            let preview = pick(&decode_window(0.0, PREVIEW_S.min(dur)));
             let tp = preview.first().map_or(0, |r| r.len());
             let times: Vec<f64> = (0..tp).map(|s| s as f64 / sfreq as f64).collect();
             let nperseg = crate::dsp::default_nperseg(tp);
-            let activations: Vec<Vec<f64>> = (0..n).map(|i| {
+            let activations: Vec<Vec<f64>> = (0..k).map(|i| {
                 let u = &model.unmixing[i];
-                (0..tp).map(|t| (0..n).map(|j| u[j] * preview[j][t]).sum()).collect()
+                (0..tp).map(|t| (0..k).map(|j| u[j] * preview[j][t]).sum()).collect()
             }).collect();
             let spectra: Vec<crate::dsp::Psd> = activations.iter().map(|a| {
                 if nperseg > 0 { crate::dsp::welch(a, sfreq as f64, nperseg, nperseg / 2) }
@@ -1230,8 +1244,8 @@ impl Document {
 
             // Variance each component accounts for on the scalp ∝ ‖A[:,i]‖²
             // (activations are unit-variance), normalised to a fraction.
-            let energy: Vec<f64> = (0..n).map(|i| {
-                (0..n).map(|ch| model.mixing[ch][i].powi(2)).sum()
+            let energy: Vec<f64> = (0..k).map(|i| {
+                (0..k).map(|ch| model.mixing[ch][i].powi(2)).sum()
             }).collect();
             let total: f64 = energy.iter().sum::<f64>().max(1e-12);
             let var_explained: Vec<f64> = energy.iter().map(|e| e / total).collect();
@@ -1276,6 +1290,10 @@ impl Document {
             let dur    = src.duration_s();
             let cutoff = spec.cutoff;
             let (cal_start, cal_end) = spec.calib_range(dur);
+            // Scope ASR to scalp EEG (Phase 3): a mixed PSG file's ECG/SpO2/resp channels
+            // must not enter the burst covariance, nor be "cleaned".  Computed on the main
+            // thread from the original source's typed meta, then moved into the worker.
+            let eeg = self.eeg_channel_indices(src.channel_names());
             self.asr_progress.store(0, std::sync::atomic::Ordering::Relaxed);
             let progress = self.asr_progress.clone();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1283,28 +1301,16 @@ impl Document {
             std::thread::spawn(move || {
                 let fs = sfreq as f64;
                 let names = src.channel_names().to_vec();
-                let n = names.len();
                 let total = src.n_samples();
-                // Calibrate on the clean reference window only (read just that slice) —
-                // calibrating on the whole recording would let its artifacts inflate
-                // the thresholds and suppress cleaning.
+                // Calibrate on the clean reference window only — calibrating on the whole
+                // recording would let its artifacts inflate the thresholds.  ASR is scoped
+                // to the scalp-EEG rows; the rest pass through (shared with the batch path).
                 let a = ((cal_start * fs) as usize).min(total);
                 let b = ((cal_end * fs) as usize).clamp(a, total);
-                let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
-                    .map(|row| row.into_iter().map(|v| v as f64).collect())
-                    .collect();
-                // Stream the whole recording through ASR in chunks (peak memory stays
-                // ~1× the recording).  Degenerate calibration ⇒ passthrough.
-                let channels = match crate::asr::calibrate(&cal, fs, cutoff) {
-                    Some(state) => {
-                        let reader = src.clone();
-                        crate::asr::clean_streaming(
-                            &state, n, total, fs, crate::asr::AsrParams::default(),
-                            move |i0, i1| reader.read_raw(i0, i1), Some(&progress),
-                        )
-                    }
-                    None => src.read_raw(0, total),
-                };
+                let channels = crate::app::batch::asr_clean_scoped(
+                    &src, &eeg, (a, b), fs, cutoff,
+                    crate::asr::AsrParams::default(), Some(&progress),
+                );
                 let _ = tx.send(std::sync::Arc::new(crate::asr::AsrClean {
                     channels, names, sfreq, duration_s: dur,
                 }));

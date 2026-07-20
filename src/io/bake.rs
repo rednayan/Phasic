@@ -10,7 +10,7 @@
 //! filter → resample → normalize → projection**.  Everything is whole-signal so it
 //! runs before any crop seam.
 
-use super::{ExportData, FiniteSource};
+use super::{ExportData, FiniteSource, Normalize};
 use crate::dsp::{FilterChain, FilterSpec};
 use crate::montage::MontageChannel;
 
@@ -33,7 +33,7 @@ pub fn bake(
     montage:      Option<&[MontageChannel]>,
     filters:      &[FilterSpec],
     resample_hz:  Option<f32>,
-    normalize:    bool,
+    normalize:    Normalize,
     proj:         Option<&[(usize, String)]>,
 ) -> ExportData {
     let mut data = source.export();
@@ -57,7 +57,7 @@ pub fn bake(
     // anti-alias low-pass composes with the filter above — then robust-normalize,
     // matching the DANCE minimal protocol.
     if let Some(hz) = resample_hz { data.resample(hz); }
-    if normalize { data.normalize_robust(16.0); }
+    data.normalize(normalize, 16.0);
     if let Some(p) = proj { data = data.project_channels(p); }
     data
 }
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn identity_bake_returns_source_unchanged() {
-        let out = bake(&src(), None, None, None, &[], None, false, None);
+        let out = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels.len(), 2);
         assert_eq!(out.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(out.channels[1].samples, vec![10.0, 20.0, 30.0, 40.0]);
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn asr_overwrites_raw_samples() {
         let clean = vec![vec![0.0; 4], vec![5.0; 4]];
-        let out = bake(&src(), Some(&clean), None, None, &[], None, false, None);
+        let out = bake(&src(), Some(&clean), None, None, &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels[0].samples, vec![0.0; 4]);
         assert_eq!(out.channels[1].samples, vec![5.0; 4]);
     }
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn asr_skips_channel_with_mismatched_length() {
         let clean = vec![vec![9.0, 9.0], vec![5.0; 4]]; // ch0 wrong length → ignored
-        let out = bake(&src(), Some(&clean), None, None, &[], None, false, None);
+        let out = bake(&src(), Some(&clean), None, None, &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0], "mismatched clean ignored");
         assert_eq!(out.channels[1].samples, vec![5.0; 4]);
     }
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn montage_remaps_channels() {
         let m = vec![MontageChannel { name: "mean".into(), terms: vec![(0, 0.5), (1, 0.5)] }];
-        let out = bake(&src(), None, None, Some(&m), &[], None, false, None);
+        let out = bake(&src(), None, None, Some(&m), &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels.len(), 1);
         assert_eq!(out.channels[0].name, "mean");
         assert_eq!(out.channels[0].samples, vec![5.5, 11.0, 16.5, 22.0]);
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn projection_selects_and_renames() {
-        let out = bake(&src(), None, None, None, &[], None, false, Some(&[(1, "B2".into())]));
+        let out = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, Some(&[(1, "B2".into())]));
         assert_eq!(out.channels.len(), 1);
         assert_eq!(out.channels[0].name, "B2");
         assert_eq!(out.channels[0].samples, vec![10.0, 20.0, 30.0, 40.0]);
@@ -154,7 +154,7 @@ mod tests {
             MontageChannel { name: "B".into(), terms: vec![(1, 1.0)] },
         ];
         let montage = vec![MontageChannel { name: "sum".into(), terms: vec![(0, 1.0), (1, 1.0)] }];
-        let out = bake(&src(), None, Some(&interp), Some(&montage), &[], None, false, None);
+        let out = bake(&src(), None, Some(&interp), Some(&montage), &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels[0].samples, vec![20.0, 40.0, 60.0, 80.0]);
     }
 }

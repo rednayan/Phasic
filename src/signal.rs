@@ -50,6 +50,17 @@ pub enum ChannelKind {
     /// Electrodermal activity / galvanic skin response.
     Eda,
     Resp,
+    /// Blood-oxygen saturation (pulse oximetry), a percentage 0–100 %.  A staple of
+    /// polysomnography recordings.
+    Spo2,
+    /// Body position / posture — a discrete state (supine / left / right / prone),
+    /// recorded as a small coded number.  A PSG channel.
+    Position,
+    /// Snoring sensor — a respiratory sound amplitude.  A PSG channel; kept distinct
+    /// from `Audio` because it is an un-normalised effort trace, not a waveform.
+    Snore,
+    /// Body / skin / core temperature, in degrees Celsius.  A PSG channel.
+    Temp,
     /// Unknown — plotted, but excluded from EEG-only analyses.
     Misc,
 }
@@ -102,6 +113,12 @@ impl ChannelKind {
             Ppg   => KindInfo { unit: "a.u.", phys_range: 1e6, display_span: None, group: "ppg",    electrophys: false },
             Eda   => KindInfo { unit: "µS",   phys_range: 1e6, display_span: None, group: "eda",    electrophys: false },
             Resp  => KindInfo { unit: "a.u.", phys_range: 1e6, display_span: None, group: "resp",   electrophys: false },
+            // PSG modalities — SpO2 has a real bounded % range (so it encodes tightly when
+            // declared); position/snore are open-ended like resp.  None are electrophys.
+            Spo2     => KindInfo { unit: "%",    phys_range: 100.0, display_span: None, group: "spo2",     electrophys: false },
+            Position => KindInfo { unit: "",     phys_range: 1e6,   display_span: None, group: "position", electrophys: false },
+            Snore    => KindInfo { unit: "a.u.", phys_range: 1e6,   display_span: None, group: "snore",    electrophys: false },
+            Temp     => KindInfo { unit: "°C",   phys_range: 100.0, display_span: None, group: "temp",     electrophys: false },
             Misc  => KindInfo { unit: "a.u.", phys_range: 1e6, display_span: None, group: "signal", electrophys: false },
         }
     }
@@ -183,9 +200,23 @@ impl ChannelKind {
             ("eog",    ChannelKind::Eog),
             ("ecg",    ChannelKind::Ecg),   ("ekg",   ChannelKind::Ecg),
             ("emg",    ChannelKind::Emg),
+            // Leg/limb movement in PSG is a tibialis EMG trace, so it is electrophysiology
+            // (Emg), not a modality of its own — matched before the generic biosignals.
+            ("tibial", ChannelKind::Emg),   ("leg",   ChannelKind::Emg),
             ("ppg",    ChannelKind::Ppg),
             ("eda",    ChannelKind::Eda),   ("gsr",   ChannelKind::Eda),
-            ("resp",   ChannelKind::Resp),
+            // Pulse oximetry — before "resp" so an "SpO2" label is never mis-caught.
+            ("spo2",   ChannelKind::Spo2),  ("sao2",  ChannelKind::Spo2),
+            ("snore",  ChannelKind::Snore),
+            ("position", ChannelKind::Position), ("posture", ChannelKind::Position),
+            // Temperature (body/skin/core) — before "resp" so it isn't shadowed.
+            ("temp",   ChannelKind::Temp),
+            // Respiratory effort / airflow sensors common to polysomnography.  A nasal
+            // "thermistor" measures airflow, not temperature — so it maps to Resp.
+            ("resp",   ChannelKind::Resp),  ("airflow", ChannelKind::Resp),
+            ("nasal",  ChannelKind::Resp),  ("thorax",  ChannelKind::Resp),
+            ("abdomen", ChannelKind::Resp), ("cannula", ChannelKind::Resp),
+            ("thermistor", ChannelKind::Resp),
             ("audio",  ChannelKind::Audio), ("mic",   ChannelKind::Audio),
         ];
         PATTERNS.iter().find(|(p, _)| h.contains(p)).map(|&(_, k)| k)
@@ -295,6 +326,23 @@ impl ChannelMeta {
             name: name.to_string(), kind, unit, unit_declared,
             group: kind.group().to_string(),
         }
+    }
+
+    /// Resolve a *file* channel's semantics from its name + declared unit.  A file
+    /// (BDF/EDF) carries no stream/channel type, so the kind is inferred from the name:
+    /// a name that matches a specific modality (ECG, SpO2, airflow, accelerometer, …)
+    /// wins.  An unrecognised channel recorded in **microvolts** falls back to `Eeg` —
+    /// the long-standing file convention that "a BDF/EDF recording is EEG in µV until
+    /// something says otherwise" — so ordinary EEG files (whose bare 10-20 electrode
+    /// names match nothing) keep their EEG typing, and with it PSD / ICA / topomap.  A
+    /// non-µV unknown stays `Misc` rather than being mislabelled brain signal.
+    pub fn resolve_file(name: &str, declared_unit: &str) -> Self {
+        let mut m = ChannelMeta::resolve(name, "", "", declared_unit);
+        if m.kind == ChannelKind::Misc && canonical_unit(declared_unit) == "µV" {
+            m.kind  = ChannelKind::Eeg;
+            m.group = ChannelKind::Eeg.group().to_string();
+        }
+        m
     }
 
     /// This channel's BDF encoding range — see [`phys_range_for`].
@@ -817,6 +865,67 @@ mod tests {
         assert_eq!(axis_index("Cz"),      None);
         assert_eq!(axis_index("Oz"),      None);
         assert_eq!(axis_index("Fp1"),     None);
+    }
+
+    /// The PSG modalities added for polysomnography files resolve from their names, land
+    /// on their own groups, and are never treated as brain signal.
+    #[test]
+    fn psg_modalities_resolve_from_names() {
+        for (name, want) in [
+            ("SpO2",       ChannelKind::Spo2),
+            ("SaO2",       ChannelKind::Spo2),
+            ("Snore",      ChannelKind::Snore),
+            ("Position",   ChannelKind::Position),
+            ("Body Posture", ChannelKind::Position),
+            ("Airflow",    ChannelKind::Resp),
+            ("Nasal Pressure", ChannelKind::Resp),
+            ("Thorax",     ChannelKind::Resp),
+            ("ABDOMEN",    ChannelKind::Resp),
+            ("Nasal Thermistor", ChannelKind::Resp), // airflow sensor, not temperature
+            ("Body Temp",  ChannelKind::Temp),
+            ("Core Temperature", ChannelKind::Temp),
+            // Leg movement is a tibialis EMG trace — electrophysiology, not its own kind.
+            ("Leg EMG",    ChannelKind::Emg),
+            ("Tibial L",   ChannelKind::Emg),
+        ] {
+            assert_eq!(ChannelKind::infer("", "", name), want, "name {name}");
+        }
+        for k in [ChannelKind::Spo2, ChannelKind::Position, ChannelKind::Snore, ChannelKind::Temp] {
+            assert!(!k.is_electrophys(), "{k:?} is not brain signal");
+        }
+        assert_eq!(ChannelKind::Spo2.group(), "spo2");
+        assert_eq!(ChannelKind::Spo2.default_unit(), "%");
+        assert_eq!(ChannelKind::Temp.default_unit(), "°C");
+    }
+
+    /// A kind round-trips through its `Debug` spelling — the channel `kind` an XDF export
+    /// stamps as `{kind:?}` must infer back to the same kind on reload.
+    #[test]
+    fn new_kinds_round_trip_through_debug_name() {
+        for k in [ChannelKind::Spo2, ChannelKind::Position, ChannelKind::Snore, ChannelKind::Temp] {
+            let debug = format!("{k:?}");
+            assert_eq!(ChannelKind::infer(&debug, "", ""), k, "round-trip {debug}");
+        }
+    }
+
+    /// `resolve_file` types a PSG file: named modalities win, an unrecognised **µV**
+    /// channel falls back to EEG (so ordinary EEG files keep PSD/ICA/topomap), and a
+    /// non-µV unknown stays Misc rather than being mislabelled brain signal.
+    #[test]
+    fn resolve_file_types_a_psg_recording() {
+        // A bare 10-20 electrode name matches nothing, but µV ⇒ EEG.
+        let c3 = ChannelMeta::resolve_file("C3", "uV");
+        assert_eq!(c3.kind, ChannelKind::Eeg, "a µV channel defaults to EEG");
+        assert_eq!(c3.unit, "µV");
+        assert!(c3.kind.is_electrophys());
+
+        // Named non-EEG modalities are typed correctly even in µV-adjacent files.
+        assert_eq!(ChannelMeta::resolve_file("SpO2", "%").kind, ChannelKind::Spo2);
+        assert_eq!(ChannelMeta::resolve_file("ECG", "mV").kind, ChannelKind::Ecg);
+        assert_eq!(ChannelMeta::resolve_file("Airflow", "").kind, ChannelKind::Resp);
+
+        // An unrecognised, non-µV channel must NOT be guessed as EEG.
+        assert_eq!(ChannelMeta::resolve_file("Sensor7", "").kind, ChannelKind::Misc);
     }
 
     /// The scale bar reads in the channel's own unit; µV keeps its V promotion.

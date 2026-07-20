@@ -210,7 +210,7 @@ pub(crate) struct ExportPlan {
     pub(crate) proj:        Option<Vec<(usize, String)>>,
     pub(crate) filters:     Vec<crate::dsp::FilterSpec>,
     pub(crate) resample_hz: Option<f32>,
-    pub(crate) normalize:   bool,
+    pub(crate) normalize:   crate::io::Normalize,
 }
 
 /// Live-ASR working state — a **handle** to a background worker.  The online finalizer runs
@@ -499,9 +499,9 @@ impl Document {
             (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
         } else {
             // Montage: when active it owns the channel set, so the hide/reorder/rename
-            // projection is skipped.
+            // projection is skipped.  Scalp-only CAR (Phase 3) matches the decode path.
             let montage = self.edits.montage.as_ref()
-                .map(|spec| spec.compile(source.channel_names()));
+                .map(|spec| spec.compile_refs(source.channel_names(), Some(&self.car_ref_mask(source.channel_names()))));
             // Bad-channel interpolation, a full N-channel plan applied before the montage
             // (raw → interpolate → montage); channel-preserving.
             let interp = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
@@ -598,6 +598,67 @@ impl Document {
     /// `(None, None)` when neither op is active (decode's untouched fast path).
     /// Shared by `sync_processing` (the plot) and the background spectrum /
     /// spectrogram builders so every view derives channels identically.
+    /// Effective per-source-channel semantics — the **original** source's inferred meta
+    /// (Phase 2) with manual kind overrides layered on, in source-channel order.  The
+    /// reliable basis for modality-scoping: the decode source may be an ASR `MemSource`
+    /// that reports no `channel_meta`, but every op is channel-preserving, so
+    /// source-order kinds still line up with a montage's source indices.
+    fn source_meta(&self, names: &[String]) -> Vec<crate::signal::ChannelMeta> {
+        let base = self.source.as_ref()
+            .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
+            .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
+        self.edits.effective_meta(&base)
+    }
+
+    /// Which source channels may form a Common Average Reference — scalp EEG only, so a
+    /// CAR never folds in an ECG/EOG/SpO2/respiration trace (see `montage::compile_refs`).
+    fn car_ref_mask(&self, names: &[String]) -> Vec<bool> {
+        self.source_meta(names).iter()
+            .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
+            .collect()
+    }
+
+    /// Whether the recording contains any electrophysiology channel (EEG/EOG/ECG/EMG) —
+    /// the gate for offering EEG-specific analyses (topomap / ICA / µV PSD): a pure
+    /// SpO2 + respiration + position recording has none, so those panes don't apply.
+    /// Reads the original source's typed meta (Phase 2) with manual overrides, so it is
+    /// correct even before the plot cache has warmed.
+    pub(crate) fn has_electrophys(&self) -> bool {
+        let Some(src) = self.source.as_ref() else { return false };
+        self.source_meta(src.channel_names()).iter().any(|m| m.kind.is_electrophys())
+    }
+
+    /// Source-channel indices that are scalp EEG.  Scopes ASR (whose burst-covariance
+    /// would be corrupted by an ECG's QRS spikes) to brain channels; non-EEG channels
+    /// pass through the cleaning untouched.  Empty ⇒ nothing to clean.
+    pub(crate) fn eeg_channel_indices(&self, names: &[String]) -> Vec<usize> {
+        self.source_meta(names).iter().enumerate()
+            .filter(|(_, m)| m.kind == crate::signal::ChannelKind::Eeg)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Which of the `base` display channels ICA should decompose — the electrophysiology
+    /// (EEG/EOG/ECG/EMG), so a mixed PSG file's SpO2 / respiration / position channels are
+    /// left out of the decomposition (and passed through the cleaning).  A display channel
+    /// counts as electrophys when its dominant source term is.  Returns display-channel
+    /// indices; all of them for an all-electrophys document (the common EEG file).
+    pub(crate) fn ica_fit_cols(
+        &self,
+        base:  &[crate::montage::MontageChannel],
+        names: &[String],
+    ) -> Vec<usize> {
+        let src_ep: Vec<bool> = self.source_meta(names).iter()
+            .map(|m| m.kind.is_electrophys()).collect();
+        base.iter().enumerate().filter_map(|(i, mc)| {
+            let ep = mc.terms.iter()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|&(src, _)| src_ep.get(src).copied().unwrap_or(false))
+                .unwrap_or(false);
+            ep.then_some(i)
+        }).collect()
+    }
+
     pub(crate) fn compile_channel_plan(
         &self,
         names: &[String],
@@ -607,7 +668,8 @@ impl Document {
             spec.compile(names, &positions)
         });
         let interp_active = interp_plan.is_some();
-        let montage_plan = self.edits.montage.as_ref().map(|spec| spec.compile(names));
+        let car = self.car_ref_mask(names);
+        let montage_plan = self.edits.montage.as_ref().map(|spec| spec.compile_refs(names, Some(&car)));
 
         let plan = match (montage_plan, interp_plan.as_ref()) {
             (Some(m), Some(i)) => Some(crate::interp::compose(&m, i)),
@@ -630,7 +692,7 @@ impl Document {
         // The O(N) common-reference fast path is only valid for a bare
         // Average/Reference montage; composing with interp breaks it.
         let fast = (!interp_active)
-            .then(|| self.edits.montage.as_ref().and_then(|spec| spec.common_ref(names.len())))
+            .then(|| self.edits.montage.as_ref().and_then(|spec| spec.common_ref_refs(names.len(), Some(&car))))
             .flatten();
         (plan, fast)
     }
@@ -649,7 +711,7 @@ impl Document {
         });
         match &self.edits.montage {
             Some(spec) => {
-                let m = spec.compile(names);
+                let m = spec.compile_refs(names, Some(&self.car_ref_mask(names)));
                 match &interp_plan {
                     Some(i) => crate::interp::compose(&m, i),
                     None    => m,

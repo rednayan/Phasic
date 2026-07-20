@@ -200,7 +200,7 @@ pub fn show(
                 if toggled { secs.asr = !secs.asr; }
             }
             if input.show_preprocess {
-                let st = if input.preprocess.resample_hz.is_some() || input.preprocess.normalize { StageStatus::On } else { StageStatus::Off };
+                let st = if input.preprocess.resample_hz.is_some() || input.preprocess.normalize.is_on() { StageStatus::On } else { StageStatus::Off };
                 let toggled = section(ui, "ts_preprocess", icon::SLIDERS, "PREPROCESS", secs.preprocess, last_prep, Some(st), |ui| {
                     res.preprocess = preprocess::body(ui, input.preprocess, bufs.preprocess);
                 });

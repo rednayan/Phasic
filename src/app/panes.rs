@@ -1506,12 +1506,14 @@ fn render_pane(
                 let new_div = crate::data::round_ladder(div, dir);
                 view.amplitude = (row_height_uv / new_div.max(1e-9)).clamp(0.005, 1000.0);
             };
-            if ui::paneoverlay::tool(ui, icon::MINUS, "Coarser  (bigger µV/div)  ·  Shift+scroll down").clicked() {
-                step_div(view, 1);                 // more µV per division
+            // Modality-neutral wording — the per-group unit lives in the scale-bar label,
+            // and this control scales every group at once (not just a µV EEG plot).
+            if ui::paneoverlay::tool(ui, icon::MINUS, "Coarser  (larger scale per division)  ·  Shift+scroll down").clicked() {
+                step_div(view, 1);                 // more signal per division
                 doc.live_scale_auto = false;
                 hit = true;
             }
-            if ui::paneoverlay::tool(ui, icon::PLUS, "Finer  (smaller µV/div)  ·  Shift+scroll up").clicked() {
+            if ui::paneoverlay::tool(ui, icon::PLUS, "Finer  (smaller scale per division)  ·  Shift+scroll up").clicked() {
                 step_div(view, -1);
                 doc.live_scale_auto = false;
                 hit = true;

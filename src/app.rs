@@ -445,6 +445,9 @@ struct FocusInfo {
     can_undo: bool,
     can_redo: bool,
     dirty: bool,
+    /// Whether the focused recording has any electrophys channel — gates the
+    /// EEG-specific analysis panes (topomap / spectrum / ICA).
+    electrophys: bool,
 }
 
 impl App {
@@ -1273,6 +1276,7 @@ impl App {
             fi.can_undo = doc.can_undo();
             fi.can_redo = doc.can_redo();
             fi.dirty = doc.dirty;
+            fi.electrophys = doc.has_electrophys();
         }
         fi
     }
@@ -1293,6 +1297,7 @@ impl App {
                 saving: self.saving.is_some(),
                 in_session: self.focused_multi_session().is_some(),
                 session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
+                electrophys_present: fi.electrophys,
                 recent: &self.recent,
                 theme_mode: self.theme_mode,
             },
@@ -1361,12 +1366,16 @@ impl App {
         if cmd.toggle_preprocess {
             self.show_preprocess = !self.show_preprocess;
         }
-        if cmd.open_topomap {
+        // The scalp / µV analyses need an electrophys channel; the toolbar disables the
+        // menu items without one, and this guard makes the invariant hold for any other
+        // trigger too.
+        let electrophys = self.focused_doc().is_some_and(|d| d.has_electrophys());
+        if cmd.open_topomap && electrophys {
             if let Some(id) = self.focused_doc_id() {
                 self.add_topo_pane(id);
             }
         }
-        if cmd.open_spectrum {
+        if cmd.open_spectrum && electrophys {
             if let Some(id) = self.focused_doc_id() {
                 self.add_spectrum_pane(id);
             }
@@ -1381,7 +1390,7 @@ impl App {
                 self.add_erp_pane(id);
             }
         }
-        if cmd.open_ica {
+        if cmd.open_ica && electrophys {
             if let Some(id) = self.focused_doc_id() {
                 self.add_ica_pane(id);
             }
@@ -1481,7 +1490,11 @@ impl App {
         // Preprocess (resample / normalize, applied on export).
         let mut pp = Vec::new();
         if let Some(hz) = e.preprocess.resample_hz { pp.push(format!("{} Hz", fmt_hz(hz as f64))); }
-        if e.preprocess.normalize { pp.push("normalized".to_string()); }
+        match e.preprocess.normalize {
+            crate::io::Normalize::Off    => {}
+            crate::io::Normalize::Robust => pp.push("robust-norm".to_string()),
+            crate::io::Normalize::ZScore => pp.push("z-scored".to_string()),
+        }
         let preprocess = ProcessingRow {
             tool: ProcessingTool::Preprocess, icon: icon::SLIDERS, name: "Preprocess",
             active: !pp.is_empty(),
@@ -2223,7 +2236,9 @@ impl App {
             (K::Eeg, "EEG"), (K::Eog, "EOG"), (K::Ecg, "ECG"), (K::Emg, "EMG"),
             (K::Accel, "Accel"), (K::Gyro, "Gyro"), (K::Mag, "Mag"),
             (K::Quat, "Quaternion"), (K::Euler, "Euler"),
-            (K::Ppg, "PPG"), (K::Eda, "EDA"), (K::Resp, "Resp"), (K::Misc, "Other"),
+            (K::Ppg, "PPG"), (K::Eda, "EDA"), (K::Resp, "Resp"),
+            (K::Spo2, "SpO₂"), (K::Position, "Position"), (K::Snore, "Snore"), (K::Temp, "Temp"),
+            (K::Misc, "Other"),
         ];
         let kind_name = |k: K| KINDS.iter().find(|(kk, _)| *kk == k).map_or("Other", |(_, n)| *n);
 
@@ -2729,7 +2744,7 @@ impl App {
                     d.edits.preprocess.normalize,
                 )
             })
-            .unwrap_or((0.0, None, false));
+            .unwrap_or((0.0, None, crate::io::Normalize::Off));
 
         let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned
             .iter()

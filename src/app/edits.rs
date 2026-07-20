@@ -138,9 +138,11 @@ pub(crate) struct Edits {
 pub(crate) struct Preprocess {
     /// Resample the recording to this rate (Hz); `None` = keep the source rate.
     pub resample_hz: Option<f32>,
-    /// Robust per-channel normalization (scikit-learn `RobustScaler`, clamp ±16).
-    /// Discards physical units — intended for model input.
-    pub normalize:   bool,
+    /// Per-channel normalization mode (clamp ±16); `Off` = none.  Discards physical
+    /// units — intended for model input, and chosen to match a target model's
+    /// contract (robust IQR for DANCE, z-score for SleepFM).  Deserialises from the
+    /// legacy `bool` too, so v1 recipes still load (see [`crate::io::Normalize`]).
+    pub normalize:   crate::io::Normalize,
 }
 
 /// A named keep-region with a stable id (survives the start-order re-sort).
@@ -448,9 +450,9 @@ impl Edits {
         self.preprocess.resample_hz = hz;
     }
 
-    /// Enable/disable robust per-channel normalization on export.
-    pub fn set_normalize(&mut self, on: bool) {
-        self.preprocess.normalize = on;
+    /// Set the per-channel normalization mode applied on export.
+    pub fn set_normalize(&mut self, mode: crate::io::Normalize) {
+        self.preprocess.normalize = mode;
     }
 
     /// Whether a montage — or active ICA cleaning — owns the display channel set.

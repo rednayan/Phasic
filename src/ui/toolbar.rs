@@ -30,6 +30,11 @@ pub struct ToolbarState<'a> {
     /// Whether that session is still live (recording) — the control is shown but disabled until
     /// the session is stopped, so it's discoverable with a reason rather than absent.
     pub session_live: bool,
+    /// Whether the focused recording has an electrophys (EEG/EOG/ECG/EMG) channel.  The
+    /// EEG-specific analyses (topomap / spectrum / ICA) are offered — disabled with a
+    /// reason — only when it does, so a pure SpO2/respiration/position file doesn't
+    /// present analyses that can't apply to it.
+    pub electrophys_present: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
     /// Current light/dark preference — drives the theme toggle's icon & tooltip.
@@ -180,17 +185,22 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         // Add-view menu: collapses the three pane-openers
                         // (Topomap / Spectrum / Spectrogram) into one dropdown.
                         ui.menu_button(format!("{}  View  {}", icon::PLUS, icon::CARET_DOWN), |ui| {
+                            // The scalp / µV analyses only apply where there's an
+                            // electrophys channel; offered but disabled (with a reason)
+                            // on a pure SpO2/respiration/position recording.
+                            let eeg = s.electrophys_present;
+                            const NO_EEG: &str = "Needs an EEG / electrophys channel — this recording has none";
                             if ui
-                                .button(format!("{}  Topomap", icon::CIRCLE_HALF))
-                                .on_hover_text("Scalp topomap of this file in a new pane")
+                                .add_enabled(eeg, egui::Button::new(format!("{}  Topomap", icon::CIRCLE_HALF)))
+                                .on_hover_text(if eeg { "Scalp topomap of this file in a new pane" } else { NO_EEG })
                                 .clicked()
                             {
                                 cmd.open_topomap = true;
                                 ui.close_menu();
                             }
                             if ui
-                                .button(format!("{}  Spectrum", icon::CHART_LINE))
-                                .on_hover_text("Power-spectrum (PSD) view in a new pane")
+                                .add_enabled(eeg, egui::Button::new(format!("{}  Spectrum", icon::CHART_LINE)))
+                                .on_hover_text(if eeg { "Power-spectrum (PSD) view in a new pane" } else { NO_EEG })
                                 .clicked()
                             {
                                 cmd.open_spectrum = true;
@@ -213,8 +223,8 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 ui.close_menu();
                             }
                             if ui
-                                .button(format!("{}  ICA", icon::CIRCLES_THREE))
-                                .on_hover_text("Independent component analysis: review and reject artifact components")
+                                .add_enabled(eeg, egui::Button::new(format!("{}  ICA", icon::CIRCLES_THREE)))
+                                .on_hover_text(if eeg { "Independent component analysis: review and reject artifact components" } else { NO_EEG })
                                 .clicked()
                             {
                                 cmd.open_ica = true;

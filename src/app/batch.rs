@@ -225,21 +225,75 @@ fn resolve_asr(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<
     let fs    = source.sfreq() as f64;
     let dur   = source.duration_s();
     let total = source.n_samples();
-    let n     = source.channel_names().len();
     let (cal_start, cal_end) = spec.calib_range(dur);
     let a = ((cal_start * fs) as usize).min(total);
     let b = ((cal_end   * fs) as usize).clamp(a, total);
-    let cal: Vec<Vec<f64>> = source.read_raw(a, b).into_iter()
-        .map(|row| row.into_iter().map(|v| v as f64).collect()).collect();
-    let channels = match crate::asr::calibrate(&cal, fs, spec.cutoff) {
+    // Scope to scalp EEG, exactly like the interactive path.
+    let eeg = eeg_indices(source, edits);
+    Some(asr_clean_scoped(source, &eeg, (a, b), fs, spec.cutoff,
+                          crate::asr::AsrParams::default(), None))
+}
+
+/// Source-channel indices that are scalp EEG (original source's typed meta + manual
+/// overrides).  The batch mirror of `Document::eeg_channel_indices`.
+pub(crate) fn eeg_indices(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Vec<usize> {
+    let base = source.channel_meta().map(<[_]>::to_vec)
+        .unwrap_or_else(|| source.channel_names().iter()
+            .map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
+    edits.effective_meta(&base).iter().enumerate()
+        .filter(|(_, m)| m.kind == crate::signal::ChannelKind::Eeg)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Calibrate + clean ASR **scoped to the `eeg` source channels**, returning a full
+/// source-order channel set (EEG rows cleaned, everything else passed through).  A
+/// pure-EEG file (`eeg == all`) keeps the original whole-file streaming path with no
+/// passthrough merge; a mixed file streams only the EEG rows and merges them back over
+/// the untouched source (one extra full read).  Shared by the interactive
+/// (`ensure_asr`) and batch paths so the two can never drift.  Empty `eeg`, or a
+/// degenerate calibration, ⇒ passthrough of the original samples.
+pub(crate) fn asr_clean_scoped(
+    source:    &Arc<dyn FiniteSource>,
+    eeg:       &[usize],
+    cal_range: (usize, usize),
+    fs:        f64,
+    cutoff:    f64,
+    params:    crate::asr::AsrParams,
+    progress:  Option<&std::sync::atomic::AtomicU32>,
+) -> Vec<Vec<f32>> {
+    let total = source.n_samples();
+    let n     = source.channel_names().len();
+    let all_eeg = eeg.len() == n;
+    let rows: Vec<usize> = if all_eeg { (0..n).collect() } else { eeg.to_vec() };
+    if rows.is_empty() { return source.read_raw(0, total); }
+
+    let (a, b) = cal_range;
+    let cal_all = source.read_raw(a, b);
+    let cal: Vec<Vec<f64>> = rows.iter()
+        .map(|&c| cal_all[c].iter().map(|&v| v as f64).collect())
+        .collect();
+    match crate::asr::calibrate(&cal, fs, cutoff) {
         Some(state) => {
             let reader = source.clone();
-            crate::asr::clean_streaming(&state, n, total, fs, crate::asr::AsrParams::default(),
-                move |i0, i1| reader.read_raw(i0, i1), None)
+            let sel = rows.clone();
+            let cleaned = crate::asr::clean_streaming(
+                &state, rows.len(), total, fs, params,
+                move |i0, i1| {
+                    let all = reader.read_raw(i0, i1);
+                    sel.iter().map(|&c| all[c].clone()).collect()
+                },
+                progress,
+            );
+            if all_eeg { return cleaned; }
+            let mut full = source.read_raw(0, total);
+            for (k, &c) in rows.iter().enumerate() {
+                if full[c].len() == cleaned[k].len() { full[c] = cleaned[k].clone(); }
+            }
+            full
         }
-        None => source.read_raw(0, total),   // degenerate calibration ⇒ passthrough
-    };
-    Some(channels)
+        None => source.read_raw(0, total),
+    }
 }
 
 // ── Output paths + provenance ────────────────────────────────────────────────
@@ -376,6 +430,45 @@ mod tests {
         let e = Entities { sub: Some("01".into()), task: Some("rest".into()),
                            suffix: Some("eeg".into()), ext: Some("bdf".into()), ..Entities::default() };
         rec(e, path.to_str().unwrap())
+    }
+
+    /// ASR is scoped to scalp EEG: in a mixed file the SpO2 channel is neither
+    /// calibrated on nor "cleaned" — it passes through byte-identical — while the full
+    /// channel set is preserved.  (`eeg_indices` picks the EEG channel from the typed
+    /// meta the reader infers at load.)
+    #[test]
+    fn asr_scopes_to_eeg_and_passes_non_eeg_through() {
+        let enc = BdfEncoding { phys_min: -1000.0, phys_max: 1000.0,
+                                dig_min: -8_388_608, dig_max: 8_388_607 };
+        let n = 400usize;
+        let eeg_samples: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.4).sin() * 50.0).collect();
+        let spo2_samples: Vec<f32> = (0..n).map(|i| 95.0 + ((i as f32) * 0.1).sin() * 2.0).collect();
+        let channels = vec![
+            ExportChannel { name: "C3".into(),   unit: "uV".into(), kind: Default::default(),
+                            samples: eeg_samples, bdf: Some(enc) },
+            ExportChannel { name: "SpO2".into(), unit: "%".into(),  kind: Default::default(),
+                            samples: spo2_samples, bdf: Some(enc) },
+        ];
+        let data = ExportData { channels, sfreq: 100.0, samples_per_record: 100,
+                                record_duration_s: 1.0, start: None, n_samples: n };
+        let path = std::env::temp_dir().join(format!("gsig_asr_scope_{}.bdf", std::process::id()));
+        crate::io::writer::write(&path, &data, &[]).expect("write bdf");
+
+        let reader: Arc<dyn FiniteSource> =
+            Arc::new(crate::io::bdf::BdfReader::open(&path).expect("open bdf"));
+        let edits = Edits::default();
+
+        // The reader inferred kinds: C3 (µV) → EEG, SpO2 (%) → Spo2.
+        assert_eq!(eeg_indices(&reader, &edits), vec![0], "only the EEG channel is eligible");
+
+        let total = reader.n_samples();
+        let orig  = reader.read_raw(0, total);
+        let out   = asr_clean_scoped(&reader, &[0], (0, total), 100.0, 5.0,
+                                     crate::asr::AsrParams::default(), None);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(out.len(), 2, "full channel set preserved");
+        assert_eq!(out[1], orig[1], "SpO2 passed through untouched by ASR");
     }
 
     #[test]
