@@ -618,14 +618,16 @@ impl Document {
             .collect()
     }
 
-    /// Whether the recording contains any electrophysiology channel (EEG/EOG/ECG/EMG) —
-    /// the gate for offering EEG-specific analyses (topomap / ICA / µV PSD): a pure
-    /// SpO2 + respiration + position recording has none, so those panes don't apply.
-    /// Reads the original source's typed meta (Phase 2) with manual overrides, so it is
-    /// correct even before the plot cache has warmed.
-    pub(crate) fn has_electrophys(&self) -> bool {
+    /// Whether the recording contains a **scalp EEG** channel — the gate for offering
+    /// the EEG-specific analyses (topomap / µV PSD / ICA).  These are scalp tools, so an
+    /// ECG lead alone (electrophys, but not EEG) must *not* enable them; a pure
+    /// ECG + respiration + SpO2 + position PSG file has no EEG and so offers none.  Reads
+    /// the original source's typed meta (Phase 2) with manual overrides, so it is correct
+    /// even before the plot cache has warmed.
+    pub(crate) fn has_eeg(&self) -> bool {
         let Some(src) = self.source.as_ref() else { return false };
-        self.source_meta(src.channel_names()).iter().any(|m| m.kind.is_electrophys())
+        self.source_meta(src.channel_names()).iter()
+            .any(|m| m.kind == crate::signal::ChannelKind::Eeg)
     }
 
     /// Source-channel indices that are scalp EEG.  Scopes ASR (whose burst-covariance

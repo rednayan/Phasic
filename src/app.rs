@@ -445,9 +445,9 @@ struct FocusInfo {
     can_undo: bool,
     can_redo: bool,
     dirty: bool,
-    /// Whether the focused recording has any electrophys channel — gates the
-    /// EEG-specific analysis panes (topomap / spectrum / ICA).
-    electrophys: bool,
+    /// Whether the focused recording has a scalp-EEG channel — gates the EEG-specific
+    /// analysis panes (topomap / spectrum / ICA).
+    eeg: bool,
 }
 
 impl App {
@@ -1276,7 +1276,7 @@ impl App {
             fi.can_undo = doc.can_undo();
             fi.can_redo = doc.can_redo();
             fi.dirty = doc.dirty;
-            fi.electrophys = doc.has_electrophys();
+            fi.eeg = doc.has_eeg();
         }
         fi
     }
@@ -1297,7 +1297,7 @@ impl App {
                 saving: self.saving.is_some(),
                 in_session: self.focused_multi_session().is_some(),
                 session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
-                electrophys_present: fi.electrophys,
+                eeg_present: fi.eeg,
                 recent: &self.recent,
                 theme_mode: self.theme_mode,
             },
@@ -1366,16 +1366,16 @@ impl App {
         if cmd.toggle_preprocess {
             self.show_preprocess = !self.show_preprocess;
         }
-        // The scalp / µV analyses need an electrophys channel; the toolbar disables the
+        // The scalp / µV analyses need a scalp-EEG channel; the toolbar disables the
         // menu items without one, and this guard makes the invariant hold for any other
         // trigger too.
-        let electrophys = self.focused_doc().is_some_and(|d| d.has_electrophys());
-        if cmd.open_topomap && electrophys {
+        let eeg = self.focused_doc().is_some_and(|d| d.has_eeg());
+        if cmd.open_topomap && eeg {
             if let Some(id) = self.focused_doc_id() {
                 self.add_topo_pane(id);
             }
         }
-        if cmd.open_spectrum && electrophys {
+        if cmd.open_spectrum && eeg {
             if let Some(id) = self.focused_doc_id() {
                 self.add_spectrum_pane(id);
             }
@@ -1390,7 +1390,7 @@ impl App {
                 self.add_erp_pane(id);
             }
         }
-        if cmd.open_ica && electrophys {
+        if cmd.open_ica && eeg {
             if let Some(id) = self.focused_doc_id() {
                 self.add_ica_pane(id);
             }

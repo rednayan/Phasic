@@ -77,6 +77,10 @@ pub struct PlotState<'a> {
     pub vis_color:  &'a [egui::Color32],
     /// On-screen rows → display name.
     pub vis_names: &'a [String],
+    /// On-screen rows → this group's scale caption, set only on the group's first visible
+    /// row (multi-group documents); drawn in the gutter beside the group instead of the
+    /// corner `scale_label`.  Empty otherwise.
+    pub vis_scale: &'a [String],
     /// On-screen rows → a signal-quality dot colour in the gutter, or `None` for a healthy /
     /// unmeasured channel.  Empty on a file view; on a live view a flat / railed / mains-noisy
     /// electrode gets a coloured dot so a failing channel is spotted at a glance.
@@ -218,17 +222,34 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
             if let Some(Some(col)) = s.vis_quality.get(k) {
                 lp.circle_filled(egui::pos2(labels_rect.left() + 5.0, y), 3.0, *col);
             }
+            // This group's scale caption, in its own unit, tucked under the channel name at
+            // the group's first row — so each modality's scale reads next to its own trace
+            // (a PSG file with many single-channel groups otherwise piled them all into the
+            // corner and overflowed the axis).
+            if let Some(cap) = s.vis_scale.get(k).filter(|c| !c.is_empty()) {
+                lp.text(
+                    egui::pos2(labels_rect.right() - 6.0, y + theme::text::CHANNEL * 0.85),
+                    egui::Align2::RIGHT_TOP,
+                    cap,
+                    theme::num_font(theme::text::SMALL - 1.0),
+                    theme::text_muted(),
+                );
+            }
         }
 
         // ── Group headers ────────────────────────────────────────────────────────
-        // Once several sensors share a pane (accel / gyro / mag / orientation), the rows
-        // need to read as blocks rather than one undifferentiated stack.  Name each group
-        // at its first row, in the gutter.  Absent for a single-modality document.
+        // Once several *multi-channel* sensors share a pane (accel / gyro / mag, three
+        // axes each), the rows need to read as blocks — name each such group at its first
+        // row.  A single-channel group (a lone SpO2 / ECG / temperature in a PSG file) is
+        // skipped: its own channel name already labels it, and a header above it just reads
+        // as a redundant second label.
         for k in 0..s.vis_group.len() {
             let g = &s.vis_group[k];
             if g.is_empty() || (k > 0 && s.vis_group[k - 1] == *g) {
                 continue;                          // not the first row of its group
             }
+            let rows = s.vis_group[k..].iter().take_while(|x| **x == *g).count();
+            if rows < 2 { continue; }              // lone channel → its name is enough
             let y = row_y(s.vis_offset[k]) - theme::text::CHANNEL * 0.9;
             lp.text(
                 egui::pos2(labels_rect.left() + 6.0, y),

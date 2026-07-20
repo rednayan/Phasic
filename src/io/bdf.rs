@@ -109,15 +109,6 @@ fn parse_tals(block: &[u8], out: &mut Vec<crate::io::Annotation>) {
     }
 }
 
-fn unit_scale(dim: &str) -> f64 {
-    match dim.trim().to_lowercase().as_str() {
-        "uv" | "µv" | "μv" => 1e-6,
-        "mv" => 1e-3,
-        "v"  => 1.0,
-        "nv" => 1e-9,
-        _    => 1.0,
-    }
-}
 
 pub(crate) struct BdfMeta {
     pub(crate) channel_names: Vec<String>,
@@ -252,7 +243,9 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     let phys_offsets: Vec<f64> = (0..ns)
         .map(|i| pmin[i] - dmin[i] * gains[i])
         .collect();
-    let scales: Vec<f64> = (0..ns).map(|i| unit_scale(&dims[i])).collect();
+    // Physical → display-space factor per signal: voltages unify to µV, other modalities
+    // (a.u. / % / °C / g …) keep their own units.  See `signal::uv_factor`.
+    let scales: Vec<f64> = (0..ns).map(|i| crate::signal::uv_factor(&dims[i])).collect();
 
     let mut sample_starts = vec![0usize; ns];
     for i in 1..ns { sample_starts[i] = sample_starts[i-1] + nsr[i-1]; }
@@ -403,8 +396,8 @@ impl BdfReader {
         let bps    = meta.bps;
 
         // Per-channel physical-unit scale/offset (µV).
-        let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si] * 1e6).collect();
-        let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si] * 1e6).collect();
+        let gs: Vec<f64> = meta.keep.iter().map(|&si| meta.gains[si] * meta.scales[si]).collect();
+        let os: Vec<f64> = meta.keep.iter().map(|&si| meta.phys_offsets[si] * meta.scales[si]).collect();
 
         let traces_uv: Vec<Vec<f64>> = if !meta.uniform_rate {
             // ── Heterogeneous rates: upsample low-rate channels to the master ──

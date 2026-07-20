@@ -241,6 +241,23 @@ pub fn canonical_unit(unit: &str) -> String {
     }
 }
 
+/// Multiplier taking a physical value in `unit` into the internal *display space* the
+/// plot and overview cache work in.  Electrophysiology is unified to microvolts, so the
+/// voltage units convert to µV (µV → 1, mV → 1000, V → 1e6, nV → 1e-3); **every other
+/// modality keeps its own units** (factor 1), so an SpO2 %, a temperature °C or an
+/// accelerometer g reads on its own natural scale rather than a spurious ×10⁶.  A decode
+/// multiplies a channel's physical samples by this; a scale read-out divides `per_row`
+/// back by it — so the internal magnitude and the printed unit always agree.
+pub fn uv_factor(unit: &str) -> f64 {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "uv" | "µv" | "μv" => 1.0,
+        "mv"               => 1e3,
+        "v"                => 1e6,
+        "nv"               => 1e-3,
+        _                  => 1.0,
+    }
+}
+
 /// Split a metric prefix off `unit`, returning `(multiplier, base unit)` — `mg` → `(1000,
 /// "g")`.  The multiplier converts *base → this unit*, so ±16 g becomes ±16 000 mg.
 fn split_prefix(unit: &str) -> Option<(f64, String)> {

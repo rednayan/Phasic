@@ -1133,17 +1133,18 @@ fn render_pane(
         view.view_x0    = view.view_x0.clamp(0.0, (dur - view.view_width).max(0.0));
     }
     let uv_per_div = row_height_uv / view.amplitude;
-    // The scale-bar caption, in each group's *own* unit.  One group (every file) prints as
-    // before; several print one line each — the bar is one row tall and every group is
-    // normalised to a row, so a single bar still describes them all.
+    // The scale-bar caption, in the group's own unit.  A single-group document (every EEG
+    // file) prints one line in the corner as before; a *multi-group* document shows each
+    // group's scale co-located in the gutter beside its own rows (`vis_scale` below)
+    // instead — one stacked corner list overflowed the x-axis once a PSG file had 6+
+    // groups, and a scale reads clearest next to the signal it measures.
     let scale_label = match doc.group_scales.as_slice() {
         [] => crate::signal::format_scale(uv_per_div, "µV"),
-        [one] => crate::signal::format_scale(one.per_row / view.amplitude, &one.unit),
-        many => many.iter()
-            .map(|g| format!("{}  {}",
-                g.group, crate::signal::format_scale(g.per_row / view.amplitude, &g.unit)))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        // `per_row` is in display space (µV for electrophys); divide back to the group's
+        // own unit so a mV / % / °C channel reads a realistic number, not the µV magnitude.
+        [one] => crate::signal::format_scale(
+            one.per_row / crate::signal::uv_factor(&one.unit) / view.amplitude, &one.unit),
+        _ => String::new(),
     };
     let zoomed_in  = view.cache.is_some() && view.view_width < dur * 0.9999;
 
@@ -1256,6 +1257,22 @@ fn render_pane(
                 (group, color)
             })
             .unzip();
+        // Per-group scale caption, placed at each group's first visible row so it sits in
+        // the gutter beside the signal it describes (multi-group documents only; a
+        // single-group file keeps the one corner label).  Empty on every other row.
+        let vis_scale: Vec<String> = if multi {
+            vis_group.iter().enumerate().map(|(k, g)| {
+                if g.is_empty() || (k > 0 && &vis_group[k - 1] == g) {
+                    return String::new();
+                }
+                doc.group_scales.iter().find(|gs| &gs.group == g)
+                    .map(|gs| crate::signal::format_scale(
+                        gs.per_row / crate::signal::uv_factor(&gs.unit) / view.amplitude, &gs.unit))
+                    .unwrap_or_default()
+            }).collect()
+        } else {
+            Vec::new()
+        };
         // Per-row signal-quality dot, live raw views only: map each visible row's source
         // channel to its measured quality.  Skipped under a montage (the display channels are
         // derived, so a per-electrode verdict no longer lines up with a row) — quality is a raw
@@ -1272,7 +1289,7 @@ fn render_pane(
             };
         let y_hi = vis_offset.first().copied().unwrap_or(row_h * 0.6) + row_h * 0.6;
         let y_lo = vis_offset.last().copied().unwrap_or(-row_h * 0.6) - row_h * 0.6;
-        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names, vis_gain, vis_group, vis_color, vis_quality }
+        ui::ViewLayout { n_total, max_scroll, y_hi, y_lo, vis_src, vis_offset, vis_names, vis_gain, vis_group, vis_color, vis_quality, vis_scale }
     });
     if let Some(ref l) = layout {
         view.ch_scroll = view.ch_scroll.min(l.max_scroll);
@@ -1333,6 +1350,7 @@ fn render_pane(
                 vis_group:     &l.vis_group,
                 vis_color:     &l.vis_color,
                 vis_names:     &l.vis_names,
+                vis_scale:     &l.vis_scale,
                 vis_quality:   &l.vis_quality,
                 n_total:       l.n_total,
                 max_scroll:    l.max_scroll,

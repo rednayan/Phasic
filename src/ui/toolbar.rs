@@ -30,11 +30,11 @@ pub struct ToolbarState<'a> {
     /// Whether that session is still live (recording) — the control is shown but disabled until
     /// the session is stopped, so it's discoverable with a reason rather than absent.
     pub session_live: bool,
-    /// Whether the focused recording has an electrophys (EEG/EOG/ECG/EMG) channel.  The
-    /// EEG-specific analyses (topomap / spectrum / ICA) are offered — disabled with a
-    /// reason — only when it does, so a pure SpO2/respiration/position file doesn't
-    /// present analyses that can't apply to it.
-    pub electrophys_present: bool,
+    /// Whether the focused recording has a scalp-EEG channel.  The EEG-specific analyses
+    /// (topomap / spectrum / ICA) are offered — disabled with a reason — only when it
+    /// does, so a pure ECG/respiration/SpO2/position PSG file doesn't present scalp
+    /// analyses that can't apply to it.
+    pub eeg_present: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
     /// Current light/dark preference — drives the theme toggle's icon & tooltip.
@@ -185,11 +185,11 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         // Add-view menu: collapses the three pane-openers
                         // (Topomap / Spectrum / Spectrogram) into one dropdown.
                         ui.menu_button(format!("{}  View  {}", icon::PLUS, icon::CARET_DOWN), |ui| {
-                            // The scalp / µV analyses only apply where there's an
-                            // electrophys channel; offered but disabled (with a reason)
-                            // on a pure SpO2/respiration/position recording.
-                            let eeg = s.electrophys_present;
-                            const NO_EEG: &str = "Needs an EEG / electrophys channel — this recording has none";
+                            // The scalp / µV analyses only apply where there's a scalp-EEG
+                            // channel; offered but disabled (with a reason) on a pure
+                            // ECG/respiration/SpO2/position recording.
+                            let eeg = s.eeg_present;
+                            const NO_EEG: &str = "Needs a scalp-EEG channel — this recording has none";
                             if ui
                                 .add_enabled(eeg, egui::Button::new(format!("{}  Topomap", icon::CIRCLE_HALF)))
                                 .on_hover_text(if eeg { "Scalp topomap of this file in a new pane" } else { NO_EEG })
