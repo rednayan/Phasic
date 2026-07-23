@@ -72,7 +72,19 @@ the uniform writer can't express), and `xdf-multistream` uses the app's XDF spoo
 - **On open:** loads first-class (no EEG-shaped error); channels split into per-modality groups,
   each with its **own unit and scale** (≈ 2 mV, 20 %, 0.5 °C/div). Master grid 256 Hz.
 - **Test:** the **modality-agnostic litmus** — heterogeneous-rate load (Phase 1), per-modality
-  display (Phase 6), and that **Topomap / Spectrum / ICA are disabled** (no scalp EEG).
+  display (Phase 6), and that **Topomap / Spectrum / ICA are disabled** (no scalp EEG). Also the
+  **negative case for model inference**: a sleep-staging contract requiring brain signal must
+  refuse this file by name, never pad it into a tensor of zeros.
+
+### `psg-full` — complete clinical PSG montage (EDF, heterogeneous rates)
+- **Contains:** 4× EEG + 2× EOG (256 Hz, µV, with alpha/spindles/blinks) + 2× EMG (chin, leg) +
+  ECG (mV) + Airflow/Thorax/Abdomen/Snore (32 Hz) + SpO2/Position (1 Hz). **10 min** — two full
+  SleepFM 5-minute windows. Channel names use the real `EEG C3-M2` convention.
+- **On open:** every modality group present; EEG-only panes enabled. Master grid 256 Hz.
+- **Test:** the **model-inference positive case** — the SleepFM contract compiles against it
+  (all four groups BAS/RESP/EKG/EMG populate, tensor `[2, 23, 60, 640]` at 128 Hz), and
+  **name-based** channel selection resolves `C3` against the decorated `EEG C3-M2` label.
+  Pairs with `psg-no-eeg`, which the same contract must *refuse*.
 
 ### `mixed-clinical` — EEG + everything
 - **Contains:** 6× EEG + 2× EOG + ECG + 2× EMG + 2× respiration, 256 Hz, 60 s.

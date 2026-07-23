@@ -47,7 +47,7 @@ pub fn run() -> eframe::Result<()> {
         options.vsync = false;
     }
     eframe::run_native(
-        "Signals",
+        "Phasic",
         options,
         Box::new(|cc| {
             ui::theme::install_fonts(&cc.egui_ctx);
@@ -58,6 +58,15 @@ pub fn run() -> eframe::Result<()> {
             // Apply the ground the persisted mode resolves to (consulting the OS
             // for `Auto`); `App::update` keeps it in sync if either changes.
             ui::theme::apply(&cc.egui_ctx, app.theme_mode.is_dark(&cc.egui_ctx));
+            // Recordings named on the command line open at startup — what a desktop
+            // association (double-clicking a `.edf`) and a scripted launch both expect.
+            let files: Vec<std::path::PathBuf> = std::env::args_os().skip(1)
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if !files.is_empty() {
+                app.open_paths(files);
+            }
             Ok(Box::new(app))
         }),
     )

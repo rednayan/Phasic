@@ -1,0 +1,639 @@
+//! Running a compiled [`ModelInput`] through a **pipeline** of ONNX graphs (behind the
+//! `onnx` cargo feature) and decoding the result into [`Predictions`].
+//!
+//! This is the last mile of the offline path — everything else is pure:
+//!
+//! ```text
+//!   Document ──bake──► ExportData ──channel_refs──► Recording
+//!            ──tensorize(manifest)──► ModelInput
+//!            ──Pipeline::run──► (this module) ──► Predictions
+//! ```
+//!
+//! # Why a pipeline rather than a call
+//!
+//! A model is not always one graph.  A multimodal foundation model is typically an encoder
+//! run per modality over short windows, followed by a head that reads the *whole*
+//! recording's embeddings at once.  Those two halves have incompatible batching, which is
+//! the entire reason [`StageKind`] exists:
+//!
+//! - [`StageKind::Windows`] and [`StageKind::PerGroup`] are **batched freely** — windows
+//!   are independent, so splitting them changes nothing but peak memory.
+//! - [`StageKind::Sequence`] is run **exactly once**.  It is a sequence model over time;
+//!   feeding it in batches would silently truncate the context it exists to use, and the
+//!   result would look entirely reasonable.
+//!
+//! The concatenated tensor stays the single source of truth throughout: a group's rows are
+//! sliced out of it per batch, so windowing can never drift between modalities.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+
+use super::manifest::{BindDtype, GraphRef, InputBinding, InputRole, ModelManifest, StageKind};
+use super::onnx::{Binding, OnnxModel};
+use super::predict::{decode, Predictions};
+use super::{ModelInput, Tensor, TensorData};
+
+/// How many windows to feed a batched stage per call.
+///
+/// A full night at a 5-minute window is only ~96 windows, but a short-window model over the
+/// same recording is tens of thousands — batching keeps peak memory bounded and lets a
+/// progress callback report something useful.  Purely an execution detail: the result is
+/// identical to running every window at once.
+pub const DEFAULT_BATCH: usize = 32;
+
+/// What one stage handed to the next.
+enum Flow {
+    /// Nothing yet — the next stage reads the [`ModelInput`].
+    Signal,
+    /// One row per prediction: flat values plus the shape trailing the row axis.
+    Rows { tail: Vec<usize>, values: Vec<f32> },
+    /// Per-group token sequences, in manifest order: `[seq_len, dim]` each.
+    Groups { names: Vec<String>, dim: usize, seq_len: usize, values: Vec<Vec<f32>> },
+}
+
+/// A graph plus the bindings it was loaded with.
+struct Loaded {
+    model: OnnxModel,
+    graph: GraphRef,
+}
+
+enum LoadedStage {
+    Windows(Loaded),
+    /// The multi-channel graph, and the separate export used for one-channel groups.
+    PerGroup { many: Loaded, single: Option<Loaded> },
+    Sequence(Loaded),
+}
+
+/// A loaded pipeline, ready to score a recording.
+pub struct Pipeline {
+    manifest: ModelManifest,
+    stages:   Vec<LoadedStage>,
+}
+
+impl Pipeline {
+    /// Load every graph the manifest names, resolving paths **relative to `dir`** — the
+    /// directory holding the manifest, so a pipeline's files travel together.
+    pub fn load(manifest: &ModelManifest, dir: &Path) -> Result<Self> {
+        Self::load_with(manifest, |file| {
+            OnnxModel::from_path(&dir.join(file))
+        })
+    }
+
+    /// Load with a caller-supplied opener.  Exists for the cases a path alone cannot
+    /// serve: a v1 manifest, which names no file (the caller supplies the `.onnx` it was
+    /// asked to pick), and the tests, whose graphs are assembled in memory.
+    pub fn load_with(
+        manifest: &ModelManifest,
+        mut open: impl FnMut(&str) -> Result<OnnxModel>,
+    ) -> Result<Self> {
+        let mut load = |g: &GraphRef| -> Result<Loaded> {
+            let model = open(&g.file)
+                .with_context(|| if g.file.is_empty() { "loading the model".to_string() }
+                              else { format!("loading graph \"{}\"", g.file) })?;
+            let mut graph = g.clone();
+            // An empty binding name is v1's spelling of "the graph's first input", which
+            // is what a single-input graph almost always wants.  Resolve it once, here, so
+            // the run path only ever deals in real names.
+            if let [only] = &mut graph.inputs[..] {
+                if only.name.is_empty() {
+                    only.name = model.input_names().into_iter().next()
+                        .context("the model declares no inputs")?;
+                }
+            }
+            Ok(Loaded { model, graph })
+        };
+
+        let stages = manifest.stages().iter().map(|s| Ok(match &s.kind {
+            StageKind::Windows { graph }  => LoadedStage::Windows(load(graph)?),
+            StageKind::Sequence { graph } => LoadedStage::Sequence(load(graph)?),
+            StageKind::PerGroup { graph, single_channel } => LoadedStage::PerGroup {
+                many:   load(graph)?,
+                single: single_channel.as_ref().map(&mut load).transpose()?,
+            },
+        })).collect::<Result<Vec<_>>>()?;
+
+        Ok(Self { manifest: manifest.clone(), stages })
+    }
+
+    /// Score `input` through every stage and decode the last one's output.
+    ///
+    /// `progress` is called with `(units_done, units_total)` as work completes, so a caller
+    /// can drive a progress bar without this module knowing what a UI is.
+    pub fn run(
+        &mut self,
+        input:    &ModelInput,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Predictions> {
+        let batch = batch.max(1);
+        let total = self.total_units(input);
+        let mut done = 0usize;
+        let mut flow = Flow::Signal;
+
+        let specs = self.manifest.stages();
+        for (stage, spec) in self.stages.iter_mut().zip(&specs) {
+            flow = run_stage(stage, input, flow, batch, &mut done, total, progress)
+                .with_context(|| format!("stage \"{}\"", spec.id))?;
+        }
+
+        let Flow::Rows { tail, values } = flow else {
+            bail!("the pipeline's last stage produced embeddings, not predictions — \
+                   a classification head is missing");
+        };
+        let rows = if tail.iter().product::<usize>() == 0 { 0 }
+                   else { values.len() / tail.iter().product::<usize>() };
+        let mut shape = vec![rows];
+        shape.extend(tail);
+        decode(input, &self.manifest.output, &shape, &values)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("decoding model output into predictions")
+    }
+
+    /// Work units the run will report, so the progress fraction is monotone rather than
+    /// restarting at each stage.  A batched stage counts one unit per window (times the
+    /// number of groups it visits); a one-shot stage counts the recording once.
+    fn total_units(&self, input: &ModelInput) -> usize {
+        self.manifest.stages().iter().map(|s| match s.kind {
+            StageKind::Windows { .. }  => input.n,
+            StageKind::PerGroup { .. } => input.n * input.groups.len().max(1),
+            StageKind::Sequence { .. } => input.n,
+        }).sum()
+    }
+}
+
+/// Run one stage over whatever the previous one produced.
+#[allow(clippy::too_many_arguments)]
+fn run_stage(
+    stage:    &mut LoadedStage,
+    input:    &ModelInput,
+    flow:     Flow,
+    batch:    usize,
+    done:     &mut usize,
+    total:    usize,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Flow> {
+    match stage {
+        LoadedStage::Windows(l) => {
+            let (tail, values) = run_batched(input, batch, done, total, progress, |start, take| {
+                let bindings = bind_windows(&l.graph, input, start, take)?;
+                let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
+                    .map(|(n, b)| (n.as_str(), borrow(b))).collect();
+                l.model.run_bound(&refs, out_name(&l.graph))
+            })?;
+            Ok(Flow::Rows { tail, values })
+        }
+
+        LoadedStage::PerGroup { many, single } => {
+            let mut names = Vec::new();
+            let mut values = Vec::new();
+            let (mut dim, mut seq_len) = (0usize, 0usize);
+
+            for (name, rows) in &input.groups {
+                // A one-channel group takes the separate export when there is one: a model
+                // whose channel pooling short-circuits at a single channel traces to a
+                // different graph, so reusing the multi-channel one would quietly compute
+                // something else.  Without that export, the main graph is all there is.
+                let l = match single.as_mut() {
+                    Some(s) if rows.len() == 1 => s,
+                    _ => &mut *many,
+                };
+                let (tail, vals) =
+                    run_batched(input, batch, done, total, progress, |start, take| {
+                        let bindings = bind_group(&l.graph, input, rows, start, take)?;
+                        let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
+                            .map(|(n, b)| (n.as_str(), borrow(b))).collect();
+                        l.model.run_bound(&refs, out_name(&l.graph))
+                    })?;
+
+                // `[windows, tokens, dim]` → one `[windows · tokens, dim]` sequence.
+                let (t, d) = match tail.as_slice() {
+                    [t, d] => (*t, *d),
+                    other  => bail!("group \"{name}\": expected a [windows, tokens, dim] \
+                                     output, got a row shape of {other:?}"),
+                };
+                let len = input.n * t;
+                if seq_len != 0 && (len != seq_len || d != dim) {
+                    bail!("group \"{name}\" produced {len}×{d} embeddings but an earlier \
+                           group produced {seq_len}×{dim} — the groups must agree");
+                }
+                (dim, seq_len) = (d, len);
+                names.push(name.clone());
+                values.push(vals);
+            }
+            Ok(Flow::Groups { names, dim, seq_len, values })
+        }
+
+        LoadedStage::Sequence(l) => {
+            let Flow::Groups { names, dim, seq_len, values } = flow else {
+                bail!("a sequence stage needs per-group embeddings from the stage before it");
+            };
+            // `[1, groups, seq_len, dim]`, groups in manifest order — one call over the
+            // whole recording, never batched.
+            let g = names.len();
+            let mut data = Vec::with_capacity(g * seq_len * dim);
+            for v in &values {
+                data.extend_from_slice(v);
+            }
+            let shape = vec![1, g, seq_len, dim];
+            let mask_shape = vec![1, g, seq_len];
+            let bindings = bind_sequence(&l.graph, shape, data, mask_shape)?;
+            let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
+                .map(|(n, b)| (n.as_str(), borrow(b))).collect();
+            let (oshape, values) = l.model.run_bound(&refs, out_name(&l.graph))
+                .context("running the sequence head")?;
+
+            *done = (*done + input.n).min(total);
+            progress(*done, total);
+            // Leading axis is the batch of 1; rows are the token axis.
+            let tail: Vec<usize> = oshape.iter().skip(2).copied().collect();
+            Ok(Flow::Rows { tail, values })
+        }
+    }
+}
+
+/// Drive `call` over batches of windows, concatenating the outputs and checking that every
+/// batch agreed on the shape of one row.
+fn run_batched(
+    input:    &ModelInput,
+    batch:    usize,
+    done:     &mut usize,
+    total:    usize,
+    progress: &mut dyn FnMut(usize, usize),
+    mut call: impl FnMut(usize, usize) -> Result<(Vec<usize>, Vec<f32>)>,
+) -> Result<(Vec<usize>, Vec<f32>)> {
+    let mut values: Vec<f32> = Vec::new();
+    let mut tail: Vec<usize> = Vec::new();
+    let mut at = 0usize;
+
+    while at < input.n {
+        let take = batch.min(input.n - at);
+        let (oshape, vals) = call(at, take)
+            .with_context(|| format!("running windows {at}..{}", at + take))?;
+
+        // Drop the leading (window) axis: what remains describes one row.
+        let this: Vec<usize> = oshape.iter().skip(1).copied().collect();
+        if tail.is_empty() { tail = this; }
+        else if tail != this {
+            bail!("the model changed its output shape between batches: {tail:?} vs {this:?}");
+        }
+        values.extend(vals);
+        at += take;
+        *done = (*done + take).min(total);
+        progress(*done, total);
+    }
+    Ok((tail, values))
+}
+
+/// Bind a whole-tensor stage: each binding takes either the full concatenated block or one
+/// named group's rows, per [`InputBinding::group`].
+fn bind_windows(
+    graph: &GraphRef,
+    input: &ModelInput,
+    start: usize,
+    take:  usize,
+) -> Result<Vec<(String, OwnedBinding)>> {
+    let by_name: HashMap<&str, &Range<usize>> =
+        input.groups.iter().map(|(n, r)| (n.as_str(), r)).collect();
+
+    graph.inputs.iter().map(|b| {
+        let rows = match &b.group {
+            None => 0..input.tensor.shape.get(1).copied().unwrap_or(0),
+            Some(g) => (*by_name.get(g.as_str())
+                .with_context(|| format!("binding names group \"{g}\", which the contract \
+                                          did not produce"))?).clone(),
+        };
+        Ok((b.name.clone(), owned_binding(b, input, &rows, start, take)))
+    }).collect()
+}
+
+/// Bind a per-group stage to one specific group's rows.
+fn bind_group(
+    graph: &GraphRef,
+    input: &ModelInput,
+    rows:  &Range<usize>,
+    start: usize,
+    take:  usize,
+) -> Result<Vec<(String, OwnedBinding)>> {
+    Ok(graph.inputs.iter()
+        .map(|b| (b.name.clone(), owned_binding(b, input, rows, start, take)))
+        .collect())
+}
+
+/// Bind the sequence head: the stacked embeddings, plus an all-real mask.
+fn bind_sequence(
+    graph:      &GraphRef,
+    shape:      Vec<usize>,
+    data:       Vec<f32>,
+    mask_shape: Vec<usize>,
+) -> Result<Vec<(String, OwnedBinding)>> {
+    let mut out = Vec::with_capacity(graph.inputs.len());
+    let mut data = Some(data);
+    for b in &graph.inputs {
+        let bound = match b.role {
+            InputRole::Data => OwnedBinding::F32 {
+                shape: shape.clone(),
+                data:  data.take().context("a sequence stage binds exactly one data input")?,
+            },
+            // Every embedding here is real: a recording that reached this stage satisfied
+            // every group, and groups are sized from what they matched, so nothing is
+            // padding.  `padding_is_true` still decides which constant says so.
+            InputRole::Mask { padding_is_true } =>
+                mask_binding(b.dtype, mask_shape.clone(),
+                             mask_shape.iter().product(), |_| !padding_is_true),
+        };
+        out.push((b.name.clone(), bound));
+    }
+    Ok(out)
+}
+
+/// A binding that owns its data, so it can outlive the borrow list built for `run_bound`.
+enum OwnedBinding {
+    Tensor(Tensor),
+    F32 { shape: Vec<usize>, data: Vec<f32> },
+    Bool { shape: Vec<usize>, data: Vec<bool> },
+}
+
+fn borrow(b: &OwnedBinding) -> Binding<'_> {
+    match b {
+        OwnedBinding::Tensor(t) => Binding::Tensor(t),
+        OwnedBinding::F32 { shape, data } =>
+            Binding::F32 { shape: shape.as_slice(), data: data.as_slice() },
+        OwnedBinding::Bool { shape, data } =>
+            Binding::Bool { shape: shape.as_slice(), data: data.as_slice() },
+    }
+}
+
+fn out_name(graph: &GraphRef) -> Option<&str> {
+    Some(graph.output.as_str()).filter(|s| !s.is_empty())
+}
+
+/// Build one binding's value for a batch of windows over `rows`.
+fn owned_binding(
+    b:     &InputBinding,
+    input: &ModelInput,
+    rows:  &Range<usize>,
+    start: usize,
+    take:  usize,
+) -> OwnedBinding {
+    match b.role {
+        InputRole::Data => OwnedBinding::Tensor(slice_rows(input, rows, start, take)),
+        // Per-row validity, repeated for every window in the batch.  Our mask is
+        // `true = real`; a graph exported from a PyTorch `key_padding_mask` wants the
+        // opposite, and `padding_is_true` is what keeps the two straight.
+        InputRole::Mask { padding_is_true } => {
+            let real: Vec<bool> = rows.clone()
+                .map(|r| input.channel_mask.get(r).copied().unwrap_or(false)).collect();
+            let n = take * real.len();
+            mask_binding(b.dtype, vec![take, real.len()], n,
+                         |i| real[i % real.len()] != padding_is_true)
+        }
+    }
+}
+
+/// A mask in whichever element type the graph declared.
+fn mask_binding(
+    dtype: BindDtype,
+    shape: Vec<usize>,
+    n:     usize,
+    value: impl Fn(usize) -> bool,
+) -> OwnedBinding {
+    match dtype {
+        BindDtype::Bool => OwnedBinding::Bool {
+            shape, data: (0..n).map(value).collect() },
+        BindDtype::F32 => OwnedBinding::F32 {
+            shape, data: (0..n).map(|i| if value(i) { 1.0 } else { 0.0 }).collect() },
+    }
+}
+
+/// Take `take` windows starting at `start`, narrowed to `rows` on the channel axis — the
+/// batch slice a stage actually feeds.  Row-major `[N, C, inner…]`, so one window's row is
+/// one contiguous run.
+///
+/// Slicing straight out of the concatenated tensor (rather than materialising a whole
+/// group first) is what keeps peak memory proportional to the batch instead of the night.
+fn slice_rows(input: &ModelInput, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
+    let shape = &input.tensor.shape;
+    let c     = shape.get(1).copied().unwrap_or(0);
+    let inner = shape[2..].iter().product::<usize>();
+    let take  = take.min(input.n.saturating_sub(start));
+
+    let mut out_shape = shape.clone();
+    if out_shape.len() > 1 {
+        out_shape[0] = take;
+        out_shape[1] = rows.len();
+    }
+
+    let gather = |get: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        let mut v = Vec::with_capacity(take * rows.len() * inner);
+        for w in start..start + take {
+            for r in rows.clone() {
+                let base = (w * c + r) * inner;
+                v.extend((0..inner).map(|k| get(base + k)));
+            }
+        }
+        v
+    };
+    let data = match &input.tensor.data {
+        TensorData::F32(src) => TensorData::F32(gather(&|i| src[i])),
+        // Re-cast rather than reinterpret: the bits round-trip exactly because they came
+        // from an f16 to begin with.
+        TensorData::F16(src) => TensorData::F16(
+            gather(&|i| super::f16_to_f32(src[i])).into_iter().map(super::f16_bits).collect()),
+    };
+    Tensor { shape: out_shape, data }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::Normalize;
+    use crate::infer::graphs::{mean_classifier_bytes, two_input_bytes};
+    use crate::infer::manifest::{ChannelSelect, GroupSpec, InputSpec, OnMissing,
+                                 OutputKind, OutputSpec, MANIFEST_VERSION};
+    use crate::infer::tensorize::{Applied, ChannelRef, Recording};
+    use crate::infer::{tensorize, Dtype, TensorData};
+    use crate::signal::ChannelKind;
+
+    /// Load a pipeline whose graphs come from memory rather than disk, keyed by the
+    /// manifest's file names (empty = the single v1 graph).
+    fn pipeline(m: &ModelManifest, graphs: &[(&str, Vec<u8>)]) -> Pipeline {
+        Pipeline::load_with(m, |file| {
+            let bytes = graphs.iter().find(|(n, _)| *n == file)
+                .unwrap_or_else(|| panic!("no graph for \"{file}\""));
+            OnnxModel::from_bytes(&bytes.1)
+        }).expect("pipeline loads")
+    }
+
+    /// Slicing a batch out of the window axis keeps the trailing axes intact.
+    #[test]
+    fn slice_rows_takes_a_contiguous_batch() {
+        let input = ModelInput {
+            tensor: Tensor { shape: vec![4, 2, 3],
+                             data: TensorData::F32((0..24).map(|i| i as f32).collect()) },
+            n: 4, valid_len: vec![3; 4], channel_mask: vec![true; 2],
+            row_source: vec![Some("a".into()), Some("b".into())],
+            groups: vec![("g".into(), 0..2)], starts: vec![0, 3, 6, 9],
+            sfreq: 1.0, adaptations: Vec::new(),
+        };
+        let s = slice_rows(&input, &(0..2), 1, 2);
+        assert_eq!(s.shape, vec![2, 2, 3]);
+        assert_eq!(s.data.as_f32().unwrap(), &(6..18).map(|i| i as f32).collect::<Vec<_>>()[..]);
+
+        // A batch running past the end is clamped, not panicking.
+        let s = slice_rows(&input, &(0..2), 3, 8);
+        assert_eq!(s.shape, vec![1, 2, 3]);
+        assert_eq!(s.data.as_f32().unwrap(), &[18.0, 19.0, 20.0, 21.0, 22.0, 23.0]);
+
+        // Narrowing to one row picks that row out of every window.
+        let s = slice_rows(&input, &(1..2), 0, 2);
+        assert_eq!(s.shape, vec![2, 1, 3]);
+        assert_eq!(s.data.as_f32().unwrap(), &[3.0, 4.0, 5.0, 9.0, 10.0, 11.0]);
+    }
+
+    /// Channels whose per-window means make the winning class obvious: three "classes"
+    /// (rows), each dominant in a different window.
+    fn staged_channels() -> Vec<Vec<f32>> {
+        let hot = [ [9.0f32, 9.0, 9.0, 9.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0] ];
+        let mut rows = vec![Vec::new(); 3];
+        for w in 0..3 {
+            for (r, row) in rows.iter_mut().enumerate() {
+                row.extend_from_slice(&hot[(r + 3 - w) % 3]);
+            }
+        }
+        rows
+    }
+
+    fn class_manifest(sfreq: f32, multi: bool) -> ModelManifest {
+        let sel = |k| ChannelSelect::Kinds { kinds: vec![k] };
+        let groups = if multi {
+            vec![
+                GroupSpec { name: "a".into(), count: Some(3), select: sel(ChannelKind::Eeg),
+                            on_missing: OnMissing::Pad, input_name: "a".into() },
+                GroupSpec { name: "b".into(), count: Some(3), select: sel(ChannelKind::Ecg),
+                            on_missing: OnMissing::Pad, input_name: "b".into() },
+            ]
+        } else {
+            vec![GroupSpec { name: "a".into(), count: Some(3), select: sel(ChannelKind::Eeg),
+                             on_missing: OnMissing::Pad, input_name: String::new() }]
+        };
+        ModelManifest {
+            version: MANIFEST_VERSION,
+            name:    "mean-classifier".into(),
+            input:   InputSpec { sfreq_hz: sfreq, window_s: 1.0, hop_s: 1.0, pad_last: false,
+                                 patch: None, normalize: Normalize::Off, clamp: Some(16.0),
+                                 dtype: Dtype::F32, input_name: String::new(),
+                                 ..InputSpec::default() },
+            groups,
+            stages:  Vec::new(),
+            output:  OutputSpec { kind: OutputKind::Logits, dim: 3,
+                                  labels: ["W", "N", "R"].iter().map(|s| s.to_string()).collect(),
+                                  output_name: String::new(), span_s: None },
+        }
+    }
+
+    fn staged_input(m: &ModelManifest, multi: bool) -> (Vec<Vec<f32>>, ModelInput) {
+        let a = staged_channels();
+        let b: Vec<Vec<f32>> = vec![vec![1.0; 12], vec![0.0; 12], vec![0.0; 12]];
+        let data: Vec<Vec<f32>> = if multi { a.iter().chain(&b).cloned().collect() } else { a };
+        let names = ["a0", "a1", "a2", "b0", "b1", "b2"];
+        let refs: Vec<ChannelRef<'_>> = data.iter().enumerate().map(|(i, s)| ChannelRef {
+            name: names[i],
+            kind: if i < 3 { ChannelKind::Eeg } else { ChannelKind::Ecg },
+            samples: s,
+        }).collect();
+        let rec = Recording { channels: &refs, sfreq: 4.0, applied: Applied::default() };
+        let input = tensorize(&rec, m).expect("recording meets the contract");
+        (data.clone(), input)
+    }
+
+    /// **The v1 path, end to end**: channels → tensorize → run a real ONNX model → decode
+    /// to labelled, wall-clock-anchored predictions.  A manifest naming no stages must keep
+    /// working exactly as it did before pipelines existed.
+    #[test]
+    fn v1_manifest_scores_a_recording_end_to_end() {
+        let m = class_manifest(4.0, false);
+        let (_d, input) = staged_input(&m, false);
+        assert_eq!(input.tensor.shape, vec![3, 3, 4]);
+
+        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+        let mut seen = Vec::new();
+        let preds = p.run(&input, DEFAULT_BATCH, &mut |d, t| seen.push((d, t)))
+            .expect("scores");
+
+        assert_eq!(preds.len(), 3);
+        assert_eq!(preds.items.iter().map(|p| p.label(&preds.labels)).collect::<Vec<_>>(),
+                   vec!["W", "N", "R"]);
+        assert_eq!((preds.items[0].start_s, preds.items[0].end_s), (0.0, 1.0));
+        assert_eq!((preds.items[2].start_s, preds.items[2].end_s), (2.0, 3.0));
+        assert!(preds.items[0].score > 0.99, "score {}", preds.items[0].score);
+        assert!((preds.items[0].probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert_eq!(seen.last(), Some(&(3, 3)), "progress reports completion");
+    }
+
+    /// Batching must not change the answer — the whole point of it being an execution
+    /// detail.  Feeding one window at a time gives identical predictions.
+    #[test]
+    fn batching_does_not_change_the_result() {
+        let m = class_manifest(4.0, false);
+        let (_d, input) = staged_input(&m, false);
+        let run = |batch| {
+            let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+            p.run(&input, batch, &mut |_, _| {}).unwrap()
+        };
+        let all = run(64);
+        assert_eq!(all, run(1));
+        assert_eq!(all, run(2), "the batch boundary is genuinely exercised");
+    }
+
+    /// **The claim behind the deleted padding workaround.**  A previous version padded
+    /// every batch to a fixed width because a short final batch was believed to *hang*
+    /// ONNX Runtime.  It does not: a graph with a symbolic batch axis accepts a different
+    /// shape on each call and returns.  This test fails by timing out if that ever regresses.
+    #[test]
+    fn a_session_accepts_a_changing_batch_shape() {
+        let mut model = OnnxModel::from_bytes(&mean_classifier_bytes(3, 4)).unwrap();
+        let mut last = Vec::new();
+        for n in [4usize, 1, 7, 2, 1, 5] {
+            let t = Tensor { shape: vec![n, 3, 4],
+                             data: TensorData::F32(vec![1.0; n * 3 * 4]) };
+            let (shape, vals) = model.run_f32("x", &t)
+                .unwrap_or_else(|e| panic!("batch of {n} failed: {e:#}"));
+            assert_eq!(shape, vec![n, 3], "batch of {n}");
+            assert_eq!(vals.len(), n * 3);
+            last = vals;
+        }
+        // And the values are still right after all that reshaping.
+        assert!(last.iter().all(|v| (v - 1.0).abs() < 1e-6), "{last:?}");
+    }
+
+    /// A v1 multimodal graph takes one tensor per group in a **single** call — the runner
+    /// binds each group's rows to its own named input.
+    #[test]
+    fn v1_multi_input_graph_gets_one_tensor_per_group() {
+        let m = class_manifest(4.0, true);
+        assert!(m.is_multi_input());
+        let (_d, input) = staged_input(&m, true);
+        assert_eq!(input.tensor.shape, vec![3, 6, 4]);
+        assert_eq!(input.group_rows("b"), Some(3..6));
+
+        let mut p = pipeline(&m, &[("", two_input_bytes(3, 4))]);
+        let preds = p.run(&input, DEFAULT_BATCH, &mut |_, _| {}).unwrap();
+        assert_eq!(preds.items.iter().map(|p| p.label(&preds.labels)).collect::<Vec<_>>(),
+                   vec!["W", "N", "R"]);
+    }
+
+    /// A manifest naming an output the graph does not have fails with a clear message
+    /// rather than silently reading a different tensor.
+    #[test]
+    fn unknown_output_name_errors() {
+        let mut m = class_manifest(4.0, false);
+        m.output.output_name = "not_a_real_output".into();
+        let (_d, input) = staged_input(&m, false);
+        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+        let err = p.run(&input, DEFAULT_BATCH, &mut |_, _| {}).unwrap_err();
+        assert!(format!("{err:#}").contains("not_a_real_output"), "{err:#}");
+    }
+}

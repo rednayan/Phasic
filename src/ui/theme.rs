@@ -148,6 +148,20 @@ pub struct Palette {
     /// Thumb lights up in `structure` on hover/drag.
     pub scroll_thumb_hover: Color32,
     pub scroll_thumb_disabled: Color32,
+
+    /// Qualitative series colours — for a *categorical* track where each class needs to be
+    /// told apart from its neighbours (a hypnogram's sleep stages, a model's classes).
+    /// Every other colour here is semantic; these carry no meaning beyond "different".
+    ///
+    /// Six hues, ordered so adjacent entries stay distinguishable, and kept at similar
+    /// lightness within a ground so no class looks more important than another.  Read
+    /// through [`categorical`], which wraps for indices past the end.
+    pub cat_0: Color32,
+    pub cat_1: Color32,
+    pub cat_2: Color32,
+    pub cat_3: Color32,
+    pub cat_4: Color32,
+    pub cat_5: Color32,
 }
 
 /// **Bench** — the warm-light ground (default).  Optimised for figure export and
@@ -209,6 +223,15 @@ pub const BENCH: Palette = Palette {
     scroll_thumb:          Color32::from_rgb(0xC9, 0xC2, 0xB2),
     scroll_thumb_hover:    Color32::from_rgb(0x1B, 0x3A, 0x4B),
     scroll_thumb_disabled: Color32::from_rgb(0xDD, 0xD9, 0xCF),
+
+    // Qualitative series — muted, ink-like on the warm ground, so a dense track reads as
+    // a chart rather than a set of highlighter stripes.
+    cat_0: Color32::from_rgb(0x2E, 0x5E, 0x77),   // deep teal-blue
+    cat_1: Color32::from_rgb(0xB5, 0x7A, 0x2E),   // ochre
+    cat_2: Color32::from_rgb(0x5B, 0x7A, 0x3A),   // olive
+    cat_3: Color32::from_rgb(0x8E, 0x44, 0x5B),   // maroon
+    cat_4: Color32::from_rgb(0x55, 0x4A, 0x82),   // indigo
+    cat_5: Color32::from_rgb(0x2F, 0x7D, 0x76),   // pine
 };
 
 /// **Console** — the cool-dark ground.  Optimised for a long session in a dim
@@ -271,6 +294,15 @@ pub const CONSOLE: Palette = Palette {
     scroll_thumb:          Color32::from_rgb(0x3B, 0x45, 0x4D),
     scroll_thumb_hover:    Color32::from_rgb(0x7F, 0xB2, 0xC9),
     scroll_thumb_disabled: Color32::from_rgb(0x23, 0x2B, 0x31),
+
+    // Same six hues lifted for the dark ground — brighter and slightly desaturated so they
+    // sit on `surface` without glowing.
+    cat_0: Color32::from_rgb(0x6E, 0xA8, 0xC7),   // deep teal-blue
+    cat_1: Color32::from_rgb(0xE0, 0xA4, 0x58),   // ochre
+    cat_2: Color32::from_rgb(0x9C, 0xC2, 0x60),   // olive
+    cat_3: Color32::from_rgb(0xD8, 0x7E, 0x99),   // maroon
+    cat_4: Color32::from_rgb(0x9E, 0x92, 0xD4),   // indigo
+    cat_5: Color32::from_rgb(0x5F, 0xC0, 0xB4),   // pine
 };
 
 // ── Active palette ───────────────────────────────────────────────────────────
@@ -347,7 +379,19 @@ tokens!(
     grid, baseline, separator, tick, tick_label, unit_label, cursor,
     annotation, annotation_fill, crop_edge, crop_dim,
     scroll_track, scroll_thumb, scroll_thumb_hover, scroll_thumb_disabled,
+    cat_0, cat_1, cat_2, cat_3, cat_4, cat_5,
 );
+
+/// The `i`-th qualitative series colour, wrapping past the last.  Use for anything keyed by
+/// *class* rather than by meaning — a prediction track's stages, a legend's swatches.
+///
+/// Wrapping means two classes 6 apart share a colour; that is the honest failure mode for a
+/// categorical scale, and a track with more than six classes should be showing a legend
+/// anyway.
+pub fn categorical(i: usize) -> Color32 {
+    let p = palette();
+    [p.cat_0, p.cat_1, p.cat_2, p.cat_3, p.cat_4, p.cat_5][i % 6]
+}
 
 // ── Spacing & sizing (dense) ─────────────────────────────────────────────────
 pub mod space {

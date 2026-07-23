@@ -10,10 +10,14 @@
 //! decode / UI) is type-agnostic.
 
 mod resample;
-pub use resample::{resample, resample_poly};
+pub use resample::{resample, resample_poly, resample_with, resampled_len, resampled_len_with,
+                   ResampleMethod};
 
 pub mod spectrum;
 pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
+
+pub mod normalize;
+pub use normalize::Normalize;
 
 pub mod epoch;
 

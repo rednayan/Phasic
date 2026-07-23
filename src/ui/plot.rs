@@ -17,6 +17,17 @@ pub struct PlotMarker<'a> {
     pub selected: bool,
 }
 
+/// One classified span of a model's prediction track (a hypnogram bar).  Unlike
+/// [`PlotMarker`] these tile the timeline edge-to-edge and each carries its own colour
+/// index, so they get their own lane rather than sharing the annotation overlay.
+pub struct PredSpan<'a> {
+    pub start_s: f64,
+    pub end_s: f64,
+    /// Class index — drives the colour via [`theme::categorical`].
+    pub class: usize,
+    pub label: &'a str,
+}
+
 /// Everything one plot needs for a frame.  Assembled in `App::update` before the
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
@@ -48,6 +59,12 @@ pub struct PlotState<'a> {
     /// every group is normalised to a row, so a single bar still describes them all.
     pub scale_label: &'a str,
     pub annotations: &'a [PlotMarker<'a>],
+    /// Model predictions to draw in their own lane below the traces.  **Empty is the
+    /// normal case** and costs the lane no height at all, so every recording that has
+    /// never been scored lays out exactly as it did before the lane existed.
+    pub predictions: &'a [PredSpan<'a>],
+    /// Gutter caption for the prediction lane — the model that produced it.
+    pub prediction_label: &'a str,
     /// What a plot-body drag does (annotate span / crop select / pan).
     pub mode: super::PlotMode,
     /// Onset of the span currently being drag-created, if any (for live preview).
@@ -122,6 +139,8 @@ const LABEL_W: f32 = 76.0;
 const SCROLL_W: f32 = 14.0;
 const AXIS_H: f32 = 26.0;
 const HSCROLL_H: f32 = 14.0;
+/// Height of the prediction lane when one is present (zero when it is not).
+const TRACK_H: f32 = 22.0;
 
 /// Show the plot within an existing `Ui` (fills its available rect).
 pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
@@ -165,10 +184,19 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     let mid_right = full.right() - SCROLL_W;
     let plot_bottom = full.bottom() - if hscroll_on { HSCROLL_H } else { 0.0 };
 
+    // The prediction lane takes height only when there is something to draw, so an
+    // unscored recording lays out byte-for-byte as it did before the lane existed.
+    let track_h = if s.predictions.is_empty() { 0.0 } else { TRACK_H };
+    let track_top = plot_bottom - AXIS_H - track_h;
+
     let labels_rect = egui::Rect::from_min_max(full.min, egui::pos2(mid_left, full.bottom()));
     let chscroll_rect = egui::Rect::from_min_max(egui::pos2(mid_right, full.top()), full.max);
     let plot_rect = egui::Rect::from_min_max(
         egui::pos2(mid_left, full.top()),
+        egui::pos2(mid_right, track_top),
+    );
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(mid_left, track_top),
         egui::pos2(mid_right, plot_bottom - AXIS_H),
     );
     let axis_rect = egui::Rect::from_min_max(
@@ -197,6 +225,25 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     let resp = ui.allocate_rect(content_rect, egui::Sense::click_and_drag());
     let painter = ui.painter_at(content_rect);
     draw_plot(&ctx, &resp, &painter, plot_rect, axis_rect, s, &mut cmd);
+    if track_h > 0.0 {
+        draw_prediction_track(&painter, track_rect, s);
+        // Gutter caption, vertically centred on the lane like the channel names above it.
+        // Elided to the gutter width — a model name is arbitrary text and would otherwise
+        // run under the traces (or, right-aligned, show only its tail).
+        let lp = ui.painter_at(labels_rect);
+        let font = egui::FontId::proportional(theme::text::TICK);
+        let avail = labels_rect.width() - 10.0;
+        let label = elide_to_width(s.prediction_label, avail, |t| {
+            lp.layout_no_wrap(t.to_string(), font.clone(), theme::text_muted()).size().x
+        });
+        lp.text(
+            egui::pos2(labels_rect.right() - 6.0, track_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            font,
+            theme::text_muted(),
+        );
+    }
 
     // ── Channel-label gutter (mapped over the plot rect so names align with
     //    the traces' baselines exactly) ──────────────────────────────────────
@@ -287,8 +334,77 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     cmd
 }
 
+/// Shorten `text` with a trailing ellipsis until it measures no wider than `avail`.
+///
+/// The candidate is measured **with** its ellipsis, so what is measured is what is drawn —
+/// otherwise the glyph pushes the result back over the limit it was just trimmed to fit.
+///
+/// `measure` is injected rather than taken from a painter so this is testable: an earlier
+/// version looped forever on any label wider than the gutter, because it removed the
+/// previous round's ellipsis *after* the `pop` that had already removed it — so the string
+/// oscillated between two lengths instead of shrinking, and froze the render thread the
+/// moment a prediction track appeared.  Here the character vector shrinks every iteration,
+/// so termination is structural rather than something to get right.
+fn elide_to_width(text: &str, avail: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(text) <= avail {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().copied().chain(['…']).collect();
+        if measure(&candidate) <= avail {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
 /// Draw the traces, grid, axis, cursor, and annotations into `plot_rect` /
 /// `axis_rect`, and translate pointer interaction on `resp` into commands.
+/// Draw the prediction lane: one filled bar per classified span, edge to edge, coloured by
+/// class, with the class name written in where the bar is wide enough to hold it.
+///
+/// Deliberately *not* the annotation overlay's style — these tile the whole timeline rather
+/// than marking instants, so they read as a track (a hypnogram) rather than as clutter over
+/// the traces.  Spans outside the view are skipped; a span straddling an edge is clipped to
+/// it, so a bar wider than the screen still fills the lane.
+fn draw_prediction_track(painter: &egui::Painter, rect: egui::Rect, s: &PlotState<'_>) {
+    let (x0, x1) = (s.view_x0, s.view_x0 + s.view_width);
+    if x1 <= x0 { return; }
+    let pw = rect.width() as f64;
+    let to_px = |t: f64| -> f32 { (rect.left() as f64 + (t - x0) / (x1 - x0) * pw) as f32 };
+
+    painter.rect_filled(rect, 0.0, theme::axis_bg());
+    let font = egui::FontId::proportional(theme::text::TICK);
+    // Inset so consecutive bars read as separate blocks rather than one continuous band.
+    let (top, bot) = (rect.top() + 2.0, rect.bottom() - 2.0);
+
+    for p in s.predictions {
+        if p.end_s < x0 || p.start_s > x1 { continue; }
+        let (l, r) = (to_px(p.start_s.max(x0)), to_px(p.end_s.min(x1)));
+        if r <= l { continue; }
+        let bar = egui::Rect::from_min_max(egui::pos2(l, top), egui::pos2(r, bot));
+        let color = theme::categorical(p.class);
+        painter.rect_filled(bar, 1.0, color);
+
+        // Only label a bar that can actually hold the text — a dense track otherwise turns
+        // into overlapping glyph soup.
+        let galley = painter.layout_no_wrap(p.label.to_string(), font.clone(), theme::on_accent());
+        if galley.size().x + 6.0 <= bar.width() {
+            painter.galley(
+                egui::pos2(bar.center().x - galley.size().x / 2.0,
+                           bar.center().y - galley.size().y / 2.0),
+                galley, theme::on_accent());
+        }
+    }
+    // Hairline separating the lane from the traces above it.
+    painter.line_segment(
+        [egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), rect.top())],
+        egui::Stroke::new(theme::BORDER_W, theme::border()),
+    );
+}
+
 fn draw_plot(
     ctx: &egui::Context,
     resp: &egui::Response,
@@ -1142,5 +1258,65 @@ fn draw_h_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd:
         let new_x0 = (s.view_x0 + dx / rect.width() as f64 * s.duration_s)
             .clamp(0.0, (s.duration_s - s.view_width).max(0.0));
         cmd.new_view_x0 = Some(new_x0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elide_to_width;
+
+    /// A stand-in for the painter's text layout: every character is 10 units wide, and the
+    /// ellipsis counts as one.  Proportional enough to exercise the logic without a
+    /// font stack.
+    fn measure(t: &str) -> f32 { t.chars().count() as f32 * 10.0 }
+
+    /// **The freeze.**  A label wider than its gutter must terminate — an earlier version
+    /// oscillated between two lengths forever and hung the render thread as soon as an
+    /// inference result appeared.  This test hangs rather than fails if that returns,
+    /// which is the honest signal: an infinite loop is not a wrong answer, it is no answer.
+    #[test]
+    fn a_label_wider_than_the_gutter_terminates() {
+        let got = elide_to_width("SleepFM-clinical sleep staging", 66.0, measure);
+        assert!(measure(&got) <= 66.0, "{got:?} is still too wide");
+        assert!(got.ends_with('…'), "a trimmed label must say it was trimmed: {got:?}");
+        // 66 units fits 6 glyphs at 10 apiece, and the ellipsis is one of them.
+        assert_eq!(got, "Sleep…");
+    }
+
+    /// A label that already fits is returned untouched — no gratuitous ellipsis.
+    #[test]
+    fn a_label_that_fits_is_left_alone() {
+        assert_eq!(elide_to_width("Demo", 100.0, measure), "Demo");
+        // Exactly at the limit still fits.
+        assert_eq!(elide_to_width("Demo", 40.0, measure), "Demo");
+    }
+
+    /// Degenerate widths must not loop or panic: with no room for even one glyph the
+    /// answer is nothing at all.
+    #[test]
+    fn no_room_yields_an_empty_label() {
+        assert_eq!(elide_to_width("anything", 0.0, measure), "");
+        assert_eq!(elide_to_width("anything", -5.0, measure), "");
+        assert_eq!(elide_to_width("", 0.0, measure), "");
+    }
+
+    /// Multi-byte characters are popped as characters, not bytes — popping a byte would
+    /// panic on a char boundary.
+    #[test]
+    fn multibyte_labels_are_trimmed_by_character() {
+        let got = elide_to_width("Ééé—né staging", 55.0, measure);
+        assert!(measure(&got) <= 55.0, "{got:?}");
+        assert_eq!(got, "Ééé—…");
+    }
+
+    /// Whatever the width, the result always fits and always terminates.
+    #[test]
+    fn every_width_terminates_and_fits() {
+        for avail in 0..40 {
+            let avail = avail as f32 * 5.0;
+            let got = elide_to_width("a moderately long model name", avail, measure);
+            assert!(measure(&got) <= avail || got.is_empty(),
+                    "avail {avail}: {got:?} does not fit");
+        }
     }
 }

@@ -1,0 +1,135 @@
+//! Hand-built ONNX graphs — a tiny protobuf writer and the models built with it.
+//!
+//! These exist so the runtime tests need no fixture files and CI stays offline: a few
+//! hundred bytes of hand-assembled protobuf is a *real* ONNX model that ONNX Runtime will
+//! load and execute, which is exactly what is needed to test the loader, the tensor
+//! binding and the pipeline without shipping a trained network.
+//!
+//! Test-only by construction — nothing here is a model anyone should score a recording
+//! with, and the module is gated so it cannot become one by accident.
+
+
+// ── Minimal protobuf encoder.  Field numbers are from `onnx.proto`. ──
+
+fn varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 { out.push(b | 0x80); } else { out.push(b); break; }
+    }
+}
+fn key(field: u32, wire: u8, out: &mut Vec<u8>) { varint(((field << 3) | wire as u32) as u64, out); }
+fn pb_varint(field: u32, v: u64, out: &mut Vec<u8>) { key(field, 0, out); varint(v, out); }
+fn pb_bytes(field: u32, b: &[u8], out: &mut Vec<u8>) {
+    key(field, 2, out); varint(b.len() as u64, out); out.extend_from_slice(b);
+}
+fn pb_str(field: u32, s: &str, out: &mut Vec<u8>) { pb_bytes(field, s.as_bytes(), out); }
+
+/// One tensor axis: a fixed length, or a symbolic name.  The batch axis must be symbolic —
+/// a fixed `N` would reject every batch after the first.
+#[derive(Clone, Copy)]
+pub(crate) enum Dim { Fixed(i64), Sym(&'static str) }
+
+fn tensor_shape(dims: &[Dim]) -> Vec<u8> {
+    let mut s = Vec::new();
+    for d in dims {
+        let mut dv = Vec::new();
+        match d {
+            Dim::Fixed(v) => pb_varint(1, *v as u64, &mut dv),  // Dimension.dim_value
+            Dim::Sym(n)   => pb_str(2, n, &mut dv),             // Dimension.dim_param
+        }
+        pb_bytes(1, &dv, &mut s);
+    }
+    s
+}
+
+fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
+    let mut tt = Vec::new();
+    pb_varint(1, 1, &mut tt);                        // Tensor.elem_type = FLOAT(1)
+    pb_bytes(2, &tensor_shape(dims), &mut tt);       // Tensor.shape
+    let mut t = Vec::new();
+    pb_bytes(1, &tt, &mut t);                        // TypeProto.tensor_type
+    let mut v = Vec::new();
+    pb_str(1, name, &mut v);                         // ValueInfoProto.name
+    pb_bytes(2, &t, &mut v);                         // ValueInfoProto.type
+    v
+}
+
+/// An `AttributeProto` holding a list of ints (e.g. `axes = [2]`).
+fn attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(1, name, &mut a);                         // AttributeProto.name
+    for &v in vals { pb_varint(8, v as u64, &mut a); }  // .ints (repeated)
+    pb_varint(20, 7, &mut a);                        // .type = INTS
+    a
+}
+
+/// An `AttributeProto` holding a single int (e.g. `keepdims = 0`).
+fn attr_int(name: &str, val: i64) -> Vec<u8> {
+    let mut a = Vec::new();
+    pb_str(1, name, &mut a);
+    pb_varint(3, val as u64, &mut a);                // .i
+    pb_varint(20, 2, &mut a);                        // .type = INT
+    a
+}
+
+/// A single-input, single-output node.
+fn node1(op: &str, src: &str, dst: &str, attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut n = Vec::new();
+    pb_str(1, src, &mut n);                          // NodeProto.input
+    pb_str(2, dst, &mut n);                          // NodeProto.output
+    pb_str(4, op, &mut n);                           // NodeProto.op_type
+    for a in attrs { pb_bytes(5, a, &mut n); }       // NodeProto.attribute
+    n
+}
+
+/// Assemble a `ModelProto` from finished node/input/output blocks.
+fn model(nodes: Vec<Vec<u8>>, inputs: Vec<Vec<u8>>, outputs: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut graph = Vec::new();
+    for n in &nodes { pb_bytes(1, n, &mut graph); }      // GraphProto.node
+    pb_str(2, "m", &mut graph);                          // GraphProto.name
+    for i in &inputs  { pb_bytes(11, i, &mut graph); }   // GraphProto.input
+    for o in &outputs { pb_bytes(12, o, &mut graph); }   // GraphProto.output
+    let mut opset = Vec::new();
+    pb_varint(2, 13, &mut opset);                        // opset 13: ReduceMean takes
+                                                         // `axes` as an attribute
+    let mut m = Vec::new();
+    pb_varint(1, 7, &mut m);                             // ModelProto.ir_version
+    pb_bytes(8, &opset, &mut m);                         // .opset_import
+    pb_bytes(7, &graph, &mut m);                         // .graph
+    m
+}
+
+/// The simplest valid model: `Identity`, input `x` → output `y`.
+pub(crate) fn identity_bytes(dims: &[i64]) -> Vec<u8> {
+    let dims: Vec<Dim> = dims.iter().map(|&d| Dim::Fixed(d)).collect();
+    model(vec![node1("Identity", "x", "y", &[])],
+          vec![value_info("x", &dims)], vec![value_info("y", &dims)])
+}
+
+/// A `[N,C,T] → ReduceMean → [N,C]` classifier without the `Abs`, so a test can predict the
+/// output by hand from signed input.
+pub(crate) fn mean_classifier_bytes(channels: i64, time: i64) -> Vec<u8> {
+    let inp = [Dim::Sym("N"), Dim::Fixed(channels), Dim::Fixed(time)];
+    let out = [Dim::Sym("N"), Dim::Fixed(channels)];
+    model(vec![node1("ReduceMean", "x", "y",
+                     &[attr_ints("axes", &[2]), attr_int("keepdims", 0)])],
+          vec![value_info("x", &inp)], vec![value_info("y", &out)])
+}
+
+/// Two `[N,C,T]` inputs, each reduced over time then summed — stands in for a multimodal
+/// graph that takes one tensor per modality.
+pub(crate) fn two_input_bytes(channels: i64, time: i64) -> Vec<u8> {
+    let inp = [Dim::Sym("N"), Dim::Fixed(channels), Dim::Fixed(time)];
+    let out = [Dim::Sym("N"), Dim::Fixed(channels)];
+    let reduce = |src: &str, dst: &str| node1("ReduceMean", src, dst,
+                                              &[attr_ints("axes", &[2]), attr_int("keepdims", 0)]);
+    let mut add = Vec::new();
+    pb_str(1, "ra", &mut add);                       // Add takes two inputs…
+    pb_str(1, "rb", &mut add);
+    pb_str(2, "y", &mut add);
+    pb_str(4, "Add", &mut add);
+    model(vec![reduce("a", "ra"), reduce("b", "rb"), add],
+          vec![value_info("a", &inp), value_info("b", &inp)],
+          vec![value_info("y", &out)])
+}

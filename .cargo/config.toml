@@ -9,6 +9,14 @@
 #
 # Harmless to the default (no-feature) build: it compiles no C++, so these flags
 # are simply unused.  Remove once the vendored liblsl is refreshed / replaced.
+#
+# The `onnx` feature needs no entry here.  On **Linux** it dlopens ONNX Runtime via `ort`'s
+# `load-dynamic`, and no path is set on purpose: the app self-locates the library beside its
+# own binary (a packaged build ships it there), falling back in dev to the vendored
+# `runtime/` dir — run `runtime/fetch.sh` once.  On **Windows / macOS** `ort` downloads and
+# copies the runtime at build time, so there is nothing to point at.  `ORT_DYLIB_PATH` still
+# overrides everywhere.  See `Cargo.toml`'s per-target deps, `src/infer/onnx.rs`, and
+# `runtime/README.md`.
 [env]
 CFLAGS   = "-DPTHREAD_STACK_MIN=16384"
 CXXFLAGS = "-DPTHREAD_STACK_MIN=16384"

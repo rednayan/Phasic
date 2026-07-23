@@ -53,6 +53,10 @@ pub(crate) struct Document {
     /// `false` = manual (frozen scale, adjusted only via the −/+ gain).  Ignored for
     /// finite files (always a fixed scale).  Any gain change flips this to manual;
     /// the live bar's Auto toggle turns it back on.
+    /// Model predictions over this recording, drawn as a track under the traces.  A
+    /// *derived result* like `overview`, not an edit — it is produced by running a model,
+    /// not authored by the user, so it lives here rather than in `Edits`.
+    pub(crate) predictions: Option<super::DocPredictions>,
     pub(crate) live_scale_auto: bool,
     /// Smoothed (EMA) amplitude estimate driving the live auto-range; `None` until the
     /// first live window, and reset when Auto is (re)enabled so it re-fits.
@@ -271,6 +275,7 @@ impl Document {
             group_ema:      Vec::new(),
             ch_meta:        Vec::new(),
             ch_kinds_sig:   0,
+            predictions: None,
             live_scale_auto: true,
             live_scale_ema:  None,
             live_rate:       None,

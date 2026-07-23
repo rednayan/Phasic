@@ -31,6 +31,19 @@ lsl = ["dep:lsl"]
 #   cargo run --features lsl,audio
 audio = ["dep:cpal"]
 
+# In-app model inference (model-inference-plan).  Pulls the `ort` crate (a safe wrapper
+# over ONNX Runtime).  Only the runtime FFI in `infer/{onnx,runner}.rs` is gated; the pure
+# `infer/` manifest / tensorizer / decode layers and their tests compile without it.
+# How the native runtime is obtained differs per platform — see `[dependencies]` below.
+onnx = ["dep:ort"]
+
+# On by default: the runtime is *dlopen'd*, not linked, so this costs no build-time native
+# dependency — only the `ort` Rust crate — and a missing `libonnxruntime.so` is reported
+# clearly at model-load time rather than breaking the build.  Without it the inference pane
+# has no run path at all, so the feature would be invisible in a normal `cargo run`.
+# `cargo build --no-default-features` still gives a completely ort-free binary.
+default = ["onnx"]
+
 [dependencies]
 eframe     = { version = "0.29", features = ["persistence"] }
 rfd        = "0.15"
@@ -61,6 +74,30 @@ lsl        = { version = "0.1", optional = true }
 # Cross-platform audio output for live audio-stream monitoring — optional, behind the
 # `audio` feature (see [features]).
 cpal       = { version = "0.15", optional = true }
+
+# ── ONNX Runtime, per platform ───────────────────────────────────────────────────────
+# `ort` (optional, behind the `onnx` feature) needs the native ONNX Runtime.  How it is
+# obtained genuinely differs by OS, so the dependency is declared per target rather than
+# forcing every platform onto Linux's constraint.
+#
+# **Linux — dlopen a runtime we supply.**  `ort`'s prebuilt binary targets glibc ≥ 2.38, so
+# on an older glibc (e.g. 2.35) it fails to link with `__isoc23_*` undefined.  `load-dynamic`
+# loads the library at *runtime* instead, letting us point at any compatible build — a
+# manylinux `libonnxruntime.so`, which runs on every modern Linux.  Note this also disables
+# `ort`'s build-time download (`load-dynamic` ⇒ `ort-sys/disable-linking`, whose build script
+# returns early and fetches nothing), so the library must be present: run `runtime/fetch.sh`
+# once.  `src/infer/onnx.rs::locate_runtime` finds it there, or beside the binary in a
+# packaged build, or at an explicit `ORT_DYLIB_PATH`.
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "=2.0.0-rc.12", optional = true, features = ["load-dynamic"] }
+
+# **Windows / macOS — nothing to install.**  `ort`'s defaults (`download-binaries` +
+# `copy-dylibs`) fetch a prebuilt ONNX Runtime at build time and copy it next to the
+# executable, which is the first place `locate_runtime` looks.  No glibc baseline to worry
+# about here, so the manual step Linux needs would be pure friction.  Costs network on the
+# first build with the `onnx` feature.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ort = { version = "=2.0.0-rc.12", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"

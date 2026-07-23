@@ -238,6 +238,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_recipe = true;
                                 ui.close_menu();
                             }
+                            if ui
+                                .button(format!("{}  Inference", icon::BRAIN))
+                                .on_hover_text("Score this recording with a model and draw its predictions")
+                                .clicked()
+                            {
+                                cmd.open_infer = true;
+                                ui.close_menu();
+                            }
                         })
                         .response
                         .on_hover_text("Add an analysis view");

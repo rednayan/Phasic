@@ -6,3 +6,6 @@ docs/roadmap/
 .VSCodeCounter
 phasic-design-system.md
 test_files
+# Exported model weights — tens of MB of binaries, reproducible from the upstream
+# checkpoints with `uv run scripts/export_sleepfm.py`.
+models/

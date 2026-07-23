@@ -17,16 +17,161 @@
 
 use std::f64::consts::PI;
 
+use super::{FilterChain, FilterKind, FilterSpec};
+
+/// How the time axis is rebuilt when the rate changes.
+///
+/// Two methods because *fidelity to a reference pipeline* and *signal quality* are
+/// different goals, and a model contract cares about the first.  A model trained on data
+/// prepared one way should be fed data prepared the same way, even where that way is
+/// worse: a systematically different interpolator shifts every sample, and there is then
+/// no way to tell a genuine disagreement with the reference from a resampling artefact.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum ResampleMethod {
+    /// Polyphase FIR (`scipy.signal.resample_poly`).  The better resampler, and the
+    /// default everywhere the choice is ours.
+    #[default]
+    Polyphase,
+    /// Anti-alias low-pass, then plain linear interpolation (`np.interp`).  Reproduces
+    /// the preprocessing of models that were trained that way — SleepFM-clinical's
+    /// `preprocessing.py::resample_signals` is the case this exists for.
+    Linear,
+}
+
 /// Resample `x` from `fs_in` Hz to `fs_out` Hz.  Returns a copy unchanged when the
 /// rates are equal (or either is non-positive).  The rate pair is reduced to an
 /// integer ratio via a best rational approximation, so arbitrary real rates
 /// (e.g. 250 → 128) are handled, not just clean multiples.
 pub fn resample(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
+    resample_with(x, fs_in, fs_out, ResampleMethod::Polyphase)
+}
+
+/// Resample by a named [`ResampleMethod`].  The degenerate cases (equal or non-positive
+/// rates) short-circuit identically for both, so a caller need not special-case them.
+pub fn resample_with(x: &[f64], fs_in: f64, fs_out: f64, method: ResampleMethod) -> Vec<f64> {
     if fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9 {
         return x.to_vec();
     }
-    let (up, down) = rate_ratio(fs_in, fs_out);
-    resample_poly(x, up, down)
+    match method {
+        ResampleMethod::Polyphase => {
+            let (up, down) = rate_ratio(fs_in, fs_out);
+            resample_poly(x, up, down)
+        }
+        ResampleMethod::Linear => resample_linear(x, fs_in, fs_out),
+    }
+}
+
+/// How many samples [`resample`] will return for an `n`-sample input, without doing the
+/// work.  Uses the same rational approximation, so it is exact rather than an estimate —
+/// a validator (`infer::tensorize`) can decide "too short for one window" up front and
+/// never disagree with the resampling that follows.
+pub fn resampled_len(n: usize, fs_in: f64, fs_out: f64) -> usize {
+    resampled_len_with(n, fs_in, fs_out, ResampleMethod::Polyphase)
+}
+
+/// [`resampled_len`] for a named method.  The two methods genuinely differ in output
+/// length — polyphase rounds the rational ratio up, linear truncates a duration — so a
+/// validator must ask about the method it will actually use.
+pub fn resampled_len_with(n: usize, fs_in: f64, fs_out: f64, method: ResampleMethod) -> usize {
+    if fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9 {
+        return n;
+    }
+    match method {
+        ResampleMethod::Polyphase => {
+            let (up, down) = rate_ratio(fs_in, fs_out);
+            let g = gcd(up.max(1), down.max(1));
+            let (up, down) = ((up / g).max(1), (down / g).max(1));
+            if up == 1 && down == 1 || n == 0 {
+                return n;
+            }
+            (n * up).div_ceil(down)
+        }
+        // `int(duration * fs_out)` — truncation, not rounding.
+        ResampleMethod::Linear => (n as f64 / fs_in * fs_out) as usize,
+    }
+}
+
+/// Anti-alias low-pass (only when decimating), then linear interpolation onto a uniform
+/// grid — a transcription of SleepFM-clinical's `preprocessing.py::resample_signals`.
+///
+/// Two details are easy to get subtly wrong and both change every output sample:
+///
+/// - **The output grid is not `i / fs_out`.**  The reference builds it with
+///   `np.linspace(0, duration, num=int(duration·fs_out), endpoint=False)`, whose step is
+///   `duration / n_out`.  That equals `1 / fs_out` only when `duration · fs_out` is a
+///   whole number; otherwise the grid is very slightly stretched, and the drift
+///   accumulates across a night.
+/// - **The low-pass is conditional.**  Upsampling gets no filter at all, matching the
+///   reference (which would otherwise band-limit signal it is about to interpolate).
+fn resample_linear(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
+    if x.is_empty() {
+        return Vec::new();
+    }
+    let duration = x.len() as f64 / fs_in;
+    let n_out = (duration * fs_out) as usize;          // int(): truncate
+    if n_out == 0 {
+        return Vec::new();
+    }
+
+    let filtered;
+    let src = if fs_in > fs_out {
+        filtered = antialias(x, fs_in, fs_out);
+        &filtered[..]
+    } else {
+        x
+    };
+
+    let dt = duration / n_out as f64;
+    (0..n_out).map(|i| interp_at(src, fs_in, i as f64 * dt)).collect()
+}
+
+/// Linearly interpolate `x` (sampled at `fs_in`, i.e. sample `j` sits at `j / fs_in`) at
+/// time `t`, clamping past the last sample the way `np.interp` does rather than
+/// extrapolating.  The final output points routinely land past the last input sample —
+/// the grid spans `[0, duration)` while the samples stop at `duration − 1/fs_in`.
+fn interp_at(x: &[f64], fs_in: f64, t: f64) -> f64 {
+    let pos = t * fs_in;
+    let lo = pos.floor();
+    let i = if lo < 0.0 { 0 } else { lo as usize };
+    if i + 1 >= x.len() {
+        return x[x.len() - 1];
+    }
+    let frac = pos - lo;
+    x[i] + (x[i + 1] - x[i]) * frac
+}
+
+/// 4th-order Butterworth low-pass at the output Nyquist, applied zero-phase — the
+/// reference's `filter_signal` (`butter(4, …)` + `filtfilt`).
+///
+/// The signal is odd-extended by `padlen` samples each side before filtering and trimmed
+/// after, which is `scipy.signal.filtfilt`'s default `padtype="odd"`.  Without it a
+/// transient at each end leaks into the first and last samples; with it the two agree
+/// except for scipy's steady-state initial conditions (`lfilter_zi`), which our biquad
+/// cascade does not model — a residual difference confined to the recording's very edges.
+fn antialias(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
+    let cutoff = (fs_out / 2.0).min(fs_in / 2.0);
+    let chain = FilterChain::design(
+        &[FilterSpec { kind: FilterKind::LowPass { cutoff_hz: cutoff, order: 4 }, enabled: true }],
+        fs_in as f32);
+
+    // scipy: `padlen = 3 · (max(len(a), len(b)) − 1)`, and a 4th-order filter has 5
+    // coefficients each side.  A signal shorter than the padding cannot be extended, so
+    // it is filtered as-is (scipy raises here; refusing to resample would be worse).
+    let padlen = 12usize;
+    if x.len() <= padlen + 1 {
+        let mut buf = x.to_vec();
+        chain.apply_zero_phase(&mut buf);
+        return buf;
+    }
+
+    let n = x.len();
+    let mut buf = Vec::with_capacity(n + 2 * padlen);
+    buf.extend((0..padlen).map(|j| 2.0 * x[0] - x[padlen - j]));
+    buf.extend_from_slice(x);
+    buf.extend((0..padlen).map(|j| 2.0 * x[n - 1] - x[n - 2 - j]));
+
+    chain.apply_zero_phase(&mut buf);
+    buf[padlen..padlen + n].to_vec()
 }
 
 /// Resample `x` by the rational factor `up / down` (upsample by `up`, low-pass,
@@ -54,10 +199,7 @@ pub fn resample_poly(x: &[f64], up: usize, down: usize) -> Vec<f64> {
     // group delay is removed and the kept region aligns with the input.  Padding
     // `h` on the left by `n_pre_pad` makes the removal offset an integer number of
     // *output* samples, so the slice below is exact.
-    let n_out = {
-        let t = x.len() * up;
-        t / down + (t % down != 0) as usize
-    };
+    let n_out = (x.len() * up).div_ceil(down);
     let n_pre_pad = down - half_len % down;
     let n_pre_remove = (half_len + n_pre_pad) / down;
 
@@ -293,5 +435,110 @@ mod tests {
     #[test]
     fn empty_input_returns_empty() {
         assert!(resample(&[], 256.0, 128.0).is_empty());
+    }
+
+    /// `resampled_len` must predict exactly what `resample` returns — a validator
+    /// (`infer::tensorize`) decides "long enough for one window" from it, and an estimate
+    /// that drifted by even one sample would let compile and run disagree.
+    #[test]
+    fn resampled_len_predicts_the_real_length() {
+        for &(fs_in, fs_out) in &[(256.0, 128.0), (128.0, 256.0), (250.0, 128.0),
+                                  (200.0, 200.0), (100.0, 30.0), (30.0, 100.0)] {
+            for n in [0usize, 1, 7, 64, 101] {
+                let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+                assert_eq!(resampled_len(n, fs_in, fs_out), resample(&x, fs_in, fs_out).len(),
+                           "n={n} {fs_in}→{fs_out}");
+            }
+        }
+        // Degenerate rates fall through unchanged, like `resample` itself.
+        assert_eq!(resampled_len(10, 0.0, 128.0), 10);
+    }
+
+    /// The linear path must reproduce `np.interp` on the reference's own grid, because
+    /// that is the whole reason it exists.  Values below come from running
+    /// SleepFM's `resample_signals` arithmetic in numpy.
+    ///
+    /// Upsampling on purpose: it takes no anti-alias filter, so this pins the
+    /// interpolation and the grid in isolation.  Note the two telling details — 7 samples
+    /// at 10 Hz to 25 Hz gives **17** points (`int(0.7 · 25)` = 17, not 17.5), and the
+    /// last two clamp to the final sample rather than extrapolating.
+    #[test]
+    fn linear_matches_numpy_interp() {
+        let x = [0.0f64, 1.0, 4.0, 9.0, 16.0, 25.0, 36.0];
+        let want = [0.0, 0.411764705882, 0.823529411765, 1.705882352941, 2.941176470588,
+                    4.294117647059, 6.352941176471, 8.411764705882, 11.058823529412,
+                    13.941176470588, 17.058823529412, 20.764705882353, 24.470588235294,
+                    28.882352941176, 33.411764705882, 36.0, 36.0];
+        let got = resample_with(&x, 10.0, 25.0, ResampleMethod::Linear);
+        assert_eq!(got.len(), want.len(), "grid is int(duration · fs_out), not a rounding");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert!((g - w).abs() < 1e-9, "sample {i}: {g} != {w}");
+        }
+    }
+
+    /// `resampled_len_with` must predict the linear path exactly — `infer::tensorize`
+    /// decides "long enough for one window" from it before doing any work.
+    #[test]
+    fn linear_len_is_predicted_exactly() {
+        for &(fs_in, fs_out) in &[(256.0, 128.0), (250.0, 128.0), (128.0, 256.0),
+                                  (10.0, 25.0), (512.0, 128.0)] {
+            for n in [0usize, 1, 13, 101, 1000] {
+                let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.1).sin()).collect();
+                let got = resample_with(&x, fs_in, fs_out, ResampleMethod::Linear).len();
+                assert_eq!(resampled_len_with(n, fs_in, fs_out, ResampleMethod::Linear), got,
+                           "n={n} {fs_in}→{fs_out}");
+            }
+        }
+    }
+
+    /// The anti-alias low-pass runs **only when decimating**, matching the reference's
+    /// `if rate > self.resample_rate` guard.  A tone above the output Nyquist must be
+    /// crushed on the way down; the same tone must survive a rate change that does not
+    /// need filtering at all.
+    #[test]
+    fn linear_lowpasses_only_when_decimating() {
+        // 100 Hz at 256 Hz — above the 64 Hz Nyquist of a 128 Hz output.
+        let n = 2048;
+        let tone: Vec<f64> = (0..n)
+            .map(|i| (2.0 * PI * 100.0 * i as f64 / 256.0).sin())
+            .collect();
+        let down = resample_with(&tone, 256.0, 128.0, ResampleMethod::Linear);
+        let peak = |v: &[f64]| v[v.len() / 4..v.len() * 3 / 4].iter()
+                                  .fold(0.0f64, |m, x| m.max(x.abs()));
+        assert!(peak(&down) < 0.2, "aliasing tone survived decimation: {}", peak(&down));
+
+        // Upsampling: no filter, so a tone well inside both Nyquists is untouched.
+        let slow: Vec<f64> = (0..n)
+            .map(|i| (2.0 * PI * 10.0 * i as f64 / 128.0).sin())
+            .collect();
+        let up = resample_with(&slow, 128.0, 256.0, ResampleMethod::Linear);
+        assert!(peak(&up) > 0.95, "interpolation lost amplitude: {}", peak(&up));
+    }
+
+    /// The two methods are genuinely different transforms, not aliases — worth pinning,
+    /// because a manifest picking the wrong one would otherwise fail silently and
+    /// invisibly.
+    #[test]
+    fn methods_differ_and_default_is_polyphase() {
+        let x: Vec<f64> = (0..512).map(|i| (i as f64 * 0.05).sin() * 10.0).collect();
+        let poly = resample_with(&x, 256.0, 128.0, ResampleMethod::Polyphase);
+        let lin  = resample_with(&x, 256.0, 128.0, ResampleMethod::Linear);
+        assert_eq!(poly, resample(&x, 256.0, 128.0), "`resample` is the polyphase path");
+        assert_eq!(ResampleMethod::default(), ResampleMethod::Polyphase);
+        let diff = poly.iter().zip(&lin).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff > 1e-6, "methods produced identical output; one is not wired up");
+    }
+
+    /// A signal shorter than filtfilt's padding still resamples instead of panicking —
+    /// scipy raises here, but refusing to resample a short recording is worse than
+    /// filtering it unpadded.
+    #[test]
+    fn linear_handles_signals_shorter_than_the_filter_padding() {
+        for n in [0usize, 1, 2, 5, 13] {
+            let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+            let got = resample_with(&x, 256.0, 128.0, ResampleMethod::Linear);
+            assert_eq!(got.len(), resampled_len_with(n, 256.0, 128.0, ResampleMethod::Linear));
+            assert!(got.iter().all(|v| v.is_finite()), "n={n} produced non-finite output");
+        }
     }
 }

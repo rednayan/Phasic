@@ -10,9 +10,44 @@
 //! the count the model expects (validity mask says which are real), optionally patch
 //! the time axis (ViT-style), and cast to the dtype the runtime wants.  Keeping those
 //! *policy* decisions out here leaves this a small, exhaustively-testable core.
+//!
+//! Those policy decisions now live next door: [`manifest`] declares what a model wants
+//! and [`tensorize`] compiles that contract against a real recording.  Both are equally
+//! pure — this layer depends only on [`crate::dsp`] (resample / normalize) and
+//! [`crate::signal`] (channel kinds), never on `io` or `ui`.
+
+/// The declarative model contract: what shape, rate, channels and normalization a model
+/// expects.  Pure serde data — the single seam between "a recording" and "a tensor".
+pub mod manifest;
+
+/// Compiles a [`manifest::ModelManifest`] against a recording and builds the tensor.
+pub mod tensorize;
+
+/// Decodes a model's raw output into predictions over the recording's timeline.
+pub mod predict;
+
+/// Hand-built ONNX graphs for the runtime tests — pure bytes, no fixture files, no
+/// network.  Test-gated: nothing here is a model to score a recording with.
+#[cfg(test)]
+pub(crate) mod graphs;
+
+/// In-app ONNX inference (behind the `onnx` cargo feature) — loads a model and runs a
+/// [`Tensor`] through it.  Feature-gated so the pure primitives above (and their tests)
+/// build with no `ort` / ONNX Runtime dependency.
+#[cfg(feature = "onnx")]
+pub mod onnx;
+
+/// Drives a compiled [`ModelInput`] through a loaded model and decodes the result.
+/// Feature-gated with [`onnx`] — it is the only other module that touches the runtime.
+#[cfg(feature = "onnx")]
+pub mod runner;
+
+pub use manifest::{ModelManifest, MANIFEST_VERSION};
+pub use predict::{argmax, decode, softmax, DecodeError, Prediction, Predictions};
+pub use tensorize::{tensorize, Adaptation, ChannelRef, ContractError, ModelInput, Recording};
 
 /// Numeric dtype of an emitted [`Tensor`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Dtype {
     #[default]
     F32,
@@ -247,6 +282,24 @@ pub fn f16_bits(x: f32) -> u16 {
     sign | ((e << 10) as u16 + half as u16 + u16::from(round))
 }
 
+/// Convert a raw IEEE-754 binary16 bit pattern back to `f32` — the inverse of
+/// [`f16_bits`], exact for every representable value (f32 covers f16's whole range).
+/// Needed wherever an already-cast tensor has to be reshaped or sliced.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp  = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x3ff) as u32;
+    let f = if exp == 0 {
+        // Zero or subnormal: no implicit leading 1, fixed 2^-24 quantum.
+        if mant == 0 { 0.0 } else { (mant as f32) * 2f32.powi(-24) }
+    } else if exp == 0x1f {
+        if mant == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp as i32 - 15)
+    };
+    if sign == 1 { -f } else { f }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,19 +431,6 @@ mod tests {
     /// Round-tripping the f16 bits back to f32 recovers representable values exactly.
     #[test]
     fn f16_round_trip_is_exact_for_representable() {
-        fn f16_to_f32(bits: u16) -> f32 {
-            let sign = ((bits >> 15) & 1) as u32;
-            let exp  = ((bits >> 10) & 0x1f) as u32;
-            let mant = (bits & 0x3ff) as u32;
-            let f = if exp == 0 {
-                if mant == 0 { 0.0 } else { (mant as f32) * 2f32.powi(-24) }
-            } else if exp == 0x1f {
-                if mant == 0 { f32::INFINITY } else { f32::NAN }
-            } else {
-                (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp as i32 - 15)
-            };
-            if sign == 1 { -f } else { f }
-        }
         for &v in &[0.0f32, 1.0, -1.0, 0.5, 2.0, 0.25, 100.0, -3.5] {
             assert_eq!(f16_to_f32(f16_bits(v)), v, "round-trip {v}");
         }

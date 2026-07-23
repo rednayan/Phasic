@@ -157,4 +157,55 @@ mod tests {
         let out = bake(&src(), None, Some(&interp), Some(&montage), &[], None, crate::io::Normalize::Off, None);
         assert_eq!(out.channels[0].samples, vec![20.0, 40.0, 60.0, 80.0]);
     }
+
+    /// The `io → infer` seam: a baked export borrows into the tensorizer and produces a
+    /// tensor, with `Applied` telling it what `bake` already did (here: nothing).
+    #[test]
+    fn baked_export_tensorizes_through_channel_refs() {
+        use crate::infer::{manifest::*, tensorize::Applied, tensorize, Recording};
+        let data = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, None);
+        let refs = data.channel_refs();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].name, "A");
+
+        let m = ModelManifest {
+            version: MANIFEST_VERSION, name: "smoke".into(),
+            input:  InputSpec { sfreq_hz: data.sfreq, window_s: 0.5, hop_s: 0.5,
+                                pad_last: false, patch: None, normalize: Normalize::Off,
+                                clamp: Some(16.0), dtype: crate::infer::Dtype::F32,
+                                input_name: String::new(), ..InputSpec::default() },
+            groups: vec![GroupSpec { name: "eeg".into(), count: Some(2), on_missing: OnMissing::Pad,
+                                     input_name: String::new(),
+                                     select: ChannelSelect::Kinds {
+                                         kinds: vec![crate::signal::ChannelKind::Eeg] } }],
+            stages: Vec::new(),
+            output: OutputSpec::default(),
+        };
+        let rec = Recording { channels: &refs, sfreq: data.sfreq, applied: Applied::default() };
+        let out = tensorize(&rec, &m).expect("baked export meets the contract");
+        assert_eq!(out.tensor.shape, vec![2, 2, 2]);   // 2 windows × 2 rows × 2 samples
+        assert_eq!(out.row_source, vec![Some("A".into()), Some("B".into())]);
+        assert_eq!(out.tensor.data.as_f32().unwrap(), &[1.0, 2.0, 10.0, 20.0,
+                                                        3.0, 4.0, 30.0, 40.0]);
+    }
+
+    /// `ExportData::normalize_*` delegates to `dsp::normalize` — the two must produce
+    /// bit-identical samples.  Guards the extraction of the arithmetic out of `io`
+    /// (the metadata rewrite stayed behind, and is asserted here too).
+    #[test]
+    fn export_normalize_matches_dsp_normalize() {
+        for (mode, f) in [(crate::io::Normalize::Robust, crate::dsp::normalize::robust as fn(&mut [f32], f32)),
+                          (crate::io::Normalize::ZScore, crate::dsp::normalize::zscore)] {
+            let mut data = src().export();
+            data.normalize(mode, 16.0);
+            for (i, ch) in data.channels.iter().enumerate() {
+                let mut want = src().export().channels[i].samples.clone();
+                f(&mut want, 16.0);
+                assert_eq!(ch.samples, want, "{mode:?} ch{i}");
+                // The export-only half: unitless now, with a matching BDF range.
+                assert_eq!(ch.unit, "");
+                assert_eq!(ch.bdf.map(|b| (b.phys_min, b.phys_max)), Some((-16.0, 16.0)));
+            }
+        }
+    }
 }

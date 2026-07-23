@@ -163,10 +163,11 @@ mod edf {
     }
     fn fmt(v: f64) -> String { let s = format!("{v}"); if s.len() <= 8 { s } else { format!("{v:.3}") } }
 
-    /// The PSG fixture: 8 channels at 3 different rates in one file.
+    /// The PSG fixture: 8 channels at 3 different rates in one file, deliberately with
+    /// **no EEG** — the case that used to be unrepresentable in an EEG-only viewer.
     pub fn write_psg(path: &std::path::Path, dur_s: usize) {
         use super::sig;
-        let sigs: [Sig; 8] = [
+        let sigs = [
             Sig { label: "ECG",       unit: "mV", rate: 256, pmin: -4.0,  pmax: 4.0,   gen: &|t| sig::ecg(t) },
             Sig { label: "Airflow",   unit: "",   rate: 32,  pmin: -1.0,  pmax: 1.0,   gen: &|t| sig::resp(t, 0.0) },
             Sig { label: "Thorax",    unit: "",   rate: 32,  pmin: -1.0,  pmax: 1.0,   gen: &|t| sig::resp(t, 0.2) },
@@ -176,11 +177,48 @@ mod edf {
             Sig { label: "Position",  unit: "",   rate: 1,   pmin: 0.0,   pmax: 7.0,   gen: &|t| sig::position(t) },
             Sig { label: "Body Temp", unit: "°C", rate: 1,   pmin: 30.0,  pmax: 42.0,  gen: &|t| sig::temp(t) },
         ];
+        write_edf(path, dur_s, "synthetic no-EEG PSG", &sigs);
+    }
+
+    /// A **complete** clinical PSG montage — the positive case for sleep-staging models,
+    /// which need EEG/EOG/EMG (`psg-no-eeg` is the negative one: a model asking for EEG
+    /// must refuse it).  Channel names follow the `EEG C3-M2` convention real PSG files
+    /// use, so name-based channel matching is exercised for real.
+    pub fn write_psg_full(path: &std::path::Path, dur_s: usize) {
+        use super::sig;
+        let sigs = [
+            // BAS — EEG derivations + EOG.  Sleep architecture: alpha, spindles, blinks.
+            Sig { label: "EEG F3-M2",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 1.0) + sig::alpha(t, 20.0) },
+            Sig { label: "EEG C3-M2",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 2.0) + sig::spindle(t) },
+            Sig { label: "EEG C4-M1",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 3.0) + sig::spindle(t) },
+            Sig { label: "EEG O1-M2",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 4.0) + sig::alpha(t, 40.0) },
+            Sig { label: "EOG E1-M2",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 5.0) + sig::blink(t) },
+            Sig { label: "EOG E2-M1",  unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::eeg_bg(t, 6.0) - sig::blink(t) },
+            // EMG — chin + legs.
+            Sig { label: "EMG Chin",   unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::emg(t, 7.0) },
+            Sig { label: "EMG LAT",    unit: "uV", rate: 256, pmin: -375.0, pmax: 375.0, gen: &|t| sig::emg(t, 8.0) },
+            // EKG.
+            Sig { label: "ECG",        unit: "mV", rate: 256, pmin: -4.0,   pmax: 4.0,   gen: &|t| sig::ecg(t) },
+            // RESP — effort, airflow, oximetry.
+            Sig { label: "Airflow",    unit: "",   rate: 32,  pmin: -1.0,   pmax: 1.0,   gen: &|t| sig::resp(t, 0.0) },
+            Sig { label: "Thorax",     unit: "",   rate: 32,  pmin: -1.0,   pmax: 1.0,   gen: &|t| sig::resp(t, 0.2) },
+            Sig { label: "Abdomen",    unit: "",   rate: 32,  pmin: -1.0,   pmax: 1.0,   gen: &|t| sig::resp(t, 0.5) },
+            Sig { label: "Snore",      unit: "",   rate: 32,  pmin: -1.0,   pmax: 1.0,   gen: &|t| sig::snore(t) },
+            Sig { label: "SpO2",       unit: "%",  rate: 1,   pmin: 70.0,   pmax: 100.0, gen: &|t| sig::spo2(t) },
+            Sig { label: "Position",   unit: "",   rate: 1,   pmin: 0.0,    pmax: 7.0,   gen: &|t| sig::position(t) },
+        ];
+        write_edf(path, dur_s, "synthetic full PSG (EEG/EOG/EMG/ECG/resp)", &sigs);
+    }
+
+    /// Write an EDF with any set of signals, each at its own rate.  Record duration is
+    /// fixed at 1 s, so a signal's `rate` is exactly its samples-per-record — the standard
+    /// way EDF carries heterogeneous rates in one file.
+    fn write_edf(path: &std::path::Path, dur_s: usize, desc: &str, sigs: &[Sig]) {
         let ns = sigs.len();
         let mut buf = Vec::new();
         field(&mut buf, "0", 8);
         field(&mut buf, "X X X synthetic-PSG", 80);
-        field(&mut buf, "Startdate 01-JAN-2024 synthetic no-EEG PSG", 80);
+        field(&mut buf, &format!("Startdate 01-JAN-2024 {desc}"), 80);
         field(&mut buf, "01.01.24", 8);
         field(&mut buf, "22.00.00", 8);
         field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
@@ -188,18 +226,18 @@ mod edf {
         field(&mut buf, &format!("{dur_s}"), 8);
         field(&mut buf, "1", 8);
         field(&mut buf, &format!("{ns}"), 4);
-        for s in &sigs { field(&mut buf, s.label, 16); }
-        for _ in &sigs { field(&mut buf, "", 80); }
-        for s in &sigs { field(&mut buf, s.unit, 8); }
-        for s in &sigs { field(&mut buf, &fmt(s.pmin), 8); }
-        for s in &sigs { field(&mut buf, &fmt(s.pmax), 8); }
-        for _ in &sigs { field(&mut buf, "-32768", 8); }
-        for _ in &sigs { field(&mut buf, "32767", 8); }
-        for _ in &sigs { field(&mut buf, "", 80); }
-        for s in &sigs { field(&mut buf, &format!("{}", s.rate), 8); }
-        for _ in &sigs { field(&mut buf, "", 32); }
+        for s in sigs { field(&mut buf, s.label, 16); }
+        for _ in sigs { field(&mut buf, "", 80); }
+        for s in sigs { field(&mut buf, s.unit, 8); }
+        for s in sigs { field(&mut buf, &fmt(s.pmin), 8); }
+        for s in sigs { field(&mut buf, &fmt(s.pmax), 8); }
+        for _ in sigs { field(&mut buf, "-32768", 8); }
+        for _ in sigs { field(&mut buf, "32767", 8); }
+        for _ in sigs { field(&mut buf, "", 80); }
+        for s in sigs { field(&mut buf, &format!("{}", s.rate), 8); }
+        for _ in sigs { field(&mut buf, "", 32); }
         for r in 0..dur_s {
-            for s in &sigs {
+            for s in sigs {
                 for j in 0..s.rate {
                     let t = r as f64 + j as f64 / s.rate as f64;
                     buf.extend_from_slice(&encode((s.gen)(t), s.pmin, s.pmax).to_le_bytes());
@@ -440,6 +478,14 @@ fn psg_no_eeg(dir: &Path) -> Vec<PathBuf> {
     vec![p]
 }
 
+fn psg_full(dir: &Path) -> Vec<PathBuf> {
+    let p = dir.join("psg-full.edf");
+    // 10 min: long enough for two of SleepFM's 5-minute windows, so a sleep-staging
+    // contract has something to score rather than being refused as too short.
+    edf::write_psg_full(&p, 600);
+    vec![p]
+}
+
 fn xdf_multistream(dir: &Path) -> Vec<PathBuf> {
     use g_signals::io::xdf::write::XdfSpooler;
     let p = dir.join("xdf-multistream.xdf");
@@ -538,6 +584,7 @@ fn registry() -> Vec<(&'static str, &'static str, Gen)> {
         ("degenerate",        "single-channel / flat / one-record edge cases",          degenerate),
         ("large-long",        "64-ch 512 Hz, 10 min (perf; ~150 MB)",                   large_long),
         ("psg-no-eeg",        "ECG/resp/SpO2/position/temp — heterogeneous rates (EDF)", psg_no_eeg),
+        ("psg-full",          "full clinical montage: EEG/EOG/EMG/ECG/resp (EDF, 10 min)", psg_full),
         ("xdf-multistream",   "EEG + IMU + markers on one session clock (XDF)",         xdf_multistream),
         ("bids-dataset",      "a BIDS folder: EEG + channels.tsv + events.tsv + json",  bids_dataset),
     ]

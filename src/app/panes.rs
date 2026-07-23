@@ -12,7 +12,7 @@ use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use crate::ui::theme::RichTextExt;
-use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, IcaView, InferView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 use crate::recipe::Recipe;
 
 /// A meta action from a recipe pane that acts on the focused document / a file
@@ -100,6 +100,7 @@ pub(crate) enum Pane {
     Erp(ErpView),
     Ica(IcaView),
     Recipe(RecipeView),
+    Infer(InferView),
 }
 
 impl Pane {
@@ -113,6 +114,7 @@ impl Pane {
             Pane::Erp(v) => v.doc,
             Pane::Ica(v) => v.doc,
             Pane::Recipe(v) => v.doc,
+            Pane::Infer(v) => v.doc,
         }
     }
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -267,6 +269,10 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     .unwrap_or(256.0);
                 render_recipe(ui, view, self.recipe, nyq, self.recipe_meta)
             }
+            // Running a model attaches its predictions to the document, so this pane needs
+            // mutable access (like the plot and ICA).
+            Pane::Infer(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
+                .is_some_and(|doc| render_infer_pane(ui, view, doc)),
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -293,6 +299,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Ica(_) => format!("⧉ {name}").into(),
             // Distinguish a recipe tab likewise.
             Pane::Recipe(_) => format!("⚗ {name}").into(),
+            // Distinguish an inference tab likewise.
+            Pane::Infer(_) => format!("◈ {name}").into(),
         }
     }
 
@@ -978,6 +986,56 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
 /// Render the recipe pane: draw the editor against the shared working `recipe`,
 /// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
 /// up to `App` via `meta`.  Returns whether the pane was interacted with.
+/// Bridge between the inference pane and its document: gather the context the view needs,
+/// render it, poll a running job, and store a finished result on the document so the plot
+/// pane can draw it.
+fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document) -> bool {
+    let egui_ctx = ui.ctx().clone();
+    let ctx = super::infer_view::InferContext {
+        file_name: doc.file_name.clone().unwrap_or_else(|| "(unsaved)".into()),
+        // A live stream has no finite source to bake, so there is nothing to score offline.
+        can_run:   doc.source.is_some() && !doc.is_live(),
+    };
+
+    let resp = ui.interact(ui.max_rect(), ui.id().with("infer"), egui::Sense::click());
+    let run = super::infer_view::render_infer(ui, view, &ctx, doc.predictions.as_ref());
+
+    if let Some(finished) = view.poll(ui.ctx()) {
+        doc.predictions = Some(*finished);
+    }
+    if run {
+        view.error = None;
+        start_infer(view, doc, &egui_ctx);
+    }
+    resp.clicked()
+}
+
+/// Kick off a run for this document, if the build has a runtime at all.
+fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
+    #[cfg(feature = "onnx")]
+    {
+        let Some(plan) = doc.export_plan() else {
+            view.error = Some("this document has no file to score".into());
+            return;
+        };
+        let Some(model) = view.model.clone() else {
+            view.error = Some("no model loaded".into());
+            return;
+        };
+        // The whole run — bake, tensorize, load, score — happens on the worker.  The pane
+        // holds only the receiver and the shared progress counters.
+        let progress = std::sync::Arc::new(super::infer_view::Progress::default());
+        let rx = super::infer_view::spawn_run(
+            plan, model, progress.clone(), egui_ctx.clone());
+        view.job = Some(super::infer_view::InferJob { rx, progress });
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let (_, _) = (doc, egui_ctx);
+        view.error = Some("built without ONNX support".into());
+    }
+}
+
 fn render_recipe(
     ui:      &mut egui::Ui,
     view:    &mut RecipeView,
@@ -1313,9 +1371,21 @@ fn render_pane(
             })
             .collect();
 
+        // Model predictions as timeline bars.  `merge_runs` collapses consecutive
+        // same-class windows first, so a 10-hour night is a handful of bouts rather than
+        // thousands of abutting one-window rectangles.
+        let pred_spans: Vec<ui::plot::PredSpan> = doc.predictions.as_ref()
+            .map(|p| p.spans.iter().map(|(span, label)| ui::plot::PredSpan {
+                start_s: span.start_s, end_s: span.end_s, class: span.class, label,
+            }).collect())
+            .unwrap_or_default();
+        let pred_label = doc.predictions.as_ref().map_or("", |p| p.model.as_str());
+
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
                 cache,
+                predictions:      &pred_spans,
+                prediction_label: pred_label,
                 ghost:         view.ghost.as_deref(),
                 // Shade the ASR calibration window: for a live pane the bracket being
                 // recorded (or the reference the live model was learned from); for a file

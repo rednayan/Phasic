@@ -1,0 +1,7 @@
+# ONNX Runtime shared libraries are large; not committed.  Populate this dir with
+# `./fetch.sh` (dev) — the release packaging bundles the per-platform libs next to
+# the app binary.  See README.md.
+*.so
+*.so.*
+*.dll
+*.dylib

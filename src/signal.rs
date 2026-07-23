@@ -25,7 +25,7 @@
 
 /// What a channel measures.  Drives its unit, its natural scale, and how it groups with
 /// its siblings.  `Misc` is the honest answer when a device tells us nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum ChannelKind {
     #[default]
     Eeg,

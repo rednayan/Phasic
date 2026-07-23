@@ -53,43 +53,11 @@ pub struct ExportData {
     pub n_samples:          usize,
 }
 
-/// Which model-input normalization to bake in (a per-channel, unit-discarding
-/// transform chosen to match a target model's contract).  Off by default; the mode
-/// is carried by [`crate::app::edits::Preprocess`] and applied in `io::bake`.
-///
-/// Serializes as a string (`"Off"` / `"Robust"` / `"ZScore"`) but **also deserializes
-/// from the legacy boolean** a v1 recipe stored (`false` → `Off`, `true` → `Robust`),
-/// so old saved recipes keep loading.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize)]
-pub enum Normalize {
-    #[default]
-    Off,
-    /// scikit-learn `RobustScaler`: (x − median) / IQR, clamped.  DANCE protocol.
-    Robust,
-    /// Per-channel z-score: (x − mean) / std, clamped.  Zero-variance-safe.  SleepFM.
-    ZScore,
-}
-
-impl Normalize {
-    /// Whether any normalization is applied (a step is active).
-    pub fn is_on(self) -> bool { self != Normalize::Off }
-}
-
-impl<'de> serde::Deserialize<'de> for Normalize {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // Accept either the modern string tag or a legacy bool (`normalize: true`).
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Repr { Legacy(bool), Tag(Tag) }
-        #[derive(serde::Deserialize)]
-        enum Tag { Off, Robust, ZScore }
-        Ok(match Repr::deserialize(d)? {
-            Repr::Legacy(false) | Repr::Tag(Tag::Off)    => Normalize::Off,
-            Repr::Legacy(true)  | Repr::Tag(Tag::Robust) => Normalize::Robust,
-            Repr::Tag(Tag::ZScore)                       => Normalize::ZScore,
-        })
-    }
-}
+/// The model-input normalization mode.  The enum and its arithmetic live in the pure
+/// [`crate::dsp::normalize`] layer, because `infer::tensorize` needs exactly the same
+/// transform under exactly the same name and must not depend on `io`; re-exported here
+/// so every existing `io::Normalize` path keeps resolving.
+pub use crate::dsp::Normalize;
 
 impl ExportData {
     /// Apply a channel projection `(source_index, display_name)` — selecting,
@@ -219,29 +187,30 @@ impl ExportData {
         self.n_samples = self.channels.first().map_or(0, |c| c.samples.len());
     }
 
-    /// Robust per-channel normalisation (scikit-learn's `RobustScaler`): subtract
-    /// the channel median and divide by its inter-quartile range (Q3−Q1), then
-    /// clamp to `[-clamp, clamp]`.  This is a *model-input* transform — it discards
-    /// physical units, so it is deliberately not part of the file-export pipeline.
-    /// Matches the DANCE preprocessing (`clamp = 16`).  A flat channel (IQR ≈ 0) is
-    /// only centred, not scaled, to avoid dividing by zero.
+    /// Robust per-channel normalisation — [`dsp::normalize::robust`](crate::dsp::normalize::robust)
+    /// over every channel, plus the metadata half only an export cares about.
     pub fn normalize_robust(&mut self, clamp: f32) {
+        self.normalize_each(clamp, crate::dsp::normalize::robust);
+    }
+
+    /// Per-channel z-score normalisation — [`dsp::normalize::zscore`](crate::dsp::normalize::zscore)
+    /// over every channel, plus the export metadata rewrite.
+    pub fn normalize_zscore(&mut self, clamp: f32) {
+        self.normalize_each(clamp, crate::dsp::normalize::zscore);
+    }
+
+    /// Run one per-buffer normalisation over every channel in parallel, then re-stamp
+    /// the channel metadata: the samples are now unitless in `[−clamp, clamp]`, so the
+    /// physical unit is cleared and the BDF encoding resized to match (reusing the
+    /// source digital range) — a re-encode then neither clips nor wastes resolution.
+    /// The arithmetic itself is `dsp`'s; only this bookkeeping is export-specific.
+    fn normalize_each(&mut self, clamp: f32, f: fn(&mut [f32], f32)) {
         use rayon::prelude::*;
         self.channels.par_iter_mut().for_each(|ch| {
             if ch.samples.is_empty() {
                 return;
             }
-            let mut sorted = ch.samples.clone();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let median = percentile(&sorted, 0.5);
-            let iqr = percentile(&sorted, 0.75) - percentile(&sorted, 0.25);
-            let scale = if iqr.abs() > 1e-12 { iqr } else { 1.0 };
-            for v in ch.samples.iter_mut() {
-                *v = ((*v - median) / scale).clamp(-clamp, clamp);
-            }
-            // The channel is now unitless in [−clamp, clamp]: clear the physical
-            // unit and give it a matching BDF encoding so a re-encode neither
-            // clips nor wastes resolution.  Reuse the source digital range.
+            f(&mut ch.samples, clamp);
             let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
             ch.unit = String::new();
             ch.bdf = Some(BdfEncoding {
@@ -250,34 +219,17 @@ impl ExportData {
         });
     }
 
-    /// Per-channel z-score normalisation: subtract the channel mean and divide by its
-    /// standard deviation (population, `N`), then clamp to `[-clamp, clamp]`.  Like
-    /// [`normalize_robust`](Self::normalize_robust) this is a *model-input* transform —
-    /// it discards physical units — but standardises on mean/std rather than
-    /// median/IQR (the contract SleepFM and similar foundation models expect).  A flat
-    /// channel (std ≈ 0) is only centred, not scaled, so it can never divide by zero.
-    pub fn normalize_zscore(&mut self, clamp: f32) {
-        use rayon::prelude::*;
-        self.channels.par_iter_mut().for_each(|ch| {
-            if ch.samples.is_empty() {
-                return;
-            }
-            let n = ch.samples.len() as f64;
-            let mean = ch.samples.iter().map(|&v| v as f64).sum::<f64>() / n;
-            let var = ch.samples.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n;
-            let std = var.sqrt();
-            let (mean, scale) = (mean as f32, if std > 1e-12 { std as f32 } else { 1.0 });
-            for v in ch.samples.iter_mut() {
-                *v = ((*v - mean) / scale).clamp(-clamp, clamp);
-            }
-            // Unitless in [−clamp, clamp] now: clear the physical unit and give a
-            // matching BDF encoding, reusing the source digital range (mirrors robust).
-            let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
-            ch.unit = String::new();
-            ch.bdf = Some(BdfEncoding {
-                phys_min: -(clamp as f64), phys_max: clamp as f64, dig_min: dmin, dig_max: dmax,
-            });
-        });
+    /// Borrow these channels as the pure inference layer's input.
+    ///
+    /// The `io → infer` edge, deliberately in that direction: `infer` stays free of any
+    /// IO dependency, and a night of PSG is borrowed rather than copied.  The caller
+    /// still has to supply [`Applied`](crate::infer::tensorize::Applied) when building
+    /// the [`Recording`](crate::infer::Recording) — an `ExportData` cannot know which
+    /// preprocessing its samples already went through.
+    pub fn channel_refs(&self) -> Vec<crate::infer::ChannelRef<'_>> {
+        self.channels.iter().map(|ch| crate::infer::ChannelRef {
+            name: &ch.name, kind: ch.kind, samples: &ch.samples,
+        }).collect()
     }
 
     /// Apply the selected [`Normalize`] mode (a no-op for [`Normalize::Off`]).
@@ -329,20 +281,6 @@ fn montage_encoding(
     Some(BdfEncoding { phys_min: -bound, phys_max: bound, dig_min, dig_max })
 }
 
-/// Linear-interpolated percentile of an ascending-sorted slice (numpy's default
-/// method, which scikit-learn's `RobustScaler` uses), `q ∈ [0, 1]`.
-fn percentile(sorted: &[f32], q: f64) -> f32 {
-    match sorted.len() {
-        0 => 0.0,
-        1 => sorted[0],
-        n => {
-            let pos = q * (n - 1) as f64;
-            let lo = pos.floor() as usize;
-            let hi = pos.ceil() as usize;
-            sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64) as f32
-        }
-    }
-}
 
 /// A timestamped marker/event read from the file (e.g. the BDF annotation channel or
 /// an XDF marker stream).  Onsets are seconds from the recording start, i.e.

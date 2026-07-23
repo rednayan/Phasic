@@ -17,6 +17,7 @@ mod loader;
 mod panes;
 mod recipe_view;
 mod spectrogram_view;
+mod infer_view;
 mod spectrum_view;
 mod topo_view;
 mod view;
@@ -26,6 +27,7 @@ pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
+pub(crate) use infer_view::{DocPredictions, InferView};
 pub(crate) use panes::Pane;
 pub(crate) use recipe_view::RecipeView;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
@@ -1400,6 +1402,11 @@ impl App {
                 self.add_recipe_pane(id);
             }
         }
+        if cmd.open_infer {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_infer_pane(id);
+            }
+        }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
@@ -2002,6 +2009,12 @@ impl App {
     pub(crate) fn add_recipe_pane(&mut self, doc_id: DocId) {
         self.open_or_focus_pane(|p| matches!(p, Pane::Recipe(v) if v.doc == doc_id),
                                 || Pane::Recipe(RecipeView::new(doc_id)));
+    }
+
+    /// Open (or focus) the model-inference pane for a document.
+    pub(crate) fn add_infer_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Infer(v) if v.doc == doc_id),
+                                || Pane::Infer(InferView::new(doc_id)));
     }
 
     /// Run a recipe pane's meta action after the tree has rendered (it needs full
