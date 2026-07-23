@@ -27,7 +27,7 @@ pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
-pub(crate) use infer_view::{DocPredictions, InferView};
+pub(crate) use infer_view::{DocPredictions, InferView, PendingInfer};
 pub(crate) use panes::Pane;
 pub(crate) use recipe_view::RecipeView;
 pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
@@ -1285,6 +1285,14 @@ impl App {
 
     fn show_toolbar(&self, ctx: &egui::Context) -> AppCmd {
         let fi = self.focus_info();
+        // "Re-run last" is offered only when the focused document already has a model loaded
+        // on an inference pane and a finite file to score.
+        let infer_ready = self.focused_doc_id().is_some_and(|id| {
+            let scoreable = self.documents.iter().find(|d| d.id == id)
+                .is_some_and(|d| d.source.is_some() && !d.is_live());
+            scoreable && self.tree.tiles.iter().any(|(_, t)|
+                matches!(t, Tile::Pane(Pane::Infer(v)) if v.doc == id && v.model.is_some()))
+        });
         crate::ui::toolbar::show(
             ctx,
             &crate::ui::toolbar::ToolbarState {
@@ -1300,6 +1308,7 @@ impl App {
                 in_session: self.focused_multi_session().is_some(),
                 session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
                 eeg_present: fi.eeg,
+                infer_ready,
                 recent: &self.recent,
                 theme_mode: self.theme_mode,
             },
@@ -1405,6 +1414,20 @@ impl App {
         if cmd.open_infer {
             if let Some(id) = self.focused_doc_id() {
                 self.add_infer_pane(id);
+            }
+        }
+        // Toolbar quick actions: open/focus the pane, then hand it a pending action to run on
+        // its next frame — where it has the egui context and the document it needs.
+        if cmd.infer_load_model {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_infer_pane(id);
+                if let Some(v) = self.infer_view_mut(id) { v.pending = Some(PendingInfer::PickModel); }
+            }
+        }
+        if cmd.infer_rerun {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_infer_pane(id);
+                if let Some(v) = self.infer_view_mut(id) { v.pending = Some(PendingInfer::Run); }
             }
         }
         if cmd.toggle_edit_mode {
@@ -2012,6 +2035,19 @@ impl App {
     }
 
     /// Open (or focus) the model-inference pane for a document.
+    /// The inference pane's view for `doc_id`, if one is open — so a toolbar quick action can
+    /// hand it a [`PendingInfer`] to act on next frame.
+    fn infer_view_mut(&mut self, doc_id: DocId) -> Option<&mut InferView> {
+        let tid = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Infer(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        })?;
+        match self.tree.tiles.get_mut(tid) {
+            Some(Tile::Pane(Pane::Infer(v))) => Some(v),
+            _ => None,
+        }
+    }
+
     pub(crate) fn add_infer_pane(&mut self, doc_id: DocId) {
         self.open_or_focus_pane(|p| matches!(p, Pane::Infer(v) if v.doc == doc_id),
                                 || Pane::Infer(InferView::new(doc_id)));

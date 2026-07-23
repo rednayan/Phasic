@@ -71,6 +71,34 @@ impl Predictions {
         }
         out
     }
+
+    /// Fraction of total predicted time spent in each class, index-aligned with
+    /// [`Predictions::labels`].  Weighted by each prediction's wall-clock duration, so a
+    /// model predicting on a finer grid than it reads (SleepFM: 1740 tokens of 5 s) still
+    /// sums correctly.  An empty track — or one whose predictions carry no duration —
+    /// yields all zeros of the label length.  Time in a class index past the labels (which
+    /// a well-formed track never has) is counted in the total but no bucket, so the mix
+    /// then sums to less than one rather than inventing a class.
+    pub fn class_mix(&self) -> Vec<f32> {
+        let mut acc   = vec![0.0f64; self.labels.len()];
+        let mut total = 0.0f64;
+        for p in &self.items {
+            let d = (p.end_s - p.start_s).max(0.0);
+            if let Some(slot) = acc.get_mut(p.class) { *slot += d; }
+            total += d;
+        }
+        if total > 0.0 { for a in acc.iter_mut() { *a /= total; } }
+        acc.into_iter().map(|x| x as f32).collect()
+    }
+
+    /// Mean winning-class confidence across every prediction, in `[0, 1]`.  Zero for an
+    /// empty track.  Unweighted (per prediction, not per second) — the headline number a
+    /// reader compares against "how sure was it, on average".
+    pub fn mean_score(&self) -> f32 {
+        if self.items.is_empty() { return 0.0; }
+        let sum: f64 = self.items.iter().map(|p| p.score as f64).sum();
+        (sum / self.items.len() as f64) as f32
+    }
 }
 
 /// Numerically stable softmax over one row.  Subtracting the max first is what keeps
@@ -460,5 +488,48 @@ mod tests {
         let runs = p.merge_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].start_s, runs[0].end_s), (0.0, 4.0));   // 0..2, 1..3, 2..4
+    }
+
+    /// Class mix is duration-weighted and index-aligned with the labels: two 1 s windows of
+    /// "W" and one of "N" over 3 s of recording is two-thirds W, one-third N.
+    #[test]
+    fn class_mix_is_duration_weighted() {
+        let inp = input(3, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["W", "N"]);
+        let vals = [1.0, 0.0,  1.0, 0.0,  0.0, 1.0];   // W W N
+        let p = decode(&inp, &sp, &[3, 2], &vals).unwrap();
+        let mix = p.class_mix();
+        assert_eq!(mix.len(), 2);
+        assert!((mix[0] - 2.0 / 3.0).abs() < 1e-6, "W share {}", mix[0]);
+        assert!((mix[1] - 1.0 / 3.0).abs() < 1e-6, "N share {}", mix[1]);
+        assert!((mix.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        // An empty track has a zero mix of the label length, not an empty vec.
+        assert_eq!(Predictions { labels: vec!["W".into(), "N".into()], items: vec![] }
+                       .class_mix(), vec![0.0, 0.0]);
+    }
+
+    /// Predictions predicted on a finer grid than the window still weight correctly: a span
+    /// covering more tokens dominates the mix even when every prediction is one token wide.
+    #[test]
+    fn class_mix_weights_by_time_not_count() {
+        // Three 5 s tokens: N, N, R → N is two-thirds of the time.
+        let inp = input(3, 1.0, 5, 5);
+        let sp  = spec_spanned(OutputKind::Probs, &["N", "R"], 5.0);
+        // input(3, .., 5, 5) has window_s = 5 s, 1 token/window ⇒ 3 rows.
+        let vals = [1.0, 0.0,  1.0, 0.0,  0.0, 1.0];
+        let p = decode(&inp, &sp, &[1, 3, 2], &vals).unwrap();
+        let mix = p.class_mix();
+        assert!((mix[0] - 2.0 / 3.0).abs() < 1e-6, "N share {}", mix[0]);
+    }
+
+    /// Mean score averages the winning-class confidences, and an empty track reads zero.
+    #[test]
+    fn mean_score_averages_confidence() {
+        let inp = input(2, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["a", "b"]);
+        let p = decode(&inp, &sp, &[2, 2], &[0.8, 0.2,  0.4, 0.6]).unwrap();
+        // Winners: 0.8 and 0.6 → mean 0.7.
+        assert!((p.mean_score() - 0.7).abs() < 1e-6, "mean {}", p.mean_score());
+        assert_eq!(Predictions::default().mean_score(), 0.0);
     }
 }

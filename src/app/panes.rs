@@ -997,8 +997,23 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
         can_run:   doc.source.is_some() && !doc.is_live(),
     };
 
+    // A toolbar quick action may have queued work for this pane; act on it now that we hold
+    // the egui context and the document.
+    match view.pending.take() {
+        Some(super::infer_view::PendingInfer::PickModel) => view.pick_model_dialog(),
+        Some(super::infer_view::PendingInfer::Run) => { view.error = None; start_infer(view, doc, &egui_ctx); }
+        None => {}
+    }
+
     let resp = ui.interact(ui.max_rect(), ui.id().with("infer"), egui::Sense::click());
-    let run = super::infer_view::render_infer(ui, view, &ctx, doc.predictions.as_ref());
+    // A comfortable inner margin so the rack breathes instead of jamming the pane edges.
+    let run = egui::Frame::none()
+        .inner_margin(egui::Margin { left: theme::space::MD, right: theme::space::MD,
+                                     top: theme::space::SM, bottom: theme::space::LG })
+        .show(ui, |ui| super::infer_view::render_infer(ui, view, &ctx,
+                                                       doc.predictions.as_ref(),
+                                                       doc.overview.as_deref()))
+        .inner;
 
     if let Some(finished) = view.poll(ui.ctx()) {
         doc.predictions = Some(*finished);

@@ -35,6 +35,9 @@ pub struct ToolbarState<'a> {
     /// does, so a pure ECG/respiration/SpO2/position PSG file doesn't present scalp
     /// analyses that can't apply to it.
     pub eeg_present: bool,
+    /// Whether the focused document already has a model loaded on an inference pane and a
+    /// scoreable file — gates the "Re-run last" quick action.
+    pub infer_ready: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
     /// Current light/dark preference — drives the theme toggle's icon & tooltip.
@@ -238,17 +241,52 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_recipe = true;
                                 ui.close_menu();
                             }
+                        })
+                        .response
+                        .on_hover_text("Add an analysis view");
+
+                        ui.separator();
+
+                        // Inference — the marquee action, promoted out of the +View menu into
+                        // its own split button: the label opens the panel, the caret offers
+                        // quick actions (load a model / re-run) without it.  This group sits in
+                        // the toolbar's right-to-left flow, so the caret is added *first* to
+                        // land on the right, with the label to its left.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.menu_button(icon::CARET_DOWN, |ui| {
+                                if ui.button(format!("{}  Load model…", icon::FOLDER_OPEN))
+                                     .on_hover_text("Choose a model, then open the inference panel")
+                                     .clicked()
+                                {
+                                    cmd.infer_load_model = true;
+                                    ui.close_menu();
+                                }
+                                let rerun = ui.add_enabled(s.infer_ready,
+                                        egui::Button::new(format!("{}  Re-run last", icon::PLAY)))
+                                    .on_hover_text("Re-run the loaded model on this recording")
+                                    .on_disabled_hover_text("Load a model first");
+                                if rerun.clicked() {
+                                    cmd.infer_rerun = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(format!("{}  Open panel", icon::BRAIN))
+                                     .on_hover_text("Open the inference panel")
+                                     .clicked()
+                                {
+                                    cmd.open_infer = true;
+                                    ui.close_menu();
+                                }
+                            });
                             if ui
-                                .button(format!("{}  Inference", icon::BRAIN))
+                                .button(format!("{}  Run model", icon::BRAIN))
                                 .on_hover_text("Score this recording with a model and draw its predictions")
                                 .clicked()
                             {
                                 cmd.open_infer = true;
-                                ui.close_menu();
                             }
-                        })
-                        .response
-                        .on_hover_text("Add an analysis view");
+                        });
 
                         ui.separator();
 
