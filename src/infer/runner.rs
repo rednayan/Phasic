@@ -26,7 +26,7 @@
 //! sliced out of it per batch, so windowing can never drift between modalities.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -121,13 +121,20 @@ impl Pipeline {
     /// Score `input` through every stage and decode the last one's output.
     ///
     /// `progress` is called with `(units_done, units_total)` as work completes, so a caller
-    /// can drive a progress bar without this module knowing what a UI is.
+    /// can drive a progress bar without this module knowing what a UI is.  Returning
+    /// [`ControlFlow::Break`] from it **stops the run**, and `run` returns `Ok(None)`.
+    ///
+    /// Cancellation is a request, not an interrupt: it is observed only where progress is
+    /// reported, which is between batches and between stages.  A single unbatched call —
+    /// the sequence head running over a whole recording — cannot be cut short, so a cancel
+    /// during one takes effect when it returns.  Cancelling is *not* an error, hence
+    /// `Ok(None)` rather than an `Err`: nothing went wrong, the caller changed its mind.
     pub fn run(
         &mut self,
         input:    &ModelInput,
         batch:    usize,
-        progress: &mut dyn FnMut(usize, usize),
-    ) -> Result<Predictions> {
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Predictions>> {
         let batch = batch.max(1);
         let total = self.total_units(input);
         let mut done = 0usize;
@@ -135,8 +142,12 @@ impl Pipeline {
 
         let specs = self.manifest.stages();
         for (stage, spec) in self.stages.iter_mut().zip(&specs) {
-            flow = run_stage(stage, input, flow, batch, &mut done, total, progress)
-                .with_context(|| format!("stage \"{}\"", spec.id))?;
+            match run_stage(stage, input, flow, batch, &mut done, total, progress)
+                .with_context(|| format!("stage \"{}\"", spec.id))?
+            {
+                Some(next) => flow = next,
+                None       => return Ok(None),        // cancelled mid-stage
+            }
         }
 
         let Flow::Rows { tail, values } = flow else {
@@ -148,6 +159,7 @@ impl Pipeline {
         let mut shape = vec![rows];
         shape.extend(tail);
         decode(input, &self.manifest.output, &shape, &values)
+            .map(Some)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("decoding model output into predictions")
     }
@@ -173,17 +185,18 @@ fn run_stage(
     batch:    usize,
     done:     &mut usize,
     total:    usize,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<Flow> {
+    progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+) -> Result<Option<Flow>> {
     match stage {
         LoadedStage::Windows(l) => {
-            let (tail, values) = run_batched(input, batch, done, total, progress, |start, take| {
+            let batched = run_batched(input, batch, done, total, progress, |start, take| {
                 let bindings = bind_windows(&l.graph, input, start, take)?;
                 let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
                     .map(|(n, b)| (n.as_str(), borrow(b))).collect();
                 l.model.run_bound(&refs, out_name(&l.graph))
             })?;
-            Ok(Flow::Rows { tail, values })
+            let Some((tail, values)) = batched else { return Ok(None) };
+            Ok(Some(Flow::Rows { tail, values }))
         }
 
         LoadedStage::PerGroup { many, single } => {
@@ -200,13 +213,14 @@ fn run_stage(
                     Some(s) if rows.len() == 1 => s,
                     _ => &mut *many,
                 };
-                let (tail, vals) =
+                let batched =
                     run_batched(input, batch, done, total, progress, |start, take| {
                         let bindings = bind_group(&l.graph, input, rows, start, take)?;
                         let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
                             .map(|(n, b)| (n.as_str(), borrow(b))).collect();
                         l.model.run_bound(&refs, out_name(&l.graph))
                     })?;
+                let Some((tail, vals)) = batched else { return Ok(None) };
 
                 // `[windows, tokens, dim]` → one `[windows · tokens, dim]` sequence.
                 let (t, d) = match tail.as_slice() {
@@ -223,7 +237,7 @@ fn run_stage(
                 names.push(name.clone());
                 values.push(vals);
             }
-            Ok(Flow::Groups { names, dim, seq_len, values })
+            Ok(Some(Flow::Groups { names, dim, seq_len, values }))
         }
 
         LoadedStage::Sequence(l) => {
@@ -246,10 +260,12 @@ fn run_stage(
                 .context("running the sequence head")?;
 
             *done = (*done + input.n).min(total);
-            progress(*done, total);
+            // The head has already run over the whole recording; a cancel arriving now can
+            // only discard finished work, so the result is kept and the caller decides.
+            let _ = progress(*done, total);
             // Leading axis is the batch of 1; rows are the token axis.
             let tail: Vec<usize> = oshape.iter().skip(2).copied().collect();
-            Ok(Flow::Rows { tail, values })
+            Ok(Some(Flow::Rows { tail, values }))
         }
     }
 }
@@ -261,9 +277,9 @@ fn run_batched(
     batch:    usize,
     done:     &mut usize,
     total:    usize,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
     mut call: impl FnMut(usize, usize) -> Result<(Vec<usize>, Vec<f32>)>,
-) -> Result<(Vec<usize>, Vec<f32>)> {
+) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
     let mut values: Vec<f32> = Vec::new();
     let mut tail: Vec<usize> = Vec::new();
     let mut at = 0usize;
@@ -282,9 +298,11 @@ fn run_batched(
         values.extend(vals);
         at += take;
         *done = (*done + take).min(total);
-        progress(*done, total);
+        // Checked *after* the batch lands, so a cancelled run has still done honest work up
+        // to here — it simply throws it away rather than reporting a partial track.
+        if progress(*done, total).is_break() { return Ok(None); }
     }
-    Ok((tail, values))
+    Ok(Some((tail, values)))
 }
 
 /// Bind a whole-tensor stage: each binding takes either the full concatenated block or one
@@ -530,7 +548,8 @@ mod tests {
             stages:  Vec::new(),
             output:  OutputSpec { kind: OutputKind::Logits, dim: 3,
                                   labels: ["W", "N", "R"].iter().map(|s| s.to_string()).collect(),
-                                  output_name: String::new(), span_s: None },
+                                  output_name: String::new(), span_s: None, presentation: None },
+            license: None, source: None, verified: None,
         }
     }
 
@@ -544,7 +563,7 @@ mod tests {
             kind: if i < 3 { ChannelKind::Eeg } else { ChannelKind::Ecg },
             samples: s,
         }).collect();
-        let rec = Recording { channels: &refs, sfreq: 4.0, applied: Applied::default() };
+        let rec = Recording::new(&refs, 4.0, Applied::default());
         let input = tensorize(&rec, m).expect("recording meets the contract");
         (data.clone(), input)
     }
@@ -560,8 +579,9 @@ mod tests {
 
         let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
         let mut seen = Vec::new();
-        let preds = p.run(&input, DEFAULT_BATCH, &mut |d, t| seen.push((d, t)))
-            .expect("scores");
+        let preds = p.run(&input, DEFAULT_BATCH,
+                          &mut |d, t| { seen.push((d, t)); ControlFlow::Continue(()) })
+            .expect("scores").expect("not cancelled");
 
         assert_eq!(preds.len(), 3);
         assert_eq!(preds.items.iter().map(|p| p.label(&preds.labels)).collect::<Vec<_>>(),
@@ -573,6 +593,38 @@ mod tests {
         assert_eq!(seen.last(), Some(&(3, 3)), "progress reports completion");
     }
 
+    /// Asking to stop yields `Ok(None)`: no predictions, and **no error** — a user
+    /// cancelling something they started is not a failure to report back to them.
+    ///
+    /// Batch size 1 so there are three cancellation points and the first one is provably
+    /// the one that takes effect; a run that only checked after the last batch would still
+    /// return `None` and look correct here.
+    #[test]
+    fn cancelling_stops_the_run_without_erroring() {
+        let m = class_manifest(4.0, false);
+        let (_d, input) = staged_input(&m, false);
+        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+
+        let mut calls = 0;
+        let out = p.run(&input, 1, &mut |_, _| { calls += 1; ControlFlow::Break(()) })
+            .expect("cancelling is not an error");
+
+        assert!(out.is_none(), "a cancelled run yields no predictions");
+        assert_eq!(calls, 1, "stops at the first cancellation point, not after the last batch");
+    }
+
+    /// Continuing forever is the ordinary path, and must be indistinguishable from the
+    /// old unconditional callback.
+    #[test]
+    fn never_cancelling_scores_everything() {
+        let m = class_manifest(4.0, false);
+        let (_d, input) = staged_input(&m, false);
+        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+        let preds = p.run(&input, 1, &mut |_, _| ControlFlow::Continue(()))
+            .unwrap().expect("not cancelled");
+        assert_eq!(preds.len(), 3);
+    }
+
     /// Batching must not change the answer — the whole point of it being an execution
     /// detail.  Feeding one window at a time gives identical predictions.
     #[test]
@@ -581,7 +633,7 @@ mod tests {
         let (_d, input) = staged_input(&m, false);
         let run = |batch| {
             let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
-            p.run(&input, batch, &mut |_, _| {}).unwrap()
+            p.run(&input, batch, &mut |_, _| ControlFlow::Continue(())).unwrap().unwrap()
         };
         let all = run(64);
         assert_eq!(all, run(1));
@@ -620,7 +672,8 @@ mod tests {
         assert_eq!(input.group_rows("b"), Some(3..6));
 
         let mut p = pipeline(&m, &[("", two_input_bytes(3, 4))]);
-        let preds = p.run(&input, DEFAULT_BATCH, &mut |_, _| {}).unwrap();
+        let preds = p.run(&input, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(()))
+                     .unwrap().expect("not cancelled");
         assert_eq!(preds.items.iter().map(|p| p.label(&preds.labels)).collect::<Vec<_>>(),
                    vec!["W", "N", "R"]);
     }
@@ -633,7 +686,7 @@ mod tests {
         m.output.output_name = "not_a_real_output".into();
         let (_d, input) = staged_input(&m, false);
         let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
-        let err = p.run(&input, DEFAULT_BATCH, &mut |_, _| {}).unwrap_err();
+        let err = p.run(&input, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(())).unwrap_err();
         assert!(format!("{err:#}").contains("not_a_real_output"), "{err:#}");
     }
 }

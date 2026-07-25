@@ -49,6 +49,24 @@ pub struct ModelManifest {
     #[serde(default)]
     pub stages:  Vec<StageSpec>,
     pub output:  OutputSpec,
+
+    // ── Provenance ────────────────────────────────────────────────────────────
+    // Underscore-prefixed in the JSON because they describe the *model*, not the
+    // contract — nothing in `compile` reads them.  They are parsed rather than ignored
+    // because two of them are load-bearing for the user: a non-commercial licence is a
+    // constraint they are obliged to know about, and a parity measurement is the only
+    // evidence the pane can offer that this graph still computes what its author trained.
+    /// Licence text as written by the exporter, e.g. `"CC BY-NC 4.0 — non-commercial only"`.
+    #[serde(default, rename = "_license")]
+    pub license:  Option<String>,
+    /// Where the model came from — a URL or citation, shown as a link.
+    #[serde(default, rename = "_source")]
+    pub source:   Option<String>,
+    /// Free-form verification record.  Deliberately untyped: exporters record different
+    /// checks, and a shape mismatch must not make a whole manifest unloadable.  Read it
+    /// through [`Self::max_abs_error`].
+    #[serde(default, rename = "_verified")]
+    pub verified: Option<serde_json::Value>,
 }
 
 /// The tensor's shape, rate and per-sample preparation.
@@ -191,6 +209,28 @@ pub struct OutputSpec {
     /// as one-per-window would not merely mislabel the track, it would stretch it 60×.
     #[serde(default)]
     pub span_s:      Option<f64>,
+    /// How a result should be *presented*, when the model knows better than the heuristic.
+    ///
+    /// `None` — the usual case — lets [`ModelManifest::presentation`] decide from the class
+    /// count and the track's own shape.  A manifest states this only when that guess would
+    /// be wrong: a two-class wake/sleep stager is a state sequence, not a detector.
+    #[serde(default)]
+    pub presentation: Option<Presentation>,
+}
+
+/// Which instrument a result gets drawn on.
+///
+/// The two are not styles of the same picture, they answer different questions.  A state
+/// sequence asks *what was happening, and when* — argmax over time is the whole content.  A
+/// detector asks *did this rare thing occur, and where* — argmax is nearly always "no", so
+/// the informative quantity is the positive class's probability against a threshold the
+/// **user** chooses.  Drawing a detector as a state sequence collapses it to one flat bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Presentation {
+    /// Dense multi-class track: hypnogram-style lanes, class mix, per-class dwell.
+    StateSequence,
+    /// Rare-event detector: probability curve, threshold, event list.
+    Detection,
 }
 
 /// One graph in the pipeline, and how it is driven.
@@ -297,6 +337,7 @@ impl Default for ModelManifest {
             groups:  Vec::new(),
             stages:  Vec::new(),
             output:  OutputSpec::default(),
+            license: None, source: None, verified: None,
         }
     }
 }
@@ -314,11 +355,60 @@ impl Default for InputSpec {
 impl Default for OutputSpec {
     fn default() -> Self {
         Self { kind: OutputKind::Logits, dim: 0, labels: Vec::new(),
-               output_name: String::new(), span_s: None }
+               output_name: String::new(), span_s: None, presentation: None }
     }
 }
 
 impl ModelManifest {
+    /// The largest number anywhere in the [`Self::verified`] record — the worst deviation
+    /// this export measured against its reference implementation.
+    ///
+    /// Walks the whole tree rather than reading a known key: exporters name their checks
+    /// differently (`max_abs_error_vs_pytorch` here, something else next time) and the
+    /// honest summary of "how far off is it" is the worst case, whatever it was called.
+    pub fn max_abs_error(&self) -> Option<f64> {
+        fn worst(v: &serde_json::Value) -> Option<f64> {
+            match v {
+                serde_json::Value::Number(n) => n.as_f64(),
+                serde_json::Value::Object(m) => m.values().filter_map(worst).reduce(f64::max),
+                serde_json::Value::Array(a)  => a.iter().filter_map(worst).reduce(f64::max),
+                _ => None,
+            }
+        }
+        worst(self.verified.as_ref()?)
+    }
+
+    /// Whether this licence restricts what the user may do with a result.  Drives the tone
+    /// of the MODEL module's licence row: a permissive licence is a footnote, a
+    /// non-commercial or research-only one is a constraint.
+    pub fn licence_is_restrictive(&self) -> bool {
+        self.license.as_deref().is_some_and(|l| {
+            let l = l.to_ascii_lowercase();
+            l.contains("-nc") || l.contains("non-commercial") || l.contains("noncommercial")
+                || l.contains("research only") || l.contains("research-only")
+        })
+    }
+
+    /// Which instrument this model's results get drawn on.
+    ///
+    /// The manifest's own [`OutputSpec::presentation`] wins when set.  Otherwise the guess
+    /// needs the *track*, not just the contract: a binary head is a detector only when
+    /// argmax actually declines to choose the positive class across the whole recording.
+    /// Two classes that both occur are a state sequence (wake/sleep), and drawing them as a
+    /// threshold curve would be just as wrong as the reverse.  With no track in hand — the
+    /// pre-run case — a binary head is assumed to be a detector, which is what the
+    /// overwhelming majority of two-class biosignal models are.
+    pub fn presentation(&self, preds: Option<&super::Predictions>) -> Presentation {
+        if let Some(p) = self.output.presentation { return p; }
+        let binary = self.output.labels.len() == 2
+            || (self.output.labels.is_empty() && self.output.dim == 2);
+        if !binary { return Presentation::StateSequence; }
+        match preds {
+            Some(p) if p.only_class().is_none() => Presentation::StateSequence,
+            _ => Presentation::Detection,
+        }
+    }
+
     /// Rows contributed by groups that declare a fixed width.  A dynamic group counts 0,
     /// because how many rows it takes is not knowable until a recording is in hand — this
     /// is a capacity hint, not a contract.
@@ -447,7 +537,11 @@ mod tests {
             ],
             output: OutputSpec { kind: OutputKind::Probs, dim: 5, output_name: "y".into(),
                                  span_s: Some(5.0),
+                                 presentation: Some(Presentation::StateSequence),
                                  labels: ["W", "N1", "N2", "N3", "REM"].iter().map(|s| s.to_string()).collect() },
+            license:  Some("CC BY-NC 4.0".into()),
+            source:   Some("https://example.invalid/model".into()),
+            verified: Some(serde_json::json!({ "max_abs_error_vs_pytorch": { "enc": 1.0e-5 } })),
         }
     }
 

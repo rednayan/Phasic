@@ -399,12 +399,28 @@ pub mod space {
     pub const SM: f32 = 4.0;
     pub const MD: f32 = 8.0;
     pub const LG: f32 = 12.0;
+    /// Inner padding of a framed card — the boxes a `Frame` draws around a spec block, a
+    /// callout, a forecast.  Named because two values (`10,8` and `9,7`) were in use for the
+    /// same role, which reads as drift rather than as a decision.
+    pub const PAD_X: f32 = 10.0;
+    pub const PAD_Y: f32 = 8.0;
 }
 /// Corner radius — uniform across buttons and panels.  6 reads as instrument;
 /// 12+ reads as consumer app.
 pub const RADIUS: f32 = 6.0;
-/// Hairline width.
+/// Corner radius for small inline elements — chips, tags, colour swatches.  A pill (a meter
+/// bar) is not one of these: it should round to half its own height, which is geometry
+/// rather than a constant.
+pub const RADIUS_SM: f32 = 3.0;
+/// Hairline width — **structure**: borders, separators, gridlines, axes.
 pub const BORDER_W: f32 = 1.0;
+/// Width of a drawn **data** curve or an emphasised mark — a trace, a hypnogram trajectory,
+/// a probability line, a marker's halo.
+///
+/// Two steps, not six.  Strokes had drifted to 1.2 / 1.3 / 1.4 / 1.5 for curves that are all
+/// the same kind of thing; the differences were never chosen and read as noise.  What
+/// separates one curve from another is colour, which the palette already handles.
+pub const TRACE_W: f32 = 1.5;
 /// Compact control height.
 pub const CONTROL_H: f32 = 22.0;
 
@@ -415,6 +431,14 @@ pub mod text {
     /// Top toolbar — a touch larger than body for legibility.
     pub const TOOLBAR: f32 = 15.0;
     pub const SMALL: f32 = 11.0;
+    /// The smallest legible label: uppercase section captions, per-tile units, chip
+    /// counts.  Named because it was already in use as `SMALL - 1.0` across five files —
+    /// a real step in the scale that simply had no name, which is how a scale stops being
+    /// one.  Same value as [`UNIT`], different role.
+    pub const MICRO: f32 = 10.0;
+    /// A card's or module's lead line — one step above body, below a true heading.
+    /// Previously spelled `BODY + 1.0`.
+    pub const SUBHEAD: f32 = 14.0;
     pub const MONO: f32 = 12.0;
     /// In-plot channel labels.
     pub const CHANNEL: f32 = 14.0;
@@ -633,15 +657,19 @@ pub enum StageStatus {
     On,
     /// A background pass is in flight (ASR cleaning / bad-channel detection).
     Busy,
+    /// The stage cannot do its job — a contract this recording does not satisfy, a graph
+    /// that would not load.  Distinct from `Off`, which means "inert by choice".
+    Error,
 }
 
 impl StageStatus {
     /// The LED colour for this state.
     pub fn color(self) -> Color32 {
         match self {
-            StageStatus::Off  => led_off(),
-            StageStatus::On   => accent(),
-            StageStatus::Busy => warn(),
+            StageStatus::Off   => led_off(),
+            StageStatus::On    => accent(),
+            StageStatus::Busy  => warn(),
+            StageStatus::Error => error(),
         }
     }
 }

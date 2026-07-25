@@ -26,6 +26,10 @@ pub mod tensorize;
 /// Decodes a model's raw output into predictions over the recording's timeline.
 pub mod predict;
 
+/// Turns a staging track into the numbers a hypnogram is read for — epoch aggregation,
+/// clinical stage ordering, sleep architecture, and agreement against a reference scoring.
+pub mod sleep;
+
 /// Hand-built ONNX graphs for the runtime tests — pure bytes, no fixture files, no
 /// network.  Test-gated: nothing here is a model to score a recording with.
 #[cfg(test)]

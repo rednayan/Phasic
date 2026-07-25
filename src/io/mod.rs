@@ -752,6 +752,39 @@ mod export_filter_tests {
         ExportChannel { name: name.into(), unit: "uV".into(), kind: Default::default(), samples, bdf }
     }
 
+    /// **The rule `Document::dry_channels` mirrors.**  A montage names its own channels and
+    /// gives every one of them the *first source channel's* kind.
+    ///
+    /// The inference pane derives the model-visible channel set from the montage plan alone,
+    /// without decoding, so it can state a contract verdict before a run.  That derivation is
+    /// only correct while these two rules hold here; if this test fails, `dry_channels` has
+    /// started describing a channel set the bake would not produce, and the pane will
+    /// confidently promise a run that then does something else.
+    #[test]
+    fn montage_names_its_channels_and_inherits_the_first_kind() {
+        use crate::montage::MontageChannel;
+        let mut data = ExportData {
+            channels: vec![
+                ExportChannel { name: "a".into(), unit: "uV".into(),
+                                kind: crate::signal::ChannelKind::Ecg,
+                                samples: vec![1.0, 1.0], bdf: None },
+                export_channel("b", vec![2.0, 2.0], None),
+            ],
+            sfreq: 256.0, samples_per_record: 0, record_duration_s: 0.0,
+            start: None, n_samples: 2,
+        };
+        data.apply_montage(&[
+            MontageChannel { name: "a-b".into(), terms: vec![(0, 1.0), (1, -1.0)] },
+            MontageChannel { name: "b-a".into(), terms: vec![(1, 1.0), (0, -1.0)] },
+        ]);
+
+        assert_eq!(data.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                   vec!["a-b", "b-a"], "names come from the montage plan");
+        assert!(data.channels.iter().all(|c| c.kind == crate::signal::ChannelKind::Ecg),
+                "every derived channel takes the first source channel's kind");
+        assert_eq!(data.n_samples, 2, "a montage is channel-only; the length is untouched");
+    }
+
     /// `apply_montage` re-derives channels in the export pipeline (CAR: each
     /// channel minus the mean of all), matching the decode path.
     #[test]

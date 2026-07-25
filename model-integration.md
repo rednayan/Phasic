@@ -210,7 +210,7 @@ Single graph — BIOT's encoder + head fuse into one `classifier.onnx`, so `stag
   "name": "BIOT — abnormal EEG (TUAB)",
   "input": {
     "sfreq_hz": 200, "window_s": 10, "hop_s": 10, "pad_last": false, "patch": null,
-    "resample": "Polyphase",      // VERIFY against their scipy.signal.resample (FFT) prep
+    "resample": "Polyphase",      // vs their per-window scipy FFT prep: measured, §6b — keep
     "normalize": "Off",           // per-window p95 norm is baked into classifier.onnx
     "clamp": null, "dtype": "F32", "input_name": "x"
   },
@@ -260,6 +260,57 @@ Single graph — BIOT's encoder + head fuse into one `classifier.onnx`, so `stag
 `validate_biot.py` in Phasic `scripts/`: run the PyTorch reference and the Rust pipeline on the
 same annotated TUAB record; assert per-window logit/label parity (port faithfulness), and
 separately report abnormal/normal accuracy vs the record's label (model quality).
+
+---
+
+## 6b. Shipped: BIOT — seizure detection (CHB-MIT)
+
+TUAB is gated behind a signed data-use agreement, so the **first BIOT model actually shipped is
+CHB-MIT seizure detection** — one-click open on PhysioNet, and its EDFs carry the 16 bipolar
+channels *natively*, so the §6 montage friction disappears entirely (the manifest selects them
+by name; no preset, no `montage` extension needed). Same architecture, window and rate as the
+TUAB draft above. `models/chbmit/` + `scripts/validate_chbmit.py`.
+
+### Two contract questions this answered
+
+**1. Resample parity — measured, no longer assumed.** §6 left a `// VERIFY` on `Polyphase`.
+Now quantified on a real annotated hour (`chb01_03.edf`, seizure 2996–3036 s), by running
+*three* pipelines instead of two so a nonzero result names its own cause:
+
+| | isolates | result |
+|---|---|---|
+| torch + reference prep **vs** onnx + reference prep | the exported graph | **6.3e-08** |
+| onnx + reference prep **vs** the Rust pipeline | the resample choice | **2.6e-02** max, 1.9e-04 mean |
+| torch **vs** Rust (end to end) | what a user gets | 2.6e-02 |
+
+So the graph is exact and *all* of the difference is preprocessing: upstream FFT-resamples each
+10 s window independently (an artifact of storing one pickle per window), while the manifest
+polyphase-resamples the whole recording and then windows it. **Verdict: accept it.** The gap
+moves AUROC by 2 of 1775 ranking pairs (0.9825 → 0.9814), and continuous polyphase is the
+*cleaner* operation — per-block FFT resampling introduces an edge artifact at every window
+boundary. Adding an "FFT, per-window" `Resample` variant would grow the contract for nothing.
+
+**Generalizable:** a parity harness should decompose into graph-vs-preprocessing. One combined
+number tells you something is wrong but never which half, and the two have opposite verdicts —
+a graph gap is always a bug, a prep gap is usually a documented choice.
+
+### The real gap this exposed: argmax is wrong for a detector
+
+The head is trained with BCE on ~1% positives, so it is **well-ranked but badly calibrated**:
+on the validation record the seizure windows rank 1st, 2nd, 3rd, 6th and 36th of 360 (AUROC
+0.98 in-sample) while `P(seizure)` peaks at **0.14** — never crossing 0.5. `Logits` decode →
+`argmax` → `merge_runs` therefore collapses the hour into a single `non_seizure` bar. The
+pipeline is perfect and the output is useless.
+
+Two consequences for the contract, both beyond one model:
+
+- **A detector's output is a score, not a class.** `Predictions` already carries `probs`; the
+  *track* must be able to draw them as a continuous curve. Rendering a 1%-prevalence binary
+  model as argmax segments discards the only thing it computed well.
+- **Class agreement is a degenerate parity metric.** Both sides call every window
+  `non_seizure`, so an argmax diff reports a triumphant 100% while the probabilities underneath
+  are free to disagree by any amount. `validate_chbmit.py` compares probabilities for exactly
+  this reason — worth copying for any imbalanced binary model.
 
 ---
 

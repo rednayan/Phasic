@@ -87,7 +87,7 @@ pub fn draw(
             painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
         }
         painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM,
-            &m.label, egui::FontId::proportional(theme::text::SMALL - 1.0), theme::text_muted());
+            &m.label, egui::FontId::proportional(theme::text::MICRO), theme::text_muted());
     }
 
     // ── Selected-electrode read-out (top-left).
@@ -113,7 +113,7 @@ pub fn draw(
         painter.rect_filled(seg, 0.0, col);
     }
     painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::text_faint()));
-    let num = theme::num_font(theme::text::SMALL - 1.0);
+    let num = theme::num_font(theme::text::MICRO);
     painter.text(egui::pos2(bar.left() - 3.0, bar.top()), egui::Align2::RIGHT_TOP,
         format!("{dom_hi:.0}"), num.clone(), theme::text_muted());
     painter.text(egui::pos2(bar.left() - 3.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,

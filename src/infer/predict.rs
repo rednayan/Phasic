@@ -99,6 +99,46 @@ impl Predictions {
         let sum: f64 = self.items.iter().map(|p| p.score as f64).sum();
         (sum / self.items.len() as f64) as f32
     }
+
+    /// The one class this track predicts *everywhere*, if there is only one.
+    ///
+    /// A track like this draws as a single edge-to-edge bar, which says nothing.  That is
+    /// the expected shape for a **detector** — a binary head trained on rare positives is
+    /// usually well-ranked but poorly calibrated, so its winning probability can order the
+    /// recording correctly while never once crossing 0.5.  Degenerate here means "argmax
+    /// is the wrong lens", not "the model found nothing"; see [`Self::runner_up`].
+    pub fn only_class(&self) -> Option<usize> {
+        let first = self.items.first()?.class;
+        self.items.iter().all(|p| p.class == first).then_some(first)
+    }
+
+    /// The class with the highest mean probability *other* than `skip` — what a degenerate
+    /// track should plot instead of its argmax.  `None` when there is no other class with a
+    /// probability to rank (a single-column head, or an empty track).
+    ///
+    /// Mean probability rather than peak: one window at p=0.9 in a track that is otherwise
+    /// zero is as likely to be an artefact as a finding, whereas the class a model keeps
+    /// putting weight on is the one worth showing.
+    pub fn runner_up(&self, skip: usize) -> Option<usize> {
+        let n = self.items.first()?.probs.len();
+        (0..n).filter(|&c| c != skip)
+            .map(|c| {
+                let sum: f64 = self.items.iter()
+                    .map(|p| p.probs.get(c).copied().unwrap_or(0.0) as f64).sum();
+                (c, sum / self.items.len() as f64)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(c, _)| c)
+    }
+
+    /// Per-window `(start_s, end_s, p)` for one class — the detector track, drawn as a
+    /// curve.  Built from the **unmerged** items on purpose: merging is an argmax
+    /// operation, and collapsing runs would erase exactly the variation this shows.
+    pub fn class_curve(&self, class: usize) -> Vec<(f64, f64, f32)> {
+        self.items.iter()
+            .map(|p| (p.start_s, p.end_s, p.probs.get(class).copied().unwrap_or(0.0)))
+            .collect()
+    }
 }
 
 /// Numerically stable softmax over one row.  Subtracting the max first is what keeps
@@ -290,7 +330,7 @@ mod tests {
     fn spec(kind: OutputKind, labels: &[&str]) -> OutputSpec {
         OutputSpec { kind, dim: labels.len(),
                      labels: labels.iter().map(|s| s.to_string()).collect(),
-                     output_name: String::new(), span_s: None }
+                     output_name: String::new(), span_s: None, presentation: None }
     }
 
     /// The same spec, but predicting on a sub-window grid.
@@ -531,5 +571,60 @@ mod tests {
         // Winners: 0.8 and 0.6 → mean 0.7.
         assert!((p.mean_score() - 0.7).abs() < 1e-6, "mean {}", p.mean_score());
         assert_eq!(Predictions::default().mean_score(), 0.0);
+    }
+
+    /// The CHB-MIT shape: an uncalibrated detector never crosses 0.5, so every window wins
+    /// for class 0 and the argmax track is one flat bar — while the probabilities underneath
+    /// rank the recording perfectly.  `only_class` is what spots that.
+    #[test]
+    fn only_class_detects_a_one_class_track() {
+        let inp = input(3, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["non_seizure", "seizure"]);
+        let p = decode(&inp, &sp, &[3, 2], &[0.999, 0.001,  0.86, 0.14,  0.999, 0.001]).unwrap();
+        assert_eq!(p.only_class(), Some(0));
+        assert_eq!(p.merge_runs().len(), 1, "the useless single bar this exists to detect");
+        // …and the class worth drawing instead is the one argmax never picks.
+        assert_eq!(p.runner_up(0), Some(1));
+        assert_eq!(Predictions::default().only_class(), None);
+    }
+
+    /// A track that genuinely changes class is *not* degenerate — the bars say something,
+    /// so nothing should override them.
+    #[test]
+    fn only_class_is_none_when_the_track_moves() {
+        let inp = input(2, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["a", "b"]);
+        let p = decode(&inp, &sp, &[2, 2], &[0.9, 0.1,  0.1, 0.9]).unwrap();
+        assert_eq!(p.only_class(), None);
+    }
+
+    /// `runner_up` ranks by *mean* probability, so a class the model keeps putting weight on
+    /// beats one with a single tall spike — the spike is as likely to be an artefact.
+    #[test]
+    fn runner_up_prefers_sustained_probability_over_one_spike() {
+        let inp = input(3, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["win", "steady", "spike"]);
+        //                    win  steady spike
+        let vals = [0.60, 0.39, 0.01,
+                    0.60, 0.39, 0.01,
+                    0.55, 0.01, 0.44];   // one big spike for class 2
+        let p = decode(&inp, &sp, &[3, 3], &vals).unwrap();
+        assert_eq!(p.only_class(), Some(0));
+        assert_eq!(p.runner_up(0), Some(1), "mean 0.263 beats the spike's mean 0.153");
+    }
+
+    /// The curve is built from unmerged windows: merging is an argmax operation and would
+    /// erase the very variation the curve exists to show.
+    #[test]
+    fn class_curve_keeps_every_window() {
+        let inp = input(3, 1.0, 1, 1);
+        let sp  = spec(OutputKind::Probs, &["a", "b"]);
+        let p = decode(&inp, &sp, &[3, 2], &[0.9, 0.1,  0.8, 0.2,  0.7, 0.3]).unwrap();
+        let curve = p.class_curve(1);
+        assert_eq!(curve.len(), 3, "merge_runs would have collapsed these to 1");
+        assert!((curve[1].2 - 0.2).abs() < 1e-6);
+        assert_eq!(curve[2].0, 2.0, "spans keep their wall-clock start");
+        // A class index past the row width reads zero rather than panicking.
+        assert!(p.class_curve(9).iter().all(|&(_, _, v)| v == 0.0));
     }
 }

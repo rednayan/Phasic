@@ -28,6 +28,21 @@ pub struct PredSpan<'a> {
     pub label: &'a str,
 }
 
+/// A **detector's** track: one class's probability per window, drawn as a step curve in
+/// place of the argmax bars.
+///
+/// Exists because argmax is the wrong lens for a rare-event model.  A binary head trained
+/// on ~1% positives is typically well-ranked but badly calibrated — it can order a
+/// recording perfectly while never crossing 0.5 — so [`PredSpan`] collapses the whole
+/// timeline into one flat bar and throws away the only thing the model computed well.
+/// The curve keeps it.
+pub struct PredCurve<'a> {
+    /// `(start_s, end_s, p)` per window, unmerged, in recording time.
+    pub points: &'a [(f64, f64, f32)],
+    /// Class index — drives the colour via [`theme::categorical`].
+    pub class: usize,
+}
+
 /// Everything one plot needs for a frame.  Assembled in `App::update` before the
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
@@ -63,6 +78,10 @@ pub struct PlotState<'a> {
     /// normal case** and costs the lane no height at all, so every recording that has
     /// never been scored lays out exactly as it did before the lane existed.
     pub predictions: &'a [PredSpan<'a>],
+    /// Draw the lane as a probability curve instead of class bars.  `Some` overrides
+    /// `predictions` for *rendering* only; both come from the same run, so the lane still
+    /// appears (and takes height) exactly when there is a result to show.
+    pub prediction_curve: Option<PredCurve<'a>>,
     /// Gutter caption for the prediction lane — the model that produced it.
     pub prediction_label: &'a str,
     /// What a plot-body drag does (annotate span / crop select / pan).
@@ -139,6 +158,10 @@ const LABEL_W: f32 = 76.0;
 const SCROLL_W: f32 = 14.0;
 const AXIS_H: f32 = 26.0;
 const HSCROLL_H: f32 = 14.0;
+/// Height of a **curve** lane.  Taller than the bar lane because it carries a magnitude
+/// rather than a category: on a fixed 0..1 axis, 22 px would render a detector's peak as a
+/// two-pixel nub indistinguishable from its noise floor.
+const CURVE_H: f32 = 44.0;
 /// Height of the prediction lane when one is present (zero when it is not).
 const TRACK_H: f32 = 22.0;
 
@@ -186,7 +209,11 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
 
     // The prediction lane takes height only when there is something to draw, so an
     // unscored recording lays out byte-for-byte as it did before the lane existed.
-    let track_h = if s.predictions.is_empty() { 0.0 } else { TRACK_H };
+    let track_h = match (s.predictions.is_empty(), s.prediction_curve.is_some()) {
+        (true, _)      => 0.0,
+        (false, true)  => CURVE_H,
+        (false, false) => TRACK_H,
+    };
     let track_top = plot_bottom - AXIS_H - track_h;
 
     let labels_rect = egui::Rect::from_min_max(full.min, egui::pos2(mid_left, full.bottom()));
@@ -278,7 +305,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                     egui::pos2(labels_rect.right() - 6.0, y + theme::text::CHANNEL * 0.85),
                     egui::Align2::RIGHT_TOP,
                     cap,
-                    theme::num_font(theme::text::SMALL - 1.0),
+                    theme::num_font(theme::text::MICRO),
                     theme::text_muted(),
                 );
             }
@@ -302,7 +329,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 egui::pos2(labels_rect.left() + 6.0, y),
                 egui::Align2::LEFT_CENTER,
                 g.to_uppercase(),
-                egui::FontId::proportional(theme::text::SMALL - 1.0),
+                egui::FontId::proportional(theme::text::MICRO),
                 theme::group_label(),
             );
         }
@@ -380,22 +407,26 @@ fn draw_prediction_track(painter: &egui::Painter, rect: egui::Rect, s: &PlotStat
     // Inset so consecutive bars read as separate blocks rather than one continuous band.
     let (top, bot) = (rect.top() + 2.0, rect.bottom() - 2.0);
 
-    for p in s.predictions {
-        if p.end_s < x0 || p.start_s > x1 { continue; }
-        let (l, r) = (to_px(p.start_s.max(x0)), to_px(p.end_s.min(x1)));
-        if r <= l { continue; }
-        let bar = egui::Rect::from_min_max(egui::pos2(l, top), egui::pos2(r, bot));
-        let color = theme::categorical(p.class);
-        painter.rect_filled(bar, 1.0, color);
+    match &s.prediction_curve {
+        Some(curve) => draw_prediction_curve(painter, curve, top, bot, x0, x1, &to_px),
+        None => for p in s.predictions {
+            if p.end_s < x0 || p.start_s > x1 { continue; }
+            let (l, r) = (to_px(p.start_s.max(x0)), to_px(p.end_s.min(x1)));
+            if r <= l { continue; }
+            let bar = egui::Rect::from_min_max(egui::pos2(l, top), egui::pos2(r, bot));
+            let color = theme::categorical(p.class);
+            painter.rect_filled(bar, 1.0, color);
 
-        // Only label a bar that can actually hold the text — a dense track otherwise turns
-        // into overlapping glyph soup.
-        let galley = painter.layout_no_wrap(p.label.to_string(), font.clone(), theme::on_accent());
-        if galley.size().x + 6.0 <= bar.width() {
-            painter.galley(
-                egui::pos2(bar.center().x - galley.size().x / 2.0,
-                           bar.center().y - galley.size().y / 2.0),
-                galley, theme::on_accent());
+            // Only label a bar that can actually hold the text — a dense track otherwise
+            // turns into overlapping glyph soup.
+            let galley = painter.layout_no_wrap(p.label.to_string(), font.clone(),
+                                                theme::on_accent());
+            if galley.size().x + 6.0 <= bar.width() {
+                painter.galley(
+                    egui::pos2(bar.center().x - galley.size().x / 2.0,
+                               bar.center().y - galley.size().y / 2.0),
+                    galley, theme::on_accent());
+            }
         }
     }
     // Hairline separating the lane from the traces above it.
@@ -403,6 +434,46 @@ fn draw_prediction_track(painter: &egui::Painter, rect: egui::Rect, s: &PlotStat
         [egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), rect.top())],
         egui::Stroke::new(theme::BORDER_W, theme::border()),
     );
+}
+
+/// Draw one class's probability as a step area over the lane.
+///
+/// **The vertical scale is fixed at 0..1, never auto-scaled.**  Auto-scaling would make an
+/// uncalibrated detector's 0.14 peak fill the lane and read as certainty, and would make a
+/// recording where the model found nothing look identical to one where it found something —
+/// the noise floor would simply be stretched to the top.  A fixed axis keeps two recordings
+/// comparable and keeps "it never crosses the decision line" visible, which for this class
+/// of model is the finding, not a rendering problem.
+///
+/// Steps rather than a smoothed line: the model emits one value per window and interpolating
+/// between them would draw times it never scored.
+fn draw_prediction_curve(painter: &egui::Painter, curve: &PredCurve<'_>,
+                         top: f32, bot: f32, x0: f64, x1: f64,
+                         to_px: &dyn Fn(f64) -> f32) {
+    let h = bot - top;
+    if h <= 0.0 { return; }
+    let to_y = |p: f32| bot - p.clamp(0.0, 1.0) * h;
+
+    // The decision line argmax uses.  Drawn first so the curve sits over it, and drawn even
+    // when nothing reaches it — a flat curve well below this line is the point.
+    let mid = to_y(0.5);
+    painter.line_segment([egui::pos2(to_px(x0), mid), egui::pos2(to_px(x1), mid)],
+                         egui::Stroke::new(theme::BORDER_W, theme::grid()));
+
+    let color = theme::categorical(curve.class);
+    let fill  = color.gamma_multiply(0.45);
+    for &(a, b, p) in curve.points {
+        if b < x0 || a > x1 { continue; }
+        let (l, r) = (to_px(a.max(x0)), to_px(b.min(x1)));
+        if r <= l { continue; }
+        let y = to_y(p);
+        // Fill down to the baseline, then cap with a solid edge: at one pixel per window a
+        // fill alone washes out, and the edge is what makes a lone spike legible.
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(l, y), egui::pos2(r, bot)),
+                            0.0, fill);
+        painter.line_segment([egui::pos2(l, y), egui::pos2(r.max(l + 1.0), y)],
+                             egui::Stroke::new(theme::TRACE_W, color));
+    }
 }
 
 fn draw_plot(

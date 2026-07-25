@@ -213,7 +213,7 @@ pub fn show(
             painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
         }
         painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM, &m.label,
-            egui::FontId::proportional(theme::text::SMALL - 1.0), theme::text_muted());
+            egui::FontId::proportional(theme::text::MICRO), theme::text_muted());
         if let Some(cp) = click {
             let d = p.distance(cp);
             if d <= 9.0 && hit.map_or(true, |(_, bd)| d < bd) {

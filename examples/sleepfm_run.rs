@@ -65,8 +65,8 @@ fn main() -> anyhow::Result<()> {
 
     let t = Instant::now();
     let refs = data.channel_refs();
-    let rec = Recording { channels: &refs, sfreq: data.sfreq,
-                          applied: Applied { resampled: false, normalize: Normalize::Off } };
+    let rec = Recording::new(&refs, data.sfreq,
+                             Applied { resampled: false, normalize: Normalize::Off });
     let plan = manifest.compile(&rec).map_err(|e| anyhow::anyhow!("{e}"))?;
     for a in &plan.adaptations {
         println!("            adapted: {a}");
@@ -91,7 +91,8 @@ fn main() -> anyhow::Result<()> {
             println!("            {done}/{total}");
             last = Instant::now();
         }
-    })?;
+        std::ops::ControlFlow::Continue(())          // a batch run never cancels
+    })?.expect("a run that never asks to stop always produces a result");
     println!("score     {:?}  {} predictions", t.elapsed(), preds.len());
 
     if let Some(path) = csv {
@@ -102,17 +103,27 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One row per epoch: `start_s, class, label, score`.  The machine-readable twin of
+/// One row per epoch: `start_s, class, label, score, probs`.  The machine-readable twin of
 /// [`report`], so a validation run can diff epochs rather than eyeball percentages.
+///
+/// `probs` is the **full** distribution, `|`-separated at f32 precision, because argmax
+/// agreement is a degenerate parity metric for a detector: a model trained on 1% positives
+/// can put every window in one class and still match the reference perfectly on `class`
+/// while differing materially underneath.  The probabilities are what a port comparison
+/// actually has to agree on.  Kept out of `score`'s column so existing readers still parse.
 fn write_csv(preds: &Predictions, path: &std::path::Path) -> anyhow::Result<()> {
     use std::fmt::Write as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut s = String::from("start_s,class,label,score\n");
+    let mut s = String::from("start_s,class,label,score,probs\n");
     for p in &preds.items {
-        writeln!(s, "{},{},{},{:.4}",
-                 p.start_s, p.class, p.label(&preds.labels), p.score)?;
+        write!(s, "{},{},{},{:.9},",
+               p.start_s, p.class, p.label(&preds.labels), p.score)?;
+        for (i, v) in p.probs.iter().enumerate() {
+            write!(s, "{}{:.9}", if i == 0 { "" } else { "|" }, v)?;
+        }
+        s.push('\n');
     }
     std::fs::write(path, s)?;
     Ok(())

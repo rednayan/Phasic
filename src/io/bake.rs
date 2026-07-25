@@ -180,8 +180,10 @@ mod tests {
                                          kinds: vec![crate::signal::ChannelKind::Eeg] } }],
             stages: Vec::new(),
             output: OutputSpec::default(),
+            license: None, source: None, verified: None,
         };
-        let rec = Recording { channels: &refs, sfreq: data.sfreq, applied: Applied::default() };
+        let rec = Recording { channels: &refs, sfreq: data.sfreq, n_samples: data.n_samples,
+                              applied: Applied::default() };
         let out = tensorize(&rec, &m).expect("baked export meets the contract");
         assert_eq!(out.tensor.shape, vec![2, 2, 2]);   // 2 windows × 2 rows × 2 samples
         assert_eq!(out.row_source, vec![Some("A".into()), Some("B".into())]);

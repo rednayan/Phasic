@@ -125,8 +125,8 @@ fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log
     }
     painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::text_faint()));
 
-    let num  = theme::num_font(theme::text::SMALL - 1.0);
-    let font = egui::FontId::proportional(theme::text::SMALL - 1.0);
+    let num  = theme::num_font(theme::text::MICRO);
+    let font = egui::FontId::proportional(theme::text::MICRO);
     let unit = if log { "dB" } else { "µV²/Hz" };
     painter.text(egui::pos2(bar.right() + 3.0, bar.top()), egui::Align2::LEFT_CENTER,
         format!("{vmax:.0}"), num.clone(), theme::text_muted());

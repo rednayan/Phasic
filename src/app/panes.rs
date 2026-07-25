@@ -991,10 +991,30 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
 /// pane can draw it.
 fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document) -> bool {
     let egui_ctx = ui.ctx().clone();
+
+    // Compile the loaded model's contract against this recording *without decoding*, so
+    // CONTRACT can state a verdict and RUN can refuse a job that would fail — both before
+    // anything runs.  Cached on the view; this is a no-op unless the channel set moved.
+    super::infer_view::refresh_contract(view, doc);
+
+    let dry = doc.dry_channels();
+    let plan = view.contract.as_ref().and_then(|c| c.plan());
+    // Tensor forecast: `[windows, rows, window_len]` f32, allocated in one piece.  Every
+    // term is known from the compiled plan, so the size can be stated before committing.
+    let forecast = plan.zip(dry.as_ref()).map(|(p, d)| {
+        let (n, rows, len) = (p.n_windows(d.n_samples), p.n_rows(), p.window_len());
+        (n, rows, len, n * rows * len * std::mem::size_of::<f32>())
+    });
+
     let ctx = super::infer_view::InferContext {
         file_name: doc.file_name.clone().unwrap_or_else(|| "(unsaved)".into()),
         // A live stream has no finite source to bake, so there is nothing to score offline.
         can_run:   doc.source.is_some() && !doc.is_live(),
+        channel_names: dry.as_ref().map(|d| d.names.clone()).unwrap_or_default(),
+        duration_s:    doc.source.as_ref().map(|s| s.duration_s()),
+        windows:       forecast.map(|(n, ..)| n),
+        tensor_bytes:  forecast.map(|(.., b)| b),
+        tensor_shape:  forecast.map(|(_, rows, len, _)| (rows, len)),
     };
 
     // A toolbar quick action may have queued work for this pane; act on it now that we hold
@@ -1015,6 +1035,34 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
                                                        doc.overview.as_deref()))
         .inner;
 
+    // Display changes from the RESULT module, applied now that `render_infer`'s borrow of
+    // the result has ended.
+    if let Some(req) = view.epoch_request.take() {
+        if let Some(p) = doc.predictions.as_mut() { p.epoch_s = req; }
+    }
+    if let Some(req) = view.threshold_request.take() {
+        if let Some(p) = doc.predictions.as_mut() { p.threshold = req.clamp(0.0, 1.0); }
+    }
+    // Predictions → annotations.  They enter the ordinary undoable edit model rather than
+    // staying locked in a read-only result, so they can be corrected like any other marker.
+    if std::mem::take(&mut view.annotate_request) {
+        if let Some(p) = doc.predictions.as_ref() {
+            let bouts: Vec<(f64, f64, String)> = p.spans.iter()
+                .map(|(s, l)| (s.start_s, s.end_s - s.start_s, l.clone())).collect();
+            for (onset, dur, text) in bouts {
+                doc.edits.add_annotation(onset, text);
+                if let Some(a) = doc.edits.annotations.last().map(|a| a.id) {
+                    doc.edits.set_duration(a, dur);
+                }
+            }
+            doc.dirty = true;
+        }
+    }
+    // A click in the result moves every plot view of this document to that moment — the
+    // "the model says REM at 3:20, show me the signal" loop the old pane had no answer for.
+    if let Some(t) = view.seek_request.take() {
+        doc.seek_request = Some(t);
+    }
     if let Some(finished) = view.poll(ui.ctx()) {
         doc.predictions = Some(*finished);
     }
@@ -1394,13 +1442,21 @@ fn render_pane(
                 start_s: span.start_s, end_s: span.end_s, class: span.class, label,
             }).collect())
             .unwrap_or_default();
-        let pred_label = doc.predictions.as_ref().map_or("", |p| p.model.as_str());
+        // A detector's lane draws the probability instead; built from the *unmerged* windows,
+        // so it survives the `merge_runs` above rather than being collapsed by it.
+        let pred_points: Vec<(f64, f64, f32)> = doc.predictions.as_ref()
+            .and_then(|p| p.track_class.map(|c| p.raw.class_curve(c)))
+            .unwrap_or_default();
+        let pred_curve = doc.predictions.as_ref().and_then(|p| p.track_class)
+            .map(|class| ui::plot::PredCurve { points: &pred_points, class });
+        let pred_label = doc.predictions.as_ref().map(|p| p.lane_label()).unwrap_or_default();
 
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
                 cache,
                 predictions:      &pred_spans,
-                prediction_label: pred_label,
+                prediction_curve: pred_curve,
+                prediction_label: &pred_label,
                 ghost:         view.ghost.as_deref(),
                 // Shade the ASR calibration window: for a live pane the bracket being
                 // recorded (or the reference the live model was learned from); for a file

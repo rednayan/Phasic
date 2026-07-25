@@ -234,6 +234,17 @@ impl PlotView {
             self.initialized = true;
         }
 
+        // Somebody asked every view of this document to show a particular moment — clicking
+        // an epoch in the inference result.  Centre on it, keeping the current zoom, and stop
+        // following: this is a pause-to-inspect gesture like any other manual navigation.
+        //
+        // Peeked rather than taken: several views share the document and each needs to see
+        // it.  `App` clears it once they all have.
+        if let Some(t) = doc.seek_request {
+            self.view_x0 = (t - self.view_width * 0.5).clamp(0.0, (dur - self.view_width).max(0.0));
+            self.follow  = false;
+        }
+
         // Follow the live write head — but glide there smoothly.  LSL delivers
         // samples in irregular bursts; snapping the right edge straight to `dur`
         // each frame makes the trace jump in those bursts.  Instead we hold the

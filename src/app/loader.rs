@@ -404,6 +404,9 @@ impl super::App {
         if let Some(v) = storage.get_string(super::THEME_KEY) {
             self.theme_mode = crate::ui::theme::ThemeMode::from_key(&v);
         }
+        if let Some(v) = storage.get_string(super::MODEL_RECENT_KEY) {
+            super::infer_view::load_recents(&v);
+        }
     }
 
     /// Serialise the recent-files list for persistence.

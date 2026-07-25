@@ -57,6 +57,12 @@ pub(crate) struct Document {
     /// *derived result* like `overview`, not an edit — it is produced by running a model,
     /// not authored by the user, so it lives here rather than in `Edits`.
     pub(crate) predictions: Option<super::DocPredictions>,
+    /// A moment some pane asked every view of this document to show — set by clicking an
+    /// epoch in the inference result, consumed by each `PlotView` on its next update.
+    ///
+    /// On the document rather than on one view because several plot panes can target the
+    /// same recording, and "show me that" means all of them.
+    pub(crate) seek_request: Option<f64>,
     pub(crate) live_scale_auto: bool,
     /// Smoothed (EMA) amplitude estimate driving the live auto-range; `None` until the
     /// first live window, and reset when Auto is (re)enabled so it re-fits.
@@ -206,6 +212,55 @@ pub(crate) struct Document {
 /// per-region crop, which the caller applies afterward.  Produced by [`Document::export_plan`]
 /// and consumed by [`crate::io::bake::bake`]; shared by single-file and session export so both
 /// paths bake identically.
+/// The channel set, rate and length a model would be handed, derived from the edit chain
+/// without decoding a sample.  Produced by [`Document::dry_channels`].
+///
+/// Holds owned names so it can outlive the borrow of the document — the inference pane caches
+/// one and recompiles against it whenever the edit chain changes.
+pub(crate) struct DryChannels {
+    pub(crate) names:     Vec<String>,
+    pub(crate) kinds:     Vec<crate::signal::ChannelKind>,
+    pub(crate) sfreq:     f32,
+    pub(crate) n_samples: usize,
+    /// What the edit chain will already have applied — the tensorizer must not redo it.
+    pub(crate) normalize: crate::io::Normalize,
+    pub(crate) resampled: bool,
+}
+
+impl DryChannels {
+    /// Borrow this as a [`Recording`](crate::infer::Recording) for
+    /// [`compile`](crate::infer::ModelManifest::compile).  The refs carry **no samples**;
+    /// only `compile` may be called on the result.
+    pub(crate) fn refs(&self) -> Vec<crate::infer::ChannelRef<'_>> {
+        self.names.iter().zip(&self.kinds)
+            .map(|(name, &kind)| crate::infer::ChannelRef { name, kind, samples: &[] })
+            .collect()
+    }
+
+    /// What the edit chain has already done to these samples, for the contract's benefit.
+    pub(crate) fn applied(&self) -> crate::infer::tensorize::Applied {
+        crate::infer::tensorize::Applied { resampled: self.resampled, normalize: self.normalize }
+    }
+
+    /// A cheap signature of everything a contract compiles against, so the inference pane can
+    /// re-derive this each frame (it is inexpensive) while recompiling the contract only when
+    /// something actually moved (it is not — a group may carry hundreds of channel aliases).
+    pub(crate) fn sig(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;                    // FNV-1a, as `ch_kinds_sig`
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes { h = (h ^ *b as u64).wrapping_mul(0x100000001b3); }
+        };
+        for (n, k) in self.names.iter().zip(&self.kinds) {
+            eat(n.as_bytes());
+            eat(&[*k as u8, 0xff]);
+        }
+        eat(&self.sfreq.to_le_bytes());
+        eat(&self.n_samples.to_le_bytes());
+        eat(&[self.normalize as u8, self.resampled as u8]);
+        h
+    }
+}
+
 pub(crate) struct ExportPlan {
     pub(crate) source:      Arc<dyn crate::io::FiniteSource>,
     pub(crate) asr_clean:   Option<Arc<crate::asr::AsrClean>>,
@@ -276,6 +331,7 @@ impl Document {
             ch_meta:        Vec::new(),
             ch_kinds_sig:   0,
             predictions: None,
+            seek_request: None,
             live_scale_auto: true,
             live_scale_ema:  None,
             live_rate:       None,
@@ -522,6 +578,57 @@ impl Document {
             resample_hz: self.edits.preprocess.resample_hz,
             normalize:   self.edits.preprocess.normalize,
         })
+    }
+
+    /// The channel set a model would see, **without decoding anything**.
+    ///
+    /// This is what lets the inference pane compile a contract the moment a model is picked
+    /// and state a verdict — which channels land in which group, what will be resampled,
+    /// what will fail — instead of discovering it on a worker thread after Run.
+    /// [`ModelManifest::compile`](crate::infer::ModelManifest::compile) reads only names,
+    /// kinds, the rate and a length, so all four are all that need deriving.
+    ///
+    /// It **restates** what [`crate::io::bake::bake`] does to the channel set, and the two
+    /// must not drift: `bake` derives the names from the same `montage`/`proj` this reads
+    /// off [`Self::export_plan`], and mirrors `ExportData::apply_montage` in giving every
+    /// derived channel the first source channel's kind.  A test in `io::bake` holds the two
+    /// together.
+    pub(crate) fn dry_channels(&self) -> Option<DryChannels> {
+        let plan   = self.export_plan()?;
+        let source = &plan.source;
+        let src_names = source.channel_names();
+
+        // A montage owns the channel set; otherwise the hide/reorder/rename projection does;
+        // otherwise the channels are the source's own.  Same precedence as `bake`.
+        let (names, kinds) = if let Some(m) = plan.montage.as_ref() {
+            // Every derived channel inherits the *first* source channel's kind — a weighted
+            // sum of EEG is still EEG, and `apply_montage` says so in exactly these terms.
+            let k = self.ch_meta.first().map(|m| m.kind).unwrap_or_default();
+            (m.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), vec![k; m.len()])
+        } else if let Some(p) = plan.proj.as_ref() {
+            (p.iter().map(|(_, n)| n.clone()).collect(),
+             p.iter().map(|(i, _)| self.kind_at(*i)).collect())
+        } else {
+            (src_names.to_vec(), (0..src_names.len()).map(|i| self.kind_at(i)).collect())
+        };
+
+        // Rate and length after the preprocess stage, which is the last thing `bake` does
+        // that a contract can observe.
+        let (sfreq, n_samples) = match plan.resample_hz {
+            Some(hz) if hz > 0.0 => (hz, crate::dsp::resampled_len_with(
+                source.n_samples(), source.sfreq() as f64, hz as f64,
+                crate::dsp::ResampleMethod::default())),
+            _ => (source.sfreq(), source.n_samples()),
+        };
+
+        Some(DryChannels { names, kinds, sfreq, n_samples,
+                           normalize: plan.normalize, resampled: plan.resample_hz.is_some() })
+    }
+
+    /// Resolved kind of source channel `i`, falling back to the default for a document whose
+    /// channels never needed resolving (a plain-EEG file leaves `ch_meta` empty).
+    fn kind_at(&self, i: usize) -> crate::signal::ChannelKind {
+        self.ch_meta.get(i).map(|m| m.kind).unwrap_or_default()
     }
 
     /// The live-ASR calibration window to shade on the plot, in local seconds

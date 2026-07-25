@@ -36,7 +36,37 @@ pub struct ChannelRef<'a> {
 pub struct Recording<'a> {
     pub channels: &'a [ChannelRef<'a>],
     pub sfreq:    f32,
+    /// Length of the longest channel, in samples — stated rather than measured off
+    /// `channels`.
+    ///
+    /// This is what makes a **dry compile** possible.  [`ModelManifest::compile`] reads only
+    /// names, kinds, the rate and this length; it never looks at a sample *value*.  Carrying
+    /// the length here instead of deriving it from `samples.len()` lets a caller that has
+    /// not decoded anything — the inference pane, deciding whether a model can run at all —
+    /// pass empty slices with the real length and get back the identical `TensorPlan`.
+    /// Because it is one code path rather than two, the verdict shown before a run cannot
+    /// disagree with the run.
+    pub n_samples: usize,
     pub applied:  Applied,
+}
+
+impl<'a> Recording<'a> {
+    /// A recording over decoded samples; the length is taken from the longest channel.
+    pub fn new(channels: &'a [ChannelRef<'a>], sfreq: f32, applied: Applied) -> Self {
+        let n_samples = channels.iter().map(|c| c.samples.len()).max().unwrap_or(0);
+        Self { channels, sfreq, n_samples, applied }
+    }
+
+    /// A recording described only by its channel metadata, for compiling a contract without
+    /// decoding.  The `channels` must carry real names and kinds; their `samples` may be
+    /// empty (see [`Recording::n_samples`]).
+    ///
+    /// Only [`ModelManifest::compile`] may be called on the result — [`TensorPlan::run`]
+    /// would read samples that are not there and produce an empty tensor.
+    pub fn dry(channels: &'a [ChannelRef<'a>], sfreq: f32, n_samples: usize,
+               applied: Applied) -> Self {
+        Self { channels, sfreq, n_samples, applied }
+    }
 }
 
 /// Model-front-end preparation the edit chain has already applied to these samples.
@@ -197,6 +227,32 @@ impl TensorPlan {
     pub fn is_exact(&self) -> bool { self.adaptations.is_empty() }
     /// Group name → its contiguous row range, in manifest order.
     pub fn groups(&self) -> &[(String, Range<usize>)] { &self.groups }
+
+    /// Samples per window on the tensor's own (post-resample) grid.
+    pub fn window_len(&self) -> usize { self.window.len }
+
+    /// How many windows this plan yields over a recording of `src_samples` **source**
+    /// samples — the count before anything is decoded or allocated.
+    ///
+    /// Resamples the length exactly as [`TensorPlan::run`] will, so the forecast the pane
+    /// shows before a run is the number the run produces, not an estimate of it.
+    pub fn n_windows(&self, src_samples: usize) -> usize {
+        let total = match self.resample_from {
+            Some(from) => dsp::resampled_len_with(src_samples, from as f64,
+                                                  self.sfreq as f64, self.resample_method),
+            None       => src_samples,
+        };
+        super::n_windows(total, self.window)
+    }
+
+    /// Which source channel feeds each tensor row; `None` is a zero-padded row.
+    ///
+    /// The resolved channel map, in other words — what makes "never a silent substitution"
+    /// something a user can check rather than something we assert.  [`ModelInput::row_source`]
+    /// carries the same thing by name once a tensor exists; this is the version available
+    /// straight from a compile, including a *dry* one, so the pane can show the map before
+    /// anything has been decoded.
+    pub fn rows(&self) -> &[Option<usize>] { &self.rows }
 }
 
 /// The tensor a model consumes, plus everything needed to interpret its output.
@@ -407,7 +463,7 @@ impl ModelManifest {
         // ── Length.  `resampled_len` is exact, so this can never disagree with `run`. ──
         let len = (inp.window_s * sf as f64).round().max(1.0) as usize;
         let hop = (inp.hop_s * sf as f64).round().max(1.0) as usize;
-        let src_total = rec.channels.iter().map(|c| c.samples.len()).max().unwrap_or(0);
+        let src_total = rec.n_samples;
         let total = match resample_from {
             Some(from) => dsp::resampled_len_with(src_total, from as f64, sf as f64, inp.resample),
             None       => src_total,
@@ -752,7 +808,7 @@ mod tests {
     }
 
     fn rec<'a>(c: &'a [ChannelRef<'a>], sfreq: f32) -> Recording<'a> {
-        Recording { channels: c, sfreq, applied: Applied::default() }
+        Recording::new(c, sfreq, Applied::default())
     }
 
     /// `n` samples of a ramp scaled by `mul`, so channels stay distinguishable.
@@ -772,7 +828,8 @@ mod tests {
             groups,
             stages:  Vec::new(),
             output:  OutputSpec { kind: OutputKind::Logits, dim: 0, labels: Vec::new(),
-                                  output_name: String::new(), span_s: None },
+                                  output_name: String::new(), span_s: None, presentation: None },
+            license: None, source: None, verified: None,
         }
     }
 
@@ -1071,8 +1128,7 @@ mod tests {
         let r = c.refs();
         let m = manifest(200.0, 1.0, 1.0,
             vec![group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad)]);
-        let rec = Recording { channels: &r, sfreq: 128.0,
-                              applied: Applied { resampled: true, ..Default::default() } };
+        let rec = Recording::new(&r, 128.0, Applied { resampled: true, ..Default::default() });
         assert_eq!(m.compile(&rec).unwrap_err(),
                    ContractError::AlreadyResampled { baked_hz: 128.0, wants_hz: 200.0 });
     }
@@ -1084,10 +1140,62 @@ mod tests {
         let r = c.refs();
         let m = manifest(128.0, 1.0, 1.0,
             vec![group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad)]);
-        let rec = Recording { channels: &r, sfreq: 128.0,
-                              applied: Applied { resampled: true, ..Default::default() } };
+        let rec = Recording::new(&r, 128.0, Applied { resampled: true, ..Default::default() });
         let plan = m.compile(&rec).expect("same rate is fine");
         assert!(plan.is_exact(), "{:?}", plan.adaptations);
+    }
+
+    /// A **dry** compile — channel metadata with empty sample slices — produces exactly the
+    /// plan the decoded recording produces.
+    ///
+    /// This is the guarantee the inference pane's pre-run verdict rests on: it compiles
+    /// against nothing but names, kinds, the rate and a length, and then claims the run will
+    /// do the same thing.  One code path makes that true by construction; this test is what
+    /// stops a future change from quietly making `compile` sample-dependent again.
+    #[test]
+    fn dry_compile_matches_the_decoded_one() {
+        let c = chans(&[("C3",    ChannelKind::Eeg, &ramp(1000, 1.0)),
+                        ("C4",    ChannelKind::Eeg, &ramp(1000, 1.5)),
+                        ("EOG-L", ChannelKind::Eog, &ramp(1000, 2.0)),
+                        ("ECG",   ChannelKind::Ecg, &ramp(1000, 3.0))]);
+        let wet = c.refs();
+        // Three groups, one of them short of its declared width, so the comparison covers
+        // padding and a leftover unclaimed channel as well as a plain match.
+        let m = manifest(64.0, 2.0, 2.0,
+            vec![group("eeg", 2, kinds(&[ChannelKind::Eeg]), OnMissing::Pad),
+                 group("eog", 2, kinds(&[ChannelKind::Eog]), OnMissing::Pad)]);
+
+        let wet_plan = m.compile(&Recording::new(&wet, 128.0, Applied::default()))
+                        .expect("decoded recording meets the contract");
+
+        // The same channels, described but never decoded.
+        let dry: Vec<ChannelRef> = wet.iter()
+            .map(|c| ChannelRef { name: c.name, kind: c.kind, samples: &[] })
+            .collect();
+        let dry_plan = m.compile(&Recording::dry(&dry, 128.0, 1000, Applied::default()))
+                        .expect("dry recording meets the same contract");
+
+        assert_eq!(wet_plan.rows,        dry_plan.rows);
+        assert_eq!(wet_plan.groups,      dry_plan.groups);
+        assert_eq!(wet_plan.adaptations, dry_plan.adaptations);
+        assert_eq!(wet_plan.n_rows(),    dry_plan.n_rows());
+        assert!(wet_plan.adaptations.iter().any(|a| matches!(a, Adaptation::Padded { .. })),
+                "fixture should exercise padding: {:?}", wet_plan.adaptations);
+    }
+
+    /// The length carried on `Recording` is the one `TooShort` judges — a dry compile that
+    /// understates it fails exactly as the decoded run would.
+    #[test]
+    fn dry_compile_honours_the_stated_length() {
+        let c = chans(&[("Fp1", ChannelKind::Eeg, &[])]);
+        let r = c.refs();
+        let m = manifest(4.0, 10.0, 10.0,
+            vec![group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad)]);
+        // 10 s at 4 Hz needs 40 samples; claiming 8 is short.
+        assert_eq!(m.compile(&Recording::dry(&r, 4.0, 8, Applied::default())).unwrap_err(),
+                   ContractError::TooShort { samples: 8, needs: 40 });
+        // Claiming enough compiles, with no samples anywhere in sight.
+        assert!(m.compile(&Recording::dry(&r, 4.0, 40, Applied::default())).is_ok());
     }
 
     /// Normalizing twice is unrecoverable, so a conflict errors — but the *same* mode is
@@ -1100,8 +1208,7 @@ mod tests {
             vec![group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad)]);
         m.input.normalize = Normalize::ZScore;
 
-        let baked = |n| Recording { channels: &r, sfreq: 4.0,
-                                    applied: Applied { resampled: false, normalize: n } };
+        let baked = |n| Recording::new(&r, 4.0, Applied { resampled: false, normalize: n });
         assert_eq!(m.compile(&baked(Normalize::Robust)).unwrap_err(),
                    ContractError::NormalizeConflict {
                        baked: Normalize::Robust, wants: Normalize::ZScore });

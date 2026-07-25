@@ -111,6 +111,8 @@ const RECENT_KEY: &str = "recent_files";
 const SIDEBAR_KEY: &str = "sidebar_collapsed";
 /// Storage key for the persisted theme preference ("auto" / "light" / "dark").
 const THEME_KEY: &str = "theme_mode";
+/// Storage key for the persisted recent model manifests (newline-separated paths).
+const MODEL_RECENT_KEY: &str = "recent_models";
 
 pub(crate) enum LoadMsg {
     /// An opened signal source (BDF or XDF).  The overview is built afterwards
@@ -474,6 +476,7 @@ impl eframe::App for App {
             if self.sidebar_collapsed { "1" } else { "0" }.to_string(),
         );
         storage.set_string(THEME_KEY, self.theme_mode.as_key().to_string());
+        storage.set_string(MODEL_RECENT_KEY, infer_view::recents_blob());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -724,6 +727,9 @@ impl App {
                 }
             }
         }
+        // Every visible view has now seen any pending seek, so retire it — otherwise it would
+        // re-centre each frame and the user could never pan away from it.
+        for doc in documents.iter_mut() { doc.seek_request = None; }
         self.sync_linked_viewports();
     }
 
