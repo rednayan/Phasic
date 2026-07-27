@@ -1363,6 +1363,16 @@ impl Document {
         if total.saturating_sub(start) < fs as usize {   // need ≳ 1 s of reference
             return Err("calibration too short — hold it for at least a second".into());
         }
+        // Scope the cleaning to scalp EEG, exactly as the file path has since
+        // preprocessing-plan Phase 3.  A burst covariance fitted over an ECG's QRS spikes or a
+        // bounded SpO2 trace is not a model of *brain* artifact: the non-EEG rows dominate the
+        // variance and ASR then rejects on them.  The worker cleans these rows only and
+        // scatters them back over an untouched raw read, so a mixed LSL session behaves like
+        // the mixed-file path (`batch::asr_clean_scoped`) rather than folding everything in.
+        let eeg = self.eeg_channel_indices(src.channel_names());
+        if eeg.is_empty() {
+            return Err("no scalp-EEG channels to clean — set channel types first".into());
+        }
 
         // Cleaned samples grow into their own ring, index-aligned with the raw ring (skip
         // the un-cleaned prefix) so the raw ghost overlay lines up; wrapped as a normal
@@ -1377,7 +1387,7 @@ impl Document {
         // calibrates off-thread, reports the outcome on `out_tx`, then finalizes forward.
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
-        spawn_live_asr(src, clean.clone(), (start, total), fs, spec.cutoff, cmd_rx, out_tx, ctx.clone());
+        spawn_live_asr(src, clean.clone(), (start, total), fs, spec.cutoff, eeg, cmd_rx, out_tx, ctx.clone());
 
         // Held pending (not installed as `asr_source`) until the worker's first cleaned push,
         // so the live view keeps decoding raw — and moving — through the off-thread fit
@@ -1389,6 +1399,7 @@ impl Document {
         self.asr_live        = Some(super::document::LiveAsr {
             for_spec: spec, calib: (start, total),
             delay:   crate::asr::live_delay(fs, crate::asr::AsrParams::default()),
+            for_kinds: self.edits.ch_kinds_sig(),
             fitting: true, cmd: cmd_tx, outcome: out_rx, pending_source: Some(pending) });
         self.asr_calib_start = None;
         self.invalidate_asr_dependents();
@@ -1415,6 +1426,15 @@ impl Document {
             return false;
         }
         let spec = want.unwrap();   // enabled
+        // Channel kinds changed while cleaning → the scalp-EEG subset the model was fitted over
+        // may no longer be the same set, and its dimension is baked into the fit, so unlike a
+        // cutoff tweak this cannot be hot-swapped.  Drop to raw and let the user re-bracket.
+        if self.asr_live.as_ref().is_some_and(|la| la.for_kinds != self.edits.ch_kinds_sig()) {
+            self.asr_live   = None;
+            self.asr_source = None;
+            self.invalidate_asr_dependents();
+            return true;
+        }
         // Cutoff changed while cleaning → re-fit the model on the *same* reference window
         // (cheap) so the cleaning strength updates without re-bracketing.  If that window
         // has aged out of the ring, fall back to raw (the user must recalibrate).
@@ -1677,6 +1697,12 @@ impl Document {
 /// (and with it the `cmd` sender) was dropped on disable / stop / fit-failure — then exits.
 /// Detached: a stray final `advance` at teardown only touches Arc-kept buffers, so there is
 /// nothing to join.
+///
+/// Cleaning is **scoped to the scalp-EEG source rows** `eeg` (chosen by the caller), mirroring
+/// the file path's `batch::asr_clean_scoped`: the fit and every `advance` read see those rows
+/// only, and the cleaned result is scattered back over an untouched raw read of the same span
+/// so the ring keeps every channel in source order. A pure-EEG stream (`eeg == all`) skips both
+/// the gather and the scatter and is byte-for-byte the path this had before.
 #[allow(clippy::too_many_arguments)]
 fn spawn_live_asr(
     src:     Arc<dyn crate::io::FiniteSource>,
@@ -1684,6 +1710,7 @@ fn spawn_live_asr(
     calib:   (usize, usize),
     fs:      f64,
     cutoff:  f64,
+    eeg:     Vec<usize>,
     cmd:     std::sync::mpsc::Receiver<super::document::AsrCmd>,
     outcome: std::sync::mpsc::Sender<Result<(), String>>,
     ctx:     egui::Context,
@@ -1701,12 +1728,18 @@ fn spawn_live_asr(
     // look-back (~delay/hop window recons), so this trades a little worker CPU — off the render
     // thread, and the profile shows ample headroom — for a gliding edge.
     let step = ((fs * 0.015) as usize).max(1);
+    // A pure-EEG stream needs neither the gather nor the scatter, so the common case keeps the
+    // exact allocations it had before this scoping existed.
+    let all_eeg = eeg.len() == src.channel_names().len();
     std::thread::spawn(move || {
         // Fit on the reference window `[a, b)` — the O(n³)+ work, off the render thread.
+        // Only the `eeg` rows reach `calibrate`, so the burst covariance is a model of brain
+        // artifact rather than of whichever channel happens to have the largest swing.
         let fit = |cutoff: f64| -> Option<crate::asr::AsrState> {
             let (a, b) = calib;
-            let cal: Vec<Vec<f64>> = src.read_raw(a, b).into_iter()
-                .map(|row| row.into_iter().map(|v| v as f64).collect())
+            let all = src.read_raw(a, b);
+            let cal: Vec<Vec<f64>> = eeg.iter()
+                .map(|&c| all[c].iter().map(|&v| v as f64).collect())
                 .collect();
             crate::asr::calibrate(&cal, fs, cutoff)
         };
@@ -1748,7 +1781,11 @@ fn spawn_live_asr(
             }
             #[cfg(feature = "dev-profiler")]
             let adv_t0 = std::time::Instant::now();
-            let cleaned = proc.advance(head, |i0, i1| src.read_raw(i0, i1));
+            let prev    = proc.finalized();
+            let cleaned = proc.advance(head, |i0, i1| {
+                let all = src.read_raw(i0, i1);
+                if all_eeg { all } else { eeg.iter().map(|&c| all[c].clone()).collect() }
+            });
             if cleaned.first().is_some_and(|r| !r.is_empty()) {
                 #[cfg(feature = "dev-profiler")]
                 {
@@ -1757,7 +1794,16 @@ fn spawn_live_asr(
                     crate::profiler::ASR_PUSH_SAMPLES.fetch_add(cleaned[0].len() as u64, Relaxed);
                     crate::profiler::ASR_ADVANCE_NS.fetch_add(adv_t0.elapsed().as_nanos() as u64, Relaxed);
                 }
-                clean.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&cleaned);
+                // Scatter the cleaned EEG rows back over the raw span they cover, so the ring
+                // receives every channel in source order and the non-EEG rows arrive exactly as
+                // captured.  `LiveRing::read` always returns the full requested span (zero-filled
+                // where it has aged out), so the row lengths line up by construction.
+                let chunk = if all_eeg { cleaned } else {
+                    let mut full = src.read_raw(prev, prev + cleaned[0].len());
+                    crate::asr::scatter_cleaned(&mut full, &eeg, &cleaned);
+                    full
+                };
+                clean.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chunk);
                 ctx.request_repaint();      // wake the UI to draw the newly-cleaned edge
             } else {
                 // Gate was open but nothing came back — the raw window aged out of the ring

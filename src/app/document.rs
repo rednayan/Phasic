@@ -289,6 +289,12 @@ pub(crate) struct LiveAsr {
     pub(crate) calib:    (usize, usize),
     pub(crate) delay:    usize,
     pub(crate) fitting:  bool,
+    /// `edits.ch_kinds_sig()` when the worker was spawned.  Cleaning is scoped to the scalp-EEG
+    /// rows, so the channel *kinds* pick the model's channel set — retyping a channel mid-session
+    /// changes that set, and the fitted model's dimension no longer matches.  A cutoff change can
+    /// be hot-swapped via [`AsrCmd::Refit`]; this cannot, so a mismatch tears the worker down and
+    /// asks for a fresh bracket.
+    pub(crate) for_kinds: u64,
     pub(crate) cmd:      std::sync::mpsc::Sender<AsrCmd>,
     pub(crate) outcome:  std::sync::mpsc::Receiver<Result<(), String>>,
     /// The cleaned source, held here until the worker's first push rather than installed as

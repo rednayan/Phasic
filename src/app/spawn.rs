@@ -1,0 +1,164 @@
+//! Creating, focusing, and removing panes.
+//!
+//! The tiling itself belongs to `egui_tiles`, and rendering a pane belongs to
+//! [`crate::app::panes`]; what lives here is the layer between them — *which* pane exists
+//! for which document, and where a new one goes in the tree.
+//!
+//! Two placement rules, and the distinction matters. A plot pane is inserted as a **tab**
+//! of the root container ([`App::insert_pane`]), because the same recording opened twice is
+//! two views of one thing. An analysis pane (topomap, spectrum, ERP, ICA, recipe, inference)
+//! goes through [`App::open_or_focus_pane`], which **focuses an existing pane** for that
+//! document rather than opening a second one — running the same analysis twice on one file
+//! is almost always a misclick, not a request for two copies.
+//!
+//! Session panes are placed differently again (split beside, not stacked); that rule lives
+//! with the sessions themselves in [`crate::app::live`].
+//!
+//! The `App` methods live in an `impl` block here rather than in `app.rs`; `App`'s fields
+//! are private to the parent module, which a child module can still see.
+
+use super::{App, DocId, ErpView, IcaView, InferView, Pane, PlotView, RecipeView};
+use super::{SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use egui_tiles::Tile;
+
+impl App {
+    /// Insert a new plot pane for `doc_id` into the tree and focus it.
+    pub(crate) fn add_pane(&mut self, doc_id: DocId) {
+        self.insert_pane(Pane::Plot(PlotView::new(doc_id)));
+    }
+
+    /// Open a topomap for `doc_id` as a split to the *right* of the current
+    /// content (not a new tab), focusing an existing one instead of duplicating.
+    /// Focus the existing pane matching `is_match` for this doc, or insert
+    /// `make_pane` as a horizontal split to the *right* of the current content (a
+    /// fresh tab tree when the workspace is empty).  The shared body every
+    /// `add_*_pane` wraps, so "open or focus, never duplicate" lives in one place.
+    fn open_or_focus_pane(&mut self, is_match: impl Fn(&Pane) -> bool, make_pane: impl FnOnce() -> Pane) {
+        let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(p) if is_match(p) => Some(*id),
+            _ => None,
+        });
+        if let Some(tid) = existing {
+            self.focused = Some(tid);
+            self.tree.make_active(|t, _| t == tid);
+            return;
+        }
+        let pane_id = self.tree.tiles.insert_pane(make_pane());
+        match self.tree.root {
+            // Wrap the current root and the new pane in a horizontal split.
+            Some(root) => {
+                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
+                self.tree.root = Some(new_root);
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    pub(crate) fn add_topo_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Topo(v) if v.doc == doc_id),
+                                || Pane::Topo(TopoView::new(doc_id)));
+    }
+
+    /// Open a PSD-spectrum pane for `doc_id` as a split to the *right* of the
+    /// current content (not a new tab), focusing an existing one instead of
+    /// duplicating.  Mirrors `add_topo_pane`.
+    pub(crate) fn add_spectrum_pane(&mut self, doc_id: DocId) {
+        // A live recording defaults to the rolling recent-window scope; an ordinary
+        // file to the stable whole-recording estimate.
+        let live = self.documents.iter().any(|d| d.id == doc_id && d.is_live());
+        self.open_or_focus_pane(|p| matches!(p, Pane::Spectrum(v) if v.doc == doc_id),
+                                || {
+                                    let mut v = SpectrumView::new(doc_id);
+                                    if live { v.scope = SpectrumScope::LiveRolling; }
+                                    Pane::Spectrum(v)
+                                });
+    }
+
+    /// Open a spectrogram pane for `doc_id` as a right-split, focusing an existing
+    /// one instead of duplicating.  Mirrors `add_spectrum_pane`.
+    pub(crate) fn add_spectrogram_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Spectrogram(v) if v.doc == doc_id),
+                                || Pane::Spectrogram(SpectrogramView::new(doc_id)));
+    }
+
+    /// Open an ERP pane for `doc_id` as a right-split, focusing an existing one
+    /// instead of duplicating.  Mirrors `add_spectrogram_pane`.
+    pub(crate) fn add_erp_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Erp(v) if v.doc == doc_id),
+                                || Pane::Erp(ErpView::new(doc_id)));
+    }
+
+    /// Open an ICA review pane for `doc_id` as a right-split, focusing an existing
+    /// one instead of duplicating.  Mirrors `add_erp_pane`.
+    pub(crate) fn add_ica_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Ica(v) if v.doc == doc_id),
+                                || Pane::Ica(IcaView::new(doc_id)));
+    }
+
+    /// Open a Recipe pane for `doc_id` as a right-split, focusing an existing one
+    /// instead of duplicating.  Mirrors `add_ica_pane`.  The recipe *data* is the
+    /// shared `self.recipe`; the pane is bound to `doc_id` only as its Extract /
+    /// Apply target.
+    pub(crate) fn add_recipe_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Recipe(v) if v.doc == doc_id),
+                                || Pane::Recipe(RecipeView::new(doc_id)));
+    }
+
+    /// Open (or focus) the model-inference pane for a document.
+    /// The inference pane's view for `doc_id`, if one is open — so a toolbar quick action can
+    /// hand it a [`PendingInfer`] to act on next frame.
+    pub(super) fn infer_view_mut(&mut self, doc_id: DocId) -> Option<&mut InferView> {
+        let tid = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(Pane::Infer(v)) if v.doc == doc_id => Some(*id),
+            _ => None,
+        })?;
+        match self.tree.tiles.get_mut(tid) {
+            Some(Tile::Pane(Pane::Infer(v))) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn add_infer_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Infer(v) if v.doc == doc_id),
+                                || Pane::Infer(InferView::new(doc_id)));
+    }
+    /// Insert `pane` into the tree (as a new tab of the root container, creating
+    /// the root if needed) and focus it.
+    fn insert_pane(&mut self, pane: Pane) {
+        let pane_id = self.tree.tiles.insert_pane(pane);
+        match self.tree.root {
+            Some(root) => {
+                if let Some(Tile::Container(c)) = self.tree.tiles.get_mut(root) {
+                    c.add_child(pane_id);
+                } else {
+                    let new_root = self.tree.tiles.insert_tab_tile(vec![root, pane_id]);
+                    self.tree.root = Some(new_root);
+                }
+            }
+            None => {
+                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+                self.tree.root = Some(root);
+            }
+        }
+        self.tree.make_active(|t, _| t == pane_id);
+        self.focused = Some(pane_id);
+    }
+
+    /// Remove a pane tile, unlinking it from its parent container.
+    pub(super) fn remove_pane(&mut self, tid: egui_tiles::TileId) {
+        if let Some(parent) = self.tree.tiles.parent_of(tid) {
+            if let Some(Tile::Container(c)) = self.tree.tiles.get_mut(parent) {
+                c.retain(|child| child != tid);
+            }
+        }
+        self.tree.tiles.remove(tid);
+        if self.tree.root == Some(tid) {
+            self.tree.root = None;
+        }
+    }
+}

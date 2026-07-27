@@ -1,0 +1,588 @@
+//! The right tools panel and the edit actions it returns.
+//!
+//! One concern, in two halves that only make sense together. `show_tools_panel` renders
+//! whichever tool sections the toolbar has enabled; each section reports what the user did
+//! as a plain `*Result` value, and the `apply_*_actions` methods below turn those into
+//! `Edits` on the focused document. The panel decides nothing itself — which is what keeps
+//! the document borrows out of the render closures.
+//!
+//! The `sync_*_buffers` methods are the other direction: the panel's widgets need owned
+//! editor buffers (`crop_start_buf`, `filter_low_buf`, the annotation fields …) living on
+//! `App`, and these reseed them when the underlying document changes out from under the
+//! panel — without fighting a drag in progress.
+//!
+//! The `App` methods live in an `impl` block here rather than in `app.rs`; `App`'s fields
+//! are private to the parent module, which a child module can still see.
+
+use super::{App, BadChanData};
+use crate::data::PlotCache;
+use std::sync::Arc;
+use eframe::egui;
+
+impl App {
+    // ── Right tools panel (File info / Crop / Annotations) ────────────────────
+    /// Render the right tools panel with whichever tool sections the toolbar has
+    /// turned on.  Snapshots all needed data into owned locals first, so the
+    /// document borrows are released before the editor buffers (other `self`
+    /// fields) are borrowed mutably for the panel call.
+    pub(super) fn show_tools_panel(&mut self, ctx: &egui::Context) {
+        let has_file = self.focused_doc().is_some_and(|d| d.info.is_some());
+        let ann_ready = self
+            .focused_doc()
+            .is_some_and(|d| d.annotations_done && d.info.is_some());
+
+        let show_info = self.show_info && has_file;
+        let show_crops = self.show_crops && has_file;
+        let show_filters = self.show_filters && has_file;
+        let show_montage = self.show_montage && has_file;
+        let show_badchannels = self.show_badchannels && has_file;
+        let show_asr = self.show_asr && has_file;
+        let show_preprocess = self.show_preprocess && has_file;
+        let show_ann = self.show_annotations && ann_ready;
+        if !(show_info || show_crops || show_filters || show_montage || show_badchannels || show_asr || show_preprocess || show_ann)
+        {
+            return;
+        }
+        // Hidden by its ✕: keep the `show_*` selections but don't render the
+        // panel.  A processing-step click in the left inspector re-opens it.
+        if self.tools_panel_collapsed {
+            return;
+        }
+
+        // Reseed editor buffers when the selection changed (no-ops otherwise).
+        if show_crops {
+            self.sync_crop_buffers();
+        }
+        if show_filters {
+            self.sync_filter_buffers();
+        }
+        if show_ann {
+            self.sync_ann_buffers();
+        }
+
+        // ── Owned snapshots (release &self borrows) ───────────────────────────
+        let info: Option<crate::ui::FileInfo> = self.focused_doc().and_then(|d| d.info.clone());
+        let info_cache: Option<Arc<PlotCache>> = {
+            let view_cache = self.focused_view().and_then(|v| v.cache.clone());
+            self.focused_doc()
+                .and_then(|d| d.overview.clone())
+                .or(view_cache)
+        };
+        // Prefer the focused plot view's cache, but fall back to the focused
+        // document's overview / source: a viewport-less pane (ICA, ASR, spectrum…)
+        // has no view cache, and a 0-length `duration` would invert the tools
+        // panel's duration-bounded ranges (e.g. ASR's `calib_len.clamp(5.0, dur)`).
+        let duration = self
+            .focused_view()
+            .and_then(|v| v.cache.as_deref())
+            .map(|c| c.duration_s)
+            .or_else(|| self.focused_doc().and_then(|d| {
+                d.overview.as_ref().map(|c| c.duration_s)
+                    .or_else(|| d.source.as_ref().map(|s| s.duration_s()))
+            }))
+            .unwrap_or(0.0);
+
+        let (crop_owned, crop_selected) = self
+            .focused_doc()
+            .map(|doc| {
+                let rows: Vec<(u64, f64, f64, String)> = doc
+                    .edits
+                    .crops
+                    .iter()
+                    .map(|c| (c.id, c.start_s, c.end_s, c.name.clone()))
+                    .collect();
+                (rows, doc.crop_selected)
+            })
+            .unwrap_or_default();
+
+        let (ann_owned, ann_selected) = self
+            .focused_doc()
+            .map(|doc| {
+                let rows: Vec<(u64, f64, f64, String)> = doc
+                    .edits
+                    .annotations
+                    .iter()
+                    .map(|a| (a.id, a.onset_s, a.duration_s, a.text.clone()))
+                    .collect();
+                (rows, doc.selected)
+            })
+            .unwrap_or_default();
+
+        let filter_rows: Vec<crate::ui::filters::FilterRow> = self
+            .focused_doc()
+            .map(|d| {
+                d.edits
+                    .filters
+                    .iter()
+                    .map(|f| crate::ui::filters::FilterRow {
+                        enabled: f.enabled,
+                        kind: f.kind,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let filter_selected = self.filter_selected.filter(|&i| i < filter_rows.len());
+        let filter_nyquist = self
+            .focused_doc()
+            .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
+            .unwrap_or(0.0);
+
+        // Montage snapshot: the active spec + the *source* channel names its
+        // references index into (not the cache's, which may be montage names).
+        let montage_spec: Option<crate::montage::MontageSpec> =
+            self.focused_doc().and_then(|d| d.edits.montage.clone());
+        let montage_names: Vec<String> = self
+            .focused_doc()
+            .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
+            .unwrap_or_default();
+
+        // Bad-channel snapshot: the cached detection metrics (Arc-cloned so it
+        // outlives the render borrow) + the source indices currently flagged bad.
+        let badchan_data: Option<Arc<BadChanData>> =
+            self.focused_doc().and_then(|d| d.badchan.value.clone());
+        let bad_channels: Vec<usize> = self
+            .focused_doc()
+            .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))
+            .unwrap_or_default();
+
+        // ASR snapshot: committed spec + whether a clean buffer is ready / building.
+        let asr_spec = self.focused_doc().map(|d| d.edits.asr.unwrap_or_default()).unwrap_or_default();
+        let (asr_computing, asr_active) = self
+            .focused_doc()
+            .map(|d| (d.asr_rx.is_some(), d.asr_source.is_some()))
+            .unwrap_or((false, false));
+
+        // Preprocess snapshot: the source rate + the committed resample/normalize.
+        let (pp_source_hz, pp_resample, pp_normalize) = self
+            .focused_doc()
+            .map(|d| {
+                let hz = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
+                (
+                    hz,
+                    d.edits.preprocess.resample_hz,
+                    d.edits.preprocess.normalize,
+                )
+            })
+            .unwrap_or((0.0, None, crate::io::Normalize::Off));
+
+        let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned
+            .iter()
+            .map(|(id, s, e, name)| crate::ui::crop::CropRow {
+                id: *id,
+                start_s: *s,
+                end_s: *e,
+                name,
+            })
+            .collect();
+        let ann_rows: Vec<crate::ui::annotations::AnnRow> = ann_owned
+            .iter()
+            .map(|(id, onset, dur, text)| crate::ui::annotations::AnnRow {
+                id: *id,
+                onset_s: *onset,
+                duration_s: *dur,
+                text,
+            })
+            .collect();
+
+        // ── Render (borrow only the buffer fields + fold state) ───────────────
+        let per_region = self.export_per_region;
+        let res = {
+            let Self {
+                tool_sections,
+                crop_name_buf,
+                crop_start_buf,
+                crop_end_buf,
+                filter_cutoff_buf,
+                filter_low_buf,
+                filter_high_buf,
+                filter_freq_buf,
+                filter_q_buf,
+                filter_order_buf,
+                montage_pair_a,
+                montage_pair_b,
+                asr_cutoff_buf,
+                asr_calib_len_buf,
+                asr_calib_start_buf,
+                asr_calib_auto_buf,
+                preprocess_rate_buf,
+                ann_onset_buf,
+                ann_label_buf,
+                ann_duration_buf,
+                ..
+            } = self;
+            crate::ui::tools_panel::show(
+                ctx,
+                crate::ui::tools_panel::PanelInput {
+                    show_info,
+                    info: info.as_ref(),
+                    info_cache: info_cache.as_deref(),
+                    show_crops,
+                    crop_rows: &crop_rows,
+                    crop_selected,
+                    crop_per_region: per_region,
+                    duration,
+                    show_filters,
+                    filter_rows: &filter_rows,
+                    filter_selected,
+                    filter_nyquist,
+                    show_montage,
+                    montage: crate::ui::montage::MontageView {
+                        spec: montage_spec.as_ref(),
+                        channel_names: &montage_names,
+                    },
+                    show_badchannels,
+                    badchannels: crate::ui::badchannels::BadChannelsView {
+                        metrics: badchan_data.as_deref().map(|d| d.metrics.as_slice()),
+                        bad: &bad_channels,
+                        channel_names: &montage_names,
+                    },
+                    show_asr,
+                    asr: crate::ui::asr::AsrView {
+                        enabled:       asr_spec.enabled,
+                        cutoff:        asr_spec.cutoff,
+                        calib_len_s:   asr_spec.calib_len_s,
+                        calib_start_s: asr_spec.calib_start_s,
+                        duration_s:    duration,
+                        computing:     asr_computing,
+                        active:        asr_active,
+                    },
+                    show_preprocess,
+                    preprocess: crate::ui::preprocess::PreprocessView {
+                        source_hz: pp_source_hz,
+                        resample_hz: pp_resample,
+                        normalize: pp_normalize,
+                    },
+                    show_annotations: show_ann,
+                    ann_rows: &ann_rows,
+                    ann_selected,
+                },
+                tool_sections,
+                crate::ui::tools_panel::Buffers {
+                    crop: crate::ui::crop::CropBuffers {
+                        name: crop_name_buf,
+                        start: crop_start_buf,
+                        end: crop_end_buf,
+                    },
+                    filter: crate::ui::filters::FilterBuffers {
+                        cutoff: filter_cutoff_buf,
+                        low: filter_low_buf,
+                        high: filter_high_buf,
+                        freq: filter_freq_buf,
+                        q: filter_q_buf,
+                        order: filter_order_buf,
+                    },
+                    montage: crate::ui::montage::MontageBuffers {
+                        pair_a: montage_pair_a,
+                        pair_b: montage_pair_b,
+                    },
+                    asr: crate::ui::asr::AsrBuffers {
+                        cutoff:      asr_cutoff_buf,
+                        calib_len:   asr_calib_len_buf,
+                        calib_start: asr_calib_start_buf,
+                        calib_auto:  asr_calib_auto_buf,
+                    },
+                    preprocess: crate::ui::preprocess::PreprocessBuffers {
+                        rate: preprocess_rate_buf,
+                    },
+                    ann: crate::ui::annotations::EditBuffers {
+                        onset: ann_onset_buf,
+                        label: ann_label_buf,
+                        duration: ann_duration_buf,
+                    },
+                },
+            )
+        };
+
+        // ── Apply emitted actions (default results are no-ops) ────────────────
+        self.apply_crop_actions(res.crop, duration);
+        self.apply_filter_actions(res.filter);
+        self.apply_montage_actions(res.montage);
+        self.apply_badchannels_actions(res.badchannels);
+        self.apply_asr_actions(res.asr);
+        self.apply_preprocess_actions(res.preprocess);
+        self.apply_annotation_actions(res.ann);
+        if res.close_panel {
+            self.tools_panel_collapsed = true;
+        }
+    }
+
+    /// Apply the preprocess section's actions to the focused document (undoable).
+    /// These only affect the exported file, so no re-decode is triggered.
+    fn apply_preprocess_actions(&mut self, res: crate::ui::preprocess::PreprocessResult) {
+        let Some(doc) = self.focused_doc_mut() else {
+            return;
+        };
+        if let Some(hz) = res.set_resample {
+            if doc.edits.preprocess.resample_hz != hz {
+                doc.commit(|e| e.set_resample(hz));
+            }
+        }
+        if let Some(on) = res.set_normalize {
+            if doc.edits.preprocess.normalize != on {
+                doc.commit(|e| e.set_normalize(on));
+            }
+        }
+    }
+
+    /// Apply the montage section's change to the focused document (undoable).  The
+    /// committed `edits.montage` change is picked up by `sync_processing` next
+    /// frame, which re-decodes through the new montage.
+    fn apply_montage_actions(&mut self, res: crate::ui::montage::MontageResult) {
+        if let Some(new) = res.set {
+            if let Some(doc) = self.focused_doc_mut() {
+                if doc.edits.montage != new {
+                    doc.commit(|e| e.montage = new);
+                }
+            }
+        }
+    }
+
+    /// Apply the bad-channel section's chosen set to the focused document
+    /// (undoable).  The committed `edits.interp` change is folded into the decode
+    /// plan by `sync_processing` next frame (spline-interpolating the flagged
+    /// channels).  Commits only on a real change so it doesn't spam undo history.
+    fn apply_badchannels_actions(&mut self, res: crate::ui::badchannels::BadChannelsResult) {
+        let Some(mut bad) = res.set else { return };
+        bad.sort_unstable();
+        bad.dedup();
+        if let Some(doc) = self.focused_doc_mut() {
+            let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
+            if cur != bad {
+                doc.commit(|e| e.set_bad_channels(bad));
+            }
+        }
+    }
+
+    /// Apply the ASR section's actions (enable + cutoff) to the focused document as
+    /// an undoable commit; the background pass then (re)builds off the new spec.
+    fn apply_asr_actions(&mut self, res: crate::ui::asr::AsrResult) {
+        let Some(s) = res.set else { return };
+        let next = crate::app::edits::AsrSpec {
+            enabled:       s.enabled,
+            cutoff:        s.cutoff,
+            calib_len_s:   s.calib_len_s,
+            calib_start_s: s.calib_start_s,
+        };
+        if let Some(doc) = self.focused_doc_mut() {
+            if doc.edits.asr != Some(next) {
+                doc.commit(|e| e.set_asr(next));
+            }
+        }
+    }
+
+    /// Reseed the crop editor buffers when the selected region changes.
+    fn sync_crop_buffers(&mut self) {
+        let selected = self.focused_doc().and_then(|d| d.crop_selected);
+        if selected == self.crop_buf_id {
+            return;
+        }
+        self.crop_buf_id = selected;
+        let vals = selected.and_then(|id| {
+            self.focused_doc().and_then(|d| {
+                d.edits
+                    .crops
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| (c.start_s, c.end_s, c.name.clone()))
+            })
+        });
+        if let Some((s, e, name)) = vals {
+            self.crop_start_buf = s;
+            self.crop_end_buf = e;
+            self.crop_name_buf = name;
+        }
+    }
+
+    /// Apply the crop window's actions to the focused document (all undoable).
+    fn apply_crop_actions(&mut self, res: crate::ui::crop::CropResult, duration: f64) {
+        // Export-mode preference is app state, not a document edit.
+        if let Some(pr) = res.set_per_region {
+            self.export_per_region = pr;
+        }
+        let Some((doc, view)) = self.focused_doc_view_mut() else {
+            return;
+        };
+        if res.add {
+            // New region spanning the current view.
+            let (a, b) = (view.view_x0, view.view_x0 + view.view_width);
+            let mut new_id = None;
+            doc.commit(|e| new_id = e.add_crop(a, b, duration, "crop".to_string()));
+            if new_id.is_some() {
+                doc.crop_selected = new_id;
+            }
+        }
+        if let Some(id) = res.select {
+            doc.crop_selected = Some(id);
+        }
+        if let Some((id, s)) = res.set_start {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.start_s != s) {
+                doc.commit(|e| e.set_crop_start(id, s, duration));
+            }
+        }
+        if let Some((id, e2)) = res.set_end {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.end_s != e2) {
+                doc.commit(|e| e.set_crop_end(id, e2, duration));
+            }
+        }
+        if let Some((id, name)) = res.set_name {
+            if doc.edits.crops.iter().any(|c| c.id == id && c.name != name) {
+                doc.commit(|e| e.set_crop_name(id, name));
+            }
+        }
+        if let Some(id) = res.delete {
+            doc.commit(|e| e.delete_crop(id));
+            if doc.crop_selected == Some(id) {
+                doc.crop_selected = None;
+            }
+        }
+        if let Some(start) = res.jump_to {
+            view.view_x0 = start - view.view_width * 0.5;
+        }
+    }
+
+    /// Reseed the filter editor buffers when the selected filter changes.
+    fn sync_filter_buffers(&mut self) {
+        if self.filter_selected == self.filter_buf_for {
+            return;
+        }
+        self.filter_buf_for = self.filter_selected;
+        let kind = self.filter_selected.and_then(|i| {
+            self.focused_doc()
+                .and_then(|d| d.edits.filters.get(i).map(|f| f.kind))
+        });
+        match kind {
+            Some(crate::dsp::FilterKind::HighPass { cutoff_hz, order })
+            | Some(crate::dsp::FilterKind::LowPass { cutoff_hz, order }) => {
+                self.filter_cutoff_buf = cutoff_hz;
+                self.filter_order_buf = order;
+            }
+            Some(crate::dsp::FilterKind::BandPass {
+                low_hz,
+                high_hz,
+                order,
+            }) => {
+                self.filter_low_buf = low_hz;
+                self.filter_high_buf = high_hz;
+                self.filter_order_buf = order;
+            }
+            Some(crate::dsp::FilterKind::Notch { freq_hz, q }) => {
+                self.filter_freq_buf = freq_hz;
+                self.filter_q_buf = q;
+            }
+            None => {}
+        }
+    }
+
+    /// Apply the filters section's actions to the focused document (all undoable).
+    /// Each commit changes `edits.filters`, which `poll_background` detects next
+    /// frame to rebuild the chain and re-decode.
+    fn apply_filter_actions(&mut self, res: crate::ui::filters::FiltersResult) {
+        if let Some(i) = res.select {
+            self.filter_selected = Some(i);
+        }
+
+        let Some(doc) = self.focused_doc_mut() else {
+            return;
+        };
+        let mut new_sel: Option<Option<usize>> = None;
+
+        if let Some(kind) = res.add {
+            doc.commit(|e| e.add_filter(kind));
+            new_sel = Some(Some(doc.edits.filters.len().saturating_sub(1)));
+        }
+        if let Some(i) = res.toggle {
+            doc.commit(|e| e.toggle_filter(i));
+        }
+        if let Some((i, kind)) = res.set_kind {
+            if doc.edits.filters.get(i).is_some_and(|f| f.kind != kind) {
+                doc.commit(|e| e.set_filter_kind(i, kind));
+            }
+        }
+        if let Some(i) = res.delete {
+            doc.commit(|e| e.delete_filter(i));
+            new_sel = Some(None);
+        }
+        if let Some(ns) = new_sel {
+            self.filter_selected = ns;
+        }
+    }
+
+    /// Reseed the editor buffers whenever the selected annotation changes.
+    fn sync_ann_buffers(&mut self) {
+        let selected = self.focused_doc().and_then(|d| d.selected);
+        if selected == self.ann_buf_id {
+            return;
+        }
+        self.ann_buf_id = selected;
+        let vals = selected.and_then(|id| {
+            self.focused_doc().and_then(|d| {
+                d.edits
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| (a.onset_s, a.text.clone(), a.duration_s))
+            })
+        });
+        if let Some((onset, text, dur)) = vals {
+            self.ann_onset_buf = onset;
+            self.ann_label_buf = text;
+            self.ann_duration_buf = dur;
+        }
+    }
+
+    /// Apply the annotations window's emitted actions to the focused document.
+    fn apply_annotation_actions(&mut self, res: crate::ui::annotations::AnnotationsResult) {
+        let Some((doc, view)) = self.focused_doc_view_mut() else {
+            return;
+        };
+
+        if res.add {
+            let onset = view.view_x0;
+            let new_id = doc.edits.next_id;
+            doc.commit(|e| e.add_annotation(onset, "marker".to_string()));
+            doc.selected = Some(new_id);
+        }
+        if let Some(id) = res.select {
+            doc.selected = Some(id);
+        }
+        if let Some((id, onset)) = res.set_onset {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.onset_s != onset)
+            {
+                doc.commit(|e| e.set_onset(id, onset));
+            }
+        }
+        if let Some((id, text)) = res.set_text {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.text != text)
+            {
+                doc.commit(|e| e.set_text(id, text));
+            }
+        }
+        if let Some((id, dur)) = res.set_duration {
+            if doc
+                .edits
+                .annotations
+                .iter()
+                .any(|a| a.id == id && a.duration_s != dur)
+            {
+                doc.commit(|e| e.set_duration(id, dur));
+            }
+        }
+        if let Some(id) = res.delete {
+            doc.commit(|e| e.delete(id));
+            if doc.selected == Some(id) {
+                doc.selected = None;
+            }
+        }
+        if let Some(onset) = res.jump_to {
+            view.view_x0 = onset - view.view_width * 0.5;
+        }
+    }
+}

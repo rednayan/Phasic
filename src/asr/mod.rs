@@ -438,6 +438,24 @@ pub fn live_delay(fs: f64, p: AsrParams) -> usize {
     win + margin
 }
 
+/// Scatter a scoped cleaning's `cleaned` rows back over `full` at the source positions `rows`.
+///
+/// ASR is scoped to the scalp-EEG channels — an ECG's QRS spikes or a bounded SpO2 trace would
+/// dominate the burst covariance and make the model one of the wrong thing — so the cleaner only
+/// ever sees a subset. The rest of the recording must still reach the consumer untouched and in
+/// source order, and this is the step that puts it back. Shared by the file path
+/// (`app::batch::asr_clean_scoped`) and the live worker (`app::loader::spawn_live_asr`) so the two
+/// cannot drift on what cleaning is allowed to modify.
+///
+/// A row whose length doesn't match its cleaned counterpart is left alone rather than half-written.
+pub fn scatter_cleaned(full: &mut [Vec<f32>], rows: &[usize], cleaned: &[Vec<f32>]) {
+    for (k, &c) in rows.iter().enumerate() {
+        if let (Some(dst), Some(src)) = (full.get_mut(c), cleaned.get(k)) {
+            if dst.len() == src.len() { dst.clone_from(src); }
+        }
+    }
+}
+
 impl AsrLive {
     /// Build a finalizer from a completed calibration, beginning to clean at absolute
     /// sample index `start` (the raw write head at calibration time — cleaning runs
@@ -799,6 +817,99 @@ mod tests {
         }
         assert!(clean_diff < 5e-2, "live vs batch clean-region drift: {clean_diff}");
         assert!(burst_diff < 1.2,  "live vs batch burst divergence: {burst_diff}");
+    }
+
+    /// Scoped live cleaning: the worker gathers the scalp-EEG rows, cleans only those, and
+    /// scatters them back over the raw span.  This pins the bug that scoping fixed — before it,
+    /// the live path fed *every* channel to `calibrate`, so a 500 µV ECG or a bounded SpO2 trace
+    /// dominated the burst covariance and changed what ASR rejected on the **brain** channels.
+    ///
+    /// Two things must hold: the non-EEG row comes back exactly as captured, and the EEG rows
+    /// match offline `process` over the EEG-only data — i.e. the loud neighbour changed nothing.
+    /// Source order is interleaved (EEG at 0/1/3/4, the intruder at 2) so a scatter that merely
+    /// appended rather than indexing would fail.
+    #[test]
+    fn live_scoped_cleaning_ignores_non_eeg_rows() {
+        let (n_eeg, fs) = (4, 200.0);
+        let t = 6000;   // 30 s @ 200 Hz
+        let mut eeg = clean_data(n_eeg, t, fs);
+        for i in 3000..3080 { eeg[0][i] += 12.0 * ((i - 3000) as f64 * 0.6).sin(); }
+
+        let st    = calibrate(&clean_data(n_eeg, t, fs), fs, 10.0).unwrap();
+        let batch = process(&st, &eeg, fs, AsrParams::default());
+
+        // Mixed source order: EEG rows scattered around a large non-EEG row at index 2.
+        let sel = [0usize, 1, 3, 4];
+        // A QRS-like intruder: sharp ~800 µV spikes at 1 Hz over a slow baseline.  The *shape*
+        // is the point — a smooth high-amplitude sine barely perturbs the EEG reconstruction
+        // (measured: 0.29 µV), because ASR rejects on transients.  Spikes are what trip the
+        // burst detector and, through the mixing matrix, drag the brain channels with them.
+        let ecg: Vec<f32> = (0..t).map(|i| {
+            let phase = i % 200;
+            let qrs   = if phase < 3 { 800.0 * (1.0 - phase as f64 / 3.0) } else { 0.0 };
+            (qrs + 20.0 * (i as f64 * 0.02).sin()) as f32
+        }).collect();
+        let mut src: Vec<Vec<f32>> = vec![vec![0.0; t]; 5];
+        for (k, &c) in sel.iter().enumerate() {
+            src[c] = eeg[k].iter().map(|&v| v as f32).collect();
+        }
+        src[2] = ecg.clone();
+
+        // Mirror `spawn_live_asr`: calibrate on the EEG rows only, gather them for each read,
+        // then scatter the cleaned result back over an untouched raw read of the same span.
+        let live_st  = calibrate(&clean_data(n_eeg, t, fs), fs, 10.0).unwrap();
+        let mut live = AsrLive::new(live_st, fs, AsrParams::default(), 0);
+        let read = |i0: usize, i1: usize| -> Vec<Vec<f32>> {
+            sel.iter().map(|&c| src[c][i0..i1].to_vec()).collect()
+        };
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); 5];
+        let mut head = 0usize;
+        while head < t {
+            let prev = live.finalized();
+            head = (head + 137).min(t);
+            let cleaned = live.advance(head, read);
+            let m = cleaned[0].len();
+            if m == 0 { continue; }
+            let mut full: Vec<Vec<f32>> =
+                (0..5).map(|c| src[c][prev..prev + m].to_vec()).collect();
+            scatter_cleaned(&mut full, &sel, &cleaned);
+            for c in 0..5 { out[c].extend_from_slice(&full[c]); }
+        }
+        let m = live.finalized();
+        assert!(m >= t - (live.delay() + 200), "finalized too little: {m}/{t}");
+
+        // 1. The non-EEG row never entered the cleaning — bit-identical to what was captured.
+        assert_eq!(out[2].as_slice(), &ecg[..m], "non-EEG row was modified by ASR");
+
+        // 2. The EEG rows match offline `process` over the EEG-only data, to the same
+        //    reconstruction tolerance `live_finalizer_matches_batch` uses.
+        let (mut clean_diff, mut burst_diff) = (0.0f64, 0.0f64);
+        for (k, &c) in sel.iter().enumerate() {
+            for i in 0..m {
+                let d = (out[c][i] as f64 - batch[k][i]).abs();
+                if (2800..3300).contains(&i) { burst_diff = burst_diff.max(d); }
+                else                         { clean_diff = clean_diff.max(d); }
+            }
+        }
+        assert!(clean_diff < 5e-2, "scoped live vs offline EEG-only drift: {clean_diff}");
+        assert!(burst_diff < 1.2,  "scoped live vs offline EEG-only burst divergence: {burst_diff}");
+
+        // 3. …and the intruder is not inert, so 1–2 above have teeth.  This is the *old*
+        //    behaviour: calibrate and clean over all five rows.  If including a 500 µV non-EEG
+        //    neighbour made no difference to the brain channels, the scoping would be pointless
+        //    and this test would pass no matter what the code did.  Measured: **12.7 µV** on the
+        //    EEG rows — the same order as the 12 µV burst the cleaner exists to remove, i.e. the
+        //    unscoped path was corrupting brain channels by about as much as it was fixing.
+        let mixed: Vec<Vec<f64>> = src.iter()
+            .map(|r| r.iter().map(|&v| v as f64).collect()).collect();
+        let unscoped_st = calibrate(&mixed, fs, 10.0).unwrap();
+        let unscoped    = process(&unscoped_st, &mixed, fs, AsrParams::default());
+        let worst = sel.iter().enumerate()
+            .flat_map(|(k, &c)| (0..m).map(move |i| (k, c, i)))
+            .fold(0.0f64, |acc, (k, c, i)| acc.max((unscoped[c][i] - batch[k][i]).abs()));
+        assert!(worst > 1.0,
+                "unscoped cleaning barely differs ({worst}) — the fixture's non-EEG row is too \
+                 tame for this test to prove anything");
     }
 
     /// The background worker gates `advance` on `head − finalized ≥ delay + hop`, so each

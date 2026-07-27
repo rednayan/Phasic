@@ -287,9 +287,7 @@ pub(crate) fn asr_clean_scoped(
             );
             if all_eeg { return cleaned; }
             let mut full = source.read_raw(0, total);
-            for (k, &c) in rows.iter().enumerate() {
-                if full[c].len() == cleaned[k].len() { full[c] = cleaned[k].clone(); }
-            }
+            crate::asr::scatter_cleaned(&mut full, &rows, &cleaned);
             full
         }
         None => source.read_raw(0, total),
