@@ -18,7 +18,7 @@
 //! unsynchronised clock.  Our sources expose one scalar `sfreq()` and derive time from
 //! the sample index, so opening a file at all requires reconstructing that regular grid:
 //! [`dejitter`](crate::dsp::dejitter) fits it, and the file's ClockOffset chunks map the
-//! streams onto one timebase.  Live, liblsl does both for us in the inlet; offline it is
+//! streams onto one timebase.  Live, the LSL inlet does both for us; offline it is
 //! on us.
 //!
 //! ## Layers

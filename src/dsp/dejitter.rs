@@ -3,7 +3,7 @@
 //!
 //! Every [`SignalSource`](crate::io::SignalSource) exposes a single scalar `sfreq()`
 //! and derives sample times as `index / sfreq` — the timeline *is* the index.  A live
-//! LSL stream satisfies that for free because liblsl dejitters in the inlet
+//! LSL stream satisfies that for free because the inlet dejitters
 //! (`ClockSync | Dejitter | Monotonize`, see `io/lsl.rs`).  An **XDF file** does not:
 //! it stores the raw, jittery arrival timestamp of every sample, and each stream ran
 //! on its own unsynchronised clock.  Reconstructing the regular grid is therefore a
