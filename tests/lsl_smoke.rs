@@ -1,12 +1,12 @@
-//! Live LSL round trip over `lsl-net`, the pure-Rust core the `lsl` feature now uses.
+//! Live LSL round trip over `labstream-net`, the pure-Rust core the `lsl` feature now uses.
 //!
 //! Needs no hardware: the test is its own outlet.  It does open real UDP multicast +
 //! TCP sockets on the loopback network, so it runs only with `--features lsl`:
 //!   cargo test --features lsl --test lsl_smoke -- --nocapture
 #![cfg(feature = "lsl")]
 
-use lsl_net::{clock, Inlet, Outlet, StreamInfo};
-use lsl_wire::{Format, Sample, Value};
+use labstream_net::{clock, Inlet, Outlet, StreamInfo};
+use labstream_wire::{Format, Sample, Value};
 use std::time::Duration;
 
 /// 10 Hz alpha at 20 µV plus a little noise — a healthy EEG channel.
@@ -53,7 +53,7 @@ fn round_trip() {
     assert_eq!(full.channel_meta().len(), 8);
 
     // ── the feed ────────────────────────────────────────────────────────────────
-    let resolved = lsl_net::resolve("source_id='phasic-smoke-1'", 1, Duration::from_secs(5))
+    let resolved = labstream_net::resolve("source_id='phasic-smoke-1'", 1, Duration::from_secs(5))
         .expect("resolve");
     let mut inlet = Inlet::open_recovering(&resolved[0], Duration::from_secs(5), 2000).expect("inlet");
     inlet.set_postprocessing_all();

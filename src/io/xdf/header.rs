@@ -8,7 +8,7 @@
 //! semantics.  An accelerometer read from a file is labelled, scaled and grouped by the
 //! same code that handles one arriving over the wire.
 //!
-//! We can't share `lsl-net`'s XML walker — it is behind the `lsl` feature gate, and a file
+//! We can't share `labstream-net`'s XML walker — it is behind the `lsl` feature gate, and a file
 //! must open with no features on — so this walks the same tree with `roxmltree`.
 
 use anyhow::{bail, Context, Result};

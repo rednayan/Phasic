@@ -9,7 +9,7 @@
 //! `AVAILABLE` before constructing a session, so the ring / source / spooler code
 //! stays reachable-and-compiled (and unit-tested) with no native toolchain.
 //!
-//! The transport is `lsl-net` — a pure-Rust LSL core, an ordinary cargo dependency
+//! The transport is `labstream-net` — a pure-Rust LSL core, an ordinary cargo dependency
 //! with no C library to link or locate.  All inlet work happens on one worker thread
 //! anyway, because pumping blocks: it re-resolves the stream, opens the inlet, and
 //! loops draining samples, handing them to the shared [`LiveRing`] + [`XdfSpooler`]
@@ -95,7 +95,7 @@ impl WorkerHandle {
     pub fn stop(&self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
 }
 
-// ── With the `lsl` feature: the pure-Rust `lsl-net` core ───────────────────────
+// ── With the `lsl` feature: the pure-Rust `labstream-net` core ───────────────────────
 #[cfg(feature = "lsl")]
 mod backend {
     use super::*;
@@ -104,8 +104,8 @@ mod backend {
     use std::sync::Mutex;
     use std::time::Duration;
     use anyhow::{anyhow, Context};
-    use lsl_net::{Inlet, StreamInfo};
-    use lsl_wire::{Sample, Value};
+    use labstream_net::{Inlet, StreamInfo};
+    use labstream_wire::{Sample, Value};
     use crate::data::live::LiveRing;
     use crate::io::xdf::header::StreamId;
     use crate::io::xdf::write::XdfSpooler;
@@ -117,7 +117,7 @@ mod backend {
     /// that makes a modality self-describing — its declared `type` and `unit`.  Any of the
     /// three may be absent; a device that publishes nothing still yields usable names, and
     /// the kind is then inferred from those (see `crate::signal`).
-    fn channel_decls(desc: &lsl_net::desc::Node, n: usize) -> (Vec<String>, Vec<(String, String)>) {
+    fn channel_decls(desc: &labstream_net::desc::Node, n: usize) -> (Vec<String>, Vec<(String, String)>) {
         let (mut names, mut decls) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let channels = desc.child("channels").map(|c| c.children.as_slice()).unwrap_or(&[]);
         for ch in channels.iter().filter(|c| c.name == "channel").take(n) {
@@ -159,7 +159,7 @@ mod backend {
         };
         // One hit is enough here: this asks for a *named* stream, so the first answer
         // ends the wait instead of burning the whole window.
-        let hits = lsl_net::resolve(&pred, 1, secs(wait_s)).context("resolve failed")?;
+        let hits = labstream_net::resolve(&pred, 1, secs(wait_s)).context("resolve failed")?;
         hits.into_iter().next().ok_or_else(|| anyhow!("stream '{}' no longer available", desc.name))
     }
 
@@ -168,8 +168,8 @@ mod backend {
         // is defined — not a wildcard.  `usize::MAX` means *never stop early*: the browser
         // wants everything that answers inside the window, and any finite minimum would
         // return as soon as that many replied.
-        let query = format!("session_id='{}'", lsl_net::config::get().session_id);
-        let infos = lsl_net::resolve(&query, usize::MAX, secs(wait_s)).context("resolve failed")?;
+        let query = format!("session_id='{}'", labstream_net::config::get().session_id);
+        let infos = labstream_net::resolve(&query, usize::MAX, secs(wait_s)).context("resolve failed")?;
         Ok(infos.iter().map(desc_from_info).collect())
     }
 
@@ -178,7 +178,7 @@ mod backend {
     /// short-lived connection, so this never opens a feed.
     pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
         let info = resolve_one(desc, wait_s)?;
-        let full = lsl_net::read_fullinfo(&info, secs(wait_s)).context("read stream info")?;
+        let full = labstream_net::read_fullinfo(&info, secs(wait_s)).context("read stream info")?;
         let n = full.channel_count as usize;
         let (channel_names, channel_decl) = channel_decls(&full.desc, n);
         Ok(StreamDesc {
@@ -240,7 +240,7 @@ mod backend {
     /// Take everything the inlet has buffered right now, sample-major, as
     /// `(samples, timestamps)`.
     ///
-    /// `lsl-net` hands out one sample at a time; liblsl had `pull_chunk`.  Draining what is
+    /// `labstream-net` hands out one sample at a time; liblsl had `pull_chunk`.  Draining what is
     /// already queued is the same thing — a `Duration::ZERO` pull never blocks, and the
     /// post-processing stages run per sample inside `pull` either way — and it keeps the
     /// caller's chunk-at-a-time shape, which is what the gap detection below reasons about.
@@ -301,7 +301,7 @@ mod backend {
         let n_ch  = desc.n_channels();
         let sfreq = desc.sfreq.max(1e-6);
         let info  = resolve_one(desc, 5.0)?;
-        // liblsl sizes an inlet's buffer in *seconds* for a rate-bearing stream; `lsl-net`
+        // liblsl sizes an inlet's buffer in *seconds* for a rate-bearing stream; `labstream-net`
         // sizes it in samples, so convert with the nominal rate — the same 8 s of slack.
         let buffered = ((8.0 * sfreq as f64).ceil() as i64).clamp(1, 1 << 22) as i32;
         let mut inlet = Inlet::open_recovering(&info, secs(5.0), buffered)
