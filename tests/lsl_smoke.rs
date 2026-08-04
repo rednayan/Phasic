@@ -1,12 +1,11 @@
-//! Live LSL round trip over `labstream-net`, the pure-Rust core the `lsl` feature now uses.
+//! Live LSL round trip over `labstream`, the pure-Rust stack the `lsl` feature now uses.
 //!
 //! Needs no hardware: the test is its own outlet.  It does open real UDP multicast +
 //! TCP sockets on the loopback network, so it runs only with `--features lsl`:
 //!   cargo test --features lsl --test lsl_smoke -- --nocapture
 #![cfg(feature = "lsl")]
 
-use labstream_net::{clock, Inlet, Outlet, StreamInfo};
-use labstream_wire::{Format, Sample, Value};
+use labstream::{clock, Buffer, Channel, Chunk, Format, Inlet, Outlet, Post, Query, StreamInfo};
 use std::time::Duration;
 
 /// 10 Hz alpha at 20 µV plus a little noise — a healthy EEG channel.
@@ -24,17 +23,14 @@ fn round_trip() {
     const LABELS: [&str; 8] = ["Fp1", "Fp2", "C3", "C4", "P3", "P4", "O1", "O2"];
 
     // ── an 8-channel outlet with real channel labels ────────────────────────────
-    let mut info = StreamInfo::new("PhasicSmoke", "EEG", 8, Format::Float32, FS);
-    info.source_id = "phasic-smoke-1".into();
-    {
-        let chans = info.desc.append_child("channels");
-        for l in LABELS {
-            let c = chans.append_child("channel");
-            c.append_child_value("label", l);
-            c.append_child_value("unit",  "microvolts");
-            c.append_child_value("type",  "EEG");
-        }
-    }
+    // The channel list sets the channel count, so the description cannot disagree
+    // with itself the way a hand-written `<channels>` tree can.
+    let info = StreamInfo::builder("PhasicSmoke", "EEG", Format::Float32)
+        .rate(FS)
+        .source_id("phasic-smoke-1")
+        .channels(LABELS.iter().map(|l| Channel::new(l).unit("microvolts").kind("EEG")))
+        .build()
+        .expect("a description");
     let outlet = Outlet::new(info).expect("outlet");
 
     // ── discovery ───────────────────────────────────────────────────────────────
@@ -53,10 +49,14 @@ fn round_trip() {
     assert_eq!(full.channel_meta().len(), 8);
 
     // ── the feed ────────────────────────────────────────────────────────────────
-    let resolved = labstream_net::resolve("source_id='phasic-smoke-1'", 1, Duration::from_secs(5))
-        .expect("resolve");
-    let mut inlet = Inlet::open_recovering(&resolved[0], Duration::from_secs(5), 2000).expect("inlet");
-    inlet.set_postprocessing_all();
+    let resolved = labstream::resolve_first(&Query::source_id("phasic-smoke-1"),
+                                            Duration::from_secs(5))
+        .expect("resolve").expect("the stream");
+    let mut inlet = Inlet::builder(&resolved)
+        .buffer(Buffer::Samples(2000))
+        .postprocess(Post::ALL)
+        .open(Duration::from_secs(5))
+        .expect("inlet");
     assert!(outlet.wait_for_consumers(Duration::from_secs(2)), "outlet saw no consumer");
 
     // 3 s of signal, pushed while the inlet drains — the live shape.
@@ -64,20 +64,21 @@ fn round_trip() {
     let t0 = clock();
     let mut chans = vec![Vec::<f64>::new(); 8];
     let mut stamps = Vec::new();
-    let drain = |inlet: &mut Inlet, chans: &mut Vec<Vec<f64>>, stamps: &mut Vec<f64>| {
-        while let Some(s) = inlet.pull(Duration::ZERO).expect("pull") {
-            assert_eq!(s.values.len(), 8, "sample has {} channels, want 8", s.values.len());
-            for (c, out) in chans.iter_mut().enumerate() {
-                out.push(match s.values[c] { Value::F32(v) => v as f64, ref v => panic!("{v:?}") });
-            }
-            stamps.push(s.timestamp);
+    // One buffer, filled in place: the same shape the live worker uses.
+    let mut chunk = Chunk::<f32>::new(8, 4096);
+    let mut drain = |inlet: &mut Inlet, chans: &mut Vec<Vec<f64>>, stamps: &mut Vec<f64>| {
+        chunk.clear();
+        inlet.pull_chunk(&mut chunk, Duration::ZERO).expect("pull");
+        assert_eq!(chunk.channels(), 8, "chunk has {} channels, want 8", chunk.channels());
+        for (c, out) in chans.iter_mut().enumerate() {
+            out.extend(chunk.channel(c).map(f64::from));
         }
+        stamps.extend_from_slice(chunk.timestamps());
     };
+    let mut sample = [0f32; 8];
     for i in 0..n {
-        outlet.push(&Sample {
-            timestamp: t0 + i as f64 / FS,
-            values: (0..8).map(|c| Value::F32(want(i, c, FS))).collect(),
-        });
+        for (c, v) in sample.iter_mut().enumerate() { *v = want(i, c, FS); }
+        outlet.push_at(&sample, t0 + i as f64 / FS).expect("push");
         if i % 25 == 24 {
             std::thread::sleep(Duration::from_millis(10));
             drain(&mut inlet, &mut chans, &mut stamps);

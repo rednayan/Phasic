@@ -1643,8 +1643,7 @@ dependencies = [
  "egui_glow",
  "egui_plot",
  "egui_tiles",
- "labstream-net",
- "labstream-wire",
+ "labstream",
  "memmap2",
  "ort",
  "rayon",
@@ -2259,8 +2258,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "labstream-net"
+name = "labstream"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6771ce7d03caaaaa89b2510b6a36c5e4aff7119871dabc986b5c9f79fb830746"
+dependencies = [
+ "labstream-net",
+ "labstream-wire",
+]
+
+[[package]]
+name = "labstream-net"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d54e009a76464fc68f0f3e404bcd8d3ebbbea044230a2abf51d1d4bd425cbce"
 dependencies = [
  "labstream-proto",
  "labstream-time",
@@ -2271,18 +2282,24 @@ dependencies = [
 
 [[package]]
 name = "labstream-proto"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c72d5795919bf5b4b6b788be8256f62b6a1ee56234fae8bb91b792a15905956"
 dependencies = [
  "labstream-wire",
 ]
 
 [[package]]
 name = "labstream-time"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d08774edb0f4cfd3c0053d128aa6c480fcb214e91b50a000ba2a622d1ba1acbf"
 
 [[package]]
 name = "labstream-wire"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1886efdb22d913a5de78b9af1a740625c036f2d66f7966bdc5eef964f3980300"
 
 [[package]]
 name = "libc"

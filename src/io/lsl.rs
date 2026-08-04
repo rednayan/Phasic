@@ -95,7 +95,7 @@ impl WorkerHandle {
     pub fn stop(&self) { self.stop.store(true, std::sync::atomic::Ordering::Relaxed); }
 }
 
-// ── With the `lsl` feature: the pure-Rust `labstream-net` core ───────────────────────
+// ── With the `lsl` feature: the pure-Rust `labstream` API ─────────────────────────────
 #[cfg(feature = "lsl")]
 mod backend {
     use super::*;
@@ -104,8 +104,7 @@ mod backend {
     use std::sync::Mutex;
     use std::time::Duration;
     use anyhow::{anyhow, Context};
-    use labstream_net::{Inlet, StreamInfo};
-    use labstream_wire::{Sample, Value};
+    use labstream::{Buffer, Chunk, Inlet, Post, Query, StreamInfo};
     use crate::data::live::LiveRing;
     use crate::io::xdf::header::StreamId;
     use crate::io::xdf::write::XdfSpooler;
@@ -113,37 +112,13 @@ mod backend {
     /// A wait in seconds as a `Duration`; a negative wait is no wait.
     fn secs(s: f64) -> Duration { Duration::from_secs_f64(s.max(0.0)) }
 
-    /// Walk the stream's `<channels>` description for each channel's label, and — the part
-    /// that makes a modality self-describing — its declared `type` and `unit`.  Any of the
-    /// three may be absent; a device that publishes nothing still yields usable names, and
-    /// the kind is then inferred from those (see `crate::signal`).
-    fn channel_decls(desc: &labstream_net::desc::Node, n: usize) -> (Vec<String>, Vec<(String, String)>) {
-        let (mut names, mut decls) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let channels = desc.child("channels").map(|c| c.children.as_slice()).unwrap_or(&[]);
-        for ch in channels.iter().filter(|c| c.name == "channel").take(n) {
-            // LSL's convention is <label>, but a great many producers write <name> instead
-            // (explorepy among them) — reading only <label> silently drops every channel
-            // name and leaves us with "Ch1…ChN", which then defeats name-based inference.
-            // Accept either.
-            let mut label = ch.child_value_of("label").trim();
-            if label.is_empty() { label = ch.child_value_of("name").trim(); }
-            names.push(if label.is_empty() { format!("Ch{}", names.len() + 1) } else { label.to_string() });
-            decls.push((ch.child_value_of("type").to_string(), ch.child_value_of("unit").to_string()));
-        }
-        while names.len() < n {
-            names.push(format!("Ch{}", names.len() + 1));
-            decls.push((String::new(), String::new()));
-        }
-        (names, decls)
-    }
-
     fn desc_from_info(info: &StreamInfo) -> StreamDesc {
-        let n = info.channel_count as usize;
+        let n = info.channel_count();
         StreamDesc {
-            name:          info.name.clone(),
-            stream_type:   info.stream_type.clone(),
-            source_id:     info.source_id.clone(),
-            sfreq:         info.nominal_srate as f32,
+            name:          info.name().to_string(),
+            stream_type:   info.stream_type().to_string(),
+            source_id:     info.source_id().to_string(),
+            sfreq:         info.rate() as f32,
             channel_names: (0..n).map(|i| format!("Ch{}", i + 1)).collect(),
             // Placeholders until `describe` reads the stream's real description tree.
             channel_decl:  vec![(String::new(), String::new()); n],
@@ -152,39 +127,41 @@ mod backend {
 
     /// Re-resolve a single stream by its `source_id` (or name) to a fresh `StreamInfo`.
     fn resolve_one(desc: &StreamDesc, wait_s: f64) -> Result<StreamInfo> {
-        let pred = if !desc.source_id.is_empty() {
-            format!("source_id='{}'", desc.source_id)
+        // `Query` escapes the value, so a stream whose name carries an apostrophe still
+        // resolves instead of building a predicate that fails to parse.
+        let query = if !desc.source_id.is_empty() {
+            Query::source_id(&desc.source_id)
         } else {
-            format!("name='{}'", desc.name)
+            Query::name(&desc.name)
         };
-        // One hit is enough here: this asks for a *named* stream, so the first answer
-        // ends the wait instead of burning the whole window.
-        let hits = labstream_net::resolve(&pred, 1, secs(wait_s)).context("resolve failed")?;
-        hits.into_iter().next().ok_or_else(|| anyhow!("stream '{}' no longer available", desc.name))
+        // `resolve_first` stops at the first answer: this asks for a *named* stream, so
+        // there is no reason to burn the whole window.
+        labstream::resolve_first(&query, secs(wait_s)).context("resolve failed")?
+            .ok_or_else(|| anyhow!("stream '{}' no longer available", desc.name))
     }
 
     pub fn resolve(wait_s: f64) -> Result<Vec<StreamDesc>> {
         // "Every stream" is a query on the session, which is how liblsl's own resolve-all
-        // is defined — not a wildcard.  `usize::MAX` means *never stop early*: the browser
-        // wants everything that answers inside the window, and any finite minimum would
-        // return as soon as that many replied.
-        let query = format!("session_id='{}'", labstream_net::config::get().session_id);
-        let infos = labstream_net::resolve(&query, usize::MAX, secs(wait_s)).context("resolve failed")?;
+        // is defined — not a wildcard.  `resolve_all` waits the whole window: the browser
+        // wants everything that answers, and stopping at a count would cut off a slow host.
+        let infos = labstream::resolve_all(&Query::session(), secs(wait_s))
+            .context("resolve failed")?;
         Ok(infos.iter().map(desc_from_info).collect())
     }
 
     /// Fill in the stream's real channel labels + exact rate.  The description tree is not
-    /// in a discovery answer — it travels on the data port — but reading it is its own
-    /// short-lived connection, so this never opens a feed.
+    /// in a discovery answer — it travels on the data port — but `fetch` opens its own
+    /// short-lived connection for it, so this never opens a feed.
     pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
-        let info = resolve_one(desc, wait_s)?;
-        let full = labstream_net::read_fullinfo(&info, secs(wait_s)).context("read stream info")?;
-        let n = full.channel_count as usize;
-        let (channel_names, channel_decl) = channel_decls(&full.desc, n);
+        let full = resolve_one(desc, wait_s)?
+            .fetch(secs(wait_s)).context("read stream info")?;
+        // `channels()` reads <label>, falls back to <name> (explorepy and others write
+        // that), and pads to the channel count — the walk this module used to carry.
+        let channels = full.channels();
         Ok(StreamDesc {
-            channel_names,
-            channel_decl,
-            sfreq: full.nominal_srate as f32,
+            channel_names: channels.iter().map(|c| c.label.clone()).collect(),
+            channel_decl:  channels.iter().map(|c| (c.kind.clone(), c.unit.clone())).collect(),
+            sfreq:         full.rate() as f32,
             ..desc.clone()
         })
     }
@@ -237,54 +214,6 @@ mod backend {
     /// the app falls behind a fast stream.  Whatever is left stays queued for the next one.
     const CHUNK_MAX: usize = 8192;
 
-    /// Take everything the inlet has buffered right now, sample-major, as
-    /// `(samples, timestamps)`.
-    ///
-    /// `labstream-net` hands out one sample at a time; liblsl had `pull_chunk`.  Draining what is
-    /// already queued is the same thing — a `Duration::ZERO` pull never blocks, and the
-    /// post-processing stages run per sample inside `pull` either way — and it keeps the
-    /// caller's chunk-at-a-time shape, which is what the gap detection below reasons about.
-    fn pull_chunk(inlet: &mut Inlet, n_ch: usize) -> Result<(Vec<Vec<f32>>, Vec<f64>)> {
-        let take = inlet.samples_available().min(CHUNK_MAX);
-        let (mut samples, mut ts) = (Vec::with_capacity(take), Vec::with_capacity(take));
-        for _ in 0..take {
-            let Some(s) = inlet.pull(Duration::ZERO).context("pull")? else { break };
-            let mut row = Vec::with_capacity(n_ch);
-            row.extend(s.values.iter().take(n_ch).map(value_f32));
-            row.resize(n_ch, 0.0);          // a short sample pads, as the transpose used to
-            samples.push(row);
-            ts.push(s.timestamp);
-        }
-        Ok((samples, ts))
-    }
-
-    /// One channel value as the plot's `f32`.  A signal stream carries floats or integers;
-    /// a string value has no numeric reading and lands as 0.0.
-    fn value_f32(v: &Value) -> f32 {
-        match *v {
-            Value::F32(x) => x,
-            Value::F64(x) => x as f32,
-            Value::I8(x)  => x as f32,
-            Value::I16(x) => x as f32,
-            Value::I32(x) => x as f32,
-            Value::I64(x) => x as f32,
-            Value::Str(_) => 0.0,
-        }
-    }
-
-    /// A marker sample's text, or `None` when it carries nothing worth showing.
-    ///
-    /// Most marker streams are string-valued, but integer trigger streams are common enough
-    /// (hardware trigger boxes publish them), so a numeric marker is rendered as its number
-    /// rather than dropped.
-    fn marker_text(s: &Sample) -> Option<String> {
-        let text = match s.values.first()? {
-            Value::Str(b) => String::from_utf8_lossy(b).trim().to_string(),
-            v             => value_f32(v).to_string(),
-        };
-        (!text.is_empty()).then_some(text)
-    }
-
     /// The acquisition loop: open the signal inlet, pull chunks until `stop`, pushing
     /// samples to the ring + spool.  Only the session **anchor** carries `marker_streams` (the
     /// marker sources the user picked), so N signal streams don't each pull markers; the anchor
@@ -301,17 +230,20 @@ mod backend {
         let n_ch  = desc.n_channels();
         let sfreq = desc.sfreq.max(1e-6);
         let info  = resolve_one(desc, 5.0)?;
-        // liblsl sizes an inlet's buffer in *seconds* for a rate-bearing stream; `labstream-net`
-        // sizes it in samples, so convert with the nominal rate — the same 8 s of slack.
-        let buffered = ((8.0 * sfreq as f64).ceil() as i64).clamp(1, 1 << 22) as i32;
-        let mut inlet = Inlet::open_recovering(&info, secs(5.0), buffered)
-            .context("open inlet")?;
         // Clock sync already maps this inlet's timestamps onto the local clock (it adds the
         // measured offset), so every stream's `ts` share one timebase directly — the basis
         // of the session clock (see `crate::data::session_clock`).  We therefore take signal
         // stamps as-is; no manual correction (adding it again would double-count).
-        // `set_postprocessing_all` is exactly clock sync + dejitter + monotonize.
-        inlet.set_postprocessing_all();
+        // `Post::ALL` is exactly clock sync + dejitter + monotonize.
+        let mut inlet = Inlet::builder(&info)
+            .buffer(Buffer::Seconds(8.0))       // named unit: 8 s of slack, converted by rate
+            .postprocess(Post::ALL)
+            .open(secs(5.0))
+            .context("open inlet")?;
+        // One buffer for the whole session: `pull_chunk` fills it in place, so the loop
+        // below allocates nothing per pass.
+        let mut chunk = Chunk::<f32>::new(n_ch, CHUNK_MAX);
+        let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(CHUNK_MAX); n_ch];
 
         // One inlet per selected marker stream (irregular, string-valued) — only the anchor
         // carries any, so a multi-stream session pulls markers once.  Each is resolved by the
@@ -321,8 +253,12 @@ mod backend {
         struct MarkerIn { inlet: Inlet, correction: f64, spool_id: StreamId, tag: String }
         let mut marker_ins: Vec<MarkerIn> = marker_streams.iter().filter_map(|ms| {
             let info  = resolve_one(&ms.desc, 0.5).ok()?;
-            // Irregular, so this buffer is a plain sample count either way.
-            let inlet = Inlet::open_recovering(&info, secs(0.5), 360).ok()?;
+            // Irregular, so this buffer is a plain sample count — `Buffer` says so in the
+            // call rather than leaving the unit to the stream's rate.
+            let inlet = Inlet::builder(&info)
+                .buffer(Buffer::Samples(360))
+                .open(secs(0.5))
+                .ok()?;
             // The marker inlet has no post-processing, so its stamps are in *its* clock; map
             // them onto the local (session) clock explicitly.  Measured once here, as before
             // — the offset keeps updating in the background but the recording wants one
@@ -336,9 +272,12 @@ mod backend {
         let mut last_ts: Option<f64> = None;
 
         while !stop.load(Ordering::Relaxed) {
-            // Signal chunk: (samples, timestamps); samples[i] is one sample's channels.
-            let (samples, ts) = pull_chunk(&mut inlet, n_ch)?;
-            if samples.is_empty() {
+            // Drain what is queued right now.  `Duration::ZERO` never blocks, so an empty
+            // return means "nothing waiting" and not "the stream is slow".
+            chunk.clear();
+            inlet.pull_chunk(&mut chunk, Duration::ZERO).context("pull")?;
+            let ts = chunk.timestamps();
+            if chunk.is_empty() {
                 // A source that ended for good, rather than one that is merely quiet: the
                 // reader stopped *and* the queue drained.  An inlet opened with recovery
                 // reconnects on its own, so reaching here means the stream is really gone.
@@ -394,19 +333,20 @@ mod backend {
                 }
                 last_ts = ts.last().copied();
 
-                // Transpose sample-major → channel-major for the ring / spool.
-                let mut chans = vec![Vec::with_capacity(samples.len()); n_ch];
-                for s in &samples {
-                    for (ch, out) in chans.iter_mut().enumerate() {
-                        out.push(s.get(ch).copied().unwrap_or(0.0));
-                    }
+                // Channel-major for the ring / spool.  `Chunk` stores sample-major and
+                // hands out a channel directly, so the hand-written transpose is gone.
+                // These buffers outlive the pass, so each one starts over: extending
+                // them would re-send every earlier sample of the session on every tick.
+                for (c, out) in chans.iter_mut().enumerate() {
+                    out.clear();
+                    out.extend(chunk.channel(c));
                 }
                 ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
                 // `ts` is already ClockSync-corrected (see the postprocessing above), which is
                 // exactly why the file carries no ClockOffset chunks — a reader applying them
                 // would correct these a second time.  See `io/xdf/write.rs`.
                 let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(stream_id, &chans, &ts);
+                    .push(stream_id, &chans, ts);
             }
 
             // Markers: stamp on the session clock.  The anchor's first sample is session
@@ -415,10 +355,13 @@ mod backend {
             // has anchored the clock.  Poll every marker inlet, draining each tick's burst.
             for mi in marker_ins.iter_mut() {
                 // `Duration::ZERO` is a non-blocking pull: `None` means nothing waiting, so
-                // this drains the tick's burst and moves on.
-                while let Some(sample) = mi.inlet.pull(Duration::ZERO).ok().flatten() {
-                    let Some(text) = marker_text(&sample) else { continue };
-                    let stamped = sample.timestamp + mi.correction;
+                // this drains the tick's burst and moves on.  `pull_text` renders a numeric
+                // marker as its number — hardware trigger boxes publish integer streams —
+                // rather than dropping it.
+                while let Some((at, values)) = mi.inlet.pull_text(Duration::ZERO).ok().flatten() {
+                    let text = values.first().map(|t| t.trim()).unwrap_or_default().to_string();
+                    if text.is_empty() { continue }
+                    let stamped = at + mi.correction;
                     let r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let onset = match r.first_local() {
                         Some(first) => stamped - first,

@@ -14,15 +14,15 @@ path = "src/main.rs"
 #   cargo run --features dev-profiler
 dev-profiler = []
 
-# Real-time LSL (Lab Streaming Layer) ingest (BCI Phase 0).  Pulls `labstream-net` /
-# `labstream-wire` — a pure-Rust LSL core, so this needs no C++ toolchain, no CMake, and no
+# Real-time LSL (Lab Streaming Layer) ingest (BCI Phase 0).  Pulls `labstream` — a
+# pure-Rust LSL stack, so this needs no C++ toolchain, no CMake, and no
 # shared library at run time; it builds like any other cargo dependency.  Still off by
 # default: it opens UDP multicast + TCP sockets, which a plain file-viewer build has no
 # business doing.  The live ring buffer / source / spooler and their tests compile
 # without the feature — only the transport in `io/lsl.rs` is gated — so `cargo test`
 # covers the pure layers either way.  Run live streaming with:
 #   cargo run --features lsl
-lsl = ["dep:labstream-net", "dep:labstream-wire"]
+lsl = ["dep:labstream"]
 
 # Live audio playback (multi-modal): monitor an incoming "Audio" LSL stream through the
 # speakers.  Pulls `cpal` (cross-platform audio output), which links the system audio lib
@@ -68,13 +68,12 @@ roxmltree  = "0.20"
 # once at startup.  `default-features = false` drops text + raster-image support (the
 # brand marks are plain vector paths), which slims the dependency tree considerably.
 resvg      = { version = "0.44", default-features = false }
-# Lab Streaming Layer, pure Rust (`labstream-core`) — optional, behind the `lsl` feature
-# (see [features]).  `labstream-net` is the transport (resolver, inlet, clock sync); `labstream-wire`
-# is the sample codec, needed here only for the `Sample` / `Value` types a pull returns.
-# Path deps while the two repos are developed together — not on crates.io yet; swap for
-# `git = "https://github.com/rednayan/labstream-core"` to build without the checkout.
-labstream-net    = { path = "../lsl-project/labstream-core/crates/labstream-net",  optional = true }
-labstream-wire   = { path = "../lsl-project/labstream-core/crates/labstream-wire", optional = true }
+# Lab Streaming Layer, pure Rust — optional, behind the `lsl` feature (see [features]).
+# One dependency: `labstream` is the API (resolve, inlet, chunk reads, channel list) and
+# it pulls the protocol crates of `labstream-core` itself.
+# To develop the two repos together, point this at a checkout instead:
+#   labstream = { path = "../lsl-project/labstream", optional = true }
+labstream  = { version = "0.1", optional = true }
 # Cross-platform audio output for live audio-stream monitoring — optional, behind the
 # `audio` feature (see [features]).
 cpal       = { version = "0.15", optional = true }
