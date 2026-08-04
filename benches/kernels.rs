@@ -16,9 +16,9 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use rayon::prelude::*;
 
-use g_signals::data::{assemble_cache, envelope_minmax, processed_cache};
-use g_signals::dsp::{FilterChain, FilterKind, FilterSpec};
-use g_signals::montage::{apply_channel, apply_common, MontageSpec};
+use phasic::data::{assemble_cache, envelope_minmax, processed_cache};
+use phasic::dsp::{FilterChain, FilterKind, FilterSpec};
+use phasic::montage::{apply_channel, apply_common, MontageSpec};
 
 // ── Synthetic data ────────────────────────────────────────────────────────────
 

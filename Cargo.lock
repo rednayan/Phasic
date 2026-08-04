@@ -1632,30 +1632,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "g-signals"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cpal",
- "criterion",
- "eframe",
- "egui-phosphor",
- "egui_glow",
- "egui_plot",
- "egui_tiles",
- "labstream",
- "memmap2",
- "ort",
- "rayon",
- "resvg",
- "rfd",
- "roxmltree",
- "rustfft",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3134,6 +3110,30 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "phasic"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "criterion",
+ "eframe",
+ "egui-phosphor",
+ "egui_glow",
+ "egui_plot",
+ "egui_tiles",
+ "labstream",
+ "memmap2",
+ "ort",
+ "rayon",
+ "resvg",
+ "rfd",
+ "roxmltree",
+ "rustfft",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "pico-args"

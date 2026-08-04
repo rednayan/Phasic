@@ -14,12 +14,12 @@
 
 use std::time::Instant;
 
-use g_signals::infer::runner::{Pipeline, DEFAULT_BATCH};
-use g_signals::infer::tensorize::{Applied, Recording};
-use g_signals::infer::{ModelManifest, Predictions};
-use g_signals::io::bdf::BdfReader;
-use g_signals::io::SignalSource;
-use g_signals::dsp::Normalize;
+use phasic::infer::runner::{Pipeline, DEFAULT_BATCH};
+use phasic::infer::tensorize::{Applied, Recording};
+use phasic::infer::{ModelManifest, Predictions};
+use phasic::io::bdf::BdfReader;
+use phasic::io::SignalSource;
+use phasic::dsp::Normalize;
 
 fn main() -> anyhow::Result<()> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
     // The same bake an export would do — nothing applied, so the tensorizer owns the
     // resampling and normalization the contract asks for.
     let t = Instant::now();
-    let data = g_signals::io::bake::bake(&src, None, None, None, &[], None, Normalize::Off, None);
+    let data = phasic::io::bake::bake(&src, None, None, None, &[], None, Normalize::Off, None);
     println!("bake      {:?}", t.elapsed());
 
     let t = Instant::now();

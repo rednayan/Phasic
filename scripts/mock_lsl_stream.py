@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mock EEG + marker (+ optional audio) LSL streams for verifying g-signals live ingest.
+"""Mock EEG + marker (+ optional audio) LSL streams for verifying Phasic live ingest.
 
 Emits an "EEG" stream (256 channels @ 256 Hz by default, in µV) and an irregular
 "Markers" stream firing a label every ~3 s, so you can watch the live follow view,
@@ -29,13 +29,13 @@ multi-stream path alongside EEG:
 Setup (once):
     python3 -m venv /tmp/lslenv
     /tmp/lslenv/bin/pip install pylsl numpy miniaudio
-    # pylsl bundles a modern liblsl, so this sender is unaffected by the g-signals
+    # pylsl bundles a modern liblsl, so this sender is unaffected by the Phasic
     # build's vendored-liblsl issue.  miniaudio decodes mp3/wav/flac/ogg with no ffmpeg
     # or libsndfile dependency — it is only needed if you pass an audio file.
 
 Run:
     /tmp/lslenv/bin/python scripts/mock_lsl_stream.py [-c N] [-r HZ] [audio_file]
-Then in g-signals (built with `cargo run --features lsl`):
+Then in Phasic (built with `cargo run --features lsl`):
     toolbar broadcast icon  ->  Refresh  ->  Connect "MockEEG" (and/or "MockAudio").
 """
 import argparse
@@ -68,13 +68,13 @@ CALIB_SECONDS = 60.0
 
 # Audio is decoded and streamed at the file's *native* sample rate and channel count
 # (probed per file), so the "MockAudio" stream mirrors the source faithfully — no forced
-# resample.  g-signals reads whatever rate the stream declares, so nothing downstream
+# resample.  Phasic reads whatever rate the stream declares, so nothing downstream
 # cares what it is.
 
 
 def make_chans(n):
     """`n` EEG channel labels.  Up to 64 these are the canonical 10-10 names above —
-    the ones the region weighting, and g-signals' topomap, actually recognise.  Beyond
+    the ones the region weighting, and Phasic' topomap, actually recognise.  Beyond
     that no standard name set exists, so fall back to the lettered banks high-density
     caps ship with (A1..A32, B1..B32, … — BioSemi's 256-channel convention)."""
     if n <= len(CHANS):
@@ -333,7 +333,7 @@ def stream_audio(path, stop):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Mock EEG + marker (+ optional audio) LSL streams for g-signals.")
+        description="Mock EEG + marker (+ optional audio) LSL streams for Phasic.")
     p.add_argument("audio", nargs="?", metavar="AUDIO_FILE",
                    help="optional .mp3/.wav/.flac/.ogg to also stream as 'MockAudio'")
     p.add_argument("-c", "--channels", type=int, default=N_CHANS, metavar="N",

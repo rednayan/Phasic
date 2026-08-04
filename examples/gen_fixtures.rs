@@ -14,8 +14,8 @@
 
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
-use g_signals::io::{writer, Annotation, BdfEncoding, ExportChannel, ExportData};
-use g_signals::signal::{ChannelKind as K, ChannelMeta};
+use phasic::io::{writer, Annotation, BdfEncoding, ExportChannel, ExportData};
+use phasic::signal::{ChannelKind as K, ChannelMeta};
 
 // ────────────────────────────────────────────────────────────────────────────────
 // Signal generators — all return a physical value at time `t` (seconds).
@@ -487,7 +487,7 @@ fn psg_full(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn xdf_multistream(dir: &Path) -> Vec<PathBuf> {
-    use g_signals::io::xdf::write::XdfSpooler;
+    use phasic::io::xdf::write::XdfSpooler;
     let p = dir.join("xdf-multistream.xdf");
     let mut sp = XdfSpooler::create(&p).expect("create xdf");
     let meta = |name: &str, kind: K, unit: &str| ChannelMeta {
@@ -525,7 +525,7 @@ fn xdf_multistream(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Push `dur` seconds of a regular-rate stream, one 1-second chunk at a time.
-fn push_regular(sp: &mut g_signals::io::xdf::write::XdfSpooler, id: u32, rate: f64, dur: f64, nch: usize,
+fn push_regular(sp: &mut phasic::io::xdf::write::XdfSpooler, id: u32, rate: f64, dur: f64, nch: usize,
                 gen: impl Fn(f64, usize) -> f32) {
     let per = rate as usize;
     let total_s = dur as usize;
@@ -593,7 +593,7 @@ fn registry() -> Vec<(&'static str, &'static str, Gen)> {
 /// Open every generated recording through the app's own readers and report what it sees —
 /// a self-test that each fixture loads and types correctly.
 fn verify_dir(dir: &Path) {
-    use g_signals::io::SignalSource;
+    use phasic::io::SignalSource;
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -613,7 +613,7 @@ fn verify_dir(dir: &Path) {
         match ext {
             "bdf" | "edf" => {
                 total += 1;
-                match g_signals::io::bdf::BdfReader::open(p) {
+                match phasic::io::bdf::BdfReader::open(p) {
                     Ok(r) => {
                         ok += 1;
                         let meta = SignalSource::channel_meta(&r);
@@ -629,7 +629,7 @@ fn verify_dir(dir: &Path) {
             }
             "xdf" => {
                 total += 1;
-                match g_signals::io::xdf::scan(p) {
+                match phasic::io::xdf::scan(p) {
                     Ok(streams) => { ok += 1; println!("  ✓ {name:<42} {} XDF streams", streams.len()); }
                     Err(e) => println!("  ✗ {name:<42} FAILED: {e}"),
                 }

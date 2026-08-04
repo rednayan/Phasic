@@ -34,14 +34,14 @@ fn round_trip() {
     let outlet = Outlet::new(info).expect("outlet");
 
     // ── discovery ───────────────────────────────────────────────────────────────
-    let found = g_signals::io::lsl::resolve(2.0).expect("resolve failed");
+    let found = phasic::io::lsl::resolve(2.0).expect("resolve failed");
     println!("resolved {} stream(s): {:?}", found.len(),
              found.iter().map(|d| d.name.as_str()).collect::<Vec<_>>());
     let desc = found.iter().find(|d| d.name == "PhasicSmoke").expect("outlet not discovered");
     assert_eq!(desc.source_id, "phasic-smoke-1");
 
     // ── the description tree: labels come back off the wire ─────────────────────
-    let full = g_signals::io::lsl::describe(desc, 2.0).expect("describe failed");
+    let full = phasic::io::lsl::describe(desc, 2.0).expect("describe failed");
     println!("described: {}ch @ {}Hz {:?}", full.n_channels(), full.sfreq, full.channel_names);
     assert_eq!(full.sfreq, FS as f32);
     assert_eq!(full.channel_names, LABELS);
@@ -108,10 +108,10 @@ fn round_trip() {
 
     // ── and the verdict the live view's status dots show ────────────────────────
     for (c, ch) in chans.iter().enumerate() {
-        let q = g_signals::dsp::quality::channel_quality(ch, FS);
+        let q = phasic::dsp::quality::channel_quality(ch, FS);
         println!("ch{c}: std={:.2} clip={:.3} line={:.3} → {:?}",
                  q.std, q.clip_frac, q.line_ratio, q.status());
-        assert_eq!(q.status(), g_signals::dsp::quality::QualityStatus::Good,
+        assert_eq!(q.status(), phasic::dsp::quality::QualityStatus::Good,
                    "healthy 20 µV alpha read as {:?} on ch{c}", q.status());
     }
 }

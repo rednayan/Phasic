@@ -282,7 +282,7 @@ mod tests {
     use crate::signal::ChannelKind;
 
     fn tmp(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("gsig_xdfwrite_{tag}_{}.xdf", std::process::id()))
+        std::env::temp_dir().join(format!("phasic_xdfwrite_{tag}_{}.xdf", std::process::id()))
     }
 
     fn eeg_meta(names: &[&str]) -> Vec<ChannelMeta> {

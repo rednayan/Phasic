@@ -441,7 +441,7 @@ mod tests {
         let data = ramp_export();
         let anns = vec![crate::io::Annotation { onset_s: 0.4, duration_s: 0.2, text: "blink".into() }];
 
-        let path = std::env::temp_dir().join(format!("gsig_writer_rt_{}.bdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_writer_rt_{}.bdf", std::process::id()));
         write(&path, &data, &anns).expect("write bdf");
 
         let reader = BdfReader::open(&path).expect("reopen bdf");
@@ -471,11 +471,11 @@ mod tests {
     #[test]
     fn write_rejects_unknown_extension_and_empty_channels() {
         let data = ramp_export();
-        let bad = std::env::temp_dir().join("gsig_writer.xyz");
+        let bad = std::env::temp_dir().join("phasic_writer.xyz");
         assert!(write(&bad, &data, &[]).is_err(), "unknown extension must error");
 
         let empty = ExportData { channels: vec![], ..ramp_export() };
-        let p = std::env::temp_dir().join(format!("gsig_writer_empty_{}.bdf", std::process::id()));
+        let p = std::env::temp_dir().join(format!("phasic_writer_empty_{}.bdf", std::process::id()));
         assert!(write(&p, &empty, &[]).is_err(), "no channels must error");
         let _ = std::fs::remove_file(&p);
     }
@@ -511,7 +511,7 @@ mod tests {
             crate::io::Annotation { onset_s: 103.0, duration_s: 0.0, text: "resp".into() },
         ];
 
-        let path = std::env::temp_dir().join(format!("gsig_session_{}.xdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_session_{}.xdf", std::process::id()));
         write_session(&path, &streams, &anns).expect("write session");
 
         let f = crate::io::xdf::read(&path, &[]).expect("reopen session");
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn session_export_rejects_empty() {
-        let p = std::env::temp_dir().join(format!("gsig_session_empty_{}.xdf", std::process::id()));
+        let p = std::env::temp_dir().join(format!("phasic_session_empty_{}.xdf", std::process::id()));
         assert!(write_session(&p, &[], &[]).is_err(), "no streams must error");
         let only_empty = vec![SessionStream {
             data: ExportData { channels: vec![], ..ramp_stream("x", 0, 100.0, 0.0) },

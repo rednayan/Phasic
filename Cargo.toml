@@ -1,10 +1,10 @@
 [package]
-name = "g-signals"
+name = "phasic"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "g-signals"
+name = "phasic"
 path = "src/main.rs"
 
 [features]

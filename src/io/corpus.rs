@@ -78,7 +78,7 @@ pub fn generate(path: &Path, spec: &CorpusSpec) -> Result<()> {
     main[0] = 0xFF;
     main[1..8].copy_from_slice(b"BIOSEMI");
     field(&mut main[8..88],    "synthetic");
-    field(&mut main[88..168],  "g-signals perf corpus");
+    field(&mut main[88..168],  "Phasic perf corpus");
     field(&mut main[168..176], "01.01.00");
     field(&mut main[176..184], "00.00.00");
     field(&mut main[184..192], &(256 * (ns + 1)).to_string());

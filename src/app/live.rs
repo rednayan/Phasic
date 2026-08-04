@@ -788,5 +788,5 @@ fn session_spool_path(id: SessionId) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("gsig_live_{id}_{stamp}.xdf"))
+    std::env::temp_dir().join(format!("phasic_live_{id}_{stamp}.xdf"))
 }

@@ -84,7 +84,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 /// half of the per-frame re-upload: the f64→f32 copy plus the `Vec` growth, summed
 /// over every pane painted.  A plain CPU timer is honest here because the work is
 /// pure CPU.  The *upload* half cannot be timed this way (the driver may defer the
-/// copy) — ablate it with `GSIG_GL_NO_UPLOAD=1` and read the frame-time delta.
+/// copy) — ablate it with `PHASIC_GL_NO_UPLOAD=1` and read the frame-time delta.
 pub static GL_BUILD_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes of vertex data handed to `plot_gl::draw` this frame — i.e. what the
@@ -170,7 +170,7 @@ pub static ASR_PUSH_SAMPLES: AtomicU64 = AtomicU64::new(0);
 /// per-call cost — the ~4 s look-back reprocess, the thing that caps the push rate).
 pub static ASR_ADVANCE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// `GSIG_NO_VSYNC=1` — build the window with `vsync: false`, so the frame loop runs as
+/// `PHASIC_NO_VSYNC=1` — build the window with `vsync: false`, so the frame loop runs as
 /// fast as it can instead of sleeping until vblank.
 ///
 /// **Why it exists:** with vsync on, `frame_ms` is the refresh period and nothing else —
@@ -185,10 +185,10 @@ pub static ASR_ADVANCE_NS: AtomicU64 = AtomicU64::new(0);
 /// [`ablating_upload`], this only exists in a `dev-profiler` build.
 pub fn no_vsync() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("GSIG_NO_VSYNC").as_deref() == Ok("1"))
+    *FLAG.get_or_init(|| std::env::var("PHASIC_NO_VSYNC").as_deref() == Ok("1"))
 }
 
-/// `GSIG_GL_NO_UPLOAD=1` — the upload ablation (see [`GL_BUILD_NS`]).  When set,
+/// `PHASIC_GL_NO_UPLOAD=1` — the upload ablation (see [`GL_BUILD_NS`]).  When set,
 /// `ui::plot_gl` skips the per-frame vertex re-upload whenever the resident buffer is
 /// already the same size, which is the steady live state: the traces then freeze at
 /// stale GPU data, but the frame time shows what the upload really costs — an upper
@@ -196,7 +196,7 @@ pub fn no_vsync() -> bool {
 /// feature**: the picture is wrong on purpose, and it only exists in this build.
 pub fn ablating_upload() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("GSIG_GL_NO_UPLOAD").as_deref() == Ok("1"))
+    *FLAG.get_or_init(|| std::env::var("PHASIC_GL_NO_UPLOAD").as_deref() == Ok("1"))
 }
 
 // ── Per-frame stats gathered from App state ───────────────────────────────────

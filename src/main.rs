@@ -1,10 +1,10 @@
-//! Thin binary shim.  All logic lives in the `g_signals` library crate (so it is
+//! Thin binary shim.  All logic lives in the `phasic` library crate (so it is
 //! benchable/testable); `main` only handles process entry: the dev `gen-corpus`
 //! subcommand and launching the GUI.
 
 #[cfg(feature = "dev-profiler")]
 #[global_allocator]
-static ALLOC: g_signals::profiler::CountingAlloc = g_signals::profiler::CountingAlloc;
+static ALLOC: phasic::profiler::CountingAlloc = phasic::profiler::CountingAlloc;
 
 fn main() -> eframe::Result<()> {
     // Dev tooling: `gen-corpus` writes a synthetic BDF for perf testing and exits
@@ -21,7 +21,7 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    g_signals::run()
+    phasic::run()
 }
 
 /// Parse `gen-corpus` flags and write the synthetic file.  Flags:
@@ -30,7 +30,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(feature = "dev-profiler")]
 fn run_gen_corpus(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
-    use g_signals::io::corpus::{self, CorpusSpec};
+    use phasic::io::corpus::{self, CorpusSpec};
 
     // Consume the value following `args[*i]`, advancing the cursor onto it.
     fn val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> anyhow::Result<&'a String> {

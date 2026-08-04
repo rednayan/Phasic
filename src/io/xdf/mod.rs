@@ -1318,7 +1318,7 @@ mod tests {
         // The byte-level tests drive `*_bytes`; the loader calls `scan`/`read`, which open
         // and mmap.  Exercise that path too, or the only untested code is the one the app
         // actually runs.
-        let path = std::env::temp_dir().join(format!("gsig_xdf_rt_{}.xdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_xdf_rt_{}.xdf", std::process::id()));
         std::fs::write(&path, two_stream_file()).expect("write fixture");
 
         let scanned = scan(&path).expect("scan");
@@ -1336,7 +1336,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_errors_cleanly() {
-        let path = std::env::temp_dir().join("gsig_xdf_does_not_exist.xdf");
+        let path = std::env::temp_dir().join("phasic_xdf_does_not_exist.xdf");
         let e = scan(&path).err().unwrap().to_string();
         assert!(e.contains("cannot open"), "{e}");
     }
@@ -1344,7 +1344,7 @@ mod tests {
     #[test]
     fn a_non_xdf_file_on_disk_is_rejected() {
         // What a user dropping the wrong file gets: a clear message, not a panic.
-        let path = std::env::temp_dir().join(format!("gsig_xdf_bogus_{}.xdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_xdf_bogus_{}.xdf", std::process::id()));
         std::fs::write(&path, b"this is not an XDF file").expect("write");
         let e = scan(&path).err().unwrap().to_string();
         assert!(e.contains("not an XDF file"), "{e}");

@@ -792,7 +792,7 @@ mod edf_tests {
     #[test]
     fn edf_plus_reads_annotations() {
         use crate::io::SignalSource;
-        let path = std::env::temp_dir().join(format!("gsig_edfplus_test_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edfplus_test_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf_plus()).unwrap();
         let reader = BdfReader::open(&path).expect("open EDF+");
         let anns = SignalSource::annotations(&reader);
@@ -811,7 +811,7 @@ mod edf_tests {
     #[test]
     fn edf_decode_round_trips_physical_uv() {
         use crate::io::SignalSource;
-        let path = std::env::temp_dir().join(format!("gsig_edf_test_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_test_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf()).unwrap();
         let reader = BdfReader::open(&path).expect("open EDF");
         assert_eq!(SignalSource::format(&reader), "EDF");
@@ -833,7 +833,7 @@ mod edf_tests {
     #[test]
     fn read_raw_matches_export() {
         use crate::io::{FiniteSource, SignalSource};
-        let path = std::env::temp_dir().join(format!("gsig_readraw_test_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_readraw_test_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf()).unwrap();
         let reader = BdfReader::open(&path).expect("open EDF");
         let export = reader.export();
@@ -868,7 +868,7 @@ mod edf_tests {
     fn rejects_zero_record_duration() {
         let mut bytes = tiny_edf();
         set8(&mut bytes, 244, "0"); // main-header record-duration field (bytes 244..252)
-        let path = std::env::temp_dir().join(format!("gsig_edf_zerodur_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_zerodur_{}.edf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let r = BdfReader::open(&path);
         let _ = std::fs::remove_file(&path);
@@ -886,7 +886,7 @@ mod edf_tests {
         let mut bytes = tiny_edf();
         set8(&mut bytes, dmin0, "5");
         set8(&mut bytes, dmax0, "5"); // dig_min == dig_max on ch0
-        let path = std::env::temp_dir().join(format!("gsig_edf_degen_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_degen_{}.edf", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let reader = BdfReader::open(&path).expect("degenerate span still opens");
         let cache = reader.decode_view(0.0, 1.0, 10_000, None, None, None, None);
@@ -948,7 +948,7 @@ mod edf_tests {
     #[test]
     fn hetero_read_raw_upsamples_low_rate_channel() {
         use crate::io::SignalSource;
-        let path = std::env::temp_dir().join(format!("gsig_edf_hetero_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_hetero_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf_hetero()).unwrap();
         let reader = BdfReader::open(&path).expect("open hetero EDF");
         let total  = SignalSource::n_samples(&reader);
@@ -981,7 +981,7 @@ mod edf_tests {
     #[test]
     fn hetero_decode_view_extents_are_correct() {
         use crate::io::SignalSource;
-        let path = std::env::temp_dir().join(format!("gsig_edf_hdec_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_hdec_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf_hetero()).unwrap();
         let reader = BdfReader::open(&path).expect("open hetero EDF");
         let cache = reader.decode_view(0.0, 1.0, 10_000, None, None, None, None);
@@ -1032,7 +1032,7 @@ mod edf_tests {
     fn channel_meta_infers_kinds_at_load() {
         use crate::io::SignalSource;
         use crate::signal::ChannelKind;
-        let path = std::env::temp_dir().join(format!("gsig_edf_named_{}.edf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_edf_named_{}.edf", std::process::id()));
         std::fs::write(&path, tiny_edf_named("SpO2", "%", "C4", "uV")).unwrap();
         let reader = BdfReader::open(&path).expect("open named EDF");
         let meta = SignalSource::channel_meta(&reader).expect("BDF now reports channel_meta");

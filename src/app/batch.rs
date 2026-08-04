@@ -330,7 +330,7 @@ fn entity_stem(e: &Entities) -> String {
 /// A BIDS-safe label (alphanumeric only) for the pipeline `desc-`/derivatives slug.
 pub(crate) fn sanitize(label: &str) -> String {
     let s: String = label.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if s.is_empty() { "gsignals".to_string() } else { s }
+    if s.is_empty() { "phasic".to_string() } else { s }
 }
 
 /// Write the provenance: for a derivatives tree, a minimal `dataset_description.json`
@@ -346,7 +346,7 @@ fn write_provenance(root: &Path, layout: &OutputLayout, pipeline: &str, recipe: 
             "Name": pipeline,
             "BIDSVersion": "1.8.0",
             "DatasetType": "derivative",
-            "GeneratedBy": [{ "Name": "g-signals", "Description": "Reproducible processing recipe" }],
+            "GeneratedBy": [{ "Name": "Phasic", "Description": "Reproducible processing recipe" }],
         });
         let json = serde_json::to_string_pretty(&dd).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("dataset_description.json"), json).map_err(|e| e.to_string())?;
@@ -396,8 +396,8 @@ mod tests {
     #[test]
     fn sanitize_strips_delimiters_and_falls_back() {
         assert_eq!(sanitize("My Recipe v2!"), "MyRecipev2");
-        assert_eq!(sanitize("___"), "gsignals");
-        assert_eq!(sanitize(""), "gsignals");
+        assert_eq!(sanitize("___"), "phasic");
+        assert_eq!(sanitize(""), "phasic");
     }
 
     #[test]
@@ -449,7 +449,7 @@ mod tests {
         ];
         let data = ExportData { channels, sfreq: 100.0, samples_per_record: 100,
                                 record_duration_s: 1.0, start: None, n_samples: n };
-        let path = std::env::temp_dir().join(format!("gsig_asr_scope_{}.bdf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phasic_asr_scope_{}.bdf", std::process::id()));
         crate::io::writer::write(&path, &data, &[]).expect("write bdf");
 
         let reader: Arc<dyn FiniteSource> =
@@ -471,9 +471,9 @@ mod tests {
 
     #[test]
     fn process_inner_filters_and_montages_end_to_end() {
-        let src = std::env::temp_dir().join(format!("gsig_batch_src_{}.bdf", std::process::id()));
+        let src = std::env::temp_dir().join(format!("phasic_batch_src_{}.bdf", std::process::id()));
         write_synthetic_bdf(&src, 3, 300);
-        let out_dir = std::env::temp_dir().join(format!("gsig_batch_out_{}", std::process::id()));
+        let out_dir = std::env::temp_dir().join(format!("phasic_batch_out_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&out_dir);
 
         // Recipe: high-pass 1 Hz + average reference (CAR keeps the channel count).
@@ -502,9 +502,9 @@ mod tests {
 
     #[test]
     fn run_processes_all_recordings_and_writes_provenance() {
-        let src = std::env::temp_dir().join(format!("gsig_batch_run_src_{}.bdf", std::process::id()));
+        let src = std::env::temp_dir().join(format!("phasic_batch_run_src_{}.bdf", std::process::id()));
         write_synthetic_bdf(&src, 2, 200);
-        let out_dir = std::env::temp_dir().join(format!("gsig_batch_run_out_{}", std::process::id()));
+        let out_dir = std::env::temp_dir().join(format!("phasic_batch_run_out_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&out_dir);
 
         let recipe = Recipe {

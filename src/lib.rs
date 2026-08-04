@@ -1,4 +1,4 @@
-//! g-signals library crate.
+//! Phasic library crate.
 //!
 //! All functionality lives here so it can be exercised by tests *and* by the
 //! `benches/` performance suite (a separate crate that can only link a library
@@ -39,7 +39,7 @@ pub fn run() -> eframe::Result<()> {
         depth_buffer: 24,
         ..Default::default()
     };
-    // `GSIG_NO_VSYNC=1` uncaps the frame loop so the HUD's `frame_ms` reads real work
+    // `PHASIC_NO_VSYNC=1` uncaps the frame loop so the HUD's `frame_ms` reads real work
     // rather than the refresh period — see `profiler::no_vsync`.  A measurement mode:
     // it exists only in a `dev-profiler` build, and vsync stays on for everyone else.
     #[cfg(feature = "dev-profiler")]

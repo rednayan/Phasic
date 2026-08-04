@@ -217,7 +217,7 @@ mod tests {
 
     fn tmp(name: &str, body: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir()
-            .join(format!("gsig_sidecar_{}_{name}", std::process::id()));
+            .join(format!("phasic_sidecar_{}_{name}", std::process::id()));
         std::fs::write(&p, body).unwrap();
         p
     }

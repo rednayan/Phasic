@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Verify a g-signals XDF recording against the reference readers (pyxdf, optionally MNE).
+"""Verify a Phasic XDF recording against the reference readers (pyxdf, optionally MNE).
 
-g-signals has its own XDF reader, and its writer is tested against it — but a reader and a
+Phasic has its own XDF reader, and its writer is tested against it — but a reader and a
 writer of the same codebase can agree with each other and both be wrong about the format.
 This checks the recording against *pyxdf*, the reference implementation the rest of the
 ecosystem uses, so "it round-trips" becomes "LabRecorder-compatible tooling reads it".
 
-With no argument it verifies the newest g-signals live spool (`/tmp/gsig_live_*.xdf`), which
+With no argument it verifies the newest Phasic live spool (`/tmp/phasic_live_*.xdf`), which
 is what a session records to, so the whole loop is:
 
     # 1. start the mock streams
     /tmp/lslenv/bin/python scripts/mock_lsl_stream.py
-    # 2. in g-signals (built with `cargo run --features lsl`):
+    # 2. in Phasic (built with `cargo run --features lsl`):
     #    broadcast icon -> Refresh -> check MockEEG + MockAudio -> "Connect 2 streams"
     #    let it run, fire some markers, then Stop
     # 3. check what it wrote
@@ -42,7 +42,7 @@ Any XDF:
   * the footer's sample_count matches the samples actually present
   * the measured rate is within 10% of the declared one (irregular streams exempt)
 
-g-signals output specifically (skipped by --any):
+Phasic output specifically (skipped by --any):
   * every channel carries a label and a unit — proves the header XML survived escaping, and
     that an accelerometer is recorded as one rather than as microvolts
   * a marker stream exists and its events are non-empty — markers used to live only on the
@@ -92,13 +92,13 @@ def check(cond, label, detail=""):
 
 
 def newest_spool():
-    """The most recent live spool, which is what a g-signals session records to."""
+    """The most recent live spool, which is what a Phasic session records to."""
     import tempfile
-    pat = os.path.join(tempfile.gettempdir(), "gsig_live_*.xdf")
+    pat = os.path.join(tempfile.gettempdir(), "phasic_live_*.xdf")
     hits = sorted(glob.glob(pat), key=os.path.getmtime)
     if not hits:
-        sys.exit(f"no g-signals spool found ({pat}).\n"
-                 f"Record a session in g-signals first, or pass a path.")
+        sys.exit(f"no Phasic spool found ({pat}).\n"
+                 f"Record a session in Phasic first, or pass a path.")
     return hits[-1]
 
 
@@ -275,7 +275,7 @@ def main():
         sys.exit(f"no such file: {path}")
 
     print(f"{'═' * 72}\n{path}  {DIM}({os.path.getsize(path):,} bytes){OFF}")
-    print(f"{DIM}mode: {'g-signals (strict)' if strict else 'any XDF'}{OFF}")
+    print(f"{DIM}mode: {'Phasic (strict)' if strict else 'any XDF'}{OFF}")
 
     streams, header = pyxdf.load_xdf(path)
     print(f"{DIM}file version {xml_first(header['info'], 'version', '?')}, "
@@ -291,11 +291,11 @@ def main():
         print(f"\n{'═' * 72}\nsession alignment  {DIM}(relative to the earliest stream){OFF}")
         for n, t in sorted(starts, key=lambda x: x[1]):
             print(f"  {n!r:40s} starts +{t - origin:8.4f} s")
-        print(f"  {DIM}these offsets are what g-signals shows as each pane's start; a shared "
+        print(f"  {DIM}these offsets are what Phasic shows as each pane's start; a shared "
               f"file means\n  they come from the timestamps rather than a sidecar.{OFF}")
 
     if strict:
-        print(f"\n{'═' * 72}\ng-signals invariants")
+        print(f"\n{'═' * 72}\nPhasic invariants")
         worst = clock_sync_is_a_noop(path)
         check(worst == 0.0, "clock sync is a no-op (no ClockOffset chunks were written)",
               "sync moved no timestamp" if worst == 0.0 else

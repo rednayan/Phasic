@@ -459,7 +459,7 @@ impl TraceGl {
                     gl.uniform_4_f32_slice(Some(l), &pass.color);
                 }
                 // Normally: re-upload the whole visible window, every pass, every frame.
-                // Under the `GSIG_GL_NO_UPLOAD=1` ablation, skip that when the resident
+                // Under the `PHASIC_GL_NO_UPLOAD=1` ablation, skip that when the resident
                 // buffer is already this size — the steady live state, and the case an
                 // append/ring VBO would make cheap.  Restricted to a lone pass because
                 // the VBO is *shared*: with 2+ passes each upload overwrites the last, so

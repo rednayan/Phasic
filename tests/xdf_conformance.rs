@@ -13,8 +13,8 @@
 //!
 //! [xdf-modules/example-files]: https://github.com/xdf-modules/example-files
 
-use g_signals::io::xdf;
-use g_signals::io::SignalSource;
+use phasic::io::xdf;
+use phasic::io::SignalSource;
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {

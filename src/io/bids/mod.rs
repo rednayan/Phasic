@@ -339,7 +339,7 @@ mod tests {
     /// Build a throwaway BIDS tree on disk and return its root (caller removes it).
     fn make_dataset() -> PathBuf {
         let root = std::env::temp_dir()
-            .join(format!("gsig_bids_{}_{}", std::process::id(), "ds"));
+            .join(format!("phasic_bids_{}_{}", std::process::id(), "ds"));
         let _ = std::fs::remove_dir_all(&root);
         let w = |rel: &str, body: &str| {
             let p = root.join(rel);
