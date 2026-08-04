@@ -45,7 +45,10 @@ onnx = ["dep:ort"]
 default = ["onnx"]
 
 [dependencies]
-eframe     = { version = "0.29", features = ["persistence"] }
+# Both GPU backends are compiled in: eframe's default features already carry `glow`, and
+# `wgpu` adds the second.  Which one runs is a *runtime* choice (`PHASIC_RENDERER`, see
+# `run()`), so falling back from wgpu to OpenGL needs no rebuild.
+eframe     = { version = "0.29", features = ["persistence", "wgpu"] }
 rfd        = "0.15"
 anyhow     = "1"
 memmap2    = "0.9"
@@ -55,6 +58,10 @@ egui_tiles = "0.10"
 # egui↔glow bridge for the 3D topomap's raw-GL paint callback (glow is the
 # renderer eframe already uses; this is the callback glue, not a 3D engine).
 egui_glow = "0.29"
+# Zero-copy `&[T]` → `&[u8]` casts for the wgpu buffer uploads (`ui/*_wgpu.rs`), replacing
+# the hand-rolled `unsafe` slice reinterpretation the glow path needs.  `derive` gives the
+# `Pod`/`Zeroable` impls for the uniform structs.  egui-wgpu already pulls it in.
+bytemuck   = { version = "1", features = ["derive"] }
 # Interactive X/Y line chart for the PSD spectrum pane (zoom/pan/legend).
 egui_plot  = "0.29"
 serde      = { version = "1", features = ["derive"] }

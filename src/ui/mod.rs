@@ -5,13 +5,17 @@ pub mod chart;
 pub mod crop;
 pub mod erp;
 pub mod filters;
+/// Shared wgpu plumbing for the raw-GPU layers (`plot_wgpu`, `topo3d_wgpu`).
+pub mod gpu;
 pub mod ica;
 pub mod info;
 pub mod loading;
 pub mod montage;
 pub mod paneoverlay;
 pub mod plot;
+// The trace layer, once per GPU backend (see `trace` for what they both draw).
 pub mod plot_gl;
+pub mod plot_wgpu;
 pub mod plotnav;
 pub mod preprocess;
 pub mod recipe;
@@ -21,8 +25,13 @@ pub mod spectrogram;
 pub mod spectrum;
 pub mod theme;
 pub mod toolbar;
+/// Backend-agnostic geometry model for the GPU trace layer (see `plot_gl` / `plot_wgpu`).
+pub mod trace;
 pub mod window_icon;
 pub mod topo3d;
+// The head-mesh renderer, once per GPU backend.
+pub mod topo3d_gl;
+pub mod topo3d_wgpu;
 pub mod topomap;
 pub mod tools_panel;
 pub mod xdf;

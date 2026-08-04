@@ -21,6 +21,28 @@ pub mod signal;
 pub mod topo;
 pub mod ui;
 
+/// Which GPU backend the raw-GPU layers (`ui::plot_*`, `ui::topo3d*`) run on.  Both are
+/// compiled into the binary, so this is a startup choice rather than a build flag — if wgpu
+/// misbehaves on some driver, `PHASIC_RENDERER=glow` gets the OpenGL path back with no rebuild:
+///
+/// ```text
+/// PHASIC_RENDERER=wgpu   # Vulkan / Metal / DX12 (falling back to GLES) — the default
+/// PHASIC_RENDERER=glow   # the legacy OpenGL 3.3 path
+/// ```
+///
+/// An unrecognised value is ignored (with a note on stderr) rather than refusing to start —
+/// a typo in an env var must never cost someone their viewer.
+fn renderer() -> eframe::Renderer {
+    match std::env::var("PHASIC_RENDERER").ok().as_deref() {
+        Some("glow") => eframe::Renderer::Glow,
+        Some("wgpu") | None => eframe::Renderer::Wgpu,
+        Some(other) => {
+            eprintln!("[render] unknown PHASIC_RENDERER={other:?} (want `wgpu` or `glow`); using wgpu");
+            eframe::Renderer::Wgpu
+        }
+    }
+}
+
 /// Launch the GUI: build the eframe app, apply the theme, restore persisted
 /// state.  Blocks until the window closes.
 pub fn run() -> eframe::Result<()> {
@@ -35,8 +57,12 @@ pub fn run() -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
-        // A depth buffer so the 3D topomap pane can depth-test its head mesh.
-        depth_buffer: 24,
+        // A depth buffer so the 3D topomap pane can depth-test its head mesh.  Honoured by
+        // both backends: glow asks the context for 24 depth bits, and eframe maps the same
+        // number onto `TextureFormat::Depth24Plus` for the wgpu render pass — which is the
+        // format `ui::topo3d_wgpu`'s pipeline must declare to match.
+        depth_buffer: ui::gpu::DEPTH_BITS,
+        renderer: renderer(),
         ..Default::default()
     };
     // `PHASIC_NO_VSYNC=1` uncaps the frame loop so the HUD's `frame_ms` reads real work
@@ -52,6 +78,15 @@ pub fn run() -> eframe::Result<()> {
         Box::new(|cc| {
             ui::theme::install_fonts(&cc.egui_ctx);
             let mut app = app::App::default();
+            // Which backend actually came up.  Asking eframe (rather than re-reading the env
+            // var) is the honest question: if wgpu were requested but unavailable, this is
+            // what tells the draw sites to take the GL path.
+            app.wgpu = cc.wgpu_render_state.is_some();
+            // The GPU layers build their pipelines lazily, but the colour format they must
+            // match is only readable here — so stash it now (see `ui::gpu`).
+            if let Some(rs) = &cc.wgpu_render_state {
+                ui::gpu::install(rs);
+            }
             if let Some(storage) = cc.storage {
                 app.load_persisted(storage);
             }

@@ -156,7 +156,12 @@ pub struct App {
     pub(crate) tree: egui_tiles::Tree<Pane>,
     /// Shared GL resources for the main plot's GPU trace layer — one glow context,
     /// reused across every plot pane (lazily initialised, CPU fallback on failure).
+    /// Only the OpenGL backend uses this; under wgpu the equivalent resources live in
+    /// egui-wgpu's own callback-resource map (see `ui::plot_wgpu`).
     pub(crate) plot_gl: crate::ui::plot_gl::GlCell,
+    /// Whether the wgpu backend came up (see `crate::renderer`).  Every raw-GPU draw site
+    /// branches on this to pick `ui::*_wgpu` over `ui::*_gl`; `false` means OpenGL.
+    pub(crate) wgpu: bool,
     /// The pane the toolbar / windows / keyboard act on (last interacted).
     pub(crate) focused: Option<egui_tiles::TileId>,
     // ── Global UI state ───────────────────────────────────────────────────────
@@ -311,6 +316,7 @@ impl Default for App {
             next_doc_id: 0,
             tree: egui_tiles::Tree::empty("plots"),
             plot_gl: crate::ui::plot_gl::new_gl_cell(),
+            wgpu: false, // overwritten in `run()` once eframe reports the live backend
             focused: None,
             show_info: false,
             show_annotations: false,
@@ -1354,9 +1360,10 @@ impl App {
                 plot_mode,
                 recipe,
                 plot_gl,
+                wgpu,
                 ..
             } = self;
-            let mode = *plot_mode;
+            let (mode, wgpu) = (*plot_mode, *wgpu);
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut behavior = panes::PaneBehavior {
                     documents,
@@ -1371,6 +1378,7 @@ impl App {
                     session_multi: &session_multi,
                     calibrate_asr: &mut calibrate_asr_req,
                     plot_gl,
+                    wgpu,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);

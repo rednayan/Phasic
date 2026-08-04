@@ -133,13 +133,21 @@ pub struct PlotState<'a> {
     /// region ahead of the head — so only the newest ink moves.  `false` = the window
     /// scrolls and every sample draws at its true time.
     pub sweep: bool,
-    /// Shared GL resources for the GPU trace layer.  `Some` → traces are drawn by
-    /// the `plot_gl` paint-callback (with a CPU fallback if GL is unavailable);
-    /// `None` → always the CPU polyline painter.
-    pub gl: Option<&'a super::plot_gl::GlCell>,
+    /// Which backend draws the traces.  `Some` → a GPU paint-callback (with a CPU fallback if
+    /// OpenGL turns out to be unavailable); `None` → always the CPU polyline painter.
+    pub gpu: Option<Gpu<'a>>,
     /// Phosphor trail intensity for the live-following paint (GPU only; the CPU fallback
     /// ignores it).  `Off` for files and paused views — every trace stays fully lit.
-    pub phosphor: super::plot_gl::Phosphor,
+    pub phosphor: super::trace::Phosphor,
+}
+
+/// Which GPU backend draws the trace layer.  The GL path carries its lazily-built resources in
+/// a shared cell; the wgpu path keeps them in egui-wgpu's own callback-resource map, keyed by
+/// the pane id, so it needs nothing from the caller.
+#[derive(Clone, Copy)]
+pub enum Gpu<'a> {
+    Glow(&'a super::plot_gl::GlCell),
+    Wgpu,
 }
 
 pub enum PlotContent<'a> {
@@ -697,7 +705,7 @@ fn draw_plot(
         out
     };
 
-    let drew_gl = s.gl.is_some_and(|cell| {
+    let drew_gl = s.gpu.is_some_and(|gpu| {
         // Vertex times are relative to this epoch — the decoded window's start, which
         // is stable while the cache is (unlike the viewport), so the buffer survives a
         // pan.  Keeping it relative also keeps `f32` precise on long recordings.
@@ -716,7 +724,7 @@ fn draw_plot(
         // strip, so the trace breaks over a dropout; and in sweep each run is further
         // split at the page boundary, the earlier part redrawn one page right as the
         // stale ink ahead of the write head (which is also what breaks the wrap seam).
-        let emit = |verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>,
+        let emit = |verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>,
                     t: &[f64], v: &[f32], valid: &[bool], i0: usize, i1: usize, off: f64, gain: f64| {
             for (a, b) in runs(valid, i0, i1) {
                 let (t, v) = (&t[a..b], &v[a..b]);
@@ -734,7 +742,7 @@ fn draw_plot(
         #[cfg(feature = "dev-profiler")]
         let build_t0 = std::time::Instant::now();
 
-        let mut passes: Vec<super::plot_gl::Pass> = Vec::new();
+        let mut passes: Vec<super::trace::Pass> = Vec::new();
         // Ghost pass (ASR original), if shown — drawn first so it sits underneath.
         if let Some(g) = s.ghost {
             let (mut verts, mut chans) = (Vec::new(), Vec::new());
@@ -744,14 +752,14 @@ fn draw_plot(
                     emit(&mut verts, &mut chans, &g.timestamps, gt, &g.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
                 }
             }
-            passes.push(super::plot_gl::Pass { color: rgba(theme::ghost()), verts, chans });
+            passes.push(super::trace::Pass { color: rgba(theme::ghost()), verts, chans });
         }
         // Main traces, batched by colour — one pass per distinct colour (a plain EEG
         // document has exactly one, so this collapses to what it always did; a multi-modal
         // one gets a pass per axis, keeping the draw-call count at 3–4 rather than one per
         // channel).
         let (i0, i1) = slice(ts);
-        let mut by_color: Vec<(egui::Color32, Vec<f32>, Vec<super::plot_gl::Chan>)> = Vec::new();
+        let mut by_color: Vec<(egui::Color32, Vec<f32>, Vec<super::trace::Chan>)> = Vec::new();
         for k in 0..n_vis {
             let col = row_color(s, k, main_color);
             let idx = match by_color.iter().position(|(c, _, _)| *c == col) {
@@ -763,7 +771,7 @@ fn draw_plot(
             emit(verts, chans, ts, tr, &cache.valid, i0, i1, s.vis_offset[k], s.vis_gain[k]);
         }
         for (col, verts, chans) in by_color {
-            passes.push(super::plot_gl::Pass { color: rgba(col), verts, chans });
+            passes.push(super::trace::Pass { color: rgba(col), verts, chans });
         }
 
         // Accumulated (not stored) — several panes may paint per frame; the HUD takes
@@ -783,7 +791,7 @@ fn draw_plot(
         let head = ts.last().copied().unwrap_or(0.0) - epoch;
 
         // Pan / gain / stacking are all uniforms now — the vertices stay raw.
-        let xf = super::plot_gl::Xform {
+        let xf = super::trace::Xform {
             x0:       (x0 - epoch) as f32,
             x_span:   (x1 - x0) as f32,
             y_lo:     y_lo as f32,
@@ -793,7 +801,12 @@ fn draw_plot(
             phosphor: (decay_frac as f64 * (x1 - x0)) as f32,
             floor,
         };
-        super::plot_gl::draw(painter, plot_rect, cell, xf, passes)
+        // `resp.id` is this pane's stable interaction id — the key the wgpu path files its
+        // per-pane buffers under, so two plot panes never share (and clobber) one buffer.
+        match gpu {
+            Gpu::Wgpu       => super::plot_wgpu::draw(painter, plot_rect, resp.id, xf, passes),
+            Gpu::Glow(cell) => super::plot_gl::draw(painter, plot_rect, cell, xf, passes),
+        }
     });
 
     if !drew_gl {
@@ -1215,12 +1228,12 @@ fn draw_chip(
 /// `t_shift` moves a run bodily along the time axis — used by sweep mode to redraw the
 /// previous page's stale ink one page to the right.
 #[allow(clippy::too_many_arguments)]
-fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>, ts: &[f64], vals: &[f32], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
+fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>, ts: &[f64], vals: &[f32], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
     let n = ts.len().min(vals.len());
     if n < 2 {
         return;
     }
-    let first = (verts.len() / super::plot_gl::VERT_STRIDE) as i32;
+    let first = (verts.len() / super::trace::VERT_STRIDE) as i32;
     for i in 0..n {
         // `x` still narrows: timestamps are absolute f64 and only survive f32 once rebased
         // on the epoch.  `y` doesn't — the samples are already f32 all the way from
@@ -1229,7 +1242,7 @@ fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::plot_gl::Chan>, ts: &
         verts.push(vals[i]);
     }
     // `count` is a point count; the draw issues `count - 1` segment instances.
-    chans.push(super::plot_gl::Chan {
+    chans.push(super::trace::Chan {
         first, count: n as i32, offset: offset as f32, gain: gain as f32,
     });
 }

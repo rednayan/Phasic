@@ -1,16 +1,26 @@
 //! 3D topomap: the scalp scalar field draped on a procedural head sphere, drawn
-//! with a raw glow (OpenGL) paint callback inside the pane, with egui-painted
-//! electrode markers / labels / colour bar on top.  The head sphere shares the
-//! electrode frame (`+x` right, `+y` front, `+z` up), so `coords::pos3` points
-//! land on the surface directly.
+//! with a raw-GPU paint callback inside the pane, with egui-painted electrode
+//! markers / labels / colour bar on top.  The head sphere shares the electrode
+//! frame (`+x` right, `+y` front, `+z` up), so `coords::pos3` points land on the
+//! surface directly.
 //!
-//! Only the drawing is GL; the geometry, interpolation, and camera maths are pure
+//! Only the drawing is GPU-side, and it is delegated: `super::topo3d_gl` (OpenGL) and
+//! `super::topo3d_wgpu` (wgpu) each render the coloured mesh, and [`show`] picks whichever
+//! backend eframe brought up.  The geometry, interpolation, and camera maths here are pure
 //! (and unit-tested).  Colour reuses the 2D map's palettes (`super::topomap`).
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use eframe::egui;
-use eframe::glow::{self, HasContext};
 use super::theme;
+
+/// Which backend renders the head mesh this frame.  The GL path carries its lazily-built
+/// resources in a shared cell; the wgpu path keeps them in egui-wgpu's own callback-resource
+/// map, so it needs nothing from the caller.
+#[derive(Clone, Copy)]
+pub enum Gpu<'a> {
+    Glow(&'a super::topo3d_gl::GlCell),
+    Wgpu,
+}
 
 /// One positioned electrode plus its sampled value, in 3D.
 pub struct Marker3 {
@@ -47,14 +57,6 @@ impl Camera {
         [ce * self.az.sin(), ce * self.az.cos(), se]
     }
 }
-
-/// Shared, lazily-initialised GL resources for a topomap pane.  Tri-state so a
-/// failed GL init (broken driver / lost context) is cached as `Failed` — the 3D
-/// head just doesn't render, rather than crashing the whole app, and we don't retry
-/// (or log) every frame.
-pub enum GlState { Untried, Failed, Ready(GlObjects) }
-pub type GlCell = Arc<Mutex<GlState>>;
-pub fn new_gl_cell() -> GlCell { Arc::new(Mutex::new(GlState::Untried)) }
 
 /// The head mesh, built once and shared across panes: the bundled OBJ aligned to
 /// the electrode frame, or a sphere if it fails to parse.
@@ -113,7 +115,7 @@ pub fn show(
     signed:   bool,
     selected: Option<usize>,
     cam:      &mut Camera,
-    gl_cell:  &GlCell,
+    gpu:      Gpu<'_>,
 ) -> Option<usize> {
     // ── Interaction: drag to orbit, scroll to zoom.
     if resp.dragged() {
@@ -167,23 +169,14 @@ pub fn show(
     let mvp = mat4_mul(proj, view);
     let nrm = mat3_of(view);
 
-    // ── GL paint callback: the coloured, lit sphere.
-    let cell = gl_cell.clone();
-    let cb = egui_glow::CallbackFn::new(move |info, painter| {
-        let gl = painter.gl();
-        // Poison-tolerant: a prior panic elsewhere must not brick the 3D pane.
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*guard, GlState::Untried) {
-            *guard = match GlObjects::new(gl, &mesh) {
-                Some(o) => GlState::Ready(o),
-                None    => GlState::Failed,
-            };
-        }
-        if let GlState::Ready(objs) = &*guard {
-            objs.paint(gl, &colors, &mvp, &nrm, &info);
-        }
-    });
-    ui.painter_at(rect).add(egui::PaintCallback { rect, callback: Arc::new(cb) });
+    // ── Raw-GPU paint callback: the coloured, lit sphere.  `resp.id` is this pane's stable
+    // interaction id, which the wgpu path uses to key its per-pane buffers — two topomap
+    // panes in one frame must not share one colour buffer (all `prepare`s run before any
+    // `paint`, so they would overwrite each other).
+    match gpu {
+        Gpu::Wgpu => super::topo3d_wgpu::draw(&ui.painter_at(rect), rect, resp.id, mesh, colors, mvp, nrm),
+        Gpu::Glow(cell) => super::topo3d_gl::draw(&ui.painter_at(rect), rect, cell, mesh, colors, mvp, nrm),
+    }
 
     // ── 2D overlays: project the (front-facing) electrodes and draw markers.
     let painter = ui.painter_at(rect);
@@ -234,143 +227,6 @@ pub fn show(
         egui::FontId::proportional(theme::text::SMALL), theme::text_faint());
 
     hit.map(|(ch, _)| ch)
-}
-
-// ── GL resources ───────────────────────────────────────────────────────────────
-
-/// Compiled program + buffers for the head sphere.  Positions/indices are static;
-/// the colour buffer is re-uploaded each frame.
-pub struct GlObjects {
-    program:   glow::Program,
-    vao:       glow::VertexArray,
-    _pos_vbo:  glow::Buffer,
-    _norm_vbo: glow::Buffer,
-    col_vbo:   glow::Buffer,
-    _ebo:      glow::Buffer,
-    n_indices: i32,
-}
-
-const VS: &str = r#"#version 330 core
-layout(location=0) in vec3 a_pos;
-layout(location=1) in vec3 a_norm;
-layout(location=2) in vec3 a_col;
-uniform mat4 u_mvp;
-uniform mat3 u_nrm;
-out vec3 v_col;
-out vec3 v_n;
-void main() {
-    gl_Position = u_mvp * vec4(a_pos, 1.0);
-    v_n = u_nrm * a_norm;
-    v_col = a_col;
-}
-"#;
-
-const FS: &str = r#"#version 330 core
-in vec3 v_col;
-in vec3 v_n;
-out vec4 o_col;
-void main() {
-    float d = max(dot(normalize(v_n), vec3(0.0, 0.0, 1.0)), 0.0);
-    o_col = vec4(v_col * (0.4 + 0.6 * d), 1.0);
-}
-"#;
-
-impl GlObjects {
-    /// Build the GL resources, or `None` if any allocation/compile/link fails (a
-    /// broken or lost driver context) — the caller caches that as `Failed` and skips
-    /// the 3D render instead of panicking.
-    fn new(gl: &glow::Context, mesh: &crate::topo::Mesh3) -> Option<Self> {
-        unsafe {
-            let program = gl.create_program().ok()?;
-            for (ty, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
-                let sh = gl.create_shader(ty).ok()?;
-                gl.shader_source(sh, src);
-                gl.compile_shader(sh);
-                if !gl.get_shader_compile_status(sh) {
-                    eprintln!("[topo3d] shader compile failed: {}", gl.get_shader_info_log(sh));
-                    return None;
-                }
-                gl.attach_shader(program, sh);
-                gl.delete_shader(sh);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                eprintln!("[topo3d] program link failed: {}", gl.get_program_info_log(program));
-                return None;
-            }
-
-            let vao = gl.create_vertex_array().ok()?;
-            gl.bind_vertex_array(Some(vao));
-
-            // Positions (static, location 0).
-            let pos_flat: Vec<f32> = mesh.pos.iter().flat_map(|p| *p).collect();
-            let pos_vbo = gl.create_buffer().ok()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(pos_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&pos_flat), glow::STATIC_DRAW);
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 0);
-
-            // Normals (static, location 1).
-            let norm_flat: Vec<f32> = mesh.normal.iter().flat_map(|n| *n).collect();
-            let norm_vbo = gl.create_buffer().ok()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(norm_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&norm_flat), glow::STATIC_DRAW);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 0, 0);
-
-            // Colours (dynamic, location 2) — allocate now, fill each frame.
-            let col_vbo = gl.create_buffer().ok()?;
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(col_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vec![0.0f32; mesh.pos.len() * 3]), glow::DYNAMIC_DRAW);
-            gl.enable_vertex_attrib_array(2);
-            gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, 0, 0);
-
-            // Indices.
-            let ebo = gl.create_buffer().ok()?;
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&mesh.idx), glow::STATIC_DRAW);
-
-            gl.bind_vertex_array(None);
-            Some(GlObjects { program, vao, _pos_vbo: pos_vbo, _norm_vbo: norm_vbo, col_vbo, _ebo: ebo, n_indices: mesh.idx.len() as i32 })
-        }
-    }
-
-    fn paint(&self, gl: &glow::Context, colors: &[f32], mvp: &[f32; 16], nrm: &[f32; 9], info: &egui::PaintCallbackInfo) {
-        unsafe {
-            let vp = info.viewport_in_pixels();
-            gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
-            let clip = info.clip_rect_in_pixels();
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
-            // Depth-test our own geometry (own region cleared via scissor).
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LESS);
-            gl.clear_depth_f32(1.0);
-            gl.clear(glow::DEPTH_BUFFER_BIT);
-
-            gl.use_program(Some(self.program));
-            if let Some(l) = gl.get_uniform_location(self.program, "u_mvp") {
-                gl.uniform_matrix_4_f32_slice(Some(&l), false, mvp);
-            }
-            if let Some(l) = gl.get_uniform_location(self.program, "u_nrm") {
-                gl.uniform_matrix_3_f32_slice(Some(&l), false, nrm);
-            }
-
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.col_vbo));
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes(colors));
-            gl.draw_elements(glow::TRIANGLES, self.n_indices, glow::UNSIGNED_INT, 0);
-
-            gl.bind_vertex_array(None);
-            gl.disable(glow::DEPTH_TEST);
-            gl.disable(glow::SCISSOR_TEST);
-        }
-    }
-}
-
-/// Reinterpret a `[f32]`/`[u32]` slice as bytes for a GL upload.
-fn bytes<T>(s: &[T]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 
 // ── Column-major 4×4 / 3×3 matrix maths (no external crate) ──────────────────────

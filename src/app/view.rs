@@ -72,7 +72,7 @@ pub(crate) struct PlotView {
     pub(crate) linked:         bool,
     /// Phosphor-trail intensity for this pane's live-following paint (oscilloscope look).
     /// Applied only while following a live source; the live bar's "Trail" menu sets it.
-    pub(crate) phosphor:       crate::ui::plot_gl::Phosphor,
+    pub(crate) phosphor:       crate::ui::trace::Phosphor,
 }
 
 impl PlotView {
@@ -100,7 +100,7 @@ impl PlotView {
             hover_time:     None,
             link_group:     None,
             linked:         false,
-            phosphor:       crate::ui::plot_gl::Phosphor::default(),
+            phosphor:       crate::ui::trace::Phosphor::default(),
         }
     }
 
