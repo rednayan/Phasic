@@ -75,37 +75,37 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 }
 
-// ── GL trace-layer counters ───────────────────────────────────────────────────
+// ── GPU trace-layer counters ───────────────────────────────────────────────────
 // Written by `ui::plot` deep in the paint path (which has no handle on the HUD) and
 // read+reset by the HUD once a frame.  Statics rather than plumbing because this
 // exists only in `dev-profiler` builds; `Relaxed` for the same reason as above.
 
-/// Nanoseconds `ui::plot` spent building the GL vertex passes this frame — the CPU
+/// Nanoseconds `ui::plot` spent building the GPU vertex passes this frame — the CPU
 /// half of the per-frame re-upload: the f64→f32 copy plus the `Vec` growth, summed
 /// over every pane painted.  A plain CPU timer is honest here because the work is
 /// pure CPU.  The *upload* half cannot be timed this way (the driver may defer the
-/// copy) — ablate it with `PHASIC_GL_NO_UPLOAD=1` and read the frame-time delta.
-pub static GL_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+/// copy) — ablate it with `PHASIC_NO_UPLOAD=1` and read the frame-time delta.
+pub static GPU_BUILD_NS: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of vertex data handed to `plot_gl::draw` this frame — i.e. what the
+/// Bytes of vertex data handed to `plot_wgpu::draw` this frame — i.e. what the
 /// per-frame re-upload pushes at the bus, which an append/ring VBO would replace
 /// with just the new samples.
-pub static GL_VERT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static GPU_VERT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Uploads the ablation actually skipped this frame.  Reported so a run can't quietly
-/// measure nothing: the skip needs a lone pass (see `plot_gl::paint`), so with the ASR
+/// measure nothing: the skip needs a lone pass (see `plot_wgpu::paint`), so with the ASR
 /// ghost on it never fires — and a flat frame time would then read as "the upload is
 /// free" when it simply never went away.  `0` here with the flag set means the run is
 /// invalid, not that the upload is cheap.
-pub static GL_UPLOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub static GPU_UPLOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 // ── Live decode stage timers ─────────────────────────────────────────────────
 // The live raw frame is: scope.update (incremental) → materialize (full-page copy,
-// which calls assemble_cache) → the vertex build (GL_BUILD_NS, above) → upload.
+// which calls assemble_cache) → the vertex build (GPU_BUILD_NS, above) → upload.
 // These four counters cover all of it but the upload, which cannot be timed from
 // here (the driver may defer the copy — that is what the ablation flag is for).
 //
-// Same contract as the GL counters: written at the call site behind a `cfg`,
+// Same contract as the GPU counters: written at the call site behind a `cfg`,
 // accumulated across every pane painted, taken-and-reset by the HUD once a frame.
 
 /// Nanoseconds `SweepScope::update`/`update_to` spent this frame — the *incremental*
@@ -188,15 +188,15 @@ pub fn no_vsync() -> bool {
     *FLAG.get_or_init(|| std::env::var("PHASIC_NO_VSYNC").as_deref() == Ok("1"))
 }
 
-/// `PHASIC_GL_NO_UPLOAD=1` — the upload ablation (see [`GL_BUILD_NS`]).  When set,
-/// `ui::plot_gl` skips the per-frame vertex re-upload whenever the resident buffer is
+/// `PHASIC_NO_UPLOAD=1` — the upload ablation (see [`GPU_BUILD_NS`]).  When set,
+/// `ui::plot_wgpu` skips the per-frame vertex re-upload whenever the resident buffer is
 /// already the same size, which is the steady live state: the traces then freeze at
 /// stale GPU data, but the frame time shows what the upload really costs — an upper
 /// bound on what an append/ring VBO could recover.  **A measurement mode, not a
 /// feature**: the picture is wrong on purpose, and it only exists in this build.
 pub fn ablating_upload() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("PHASIC_GL_NO_UPLOAD").as_deref() == Ok("1"))
+    *FLAG.get_or_init(|| std::env::var("PHASIC_NO_UPLOAD").as_deref() == Ok("1"))
 }
 
 // ── Per-frame stats gathered from App state ───────────────────────────────────
@@ -312,10 +312,10 @@ impl ProfilerHud {
         let live = LIVE_BYTES.load(Ordering::Relaxed);
 
         // Take-and-reset: these accumulate across every pane painted this frame, so the
-        // reading is "GL vertex work per frame", not per pane.
-        let gl_ns      = GL_BUILD_NS.swap(0, Ordering::Relaxed);
-        let gl_bytes   = GL_VERT_BYTES.swap(0, Ordering::Relaxed);
-        let gl_skipped = GL_UPLOADS_SKIPPED.swap(0, Ordering::Relaxed);
+        // reading is "GPU vertex work per frame", not per pane.
+        let gl_ns      = GPU_BUILD_NS.swap(0, Ordering::Relaxed);
+        let gl_bytes   = GPU_VERT_BYTES.swap(0, Ordering::Relaxed);
+        let gl_skipped = GPU_UPLOADS_SKIPPED.swap(0, Ordering::Relaxed);
         let scope_ns   = SCOPE_NS.swap(0, Ordering::Relaxed);
         let mat_ns     = MATERIALIZE_NS.swap(0, Ordering::Relaxed);
         let asm_ns     = ASSEMBLE_NS.swap(0, Ordering::Relaxed);
@@ -447,7 +447,7 @@ impl ProfilerHud {
                         row(ui, "  = sum",  &format!("{:6.3} ms",
                             (scope_ns + mat_ns + dec_ns) as f64 / 1e6));
 
-                        heading(ui, "gl trace layer");
+                        heading(ui, "gpu trace layer");
                         row(ui, "build/frame", &format!("{:6.3} ms", gl_ns as f64 / 1e6));
                         row(ui, "verts/frame", &fmt_bytes(gl_bytes as usize));
                         if ablating_upload() {

@@ -1,10 +1,10 @@
-//! **wgpu** rendering of the signal-trace layer — the counterpart to `ui::plot_gl`.  What is
-//! drawn (the instanced capsule model, the vertex layout, the phosphor fade) lives in
-//! `ui::trace`; this module is only the wgpu half of it.
+//! **wgpu** rendering of the signal-trace layer.  What is drawn — the instanced capsule
+//! model, the vertex layout, the phosphor fade — lives in `ui::trace`; this module only
+//! turns that model into wgpu draw commands.
 //!
-//! The draw loop has the same shape as the GL one — one instanced draw per channel, sharing a
-//! raw `(t, µV)` point buffer, with pan/gain/stacking applied from uniforms — but two things
-//! are arranged differently, both forced by drawing inside egui's render pass (see `ui::gpu`):
+//! The draw loop is one instanced draw per channel, sharing a raw `(t, µV)` point buffer with
+//! pan/gain/stacking applied from uniforms.  Two details are shaped by the fact that it draws
+//! inside egui's own render pass rather than a pass of its own (see `ui::gpu`):
 //!
 //! - **Uploads happen in `prepare`, draws in `paint`.**  Since *every* callback prepares
 //!   before *any* callback paints, a shared vertex buffer would let a second plot pane
@@ -456,7 +456,7 @@ impl egui_wgpu::CallbackTrait for TraceCallback {
                 });
                 view.verts_cap = cap;
             }
-            // Under the `PHASIC_GL_NO_UPLOAD=1` ablation, skip the upload when the resident
+            // Under the `PHASIC_NO_UPLOAD=1` ablation, skip the upload when the resident
             // buffer already holds this many floats — the steady live state.  Restricted to a
             // lone pass because the passes share one buffer: with 2+, skipping would leave one
             // pass drawing another's samples.  Same-size guarantees the draw stays in bounds;
@@ -476,7 +476,7 @@ impl egui_wgpu::CallbackTrait for TraceCallback {
             }
             #[cfg(feature = "dev-profiler")]
             if skip {
-                crate::profiler::GL_UPLOADS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::profiler::GPU_UPLOADS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "dev-profiler")]
             {

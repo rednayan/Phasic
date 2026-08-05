@@ -4,23 +4,14 @@
 //! frame (`+x` right, `+y` front, `+z` up), so `coords::pos3` points land on the
 //! surface directly.
 //!
-//! Only the drawing is GPU-side, and it is delegated: `super::topo3d_gl` (OpenGL) and
-//! `super::topo3d_wgpu` (wgpu) each render the coloured mesh, and [`show`] picks whichever
-//! backend eframe brought up.  The geometry, interpolation, and camera maths here are pure
-//! (and unit-tested).  Colour reuses the 2D map's palettes (`super::topomap`).
+//! Only the drawing is GPU-side, and it is delegated to `super::topo3d_wgpu`, which renders
+//! the coloured mesh and keeps its per-pane resources in egui-wgpu's own callback-resource
+//! map.  The geometry, interpolation, and camera maths here are pure (and unit-tested).
+//! Colour reuses the 2D map's palettes (`super::topomap`).
 
 use std::sync::{Arc, OnceLock};
 use eframe::egui;
 use super::theme;
-
-/// Which backend renders the head mesh this frame.  The GL path carries its lazily-built
-/// resources in a shared cell; the wgpu path keeps them in egui-wgpu's own callback-resource
-/// map, so it needs nothing from the caller.
-#[derive(Clone, Copy)]
-pub enum Gpu<'a> {
-    Glow(&'a super::topo3d_gl::GlCell),
-    Wgpu,
-}
 
 /// One positioned electrode plus its sampled value, in 3D.
 pub struct Marker3 {
@@ -115,7 +106,6 @@ pub fn show(
     signed:   bool,
     selected: Option<usize>,
     cam:      &mut Camera,
-    gpu:      Gpu<'_>,
 ) -> Option<usize> {
     // ── Interaction: drag to orbit, scroll to zoom.
     if resp.dragged() {
@@ -170,13 +160,10 @@ pub fn show(
     let nrm = mat3_of(view);
 
     // ── Raw-GPU paint callback: the coloured, lit sphere.  `resp.id` is this pane's stable
-    // interaction id, which the wgpu path uses to key its per-pane buffers — two topomap
-    // panes in one frame must not share one colour buffer (all `prepare`s run before any
-    // `paint`, so they would overwrite each other).
-    match gpu {
-        Gpu::Wgpu => super::topo3d_wgpu::draw(&ui.painter_at(rect), rect, resp.id, mesh, colors, mvp, nrm),
-        Gpu::Glow(cell) => super::topo3d_gl::draw(&ui.painter_at(rect), rect, cell, mesh, colors, mvp, nrm),
-    }
+    // interaction id, which keys its per-pane buffers — two topomap panes in one frame must
+    // not share one colour buffer (all `prepare`s run before any `paint`, so they would
+    // overwrite each other).
+    super::topo3d_wgpu::draw(&ui.painter_at(rect), rect, resp.id, mesh, colors, mvp, nrm);
 
     // ── 2D overlays: project the (front-facing) electrodes and draw markers.
     let painter = ui.painter_at(rect);

@@ -12,7 +12,7 @@
 //! in `f64` and returns `f64` — call these rather than hand-rolling `iter().sum::<f32>()`.
 //!
 //! (Timestamps are the other half of the rule and stay `f64` outright: absolute LSL time is
-//! ~1e9, where an `f32` ulp is ~64 s.  That's why `ui::plot_gl` rebases to an epoch before
+//! ~1e9, where an `f32` ulp is ~64 s.  That's why `ui::plot` rebases to an epoch before
 //! narrowing for the GPU.)
 
 /// Mean, accumulated in `f64`.  `0.0` for an empty slice.

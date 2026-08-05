@@ -45,19 +45,16 @@ onnx = ["dep:ort"]
 default = ["onnx"]
 
 [dependencies]
-# Both GPU backends are compiled in: eframe's default features already carry `glow`, and
-# `wgpu` adds the second.  Which one runs is a *runtime* choice (`PHASIC_RENDERER`, see
-# `run()`), so falling back from wgpu to OpenGL needs no rebuild.
-eframe     = { version = "0.29", features = ["persistence", "wgpu"] }
+# wgpu is the only GPU backend, so eframe's defaults come in without `glow` — which drops
+# the glow / glutin / glutin-winit chain from the build entirely.  The rest of the default
+# set is spelled out because `default-features = false` also removes it.
+eframe     = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "persistence", "wgpu"] }
 rfd        = "0.15"
 anyhow     = "1"
 memmap2    = "0.9"
 rayon      = "1"
 egui-phosphor = "0.7"
 egui_tiles = "0.10"
-# egui↔glow bridge for the 3D topomap's raw-GL paint callback (glow is the
-# renderer eframe already uses; this is the callback glue, not a 3D engine).
-egui_glow = "0.29"
 # Zero-copy `&[T]` → `&[u8]` casts for the wgpu buffer uploads (`ui/*_wgpu.rs`), replacing
 # the hand-rolled `unsafe` slice reinterpretation the glow path needs.  `derive` gives the
 # `Pod`/`Zeroable` impls for the uniform structs.  egui-wgpu already pulls it in.

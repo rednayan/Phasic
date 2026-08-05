@@ -133,21 +133,13 @@ pub struct PlotState<'a> {
     /// region ahead of the head — so only the newest ink moves.  `false` = the window
     /// scrolls and every sample draws at its true time.
     pub sweep: bool,
-    /// Which backend draws the traces.  `Some` → a GPU paint-callback (with a CPU fallback if
-    /// OpenGL turns out to be unavailable); `None` → always the CPU polyline painter.
-    pub gpu: Option<Gpu<'a>>,
+    /// Whether the traces go through the GPU paint-callback (`super::plot_wgpu`).  `false`
+    /// — no wgpu render state — falls back to the CPU polyline painter, so a machine that
+    /// cannot bring up wgpu still gets a viewer rather than a blank pane.
+    pub gpu: bool,
     /// Phosphor trail intensity for the live-following paint (GPU only; the CPU fallback
     /// ignores it).  `Off` for files and paused views — every trace stays fully lit.
     pub phosphor: super::trace::Phosphor,
-}
-
-/// Which GPU backend draws the trace layer.  The GL path carries its lazily-built resources in
-/// a shared cell; the wgpu path keeps them in egui-wgpu's own callback-resource map, keyed by
-/// the pane id, so it needs nothing from the caller.
-#[derive(Clone, Copy)]
-pub enum Gpu<'a> {
-    Glow(&'a super::plot_gl::GlCell),
-    Wgpu,
 }
 
 pub enum PlotContent<'a> {
@@ -671,10 +663,10 @@ fn draw_plot(
         }
     }
 
-    // ── Signal traces — GPU (`plot_gl`) with a CPU polyline fallback ───────────
+    // ── Signal traces — GPU (`plot_wgpu`) with a CPU polyline fallback ─────────
     // Both paths draw the same min/max-envelope points over the visible window;
     // only the *draw* differs.  Ghost (ASR original) underneath, cleaned/plain
-    // trace on top.  `drew_gl == false` when GL is absent/failed → CPU below.
+    // trace on top.  `drew_gpu == false` when there is no wgpu render state → CPU below.
     let main_color = if s.ghost.is_some() { theme::asr_clean() } else { theme::trace() };
     let ts = &cache.timestamps;
     let win = |t: &[f64]| -> (usize, usize) {
@@ -705,7 +697,7 @@ fn draw_plot(
         out
     };
 
-    let drew_gl = s.gpu.is_some_and(|gpu| {
+    let drew_gpu = s.gpu && {
         // Vertex times are relative to this epoch — the decoded window's start, which
         // is stable while the cache is (unlike the viewport), so the buffer survives a
         // pan.  Keeping it relative also keeps `f32` precise on long recordings.
@@ -780,8 +772,8 @@ fn draw_plot(
         {
             use std::sync::atomic::Ordering;
             let vbytes: usize = passes.iter().map(|p| p.verts.len() * 4).sum();
-            crate::profiler::GL_BUILD_NS.fetch_add(build_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            crate::profiler::GL_VERT_BYTES.fetch_add(vbytes as u64, Ordering::Relaxed);
+            crate::profiler::GPU_BUILD_NS.fetch_add(build_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::profiler::GPU_VERT_BYTES.fetch_add(vbytes as u64, Ordering::Relaxed);
         }
 
         // Phosphor age-fade parameters.  The head is the newest decoded sample (the live
@@ -803,13 +795,10 @@ fn draw_plot(
         };
         // `resp.id` is this pane's stable interaction id — the key the wgpu path files its
         // per-pane buffers under, so two plot panes never share (and clobber) one buffer.
-        match gpu {
-            Gpu::Wgpu       => super::plot_wgpu::draw(painter, plot_rect, resp.id, xf, passes),
-            Gpu::Glow(cell) => super::plot_gl::draw(painter, plot_rect, cell, xf, passes),
-        }
-    });
+        super::plot_wgpu::draw(painter, plot_rect, resp.id, xf, passes)
+    };
 
-    if !drew_gl {
+    if !drew_gpu {
         let page = x1 - x0;
         // Mirror the GPU path exactly (including the sweep page-shift + seam break), so
         // the fallback is a pixel-for-pixel stand-in rather than a different plot.
@@ -1216,8 +1205,8 @@ fn draw_chip(
     painter.galley(rect.min + pad, galley, fg);
 }
 
-/// Append one channel's window slice to the shared GL pass buffers as **raw points**,
-/// plus its `Chan` entry.  That's the whole job: `plot_gl` draws each consecutive pair
+/// Append one channel's window slice to the shared GPU pass buffers as **raw points**,
+/// plus its `Chan` entry.  That's the whole job: `plot_wgpu` draws each consecutive pair
 /// as an instanced capsule and derives all the geometry (width, round joins, round
 /// caps) in the shader, so there is nothing to tessellate here.
 ///
@@ -1257,7 +1246,7 @@ fn row_color(s: &PlotState<'_>, k: usize, main: egui::Color32) -> egui::Color32 
     s.vis_color.get(k).copied().unwrap_or(main)
 }
 
-/// egui premultiplied `Color32` → normalized `[f32; 4]` for a GL colour uniform.
+/// egui premultiplied `Color32` → normalized `[f32; 4]` for a GPU colour uniform.
 fn rgba(c: egui::Color32) -> [f32; 4] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }

@@ -1,16 +1,16 @@
-//! **wgpu** rendering of the 3D topomap's head mesh — the counterpart to `ui::topo3d_gl`.
+//! **wgpu** rendering of the 3D topomap's head mesh.
 //! The geometry, camera maths and electrode overlays live in `ui::topo3d`; this module only
 //! turns a coloured mesh plus a pair of matrices into wgpu draw commands.
 //!
-//! Two things differ from the GL version, both forced by drawing inside egui's own render
-//! pass (see `ui::gpu`):
+//! Two details are shaped by the fact that it draws inside egui's own render pass rather
+//! than a pass of its own (see `ui::gpu`):
 //!
-//! - **No depth clear.**  GL cleared the depth buffer inside the pane's scissor rect at the
-//!   top of every paint.  wgpu cannot clear inside a pass — but it doesn't need to: egui-wgpu
-//!   begins the pass with `LoadOp::Clear(1.0)` on depth and its own pipeline never writes
-//!   depth, so the buffer is already clear and ours is the only geometry in it.  Several
-//!   topomap panes are still safe: egui scissors each callback to its own rect.
-//! - **Resources live in egui-wgpu's map, not in the pane.**  There is no `GlCell` to thread
+//! - **No depth clear.**  A pass cannot clear its depth buffer partway through — and this
+//!   one need not: egui-wgpu begins the pass with `LoadOp::Clear(1.0)` on depth and its own
+//!   pipeline never writes depth, so the buffer is already clear and ours is the only
+//!   geometry in it.  Several topomap panes are still safe: egui scissors each callback to
+//!   its own rect.
+//! - **Resources live in egui-wgpu's map, not in the pane.**  There is nothing to thread
 //!   through the app; `HeadRes` below is created on first use and keyed per pane by
 //!   `egui::Id`.
 

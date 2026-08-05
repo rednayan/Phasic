@@ -13,8 +13,7 @@ pub mod loading;
 pub mod montage;
 pub mod paneoverlay;
 pub mod plot;
-// The trace layer, once per GPU backend (see `trace` for what they both draw).
-pub mod plot_gl;
+// The trace layer's wgpu rendering (see `trace` for the model it draws).
 pub mod plot_wgpu;
 pub mod plotnav;
 pub mod preprocess;
@@ -25,12 +24,10 @@ pub mod spectrogram;
 pub mod spectrum;
 pub mod theme;
 pub mod toolbar;
-/// Backend-agnostic geometry model for the GPU trace layer (see `plot_gl` / `plot_wgpu`).
+/// Renderer-agnostic geometry model for the GPU trace layer (see `plot_wgpu`).
 pub mod trace;
 pub mod window_icon;
 pub mod topo3d;
-// The head-mesh renderer, once per GPU backend.
-pub mod topo3d_gl;
 pub mod topo3d_wgpu;
 pub mod topomap;
 pub mod tools_panel;

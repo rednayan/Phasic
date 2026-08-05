@@ -12,7 +12,7 @@ use super::stats;
 ///
 /// Two rules keep that sound; both are load-bearing, and neither is optional:
 /// * **`timestamps` stay `f64`** — absolute LSL time is ~1e9, where an `f32` ulp is ~64 s.
-///   (`ui::plot_gl` rebases to an epoch before narrowing for the GPU, which is why *it* can.)
+///   (`ui::plot` rebases to an epoch before narrowing for the GPU, which is why *it* can.)
 /// * **Reductions accumulate in `f64`** — via [`super::stats`], never `sum::<f32>()`.
 pub struct PlotCache {
     pub timestamps: Vec<f64>,

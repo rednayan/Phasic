@@ -1,4 +1,4 @@
-//! Incremental envelope for the live sweep view — the "ring VBO" of the GL plan, but
+//! Incremental envelope for the live sweep view — the "ring VBO" of the GPU plot plan, but
 //! sited where the cost actually is.
 //!
 //! The ordinary decode re-reads and re-envelopes the *whole* visible window every frame.

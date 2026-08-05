@@ -1,7 +1,7 @@
 //! Head geometry for the 3D topomap — a procedural sphere (fallback) or a loaded
 //! OBJ head — plus the ray-to-surface projection that drops electrodes onto the
-//! scalp.  Renderer-agnostic: emits plain vertex/normal/index buffers; the GL
-//! layer (`ui::topo3d`) uploads them.  The frame is `+x` right, `+y` front,
+//! scalp.  Renderer-agnostic: emits plain vertex/normal/index buffers; the GPU
+//! layer (`ui::topo3d_wgpu`) uploads them.  The frame is `+x` right, `+y` front,
 //! `+z` up, matching `coords::pos3` (asset alignment is applied by the caller).
 
 use std::f32::consts::{PI, TAU};

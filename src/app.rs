@@ -154,13 +154,9 @@ pub struct App {
     /// Tiling layout of panes; each `Pane` is a signal plot or a topomap onto a
     /// document.
     pub(crate) tree: egui_tiles::Tree<Pane>,
-    /// Shared GL resources for the main plot's GPU trace layer — one glow context,
-    /// reused across every plot pane (lazily initialised, CPU fallback on failure).
-    /// Only the OpenGL backend uses this; under wgpu the equivalent resources live in
-    /// egui-wgpu's own callback-resource map (see `ui::plot_wgpu`).
-    pub(crate) plot_gl: crate::ui::plot_gl::GlCell,
-    /// Whether the wgpu backend came up (see `crate::renderer`).  Every raw-GPU draw site
-    /// branches on this to pick `ui::*_wgpu` over `ui::*_gl`; `false` means OpenGL.
+    /// Whether the wgpu render state came up.  The raw-GPU layers keep their resources in
+    /// egui-wgpu's own callback-resource map, so nothing is stored here; `false` only means
+    /// the plot falls back to its CPU polyline painter rather than going blank.
     pub(crate) wgpu: bool,
     /// The pane the toolbar / windows / keyboard act on (last interacted).
     pub(crate) focused: Option<egui_tiles::TileId>,
@@ -315,7 +311,6 @@ impl Default for App {
             notice: None,
             next_doc_id: 0,
             tree: egui_tiles::Tree::empty("plots"),
-            plot_gl: crate::ui::plot_gl::new_gl_cell(),
             wgpu: false, // overwritten in `run()` once eframe reports the live backend
             focused: None,
             show_info: false,
@@ -742,6 +737,10 @@ impl App {
     /// can share an `Arc<PlotCache>`, so dedupe by pointer to avoid overcounting).
     #[cfg(feature = "dev-profiler")]
     fn collect_profiler_stats(&self) -> crate::profiler::Stats {
+        // Scoped to the function: both are used only by this `cfg`'d body, so importing
+        // them at module level would warn as unused in every normal build.
+        use crate::data::PlotCache;
+        use std::sync::Arc;
         let mut n_panes = 0usize;
         let mut n_pending = 0usize;
         let mut seen: Vec<*const PlotCache> = Vec::new();
@@ -1359,7 +1358,6 @@ impl App {
                 focused,
                 plot_mode,
                 recipe,
-                plot_gl,
                 wgpu,
                 ..
             } = self;
@@ -1377,7 +1375,6 @@ impl App {
                     stop_session: &mut stop_session_req,
                     session_multi: &session_multi,
                     calibrate_asr: &mut calibrate_asr_req,
-                    plot_gl,
                     wgpu,
                     new_focus: None,
                 };

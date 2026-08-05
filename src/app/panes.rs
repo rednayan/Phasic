@@ -206,11 +206,8 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
     /// fits the model on the recent window after the tree renders.
     pub calibrate_asr: &'a mut Option<DocId>,
-    /// Shared GL resources for the main plot's GPU trace layer (one context, reused
-    /// across every plot pane; CPU fallback lives in `ui::plot`).  OpenGL backend only.
-    pub plot_gl:       &'a crate::ui::plot_gl::GlCell,
-    /// Whether the wgpu backend is live (`App::wgpu`) — selects `ui::*_wgpu` over `ui::*_gl`
-    /// at every raw-GPU draw site.
+    /// Whether the wgpu render state came up (`App::wgpu`).  `false` sends the traces to
+    /// the CPU polyline painter in `ui::plot` instead of the GPU paint-callback.
     pub wgpu:          bool,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
@@ -228,11 +225,11 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 .is_some_and(|doc|
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
                                 self.stop_live, self.stop_session, self.session_multi,
-                                self.calibrate_asr, self.plot_gl, self.wgpu)),
+                                self.calibrate_asr, self.wgpu)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
-                    render_topo(ui, view, doc, input, self.wgpu)
+                    render_topo(ui, view, doc, input)
                 } else {
                     false
                 }
@@ -333,7 +330,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
 /// channel to its 10-20 position, compute its scalar, and render the interpolated
 /// scalp map with contours + electrode selection.  Returns whether the map body
 /// was clicked (so the tile focuses).
-fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>, wgpu: bool) -> bool {
+fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>) -> bool {
     // ── Control bar: scalar mode, and the band when in band-power mode ─────────
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Show").small().color(theme::text_muted()));
@@ -483,8 +480,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             let markers: Vec<ui::topo3d::Marker3> = placed.iter()
                 .map(|(ch, e, v, l)| ui::topo3d::Marker3 { ch: *ch, pos3: e.pos3, value: *v, label: l.clone() })
                 .collect();
-            let gpu = if wgpu { ui::topo3d::Gpu::Wgpu } else { ui::topo3d::Gpu::Glow(&view.gl) };
-            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam, gpu)
+            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam)
         }
     };
     // Click an electrode to select it (readout); click empty space clears it.
@@ -1227,7 +1223,6 @@ fn render_pane(
     stop_session:  &mut Option<SessionId>,
     session_multi: &HashSet<SessionId>,
     calibrate_asr: &mut Option<DocId>,
-    gl:            &crate::ui::plot_gl::GlCell,
     wgpu:          bool,
 ) -> bool {
     // ── Live control bar (only while this document is a growing live recording) ─
@@ -1505,7 +1500,7 @@ fn render_pane(
                 duration_s:    dur,
                 zoomed_in,
                 sweep:         live_follow && super::view::LIVE_SWEEP,
-                gpu:           Some(if wgpu { ui::plot::Gpu::Wgpu } else { ui::plot::Gpu::Glow(gl) }),
+                gpu:           wgpu,
                 // Phosphor trail only while actively following a live edge; files and
                 // paused views draw flat (Off → the shader leaves every trace fully lit).
                 phosphor:      if live_follow { view.phosphor } else { crate::ui::trace::Phosphor::Off },

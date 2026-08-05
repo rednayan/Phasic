@@ -107,9 +107,6 @@ pub(crate) struct TopoView {
     pub(crate) cam:      crate::ui::topo3d::Camera,
     /// Whether the 3D head auto-rotates each frame.
     pub(crate) spin:     bool,
-    /// Lazily-built GL resources for the 3D view (shared into the paint callback).  Used only
-    /// by the OpenGL backend; under wgpu the equivalent lives in egui-wgpu's resource map.
-    pub(crate) gl:       crate::ui::topo3d_gl::GlCell,
 }
 
 impl TopoView {
@@ -123,7 +120,6 @@ impl TopoView {
             dim:      Dim::D3,
             cam:      crate::ui::topo3d::Camera::default(),
             spin:     false,
-            gl:       crate::ui::topo3d_gl::new_gl_cell(),
         }
     }
 }

@@ -1,6 +1,6 @@
-//! The signal-trace geometry model — what the GPU trace layer draws, independent of which
-//! GPU API draws it.  `ui::plot_gl` (OpenGL) and `ui::plot_wgpu` (wgpu) are two renderings
-//! of exactly this data; everything here is pure and unit-tested.
+//! The signal-trace geometry model — what the GPU trace layer draws, kept separate from the
+//! API that draws it.  `ui::plot_wgpu` is the rendering of exactly this data; everything
+//! here is pure and unit-tested.
 //!
 //! **Why a GPU layer at all:** CPU polyline tessellation scales with total points drawn each
 //! frame; at 64–256 channels that becomes the wall.  Here the visible window's samples go
