@@ -459,11 +459,28 @@ pub(crate) struct InferContext {
 }
 
 
+/// How much larger this pane's type runs than the app's shared scale.
+///
+/// The rack is read, not scanned: a contract verdict, a channel map, a hypnogram legend —
+/// all of it is prose-shaped detail the app's `MICRO`/`TICK` steps size for chrome, not for
+/// reading.  Rather than pull those shared constants up (they set axis ticks and chips
+/// everywhere else), the pane keeps its own step and routes every size through [`sz`].
+///
+/// Anything that *holds* text scales with it — row heights, label gutters, swatches — so a
+/// bigger step does not clip. Pure plot geometry (hypnogram lanes, the ribbon, detection
+/// curves) is deliberately left alone: those are sized by the data, not by the type.
+const FONT_SCALE: f32 = 1.2;
+
+/// A pane-local size, in points, at the current [`FONT_SCALE`].
+#[inline]
+fn sz(base: f32) -> f32 { base * FONT_SCALE }
+
 /// Colour-swatch geometry.  Two sizes because they play different parts: [`SWATCH`] sits
 /// inline beside text (a class chip, a channel-map group), [`SWATCH_ROW`] leads a metered
-/// list row where it has a bar to hold its own against.
-const SWATCH:     f32 = 9.0;
-const SWATCH_ROW: f32 = 11.0;
+/// list row where it has a bar to hold its own against.  Both scale with the type they sit
+/// beside.
+const SWATCH:     f32 = 9.0 * FONT_SCALE;
+const SWATCH_ROW: f32 = 11.0 * FONT_SCALE;
 
 /// How wide the pane currently is, as a layout decision rather than a pixel count.
 ///
@@ -569,9 +586,9 @@ pub(crate) fn render_infer(
 
         // Target recording — a small caption sitting above the rack.
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(icon::WAVEFORM).size(theme::text::SMALL)
+            ui.label(egui::RichText::new(icon::WAVEFORM).size(sz(theme::text::SMALL))
                          .color(theme::text_faint()));
-            ui.label(egui::RichText::new(&ctx.file_name).size(theme::text::SMALL)
+            ui.label(egui::RichText::new(&ctx.file_name).size(sz(theme::text::SMALL))
                          .color(theme::text_faint()));
         });
 
@@ -609,7 +626,7 @@ pub(crate) fn render_infer(
                     None => {
                         ui.label(egui::RichText::new(
                             "No finite recording to compile this contract against.")
-                            .size(theme::text::TICK).color(theme::text_faint()));
+                            .size(sz(theme::text::TICK)).color(theme::text_faint()));
                     }
                 }
             });
@@ -636,7 +653,7 @@ pub(crate) fn render_infer(
 
                 if view.cancelling() {
                     ui.label(egui::RichText::new("Stopping after the current batch…")
-                                 .size(theme::text::TICK).color(theme::warn()));
+                                 .size(sz(theme::text::TICK)).color(theme::warn()));
                 } else {
                     live_line(ui, view, phase, ctx);
                     ui.add_space(theme::space::XS);
@@ -691,7 +708,7 @@ pub(crate) fn render_infer(
 
         if let Some(e) = &view.error {
             ui.add_space(theme::space::XS);
-            ui.label(egui::RichText::new(e).size(theme::text::TICK).color(theme::error()));
+            ui.label(egui::RichText::new(e).size(sz(theme::text::TICK)).color(theme::error()));
         }
 
         // ── RESULT ────────────────────────────────────────────────────────────────
@@ -716,7 +733,7 @@ pub(crate) fn render_infer(
                 if manifest.as_ref().is_none_or(|m| m.name != p.model) {
                     ui.label(egui::RichText::new(
                         "This result is from a previous run, not the model loaded above.")
-                        .size(theme::text::TICK).color(theme::warn()));
+                        .size(sz(theme::text::TICK)).color(theme::warn()));
                     ui.add_space(theme::space::XS);
                 }
 
@@ -768,7 +785,7 @@ fn sequence_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
         let total: f64 = epochs.iter().map(|e| e.duration_s()).sum();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(format!("{} scored", fmt_hms(total)))
-                         .num().size(theme::text::MICRO).color(theme::text_faint()));
+                         .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
         });
     });
     ui.add_space(theme::space::SM);
@@ -822,13 +839,13 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
     if curve.is_empty() { return; }
 
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("THRESHOLD").size(theme::text::MICRO)
+        ui.label(egui::RichText::new("THRESHOLD").size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
         let mut thr = p.threshold;
         let r = ui.add(egui::Slider::new(&mut thr, 0.01..=0.99)
                            .show_value(false).clamping(egui::SliderClamping::Always));
         if r.changed() { view.threshold_request = Some(thr); }
-        ui.label(egui::RichText::new(format!("{thr:.2}")).num().size(theme::text::TICK).strong());
+        ui.label(egui::RichText::new(format!("{thr:.2}")).num().size(sz(theme::text::TICK)).strong());
     });
     ui.add_space(theme::space::SM);
 
@@ -846,25 +863,25 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
 
     if events.is_empty() {
         ui.label(egui::RichText::new("No window reaches this threshold.")
-                     .size(theme::text::TICK).color(theme::text_faint()));
+                     .size(sz(theme::text::TICK)).color(theme::text_faint()));
     } else {
         for (i, ev) in events.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.add_sized([18.0, 12.0], egui::Label::new(
-                    egui::RichText::new(format!("{}", i + 1)).size(theme::text::MICRO)
+                ui.add_sized([sz(18.0), sz(12.0)], egui::Label::new(
+                    egui::RichText::new(format!("{}", i + 1)).size(sz(theme::text::MICRO))
                         .color(theme::text_faint())));
                 if ui.add(egui::Label::new(egui::RichText::new(fmt_clock(ev.start_s))
-                                               .num().size(theme::text::TICK))
+                                               .num().size(sz(theme::text::TICK)))
                               .sense(egui::Sense::click()))
                      .on_hover_text("Show this in the plot").clicked() {
                     view.seek_request = Some(ev.start_s);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(format!("peak {:.2}", ev.peak)).num()
-                                 .size(theme::text::TICK).color(theme::warn()));
+                                 .size(sz(theme::text::TICK)).color(theme::warn()));
                     ui.add_space(theme::space::MD);
                     ui.label(egui::RichText::new(fmt_secs(ev.end_s - ev.start_s)).num()
-                                 .size(theme::text::TICK).color(theme::text_muted()));
+                                 .size(sz(theme::text::TICK)).color(theme::text_muted()));
                 });
             });
         }
@@ -881,7 +898,7 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
 
     ui.add_space(theme::space::MD);
     ui.label(egui::RichText::new(format!("Detecting: {label}"))
-                 .size(theme::text::TICK).color(theme::text_faint()));
+                 .size(sz(theme::text::TICK)).color(theme::text_faint()));
     ui.add_space(theme::space::XS);
     result_actions(ui, view, p, None);
 }
@@ -920,11 +937,13 @@ fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
         .unwrap_or_default();
 
     let w = ui.available_width();
-    let (pad_l, pad_r) = (44.0_f32, 6.0_f32);
+    // The left pad is a *label* gutter and the axis strip holds tick text, so both track the
+    // type scale; the lanes themselves are sized by the data and do not.
+    let (pad_l, pad_r) = (sz(44.0), 6.0_f32);
     let rec_h  = if rec_chs.is_empty() { 0.0 } else { 26.0 };
     let gap    = if rec_chs.is_empty() { 0.0 } else { 8.0 };
     let row_h  = if span >= Span::Table { 22.0 } else { 18.0 };
-    let axis_h = 15.0_f32;
+    let axis_h = sz(15.0);
     let total  = rec_h + gap + rows as f32 * row_h + axis_h;
 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, total),
@@ -941,7 +960,7 @@ fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
     let y_of   = |c: usize| hyp_top + row_of(c) as f32 * row_h + row_h / 2.0;
     let axis_y = hyp_top + rows as f32 * row_h + 1.0;
 
-    let font = egui::FontId::new(theme::text::MICRO, egui::FontFamily::Monospace);
+    let font = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
     let pt   = ui.painter();
 
     // Shared gridlines.
@@ -1047,7 +1066,8 @@ fn draw_ribbon(ui: &mut egui::Ui, p: &DocPredictions, epochs: &[crate::infer::sl
                                  .unwrap_or_else(|| (0..n).collect());
 
     let w = ui.available_width();
-    let (pad_l, pad_r, h) = (44.0_f32, 6.0_f32, 34.0_f32);
+    // Same gutter as the hypnogram above it — they must stay column-aligned.
+    let (pad_l, pad_r, h) = (sz(44.0), 6.0_f32, 34.0_f32);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
     let plot_l = rect.left() + pad_l;
     let plot_w = (rect.right() - pad_r - plot_l).max(1.0);
@@ -1079,7 +1099,7 @@ fn draw_ribbon(ui: &mut egui::Ui, p: &DocPredictions, epochs: &[crate::infer::sl
                                              egui::vec2(plot_w, h)),
                    0.0, egui::Stroke::new(theme::BORDER_W, theme::border()));
     pt.text(egui::pos2(rect.left() + pad_l - 6.0, rect.center().y), egui::Align2::RIGHT_CENTER,
-            "P", egui::FontId::new(theme::text::MICRO, egui::FontFamily::Monospace),
+            "P", egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace),
             theme::text_faint());
 }
 
@@ -1091,9 +1111,9 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
     let sp = (t1 - t0).max(1e-9);
 
     let w = ui.available_width();
-    let (pad_l, pad_r) = (30.0_f32, 6.0_f32);
+    let (pad_l, pad_r) = (sz(30.0), 6.0_f32);
     let h = if span >= Span::Table { 78.0 } else { 60.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h + 15.0),
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h + sz(15.0)),
                                               egui::Sense::click_and_drag());
     let plot_l = rect.left() + pad_l;
     let plot_r = rect.right() - pad_r;
@@ -1102,7 +1122,7 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
     let x_at = |t: f64| plot_l + ((t - t0) / sp * plot_w as f64) as f32;
     let y_at = |v: f32| bot - v.clamp(0.0, 1.0) * h;
 
-    let font = egui::FontId::new(theme::text::MICRO, egui::FontFamily::Monospace);
+    let font = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
     let pt = ui.painter();
     for v in [0.0_f32, 0.5, 1.0] {
         let y = y_at(v);
@@ -1192,17 +1212,17 @@ fn stage_row(ui: &mut egui::Ui, label: &str, color: egui::Color32,
     ui.horizontal(|ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH_ROW, SWATCH_ROW), egui::Sense::hover());
         ui.painter().rect_filled(sw, 2.0, color);
-        ui.add_sized([40.0, 12.0], egui::Label::new(
-            egui::RichText::new(label).size(theme::text::TICK)).truncate());
-        ui.add_sized([46.0, 12.0], egui::Label::new(
-            egui::RichText::new(fmt_mins(secs)).num().size(theme::text::TICK)
+        ui.add_sized([sz(40.0), sz(12.0)], egui::Label::new(
+            egui::RichText::new(label).size(sz(theme::text::TICK))).truncate());
+        ui.add_sized([sz(46.0), sz(12.0)], egui::Label::new(
+            egui::RichText::new(fmt_mins(secs)).num().size(sz(theme::text::TICK))
                 .color(theme::text_muted())));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             match frac {
                 Some(f) => {
-                    ui.add_sized([40.0, 12.0], egui::Label::new(
+                    ui.add_sized([sz(40.0), sz(12.0)], egui::Label::new(
                         egui::RichText::new(format!("{:.1} %", f * 100.0)).num()
-                            .size(theme::text::TICK).color(theme::text_muted())));
+                            .size(sz(theme::text::TICK)).color(theme::text_muted())));
                     let tw = ui.available_width().max(8.0);
                     let (tr, _) = ui.allocate_exact_size(egui::vec2(tw, 8.0), egui::Sense::hover());
                     let p = ui.painter();
@@ -1212,7 +1232,7 @@ fn stage_row(ui: &mut egui::Ui, label: &str, color: egui::Color32,
                 }
                 None => {
                     ui.label(egui::RichText::new("excluded from TST")
-                                 .size(theme::text::MICRO).color(theme::text_faint()));
+                                 .size(sz(theme::text::MICRO)).color(theme::text_faint()));
                 }
             }
         });
@@ -1379,8 +1399,8 @@ fn phase_track(ui: &mut egui::Ui, current: Phase, progress: Option<(usize, usize
     }
 
     // Labels under the segments, on the same weights.
-    let (lrect, _) = ui.allocate_exact_size(egui::vec2(w, 12.0), egui::Sense::hover());
-    let font = egui::FontId::proportional(theme::text::MICRO);
+    let (lrect, _) = ui.allocate_exact_size(egui::vec2(w, sz(12.0)), egui::Sense::hover());
+    let font = egui::FontId::proportional(sz(theme::text::MICRO));
     let p = ui.painter();
     let mut x = lrect.left();
     for (i, ph) in Phase::WORKING.iter().enumerate() {
@@ -1397,9 +1417,9 @@ fn phase_track(ui: &mut egui::Ui, current: Phase, progress: Option<(usize, usize
 /// Measured per-phase durations under the finished track, on the same segment widths.
 fn phase_times(ui: &mut egui::Ui, secs: &[Option<f32>; 4]) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 12.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, sz(12.0)), egui::Sense::hover());
     let usable = (w - 2.0 * 3.0).max(4.0);
-    let font = egui::FontId::new(theme::text::MICRO, egui::FontFamily::Monospace);
+    let font = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
     // The slowest phase is the one worth noticing.
     let worst = secs.iter().flatten().copied().fold(0.0_f32, f32::max);
     let p = ui.painter();
@@ -1427,12 +1447,12 @@ fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferConte
             (Phase::Load, _)      => "loading the model".into(),
             _ => "scoring".into(),
         };
-        ui.label(egui::RichText::new(left).size(theme::text::TICK));
+        ui.label(egui::RichText::new(left).size(sz(theme::text::TICK)));
         if let Some(s) = view.run_stats() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut txt = format!("{:.0} win/s", s.windows_per_s);
                 if let Some(eta) = s.eta_s { txt = format!("{txt} · ETA {}", fmt_eta(eta)); }
-                ui.label(egui::RichText::new(txt).num().size(theme::text::MICRO)
+                ui.label(egui::RichText::new(txt).num().size(sz(theme::text::MICRO))
                              .color(theme::text_faint()));
             });
         }
@@ -1445,11 +1465,11 @@ fn run_summary(ui: &mut egui::Ui, p: &DocPredictions) {
     ui.horizontal(|ui| {
         let secs = p.elapsed.as_secs_f32();
         ui.label(egui::RichText::new(format!("{} windows in {}", p.windows, fmt_dur(p.elapsed)))
-                     .num().size(theme::text::TICK).color(theme::success()));
+                     .num().size(sz(theme::text::TICK)).color(theme::success()));
         if secs > 0.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("{:.0} win/s", p.windows as f32 / secs))
-                             .num().size(theme::text::MICRO).color(theme::text_faint()));
+                             .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
             });
         }
     });
@@ -1471,11 +1491,11 @@ fn forecast_box(ui: &mut egui::Ui, windows: usize, rows: usize, len: usize, byte
             kv_row(ui, "Tensor", &format!("{rows} × {len} × f32"), None, theme::text_faint());
             let big = bytes >= 512 << 20;
             ui.horizontal(|ui| {
-                ui.add_sized([56.0, 12.0], egui::Label::new(
-                    egui::RichText::new("Memory").size(theme::text::TICK)
+                ui.add_sized([sz(56.0), sz(12.0)], egui::Label::new(
+                    egui::RichText::new("Memory").size(sz(theme::text::TICK))
                         .color(theme::text_faint())));
                 ui.label(egui::RichText::new(format!("≈ {}", fmt_bytes(bytes)))
-                             .num().size(theme::text::TICK)
+                             .num().size(sz(theme::text::TICK))
                              .color(if big { theme::warn() } else { theme::text_primary() }));
             });
         });
@@ -1529,12 +1549,12 @@ fn cadence_strip(ui: &mut egui::Ui, m: &ModelManifest) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("reads {}", fmt_secs(window)))
-                             .size(theme::text::SMALL).strong());
+                             .size(sz(theme::text::SMALL)).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let what = if emits == 1 { "1 class".to_string() }
                                else { format!("{emits} × {}", fmt_secs(grain)) };
                     ui.label(egui::RichText::new(format!("emits {what}"))
-                                 .size(theme::text::SMALL).color(theme::text_muted()));
+                                 .size(sz(theme::text::SMALL)).color(theme::text_muted()));
                 });
             });
             ui.add_space(theme::space::XS);
@@ -1563,7 +1583,7 @@ fn cadence_strip(ui: &mut egui::Ui, m: &ModelManifest) {
         ui.add_space(theme::space::XS);
         ui.label(egui::RichText::new(
             "Clinical scoring uses 30 s epochs — the result can aggregate to them.")
-            .size(theme::text::TICK).color(theme::text_muted()));
+            .size(sz(theme::text::TICK)).color(theme::text_muted()));
     }
 }
 
@@ -1595,7 +1615,7 @@ fn contract_body(ui: &mut egui::Ui, m: &ModelManifest,
     if let Some(pt) = m.input.patch {
         ui.add_space(theme::space::XS);
         ui.label(egui::RichText::new(format!("{} s patches", pt.len_s))
-                     .size(theme::text::TICK).color(theme::text_faint()));
+                     .size(sz(theme::text::TICK)).color(theme::text_faint()));
     }
 }
 
@@ -1684,16 +1704,16 @@ fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
     let head = |ui: &mut egui::Ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH, SWATCH), egui::Sense::hover());
         ui.painter().rect_filled(sw, 2.0, color);
-        ui.label(egui::RichText::new(name).size(theme::text::TICK).strong());
+        ui.label(egui::RichText::new(name).size(sz(theme::text::TICK)).strong());
         let count = if pad > 0 { format!("{n} + {pad} pad") } else { n.to_string() };
-        ui.label(egui::RichText::new(count).size(theme::text::MICRO)
+        ui.label(egui::RichText::new(count).size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
     };
     let chans = |ui: &mut egui::Ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::XS, theme::space::XS);
             if members.is_empty() && pad == 0 {
-                ui.label(egui::RichText::new("—").size(theme::text::TICK)
+                ui.label(egui::RichText::new("—").size(sz(theme::text::TICK))
                              .color(theme::text_faint()));
             }
             for c in members { chan_tag(ui, c, false); }
@@ -1704,7 +1724,7 @@ fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
     if span.tabular() {
         // Wide enough for the map to stop being a list and become a table.
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(egui::vec2(112.0, 0.0), |ui| { ui.horizontal(head); });
+            ui.allocate_ui(egui::vec2(sz(112.0), 0.0), |ui| { ui.horizontal(head); });
             ui.add_space(theme::space::SM);
             ui.vertical(chans);
         });
@@ -1723,7 +1743,7 @@ fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
 /// will read as zeros, which is worth looking different from a real signal.
 fn chan_tag(ui: &mut egui::Ui, text: &str, pad: bool) {
     let col    = if pad { theme::text_faint() } else { theme::text_muted() };
-    let font   = egui::FontId::new(theme::text::MICRO, egui::FontFamily::Monospace);
+    let font   = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, col));
     let padxy  = egui::vec2(4.0, 1.0);
     let (rect, _) = ui.allocate_exact_size(galley.size() + padxy * 2.0, egui::Sense::hover());
@@ -1737,11 +1757,11 @@ fn chan_tag(ui: &mut egui::Ui, text: &str, pad: bool) {
 /// A small caps sub-heading inside a module, with an optional right-aligned readout.
 fn sub_head(ui: &mut egui::Ui, title: &str, right: Option<(String, egui::Color32)>) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).size(theme::text::MICRO)
+        ui.label(egui::RichText::new(title).size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
         if let Some((text, col)) = right {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(text).size(theme::text::MICRO).color(col));
+                ui.label(egui::RichText::new(text).size(sz(theme::text::MICRO)).color(col));
             });
         }
     });
@@ -1750,12 +1770,12 @@ fn sub_head(ui: &mut egui::Ui, title: &str, right: Option<(String, egui::Color32
 /// `Key   value   note` — the signal rows.
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, note: Option<&str>, note_col: egui::Color32) {
     ui.horizontal(|ui| {
-        ui.add_sized([56.0, 12.0], egui::Label::new(
-            egui::RichText::new(key).size(theme::text::TICK).color(theme::text_faint())));
-        ui.label(egui::RichText::new(val).num().size(theme::text::TICK));
+        ui.add_sized([sz(56.0), sz(12.0)], egui::Label::new(
+            egui::RichText::new(key).size(sz(theme::text::TICK)).color(theme::text_faint())));
+        ui.label(egui::RichText::new(val).num().size(sz(theme::text::TICK)));
         if let Some(n) = note {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(n).size(theme::text::MICRO).color(note_col));
+                ui.label(egui::RichText::new(n).size(sz(theme::text::MICRO)).color(note_col));
             });
         }
     });
@@ -1770,8 +1790,8 @@ fn callout(ui: &mut egui::Ui, color: egui::Color32, glyph: &str, text: &str) {
         .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.label(egui::RichText::new(glyph).size(theme::text::SMALL).color(color));
-                ui.label(egui::RichText::new(text).size(theme::text::TICK).color(color));
+                ui.label(egui::RichText::new(glyph).size(sz(theme::text::SMALL)).color(color));
+                ui.label(egui::RichText::new(text).size(sz(theme::text::TICK)).color(color));
             });
         });
 }
@@ -1796,19 +1816,19 @@ fn fmt_hms(secs: f64) -> String {
 /// three against everything — and hunting a manifest path through a file dialog every session
 /// was the single largest piece of friction in the old pane.
 fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
-    ui.label(egui::RichText::new("No model loaded").size(theme::text::SUBHEAD)
+    ui.label(egui::RichText::new("No model loaded").size(sz(theme::text::SUBHEAD))
                  .color(theme::text_faint()));
 
     let recent = recents();
     if !recent.is_empty() {
         ui.add_space(theme::space::SM);
-        ui.label(egui::RichText::new("RECENT").size(theme::text::MICRO)
+        ui.label(egui::RichText::new("RECENT").size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
         ui.add_space(theme::space::XS);
         for path in &recent {
             let r = ui.add_sized([ui.available_width(), 0.0],
                                  egui::Button::new(egui::RichText::new(recent_label(path))
-                                                       .size(theme::text::BODY))
+                                                       .size(sz(theme::text::BODY)))
                                      .wrap_mode(egui::TextWrapMode::Truncate));
             if r.on_hover_text(path.to_string_lossy()).clicked() {
                 load_manifest(view, path.clone());
@@ -1842,9 +1862,9 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, spa
             let mut diag = format!("manifest v{} · {} stage(s)\n{}",
                                    m.version, m.stages().len(), loaded.path.to_string_lossy());
             if let Some(g) = &loaded.graph { diag.push_str(&format!("\ngraph: {}", file(g))); }
-            ui.label(egui::RichText::new(&m.name).size(theme::text::SUBHEAD).strong())
+            ui.label(egui::RichText::new(&m.name).size(sz(theme::text::SUBHEAD)).strong())
               .on_hover_text(diag);
-            ui.label(egui::RichText::new(task_line(m)).size(theme::text::SMALL)
+            ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
                          .color(theme::text_muted()));
         });
     };
@@ -1923,8 +1943,8 @@ fn trust_rows(ui: &mut egui::Ui, m: &ModelManifest) {
     let row = |ui: &mut egui::Ui, glyph: &str, text: String, col: egui::Color32, hover: &str| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::space::SM;
-            ui.label(egui::RichText::new(glyph).size(theme::text::SMALL).color(col));
-            ui.label(egui::RichText::new(text).size(theme::text::TICK).color(col));
+            ui.label(egui::RichText::new(glyph).size(sz(theme::text::SMALL)).color(col));
+            ui.label(egui::RichText::new(text).size(sz(theme::text::TICK)).color(col));
         }).response.on_hover_text(hover);
     };
 
@@ -1954,7 +1974,7 @@ fn trust_rows(ui: &mut egui::Ui, m: &ModelManifest) {
 /// A class swatch + name, coloured by [`theme::categorical`] — the same index-keyed colour
 /// the timeline lanes and distribution bars use.
 fn class_chip(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
-    let font   = egui::FontId::proportional(theme::text::SMALL);
+    let font   = egui::FontId::proportional(sz(theme::text::SMALL));
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, theme::text_primary()));
     let pad    = egui::vec2(6.0, 2.0);
     let (sw, gap) = (SWATCH, theme::space::SM);
@@ -1994,9 +2014,9 @@ fn module_titled(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatu
 fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatus,
                  verdict: &str) {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 21.0), egui::Sense::hover());
-    let font_g = egui::FontId::proportional(theme::text::BODY);
-    let font_t = egui::FontId::proportional(theme::text::SMALL);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, sz(21.0)), egui::Sense::hover());
+    let font_g = egui::FontId::proportional(sz(theme::text::BODY));
+    let font_t = egui::FontId::proportional(sz(theme::text::SMALL));
     let gw = ui.fonts(|f| f.layout_no_wrap(glyph.to_owned(), font_g.clone(), theme::accent()).size().x);
 
     let cy = rect.center().y;
@@ -2009,7 +2029,7 @@ fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatu
     // Verdict, just inside the LED and tinted to match it.
     if !verdict.is_empty() {
         p.text(egui::pos2(rect.right() - 14.0, cy), egui::Align2::RIGHT_CENTER, verdict,
-               egui::FontId::proportional(theme::text::MICRO), status.color());
+               egui::FontId::proportional(sz(theme::text::MICRO)), status.color());
     }
 
     // Status LED, right-aligned.
@@ -2102,12 +2122,12 @@ fn dist_bar(ui: &mut egui::Ui, label: &str, color: egui::Color32, frac: f32) {
     ui.horizontal(|ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH_ROW, SWATCH_ROW), egui::Sense::hover());
         ui.painter().rect_filled(sw, 2.0, color);
-        ui.add_sized([44.0, 12.0],
-                     egui::Label::new(egui::RichText::new(label).size(theme::text::TICK)).truncate());
+        ui.add_sized([sz(44.0), sz(12.0)],
+                     egui::Label::new(egui::RichText::new(label).size(sz(theme::text::TICK))).truncate());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_sized([36.0, 12.0], egui::Label::new(
+            ui.add_sized([sz(36.0), sz(12.0)], egui::Label::new(
                 egui::RichText::new(format!("{:.0}%", frac * 100.0)).num()
-                    .size(theme::text::TICK).color(theme::text_muted())));
+                    .size(sz(theme::text::TICK)).color(theme::text_muted())));
             let tw = ui.available_width().max(8.0);
             let (tr, _) = ui.allocate_exact_size(egui::vec2(tw, 8.0), egui::Sense::hover());
             let p = ui.painter();
@@ -2129,11 +2149,11 @@ fn stat_tiles(ui: &mut egui::Ui, tiles: &[(String, &str)]) {
                 .rounding(theme::RADIUS)
                 .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
                 .show(ui, |ui| {
-                    ui.set_min_width(60.0);
+                    ui.set_min_width(sz(60.0));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = theme::space::XS;
-                        ui.label(egui::RichText::new(val).num().size(theme::text::HEADING).strong());
-                        ui.label(egui::RichText::new(label.to_uppercase()).size(theme::text::MICRO)
+                        ui.label(egui::RichText::new(val).num().size(sz(theme::text::HEADING)).strong());
+                        ui.label(egui::RichText::new(label.to_uppercase()).size(sz(theme::text::MICRO))
                                      .color(theme::text_faint()));
                     });
                 });
@@ -2150,14 +2170,14 @@ fn adapt_callout(ui: &mut egui::Ui, adaptations: &[String]) {
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("ADAPTATIONS APPLIED").size(theme::text::MICRO)
+            ui.label(egui::RichText::new("ADAPTATIONS APPLIED").size(sz(theme::text::MICRO))
                          .color(theme::text_faint()));
             ui.add_space(theme::space::XS);
             for a in adaptations {
                 ui.horizontal(|ui| {
-                    let (d, _) = ui.allocate_exact_size(egui::vec2(7.0, 12.0), egui::Sense::hover());
+                    let (d, _) = ui.allocate_exact_size(egui::vec2(sz(7.0), sz(12.0)), egui::Sense::hover());
                     ui.painter().circle_filled(d.center(), 3.0, theme::warn());
-                    ui.label(egui::RichText::new(a).size(theme::text::TICK));
+                    ui.label(egui::RichText::new(a).size(sz(theme::text::TICK)));
                 });
             }
         });

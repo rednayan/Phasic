@@ -42,7 +42,7 @@ use super::{ModelInput, Tensor, TensorData};
 /// same recording is tens of thousands — batching keeps peak memory bounded and lets a
 /// progress callback report something useful.  Purely an execution detail: the result is
 /// identical to running every window at once.
-pub const DEFAULT_BATCH: usize = 32;
+pub const DEFAULT_BATCH: usize = 8;
 
 /// What one stage handed to the next.
 enum Flow {
