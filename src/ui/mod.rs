@@ -24,8 +24,10 @@ pub mod spectrogram;
 pub mod spectrum;
 pub mod theme;
 pub mod toolbar;
-/// Renderer-agnostic geometry model for the GPU trace layer (see `plot_wgpu`).
-pub mod trace;
+/// Renderer-agnostic geometry model for the GPU trace layer (see `plot_wgpu`).  Lives in
+/// `phasic-core` — it is pure geometry, shared with the web renderer — and is re-exported
+/// here so `crate::ui::trace::…` keeps resolving.
+pub use phasic_core::trace;
 pub mod window_icon;
 pub mod topo3d;
 pub mod topo3d_wgpu;

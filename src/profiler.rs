@@ -123,7 +123,9 @@ pub static MATERIALIZE_NS: AtomicU64 = AtomicU64::new(0);
 /// over every point of every channel.  On the live path this is a *subset* of
 /// [`MATERIALIZE_NS`]; a background file decode would also land here, so read it
 /// against `MATERIALIZE_NS` rather than alone.
-pub static ASSEMBLE_NS: AtomicU64 = AtomicU64::new(0);
+// Incremented inside `phasic-core`'s decode path, read by the HUD below.  Re-exported rather
+// than defined here so the split does not silently drop the counter.
+pub use phasic_core::profiler::ASSEMBLE_NS;
 
 /// Nanoseconds the **non-incremental** `decode_view` path spent this frame — the
 /// filter/montage fallback (`view.rs` falls off the scope path when a chain or montage

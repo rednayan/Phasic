@@ -1,17 +1,21 @@
-//! `phasic-core` — the pure signal layers, shared by the desktop shell in this repo and, via
-//! wasm, by the web viewer in `phasic-web`.
+//! `phasic-core` — the pure signal layers, shared by the desktop shell (the `phasic` crate in
+//! this repo) and, via wasm, by the web viewer in `phasic-web`.
 //!
-//! **Empty by design at Phase 1.0.**  This is the scaffold step: the workspace wiring is proven
-//! green before a single line moves, so that when code does move (1.4) a build failure can only
-//! mean the motion was wrong.  See `docs/roadmap/web-plan.md` — Phase 1.
+//! **No UI, no shell, no filesystem assumptions.**  Everything here is plain data + math plus
+//! the readers that feed it, so the same code renders a recording on a desktop and in a
+//! browser and cannot disagree with itself about what the signal is.  That is the whole point:
+//! numerics bugs are silent, so there must only ever be one implementation of them.
 //!
-//! What lands here, and why this split is cheap:
+//! The module layout deliberately mirrors what the app crate exposes under the same names, so
+//! `crate::dsp::…` inside these files means the same thing it did before the split.
 //!
-//! - `io/` — `SignalSource`, the shared `decode_processed` path, BDF/EDF (XDF at Phase 4)
-//! - `dsp/` — filter specs / biquads / `FilterChain`, Welch PSD, normalize, resample
-//! - `montage/`, `signal.rs`, `data/` (`PlotCache` + min/max envelope), `format.rs`
-//! - trace geometry (today `ui/trace.rs`; it is not `ui` anything and wants renaming here)
-//!
-//! The layering contract CLAUDE.md declares is what makes this mechanical rather than
-//! archaeological: those modules hold **zero** references into `app/` or `ui/`, and only two
-//! `pub(crate)` names in the whole set cross the boundary.
+//! See `docs/roadmap/web-plan.md` — Phase 1.
+
+pub mod data;
+pub mod dsp;
+pub mod format;
+pub mod io;
+pub mod montage;
+pub mod profiler;
+pub mod signal;
+pub mod trace;

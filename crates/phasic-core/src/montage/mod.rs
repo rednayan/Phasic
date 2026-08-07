@@ -213,9 +213,12 @@ pub fn apply_channel(ch: &MontageChannel, source: &[Vec<f64>], out: &mut [f64]) 
 }
 
 /// Apply a whole compiled montage to per-source-channel buffers, returning
-/// per-derived-channel buffers.  Sequential convenience over `apply_channel`
-/// (the decode path parallelises across channels itself); used by the tests.
-#[cfg(test)]
+/// per-derived-channel buffers.  Sequential convenience over [`apply_channel`]
+/// (the decode path parallelises across channels itself).
+///
+/// Was `#[cfg(test)]` while this lived in the app crate; the crate split made that
+/// untenable, since `ica`'s tests are on the other side of the boundary.  Un-gated rather
+/// than duplicated — eight lines of pure math are cheaper than two implementations.
 pub fn apply(channels: &[MontageChannel], source: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let n = source.first().map_or(0, |c| c.len());
     channels.iter().map(|ch| {

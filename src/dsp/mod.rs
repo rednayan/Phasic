@@ -1,37 +1,16 @@
-//! Pure DSP layer.
+//! DSP: the shared layer re-exported from `phasic-core`, plus the analysis this app keeps.
 //!
-//! No UI/IO dependencies — everything here is plain data + math so it can be unit-tested in
-//! isolation.
-//!
-//! **Phase 1.1 layout** (web-plan): `filter` / `resample` / `spectrum` / `normalize` are
-//! `phasic-core` content; `epoch` and `quality` are app-only analysis and stay behind when the
-//! crate splits at 1.4, as does `spread_windows` (used only by `app/{batch,loader}.rs`).
-//! `dejitter` joins core at Phase 4 with XDF.  Every `crate::dsp::…` path callers use is
-//! preserved by the re-exports below.
+//! `filter` / `spectrum` / `normalize` / `resample` live in `phasic-core` so the web build
+//! shares one implementation of them; the glob below preserves every `crate::dsp::…` path.
+//! `epoch`, `quality` and `spread_windows` are desktop analysis and stay here.  `dejitter`
+//! joins core at web-plan Phase 4 with XDF.
 
-// ── phasic-core ──────────────────────────────────────────────────────────────────────
-mod filter;
-mod resample;
-pub mod normalize;
-pub mod spectrum;
+pub use phasic_core::dsp::*;
 
-pub use filter::{FilterChain, FilterKind, FilterSpec, FilterState};
-pub use normalize::Normalize;
-pub use resample::{resample, resample_poly, resample_with, resampled_len, resampled_len_with,
-                   ResampleMethod};
-pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
-
-// ── app-only (stays behind at 1.4) ───────────────────────────────────────────────────
 pub mod dejitter;
 pub mod epoch;
 pub mod quality;
 
-/// Evenly-spaced analysis windows across a recording of `dur` seconds: the whole
-/// file as one window when it fits `budget_s`, otherwise `round(budget_s/window_s)`
-/// windows of `window_s` seconds centred uniformly across the file — so a bounded
-/// amount of data is analysed regardless of length, and the estimate is
-/// representative (not just the often-atypical start).  Each window is clamped to
-/// `[0, dur]`.  Shared by the background spectrum / bad-channel / ICA samplers.
 pub fn spread_windows(dur: f64, budget_s: f64, window_s: f64) -> Vec<(f64, f64)> {
     if dur <= budget_s {
         return vec![(0.0, dur)];

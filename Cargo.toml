@@ -19,7 +19,7 @@ path = "src/main.rs"
 # global allocator and an in-app metrics HUD (toggle with F12).  Off by default
 # so normal/release builds carry zero cost.  Run with:
 #   cargo run --features dev-profiler
-dev-profiler = []
+dev-profiler = ["phasic-core/dev-profiler"]
 
 # Real-time LSL (Lab Streaming Layer) ingest (BCI Phase 0).  Pulls `labstream` — a
 # pure-Rust LSL stack, so this needs no C++ toolchain, no CMake, and no

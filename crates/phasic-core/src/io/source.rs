@@ -145,7 +145,7 @@ pub trait SignalSource: Send + Sync {
 /// Sample indices overlapping `[t_start, t_end]`, clamped to `[0, n_samples]`.
 /// The uniform-rate mapping shared by every source (the fast paths inline their
 /// own record-aligned variants where the storage needs it).
-pub(crate) fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f64) -> (usize, usize) {
+pub fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f64) -> (usize, usize) {
     let sf = sfreq as f64;
     let i0 = ((t_start * sf).floor() as usize).min(n_samples);
     let i1 = (((t_end * sf).ceil() as usize) + 1).min(n_samples).max(i0);
@@ -161,7 +161,7 @@ pub(crate) fn sample_range(sfreq: f32, n_samples: usize, t_start: f64, t_end: f6
 /// ([`mem::MemSource`]) and XDF ([`xdf::XdfStream`]) share it here rather than each
 /// carrying a copy that could drift.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_ram_fast(
+pub fn decode_ram_fast(
     names:            &[String],
     channels:         &[Vec<f32>],
     sfreq:            f32,
@@ -421,7 +421,7 @@ mod decode_tests {
 /// Timestamps matching an envelope/raw decode produced with `raw_per_bin`.
 /// Envelope emits two equal-time points (min then max) per bin at the bin
 /// centre; raw emits one point per sample.
-pub(crate) fn view_timestamps(
+pub fn view_timestamps(
     t_base: f64,
     inv_sf: f64,
     n_raw: usize,
@@ -487,7 +487,7 @@ mod valid_tests {
 /// bin, so one dropped sample taints the min/max pair it contributed to.  Erring toward
 /// invalid is the safe direction — it breaks the trace over a partly-real bin rather
 /// than drawing a min/max that a dropout helped produce.
-pub(crate) fn view_valid(raw: &[bool], raw_per_bin: usize, envelope: bool) -> Vec<bool> {
+pub fn view_valid(raw: &[bool], raw_per_bin: usize, envelope: bool) -> Vec<bool> {
     if !envelope {
         return raw.to_vec();
     }

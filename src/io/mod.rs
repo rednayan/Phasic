@@ -1,21 +1,12 @@
-//! File and stream readers, and the export path.
+//! Readers: the shared contract re-exported from `phasic-core`, plus the desktop-only ones.
 //!
-//! **Phase 1.1 layout** (web-plan): the `SignalSource` contract and the shared decode path live
-//! in `source` — `phasic-core` content, re-exported below so every `crate::io::…` path callers
-//! use is preserved.  `bdf` joins core at 1.4 and `xdf` at Phase 4.  Everything else here is
-//! app-only: the desktop-only readers (BIDS folders, LSL sockets, audio, the corpus generator)
-//! and the `io → infer` edge, which is expressed as the `ChannelRefs` extension trait rather
-//! than a method — that one method was `ExportData`'s only reason not to be core.
+//! `SignalSource`, the processed decode path, the export types and the BDF/EDF reader live in
+//! `phasic-core`; the glob below preserves every `crate::io::…` path.  BIDS folders, LSL
+//! sockets, audio and the corpus generator are desktop-only and stay here, as does `xdf` until
+//! web-plan Phase 4.
 
-// ── phasic-core ──────────────────────────────────────────────────────────────────────
-mod source;
-pub mod bdf;
+pub use phasic_core::io::*;
 
-// `decode_processed` is deliberately absent: it is reached only through
-// `SignalSource::decode_view`'s default body, so it stays private to `source`.
-pub(crate) use source::{decode_ram_fast, sample_range, view_timestamps, view_valid};
-
-// ── app-only (stays behind at 1.4) ───────────────────────────────────────────────────
 pub mod bake;
 pub mod audio;
 pub mod bids;
@@ -25,9 +16,6 @@ pub mod lsl;
 pub mod mem;
 pub mod writer;
 pub mod xdf;
-
-pub use source::{Annotation, BdfEncoding, ExportChannel, ExportData, FiniteSource, Normalize,
-                 SignalSource};
 
 /// The `io → infer` edge, kept **out** of `phasic-core` and expressed as an extension trait.
 ///

@@ -8,16 +8,16 @@ pub mod app;
 pub mod asr;
 pub mod data;
 pub mod dsp;
-pub mod format;
 pub mod ica;
 pub mod infer;
 pub mod interp;
 pub mod io;
-pub mod montage;
+// Moved wholesale to `phasic-core`; re-exported under their old names so every
+// `crate::{format,montage,signal}::…` path in the shell keeps resolving.
+pub use phasic_core::{format, montage, signal};
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
 pub mod recipe;
-pub mod signal;
 pub mod topo;
 pub mod ui;
 
