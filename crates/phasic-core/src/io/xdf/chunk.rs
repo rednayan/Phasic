@@ -195,13 +195,17 @@ impl<'a> Iterator for Chunks<'a> {
     }
 }
 
-pub(crate) mod build {
+pub mod build {
     //! The framing side of the format: turn a payload into a chunk, and chunks into a file.
     //!
-    //! One place spells the layout, and both directions use it — [`write`](super::super::write)
-    //! frames real recordings with these, and the byte fixtures that test the *reader* are
-    //! built with them too. A layout mistake here fails both, rather than letting a reader
-    //! and a writer agree with each other and disagree with the spec.
+    //! One place spells the layout, and both directions use it — the app-side `io::xdf::write`
+    //! frames real recordings with these, and the byte fixtures that test the *reader* here are
+    //! built with them too. A layout mistake fails both, rather than letting a reader and a
+    //! writer agree with each other and disagree with the spec.
+    //!
+    //! `pub`, not crate-visible, only because the writer moved to the other side of the crate
+    //! boundary at web-plan Phase 4. Keeping one definition was worth the wider visibility:
+    //! duplicating the framing is precisely what this module exists to prevent.
 
     /// Encode a count with the narrowest width that fits, as a real writer does.
     pub fn varlen(v: usize) -> Vec<u8> {
@@ -229,7 +233,7 @@ pub(crate) mod build {
     /// A whole file in memory: magic + the given chunks.
     ///
     /// Test-only: a real recording is streamed to disk chunk by chunk (see
-    /// [`XdfSpooler`](super::super::write::XdfSpooler)), never assembled whole.
+    /// `XdfSpooler`, app-side), never assembled whole.
     #[cfg(test)]
     pub fn file(chunks: &[Vec<u8>]) -> Vec<u8> {
         let mut o = super::MAGIC.to_vec();

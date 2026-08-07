@@ -3085,6 +3085,7 @@ dependencies = [
  "anyhow",
  "memmap2",
  "rayon",
+ "roxmltree",
  "rustfft",
  "serde",
  "serde_json",

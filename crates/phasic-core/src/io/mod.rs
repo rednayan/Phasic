@@ -6,6 +6,7 @@
 
 mod source;
 pub mod bdf;
+pub mod xdf;
 
 pub use source::{Annotation, BdfEncoding, ExportChannel, ExportData, FiniteSource, Normalize,
                  SignalSource};

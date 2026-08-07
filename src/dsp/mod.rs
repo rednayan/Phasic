@@ -7,7 +7,6 @@
 
 pub use phasic_core::dsp::*;
 
-pub mod dejitter;
 pub mod epoch;
 pub mod quality;
 

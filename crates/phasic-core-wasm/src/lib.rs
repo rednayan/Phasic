@@ -5,10 +5,15 @@
 //!
 //! # What this exposes, and what it does not
 //!
-//! The six verbs the web scope covers (see `docs/roadmap/web-plan.md`): open a BDF/EDF
-//! recording from bytes, read its metadata, decode a window with an optional filter chain and
-//! montage, take the trace geometry for a channel, and compute a Welch PSD.  Nothing about
-//! rendering, files, or the DOM — TS owns all of that.
+//! The six verbs the web scope covers (see `docs/roadmap/web-plan.md`): open a recording from
+//! bytes, read its metadata, decode a window with an optional filter chain and montage, take
+//! the trace geometry for a channel, and compute a Welch PSD.  Nothing about rendering, files,
+//! or the DOM — TS owns all of that.
+//!
+//! Two entry points, because the formats differ in shape: [`Recording`] for BDF/EDF (one
+//! recording, N channels) and [`XdfSession`] for XDF (**many streams**, heterogeneous rates,
+//! one session clock, plus markers).  Both decode through the same shared bodies below, so
+//! neither can drift from the other or from the desktop app.
 //!
 //! # Two deliberate API choices
 //!
@@ -79,34 +84,147 @@ impl Recording {
         filters_json:  &str,
         montage_json:  &str,
     ) -> Result<TraceView, JsError> {
-        let specs: Vec<FilterSpec> = serde_json::from_str(filters_json)
-            .map_err(|e| JsError::new(&format!("filters: {e}")))?;
-        let montage: Option<MontageSpec> = serde_json::from_str(montage_json)
-            .map_err(|e| JsError::new(&format!("montage: {e}")))?;
-
-        let chain = FilterChain::design(&specs, self.reader.sfreq());
-        let compiled = montage.map(|m| m.compile(self.reader.channel_names()));
-
-        let cache = self.reader.decode_view(
-            t0, t1, target_points, None,
-            compiled.as_deref(),
-            if chain.is_empty() { None } else { Some(&chain) },
-            None,
-        );
-        Ok(TraceView { cache })
+        decode_source(&self.reader, t0, t1, target_points, filters_json, montage_json)
     }
 
     /// Welch PSD of one channel over `[t0, t1]`, at full resolution.
     pub fn psd(&self, ch: usize, t0: f64, t1: f64) -> Result<Spectrum, JsError> {
-        let n = self.reader.n_samples();
-        let (i0, i1) = phasic_core::io::sample_range(self.reader.sfreq(), n, t0, t1);
-        let raw = self.reader.read_raw(i0, i1);
-        let sig = raw.get(ch).ok_or_else(|| JsError::new("channel out of range"))?;
-        let sig: Vec<f64> = sig.iter().map(|&v| v as f64).collect();
-        let nperseg = phasic_core::dsp::default_nperseg(sig.len());
-        let p = phasic_core::dsp::welch(&sig, self.reader.sfreq() as f64, nperseg, nperseg / 2);
-        Ok(Spectrum { freqs: p.freqs, psd: p.psd })
+        psd_source(&self.reader, ch, t0, t1)
     }
+}
+
+// ── shared bodies ───────────────────────────────────────────────────────────────────
+//
+// Written against `dyn SignalSource` so a BDF/EDF recording and an XDF stream go through
+// one implementation.  Two copies of "compile the specs, decode, wrap" is exactly the kind
+// of duplication that lets two paths drift into disagreeing about a recording.
+
+fn decode_source(
+    src:           &dyn SignalSource,
+    t0:            f64,
+    t1:            f64,
+    target_points: usize,
+    filters_json:  &str,
+    montage_json:  &str,
+) -> Result<TraceView, JsError> {
+    let specs: Vec<FilterSpec> = serde_json::from_str(filters_json)
+        .map_err(|e| JsError::new(&format!("filters: {e}")))?;
+    let montage: Option<MontageSpec> = serde_json::from_str(montage_json)
+        .map_err(|e| JsError::new(&format!("montage: {e}")))?;
+
+    let chain = FilterChain::design(&specs, src.sfreq());
+    let compiled = montage.map(|m| m.compile(src.channel_names()));
+
+    let cache = src.decode_view(
+        t0, t1, target_points, None,
+        compiled.as_deref(),
+        if chain.is_empty() { None } else { Some(&chain) },
+        None,
+    );
+    Ok(TraceView { cache })
+}
+
+fn psd_source(src: &dyn SignalSource, ch: usize, t0: f64, t1: f64) -> Result<Spectrum, JsError> {
+    let n = src.n_samples();
+    let (i0, i1) = phasic_core::io::sample_range(src.sfreq(), n, t0, t1);
+    let raw = src.read_raw(i0, i1);
+    let sig = raw.get(ch).ok_or_else(|| JsError::new("channel out of range"))?;
+    let sig: Vec<f64> = sig.iter().map(|&v| v as f64).collect();
+    let nperseg = phasic_core::dsp::default_nperseg(sig.len());
+    let p = phasic_core::dsp::welch(&sig, src.sfreq() as f64, nperseg, nperseg / 2);
+    Ok(Spectrum { freqs: p.freqs, psd: p.psd })
+}
+
+/// An open XDF recording — **many** streams on one session clock.
+///
+/// XDF is why the core was extracted whole rather than split into a minimal kernel: there is
+/// no maintained TypeScript XDF reader, and writing the first one would have meant clock
+/// resets, clock-offset chunks, dejittering and heterogeneous rates all over again. This is
+/// the same reader the desktop app uses, against the same conformance fixtures.
+#[wasm_bindgen]
+pub struct XdfSession {
+    file: phasic_core::io::xdf::XdfFile,
+}
+
+#[wasm_bindgen]
+impl XdfSession {
+    /// Open from bytes, decoding every signal stream. Marker streams are always decoded —
+    /// they are small, and they are what makes the signal legible.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: Vec<u8>) -> Result<XdfSession, JsError> {
+        let file = phasic_core::io::xdf::read_bytes(&bytes, &[])
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(XdfSession { file })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn n_streams(&self) -> usize { self.file.streams.len() }
+
+    /// Per-stream metadata as JSON, in stream-id order.
+    #[wasm_bindgen(getter)]
+    pub fn streams_json(&self) -> String {
+        let v: Vec<_> = self.file.streams.iter().enumerate().map(|(i, s)| serde_json::json!({
+            "index":         i,
+            "id":            s.id(),
+            "name":          s.name(),
+            "type":          s.stream_type(),
+            "sfreq":         s.sfreq(),
+            "n_channels":    s.channel_names().len(),
+            "duration_s":    s.duration_s(),
+            "time_origin_s": s.time_origin_s(),
+            "channel_names": s.channel_names(),
+        })).collect();
+        serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Every marker stream's events, merged and sorted, **on the session clock** — so a
+    /// consumer subtracts a stream's `time_origin_s` to place them against that stream.
+    #[wasm_bindgen(getter)]
+    pub fn markers_json(&self) -> String {
+        let v: Vec<_> = self.file.markers.iter().map(|m| serde_json::json!({
+            "onset_s": m.onset_s, "duration_s": m.duration_s, "text": m.text,
+        })).collect();
+        serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Streams present in the file that could not be opened, with the reason. Exposed so a
+    /// picker can *show* a skipped stream rather than silently omitting it.
+    #[wasm_bindgen(getter)]
+    pub fn unsupported_json(&self) -> String {
+        let v: Vec<_> = self.file.unsupported.iter().map(|(info, why)| serde_json::json!({
+            "id": info.id, "name": info.name, "type": info.stream_type, "reason": why,
+        })).collect();
+        serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
+    }
+
+    pub fn decode(
+        &self,
+        stream:        usize,
+        t0:            f64,
+        t1:            f64,
+        target_points: usize,
+        filters_json:  &str,
+        montage_json:  &str,
+    ) -> Result<TraceView, JsError> {
+        let s = self.file.streams.get(stream).ok_or_else(|| JsError::new("stream out of range"))?;
+        decode_source(s, t0, t1, target_points, filters_json, montage_json)
+    }
+
+    pub fn psd(&self, stream: usize, ch: usize, t0: f64, t1: f64) -> Result<Spectrum, JsError> {
+        let s = self.file.streams.get(stream).ok_or_else(|| JsError::new("stream out of range"))?;
+        psd_source(s, ch, t0, t1)
+    }
+}
+
+/// Peek at an XDF file's streams without decoding any samples — what a picker needs.
+#[wasm_bindgen]
+pub fn xdf_scan(bytes: &[u8]) -> Result<String, JsError> {
+    let infos = phasic_core::io::xdf::scan_bytes(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+    let v: Vec<_> = infos.iter().map(|s| serde_json::json!({
+        "id": s.id, "name": s.name, "type": s.stream_type,
+        "n_channels": s.channel_count, "nominal_srate": s.nominal_srate,
+    })).collect();
+    serde_json::to_string(&v).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// One decoded window: the same `PlotCache` the desktop plot draws from.

@@ -12,6 +12,9 @@ dev-profiler = []
 anyhow  = "1"
 rayon   = "1"
 rustfft = "6"
+# XML reader for XDF stream headers (`io/xdf/header.rs`).  Not optional: an XDF file must parse
+# with no features on.
+roxmltree = "0.20"
 serde   = { version = "1", features = ["derive"] }
 
 # Only the native build maps files.  On wasm there is no mmap, which is why `BdfReader` reads
