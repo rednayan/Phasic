@@ -2258,6 +2258,7 @@ fn run_blocking(
         &filters, resample_hz, normalize, proj.as_deref(),
     );
 
+    use crate::io::ChannelRefs;
     let refs = data.channel_refs();
     // `Applied` is what `bake` already did — without it the tensorizer would redo it.
     let rec = Recording::new(&refs, data.sfreq,

@@ -1,0 +1,10 @@
+[package]
+name    = "phasic-core"
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately empty at Phase 1.0.  Dependencies arrive with the code they belong to (1.4):
+# anyhow, rayon, rustfft, serde, and memmap2 target-gated to non-wasm — that is the whole set,
+# because `ui/trace.rs` turned out to have no external deps at all.  No [profile] section here:
+# profiles are only honoured in the workspace root manifest.
+[dependencies]

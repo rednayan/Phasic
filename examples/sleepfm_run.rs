@@ -64,6 +64,7 @@ fn main() -> anyhow::Result<()> {
     println!("bake      {:?}", t.elapsed());
 
     let t = Instant::now();
+    use phasic::io::ChannelRefs;
     let refs = data.channel_refs();
     let rec = Recording::new(&refs, data.sfreq,
                              Applied { resampled: false, normalize: Normalize::Off });

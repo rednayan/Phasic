@@ -13,8 +13,9 @@
 
 /// Which model-input normalization to apply — a per-channel, unit-discarding transform
 /// chosen to match a target model's contract.  Off by default; carried by
-/// [`crate::app::edits::Preprocess`] for the export path and by
-/// [`crate::infer::manifest::InputSpec`] for the inference path.
+/// `app::edits::Preprocess` for the export path and by `infer::manifest::InputSpec` for the
+/// inference path.  Named, not linked: this is a pure layer, and once it moves to
+/// `phasic-core` (web-plan Phase 1.4) neither of those exists to link to.
 ///
 /// Serializes as a string (`"Off"` / `"Robust"` / `"ZScore"`) but **also deserializes
 /// from the legacy boolean** a v1 recipe stored (`false` → `Off`, `true` → `Robust`),

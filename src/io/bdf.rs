@@ -272,12 +272,36 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
                  dims, phys_min: pmin, phys_max: pmax, dig_min: dmin, dig_max: dmax, rec_dur })
 }
 
-/// A memory-mapped BDF *or EDF* file that decodes data on demand for a given time
-/// window.  The two formats share this reader: their headers are byte-identical
-/// ASCII and differ only in sample width (i24 vs i16, `meta.bps`) and the version
-/// field.  Mmap is Send + Sync; BdfMeta fields are all Send — so BdfReader is Send.
+/// The reader's byte backing, erased over *how* the bytes were obtained.
+///
+/// A file on disk is mapped, as before.  An owned buffer covers the cases mmap cannot: a
+/// disk-free test, and — once this file moves to `phasic-core` (web-plan Phase 2) — a buffer
+/// handed in from the browser, where mmap does not exist at all.
+///
+/// Every existing `self.mmap[a..b]` slice keeps working through `Deref`, and the match costs
+/// nothing in the decode loops: each takes a single `&self.mmap[..]` binding up front rather
+/// than indexing per sample.
+pub enum Bytes {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Mapped(m) => m,
+            Bytes::Owned(v)  => v,
+        }
+    }
+}
+
+/// A BDF *or EDF* recording that decodes data on demand for a given time window.  The two
+/// formats share this reader: their headers are byte-identical ASCII and differ only in
+/// sample width (i24 vs i16, `meta.bps`) and the version field.  `Bytes` is Send + Sync
+/// either way; BdfMeta fields are all Send — so BdfReader is Send.
 pub struct BdfReader {
-    pub(crate) mmap: Mmap,
+    pub(crate) mmap: Bytes,
     pub(crate) meta: BdfMeta,
     /// Per-kept-channel semantics inferred from the channel name + declared unit, so a
     /// PSG file's SpO2 / airflow / ECG channels are typed correctly instead of every
@@ -309,6 +333,27 @@ impl BdfReader {
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
 
+        let out = Self::finish(Bytes::Mapped(mmap), meta, file_bytes)?;
+
+        eprintln!("[{}] opened {:.1}s ({} ch × {} records) in {:.0} ms",
+            fmt_tag(out.meta.bps), out.duration_s, out.meta.n_ch, out.n_records,
+            t0.elapsed().as_secs_f64() * 1000.0);
+
+        Ok(out)
+    }
+
+    /// Open from an owned buffer, with no filesystem involved.  The header parses from a
+    /// `Cursor` exactly as it does from a `BufReader<File>` — `parse_header` is generic over
+    /// `Read` — so the two constructors share everything after it.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let file_bytes = bytes.len() as u64;
+        let meta = parse_header(&mut std::io::Cursor::new(&bytes[..]))?;
+        Self::finish(Bytes::Owned(bytes), meta, file_bytes)
+    }
+
+    /// The shared tail of both constructors: derive record count, duration and per-channel
+    /// semantics from an already-parsed header.
+    fn finish(mmap: Bytes, meta: BdfMeta, file_bytes: u64) -> Result<Self> {
         let data_bytes = file_bytes.saturating_sub(meta.header_bytes as u64) as usize;
         let n_records  = data_bytes / meta.rec_bytes;
         if n_records == 0 { bail!("no data records found in BDF"); }
@@ -321,10 +366,6 @@ impl BdfReader {
         let ch_meta: Vec<crate::signal::ChannelMeta> = meta.channel_names.iter().enumerate()
             .map(|(ch, name)| crate::signal::ChannelMeta::resolve_file(name, &meta.dims[meta.keep[ch]]))
             .collect();
-
-        eprintln!("[{}] opened {:.1}s ({} ch × {} records) in {:.0} ms",
-            fmt_tag(meta.bps), duration_s, meta.n_ch, n_records,
-            t0.elapsed().as_secs_f64() * 1000.0);
 
         Ok(Self { mmap, meta, ch_meta, n_records, duration_s, file_size: file_bytes })
     }
@@ -551,7 +592,7 @@ impl BdfReader {
         let hb   = self.meta.header_bytes;
         let rb   = self.meta.rec_bytes;
         let n    = self.n_records;
-        let mmap = &self.mmap;
+        let mmap: &[u8] = &self.mmap;
 
         let n_threads = rayon::current_num_threads().max(1);
         let per       = (n + n_threads - 1) / n_threads;
@@ -595,8 +636,9 @@ impl BdfReader {
             // Upsampled channels export on the master grid (a valid uniform-rate EDF);
             // native-rate-preserving round-trip is a follow-up (see preprocessing-plan).
             let mut samples = Vec::with_capacity(n_samples);
+            let bytes: &[u8] = &self.mmap;
             for r in 0..self.n_records {
-                let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
+                let rec = &bytes[m.header_bytes + r * m.rec_bytes ..];
                 for j in 0..m.n_per {
                     let dig = interp_raw(rec, base, nsr, m.n_per, bps, j);
                     samples.push((dig * gain + offset) as f32);
@@ -658,8 +700,9 @@ impl crate::io::SignalSource for BdfReader {
             let offset = m.phys_offsets[si];
             let nsr    = m.src_nsr[ch];
             let mut out = Vec::with_capacity((rec1 - rec0) * m.n_per);
+            let bytes: &[u8] = &self.mmap;
             for r in rec0..rec1 {
-                let rec = &self.mmap[m.header_bytes + r * m.rec_bytes ..];
+                let rec = &bytes[m.header_bytes + r * m.rec_bytes ..];
                 for j in 0..m.n_per {
                     let dig = interp_raw(rec, base, nsr, m.n_per, bps, j);
                     out.push((dig * gain + offset) as f32);
@@ -826,6 +869,36 @@ mod edf_tests {
         assert!((cache.data_max_uv[0] - 1000.0).abs() < 0.1, "ch0 max = {}", cache.data_max_uv[0]);
         assert!((cache.data_min_uv[1] + 1000.0).abs() < 0.1, "ch1 min = {}", cache.data_min_uv[1]);
         assert!((cache.data_max_uv[1] - 0.0).abs()    < 0.1, "ch1 max = {}", cache.data_max_uv[1]);
+    }
+
+    /// The owned-buffer constructor is indistinguishable from the mmap one.  Both are built
+    /// from the same bytes and must agree on header, geometry and decoded samples — that
+    /// equivalence is the whole contract of the `Bytes` backing, and it is what lets this
+    /// reader work in a browser (web-plan Phase 2), where mmap does not exist.
+    #[test]
+    fn from_bytes_matches_open_and_needs_no_disk() {
+        use crate::io::SignalSource;
+        let bytes = tiny_edf();
+
+        let from_mem = BdfReader::from_bytes(bytes.clone()).expect("open EDF from memory");
+
+        let path = std::env::temp_dir().join(format!("phasic_frombytes_test_{}.edf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let from_file = BdfReader::open(&path).expect("open EDF from disk");
+
+        assert_eq!(SignalSource::format(&from_mem),        SignalSource::format(&from_file));
+        assert_eq!(from_mem.meta.channel_names,            from_file.meta.channel_names);
+        assert_eq!(from_mem.meta.bps,                      from_file.meta.bps);
+        assert_eq!(from_mem.n_records,                     from_file.n_records);
+        assert_eq!(from_mem.file_size,                     from_file.file_size);
+        assert_eq!(from_mem.duration_s,                    from_file.duration_s);
+        assert_eq!(&*from_mem.mmap,                        &*from_file.mmap, "backing bytes differ");
+
+        // The decoded samples must match too — not just the header.
+        let n = SignalSource::n_samples(&from_mem);
+        assert_eq!(from_mem.read_raw(0, n), from_file.read_raw(0, n), "decoded samples differ");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// `read_raw` returns exactly `export`'s samples for the requested range — the

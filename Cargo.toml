@@ -1,3 +1,10 @@
+# Workspace root.  The app stays the *root package* — `src/` does not move, so `cargo run`,
+# `cargo test` and `cargo bench` at the repo root behave exactly as before; the new member is
+# purely additive.  `phasic-core` is the extraction target: the pure signal layers the web
+# build will share as wasm.  See docs/roadmap/web-plan.md — Phase 1.
+[workspace]
+members = ["crates/phasic-core"]
+
 [package]
 name = "phasic"
 version = "0.1.0"
@@ -45,6 +52,9 @@ onnx = ["dep:ort"]
 default = ["onnx"]
 
 [dependencies]
+# The extraction target (web-plan Phase 1).  Wired up while still empty so 1.0 proves the app
+# can actually link it — then 1.4 is pure code motion into a path that is already known good.
+phasic-core = { path = "crates/phasic-core" }
 # wgpu is the only GPU backend, so eframe's defaults come in without `glow` — which drops
 # the glow / glutin / glutin-winit chain from the build entirely.  The rest of the default
 # set is spelled out because `default-features = false` also removes it.

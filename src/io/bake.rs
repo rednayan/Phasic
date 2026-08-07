@@ -163,6 +163,7 @@ mod tests {
     #[test]
     fn baked_export_tensorizes_through_channel_refs() {
         use crate::infer::{manifest::*, tensorize::Applied, tensorize, Recording};
+        use crate::io::ChannelRefs;
         let data = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, None);
         let refs = data.channel_refs();
         assert_eq!(refs.len(), 2);
