@@ -3,7 +3,7 @@
 # purely additive.  `phasic-core` is the extraction target: the pure signal layers the web
 # build will share as wasm.  See docs/roadmap/web-plan.md — Phase 1.
 [workspace]
-members = ["crates/phasic-core"]
+members = ["crates/phasic-core", "crates/phasic-core-wasm"]
 
 [package]
 name = "phasic"

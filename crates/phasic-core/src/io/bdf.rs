@@ -1,10 +1,26 @@
-use std::path::Path;
-use std::io::{BufReader, Read};
-use std::fs::File;
-use std::time::Instant;
+use std::io::Read;
 use anyhow::{bail, Context, Result};
-use memmap2::Mmap;
 use crate::data::PlotCache;
+
+// ── native-only: opening a path, and mapping it ──────────────────────────────────────
+#[cfg(not(target_arch = "wasm32"))]
+use std::{path::Path, io::BufReader, fs::File};
+#[cfg(not(target_arch = "wasm32"))]
+use memmap2::Mmap;
+
+// `std::time::Instant::now()` **panics** on `wasm32-unknown-unknown` — there is no clock.  It
+// compiles fine, so nothing warns; it dies at run time, and it sits in the decode hot path.
+// A zero-duration stand-in keeps the timing lines compiling without a clock, and the decode
+// log they feed is a native dev aid anyway.
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+struct Instant;
+#[cfg(target_arch = "wasm32")]
+impl Instant {
+    fn now() -> Self { Instant }
+    fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
+}
 
 pub(crate) fn read_i24_le(b: &[u8]) -> i32 {
     let v = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
@@ -282,6 +298,7 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
 /// nothing in the decode loops: each takes a single `&self.mmap[..]` binding up front rather
 /// than indexing per sample.
 pub enum Bytes {
+    #[cfg(not(target_arch = "wasm32"))]
     Mapped(Mmap),
     Owned(Vec<u8>),
 }
@@ -290,6 +307,7 @@ impl std::ops::Deref for Bytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Bytes::Mapped(m) => m,
             Bytes::Owned(v)  => v,
         }
@@ -313,6 +331,10 @@ pub struct BdfReader {
 }
 
 impl BdfReader {
+    /// Open a file by path.  Native only — a browser has no filesystem to walk and no mmap;
+    /// the web path is [`from_bytes`](Self::from_bytes), which every other constructor and the
+    /// whole decode path already go through.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self> {
         let t0 = Instant::now();
 

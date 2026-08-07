@@ -1,0 +1,33 @@
+[package]
+name    = "phasic-core-wasm"
+version = "0.1.0"
+edition = "2021"
+
+# `cdylib` is what `wasm-bindgen` links; `rlib` keeps the crate testable natively.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+phasic-core = { path = "../phasic-core" }
+wasm-bindgen = "0.2"
+# Filter and montage specs already derive Serialize/Deserialize in `phasic-core`, so JS passes
+# them as JSON rather than this crate re-declaring a parallel set of `#[wasm_bindgen]` types.
+serde_json = "1"
+
+# Panics in a browser are otherwise a bare "unreachable executed"; this routes them to the
+# console with the Rust message and a stack.  Dev only — the release bundle can drop it.
+[dependencies.console_error_panic_hook]
+version  = "0.1"
+optional = true
+
+[features]
+default = ["console_error_panic_hook"]
+
+[dev-dependencies]
+# For `examples/reference.rs`, the native half of the parity gate.
+anyhow = "1"
+
+# `wasm-opt` is run explicitly in the build script rather than by wasm-pack's default, so the
+# size ladder stays measurable step by step (see docs/roadmap/web-plan.md Phase 0a).
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
