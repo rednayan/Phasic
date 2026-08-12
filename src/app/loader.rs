@@ -391,10 +391,12 @@ impl super::App {
     /// Load persisted UI state (recent files + sidebar) at startup.
     pub(crate) fn load_persisted(&mut self, storage: &dyn eframe::Storage) {
         if let Some(saved) = storage.get_string(super::RECENT_KEY) {
+            // Re-anchored on the current app root: a recording that lives inside the project
+            // was written as `@root/…` and follows the project when it moves.
             self.recent = saved
                 .lines()
                 .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
+                .map(crate::paths::resolve)
                 .take(RECENT_MAX)
                 .collect();
         }
@@ -413,7 +415,7 @@ impl super::App {
     pub(crate) fn recent_blob(&self) -> String {
         self.recent
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| crate::paths::portable(p))
             .collect::<Vec<_>>()
             .join("\n")
     }

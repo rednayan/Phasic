@@ -164,6 +164,57 @@ pub struct Palette {
     pub cat_5: Color32,
 }
 
+impl Palette {
+    /// Every colour token as `(name, value)` — the names are the field names, which are the
+    /// token names call sites already use.
+    ///
+    /// Exists so the web build can *generate* its CSS custom properties from this file rather
+    /// than transcribe them (`cargo run --example theme_css`).  A hand-copied palette drifts
+    /// silently, and is only visibly wrong to someone with both surfaces open at once.
+    ///
+    /// **The destructuring below is load-bearing, not style.**  It is exhaustive, so adding a
+    /// field to `Palette` fails to compile here until the token is listed — which is what
+    /// keeps the generated stylesheet from falling behind this struct.
+    pub fn tokens(&self) -> Vec<(&'static str, Color32)> {
+        let Palette {
+            bg, panel, surface, axis_bg, control, control_hover, border, border_strong,
+            text_primary, text_muted, text_faint,
+            accent, accent_hover, accent_active, accent_disabled, accent_weak, on_accent,
+            error, success, warn, led_off,
+            trace, trace_x, trace_y, trace_z, trace_w, group_rule, group_label,
+            asr_clean, ghost, calib_band, calib_band_active, calib_edge, sweep_head, sweep_glow,
+            grid, baseline, separator, tick, tick_label, unit_label, cursor,
+            annotation, annotation_fill, crop_edge, crop_dim,
+            scroll_track, scroll_thumb, scroll_thumb_hover, scroll_thumb_disabled,
+            cat_0, cat_1, cat_2, cat_3, cat_4, cat_5,
+        } = *self;
+        vec![
+            ("bg", bg), ("panel", panel), ("surface", surface), ("axis-bg", axis_bg),
+            ("control", control), ("control-hover", control_hover),
+            ("border", border), ("border-strong", border_strong),
+            ("text-primary", text_primary), ("text-muted", text_muted), ("text-faint", text_faint),
+            ("accent", accent), ("accent-hover", accent_hover), ("accent-active", accent_active),
+            ("accent-disabled", accent_disabled), ("accent-weak", accent_weak),
+            ("on-accent", on_accent),
+            ("error", error), ("success", success), ("warn", warn), ("led-off", led_off),
+            ("trace", trace), ("trace-x", trace_x), ("trace-y", trace_y), ("trace-z", trace_z),
+            ("trace-w", trace_w), ("group-rule", group_rule), ("group-label", group_label),
+            ("asr-clean", asr_clean), ("ghost", ghost), ("calib-band", calib_band),
+            ("calib-band-active", calib_band_active), ("calib-edge", calib_edge),
+            ("sweep-head", sweep_head), ("sweep-glow", sweep_glow),
+            ("grid", grid), ("baseline", baseline), ("separator", separator),
+            ("tick", tick), ("tick-label", tick_label), ("unit-label", unit_label),
+            ("cursor", cursor), ("annotation", annotation), ("annotation-fill", annotation_fill),
+            ("crop-edge", crop_edge), ("crop-dim", crop_dim),
+            ("scroll-track", scroll_track), ("scroll-thumb", scroll_thumb),
+            ("scroll-thumb-hover", scroll_thumb_hover),
+            ("scroll-thumb-disabled", scroll_thumb_disabled),
+            ("cat-0", cat_0), ("cat-1", cat_1), ("cat-2", cat_2),
+            ("cat-3", cat_3), ("cat-4", cat_4), ("cat-5", cat_5),
+        ]
+    }
+}
+
 /// **Bench** — the warm-light ground (default).  Optimised for figure export and
 /// a bright room.  Structure is navy; data is a deep teal; attention is amber.
 pub const BENCH: Palette = Palette {

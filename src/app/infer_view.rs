@@ -534,17 +534,21 @@ fn push_recent(path: &std::path::Path) {
 }
 
 /// Serialise for persistence (newline-separated paths).
+///
+/// Written through [`crate::paths::portable`], so a model that lives in the project's own
+/// zoo is stored as `@root/models/…` and still resolves after the project is moved.
 pub(crate) fn recents_blob() -> String {
-    recents().iter().map(|p| p.to_string_lossy().into_owned())
+    recents().iter().map(|p| crate::paths::portable(p))
              .collect::<Vec<_>>().join("\n")
 }
 
 /// Restore at startup.  Paths that have since disappeared are dropped rather than offered:
-/// a recents list whose entries fail when clicked is worse than a shorter one.
+/// a recents list whose entries fail when clicked is worse than a shorter one.  Each entry
+/// is re-anchored on the current app root first, so a move costs nothing.
 pub(crate) fn load_recents(blob: &str) {
     if let Ok(mut r) = MODEL_RECENTS.lock() {
         *r = blob.lines().filter(|l| !l.is_empty())
-                 .map(std::path::PathBuf::from)
+                 .map(crate::paths::resolve)
                  .filter(|p| p.exists())
                  .take(MODEL_RECENT_MAX)
                  .collect();
@@ -1821,20 +1825,16 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
 
     let recent = recents();
     if !recent.is_empty() {
-        ui.add_space(theme::space::SM);
-        ui.label(egui::RichText::new("RECENT").size(sz(theme::text::MICRO))
-                     .color(theme::text_faint()));
-        ui.add_space(theme::space::XS);
-        for path in &recent {
-            let r = ui.add_sized([ui.available_width(), 0.0],
-                                 egui::Button::new(egui::RichText::new(recent_label(path))
-                                                       .size(sz(theme::text::BODY)))
-                                     .wrap_mode(egui::TextWrapMode::Truncate));
-            if r.on_hover_text(path.to_string_lossy()).clicked() {
-                load_manifest(view, path.clone());
-            }
-        }
-        ui.add_space(theme::space::SM);
+        model_list(ui, view, "RECENT", &recent);
+    }
+
+    // The zoo that ships with this checkout, found relative to the app itself rather than
+    // remembered — so the models are offered wherever the project has been moved to, and on
+    // a machine that has never picked one.  Entries already in RECENT are not repeated.
+    let zoo: Vec<_> = crate::paths::zoo_manifests().into_iter()
+                          .filter(|p| !recent.contains(p)).collect();
+    if !zoo.is_empty() {
+        model_list(ui, view, "IN THIS PROJECT", &zoo);
     }
 
     if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Load from file…"))
@@ -1843,6 +1843,25 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
     {
         pick_model(view);
     }
+}
+
+/// One labelled column of pickable manifests — the shape both RECENT and the project zoo
+/// use, so the two read as one list split by provenance rather than two different widgets.
+fn model_list(ui: &mut egui::Ui, view: &mut InferView, label: &str, paths: &[std::path::PathBuf]) {
+    ui.add_space(theme::space::SM);
+    ui.label(egui::RichText::new(label).size(sz(theme::text::MICRO))
+                 .color(theme::text_faint()));
+    ui.add_space(theme::space::XS);
+    for path in paths {
+        let r = ui.add_sized([ui.available_width(), 0.0],
+                             egui::Button::new(egui::RichText::new(recent_label(path))
+                                                   .size(sz(theme::text::BODY)))
+                                 .wrap_mode(egui::TextWrapMode::Truncate));
+        if r.on_hover_text(path.to_string_lossy()).clicked() {
+            load_manifest(view, path.clone());
+        }
+    }
+    ui.add_space(theme::space::SM);
 }
 
 /// The MODEL module with a model loaded — its identity, what it predicts, and where it
@@ -2331,11 +2350,19 @@ fn load_pipeline(model: &LoadedModel) -> Result<crate::infer::runner::Pipeline, 
 /// v1 manifest — which has no field for a filename — still needs the `.onnx` picked by hand,
 /// and the second dialog appears only then.
 fn pick_model(view: &mut InferView) {
-    let Some(manifest_path) = rfd::FileDialog::new()
-        .set_title("Choose a model manifest")
+    let Some(manifest_path) = model_dialog("Choose a model manifest")
         .add_filter("Model manifest", &["json"])
         .pick_file() else { return };
     load_manifest(view, manifest_path);
+}
+
+/// A file dialog opened on the project's own zoo when it exists.  The starting directory is
+/// resolved at run time, so it follows the project rather than pointing at wherever it sat
+/// when the binary was built.
+fn model_dialog(title: &str) -> rfd::FileDialog {
+    let d = rfd::FileDialog::new().set_title(title);
+    let zoo = crate::paths::models_dir();
+    if zoo.is_dir() { d.set_directory(zoo) } else { d }
 }
 
 /// Load a manifest already chosen — by the file dialog, or by clicking a recent.
@@ -2366,8 +2393,7 @@ fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
         crate::infer::manifest::StageKind::PerGroup { graph, .. } => graph.file.is_empty(),
     });
     let graph = if needs_graph {
-        match rfd::FileDialog::new()
-            .set_title("Choose the ONNX model this manifest describes")
+        match model_dialog("Choose the ONNX model this manifest describes")
             .add_filter("ONNX model", &["onnx"])
             .pick_file()
         {

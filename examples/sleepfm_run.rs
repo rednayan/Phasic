@@ -22,14 +22,16 @@ use phasic::io::SignalSource;
 use phasic::dsp::Normalize;
 
 fn main() -> anyhow::Result<()> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Discovered at run time, not baked in: the example keeps working after the project is
+    // moved, even against a `target/` dir that was not rebuilt.
+    let root = phasic::paths::app_root();
     let mut args = std::env::args().skip(1);
     let edf = args.next().map(std::path::PathBuf::from).unwrap_or_else(|| {
         root.parent().unwrap()
             .join("third-party/sleepfm-clinical/notebooks/demo_data/demo_psg.edf")
     });
     let dir = args.next().map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.join("models/sleepfm"));
+        .unwrap_or_else(|| phasic::paths::models_dir().join("sleepfm"));
     // `--csv <path>` writes the per-epoch classes so another tool can diff them against a
     // reference run or a technician's scoring — see `scripts/validate_sleepfm.py`.
     let csv = match (args.next().as_deref(), args.next()) {

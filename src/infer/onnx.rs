@@ -21,7 +21,10 @@ fn runtime_lib_name() -> &'static str {
 /// shipped build is self-contained (no system install, no env var, no `pip`).  Search
 /// order: an explicit `ORT_DYLIB_PATH` override; then next to the executable and the
 /// bundle layouts a packaged app uses (`<exe>/`, `<exe>/runtime/`, `<exe>/../lib/`); then
-/// the project's vendored `runtime/` dir so `cargo run/test` works with no setup.
+/// the vendored `runtime/` dir under the app root so `cargo run/test` works with no setup.
+///
+/// The last of those is resolved at run time by [`crate::paths::app_root`], not baked in at
+/// build time: a compile-time path stops existing the moment the project is moved.
 fn locate_runtime() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
         let p = PathBuf::from(p);
@@ -37,7 +40,7 @@ fn locate_runtime() -> Option<PathBuf> {
             if let Some(up) = dir.parent() { roots.push(up.join("lib")); } // …/../lib (unix bundles)
         }
     }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime")); // dev vendored copy
+    roots.push(crate::paths::runtime_dir());        // vendored copy under the app root
     roots.into_iter().map(|r| r.join(name)).find(|p| p.exists())
 }
 
