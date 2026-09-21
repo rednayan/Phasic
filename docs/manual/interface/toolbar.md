@@ -1,0 +1,78 @@
+---
+title: Toolbar
+description: Every toolbar control, and when each is available.
+---
+
+# Toolbar
+
+The toolbar is Phasic's only global command surface. Most of it acts on the **focused**
+document, and much of it is hidden entirely until a recording has finished loading.
+
+## Left group
+
+| Control | Action |
+|---|---|
+| **Inspector toggle** | Show or hide the left panel |
+| **Open File…** | Open a `.bdf`, `.edf` or `.xdf` recording |
+| **Open dataset** | Open a BIDS dataset folder |
+| **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
+| **Connect LSL** | Browse for and connect a live stream |
+| **File information** | Show the file's details in the tools panel |
+| **Channel types** | Label a stream's channels — accelerometer, gyroscope, EEG and so on |
+
+The last two appear only when a recording is loaded.
+
+## Right group
+
+| Control | Action | Available when |
+|---|---|---|
+| **Annotations** | Show the annotation list | Annotations have finished parsing |
+| **Annotate mode** | Click or drag on the plot to create markers | Annotations ready |
+| **Crop mode** | Drag on the plot to select a region to keep | A file is open |
+| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open |
+| **+ View** | Open an analysis pane | A file is open |
+| **Undo** / **Redo** | Step through the edit history | There is something to undo or redo |
+| **Export** | Write the recording with edits applied | A file is open |
+| **Export session** | Write every stream of a session as one aligned XDF | A multi-stream session is focused **and stopped** |
+| **Theme** | Cycle Auto → Light → Dark | always |
+
+While annotations are still parsing, the annotation controls are replaced by a disabled
+button with a spinner. While an export runs, the Export button is likewise replaced by a
+spinner.
+
+The Export label is tinted in the accent colour when the document has unsaved edits.
+
+## + View
+
+Opens an analysis pane for the focused recording: **Topomap**, **Spectrum**,
+**Spectrogram**, **ERP**, **ICA** or **Recipe**.
+
+**Topomap, Spectrum and ICA are disabled unless the recording contains a scalp EEG channel**,
+with the reason shown on hover:
+
+```
+Needs a scalp-EEG channel — this recording has none
+```
+
+Spectrogram, ERP and Recipe are always available. See [Panes](../panes/) for the
+inconsistencies in this gating.
+
+Choosing a view that is already open **focuses the existing pane** rather than opening a
+second one.
+
+## Export session
+
+Available only when the focused pane is a **plot** pane belonging to a session of two or more
+streams. Focus a spectrum or topomap of the same session and the control disappears —
+worth knowing before concluding the option is missing.
+
+It stays disabled while the session is still recording:
+
+```
+Stop the session first, then export all its streams as one aligned XDF
+```
+
+## Processing tools are not on the toolbar
+
+Filters, montage, bad channels, ASR, preprocessing and crop regions are reached from the
+**Processing** section of the [inspector](side-panel.md), not from here.
