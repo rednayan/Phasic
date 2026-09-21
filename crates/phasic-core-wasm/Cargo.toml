@@ -2,8 +2,8 @@
 name    = "phasic-core-wasm"
 version = "0.1.0"
 edition = "2021"
-# Matches `phasic-core` (rayon's 1.80); `wasm-bindgen` itself only needs 1.77.
-rust-version = "1.80"
+# Matches `phasic-core`, which this crate wraps; `wasm-bindgen` itself only needs 1.77.
+rust-version = "1.82"
 
 # `cdylib` is what `wasm-bindgen` links; `rlib` keeps the crate testable natively.
 [lib]

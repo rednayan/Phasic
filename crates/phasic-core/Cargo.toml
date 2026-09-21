@@ -2,10 +2,12 @@
 name    = "phasic-core"
 version = "0.1.0"
 edition = "2021"
-# Lower than the app's 1.88 on purpose.  Nothing in *this* crate's tree needs more than
-# rayon's 1.80, and `phasic-web` consumes it — inheriting the app's ONNX-driven floor would
-# restrict that consumer for a dependency the core does not have.
-rust-version = "1.80"
+# Lower than the app's 1.88 on purpose: `phasic-web` consumes this crate, and inheriting the
+# app's ONNX-driven floor would restrict that consumer over a dependency the core lacks.
+# 1.82 is what the *code* needs (`Option::is_none_or`, used in `montage/`); the dependency
+# tree alone would allow 1.80.  `cargo clippy` checks this pin — it flags any use of an API
+# stabilised later, so raise it here rather than silencing the lint.
+rust-version = "1.82"
 
 [features]
 # Mirrors the app crate's feature of the same name; the app forwards it so the decode-path
