@@ -117,6 +117,16 @@ impl Pane {
             Pane::Infer(v) => v.doc,
         }
     }
+    /// Whether this pane should show the document's load error in place of its own content.
+    ///
+    /// Two exceptions, both deliberate. **Plot** renders the error itself, inside its own chrome
+    /// (`ui::plot::PlotContent::Error`). **Recipe** is document-independent — it edits the shared
+    /// recipe and is perfectly usable beside a recording that failed, so blanking it would remove
+    /// a working pane to report something that does not affect it.
+    pub(crate) fn shows_load_error(&self) -> bool {
+        !matches!(self, Pane::Plot(_) | Pane::Recipe(_))
+    }
+
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
         match self { Pane::Plot(v) => Some(v), _ => None }
     }
@@ -220,6 +230,28 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
         tile_id: egui_tiles::TileId,
         pane:    &mut Pane,
     ) -> egui_tiles::UiResponse {
+        // A recording that failed to load has exactly one useful thing to say, and every pane but
+        // the plot used to fall through to its own placeholder rather than say it — so a spectrum
+        // pane sat on "Computing whole-recording spectrum…" forever over a document that would
+        // never produce one. The toolbar empties at the same moment (`has_file` needs `info`,
+        // which a failed load never sets), so unless a plot pane happened to be open, nothing on
+        // screen named the failure at all.
+        //
+        // Reported here rather than in each `render_*` so a new pane cannot forget to: the
+        // decision of *which* panes defer is `Pane::shows_load_error`, and the reporting is one
+        // place.
+        if pane.shows_load_error() {
+            let rect = ui.available_rect_before_wrap();
+            let clicked = self.documents.iter()
+                .find(|d| d.id == pane.doc())
+                .and_then(|d| d.error.as_deref())
+                .map(|err| note_error(ui, rect, err));
+            if let Some(clicked) = clicked {
+                if clicked { self.new_focus = Some(tile_id); }
+                return egui_tiles::UiResponse::None;
+            }
+        }
+
         let interacted = match pane {
             Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc|
@@ -1172,6 +1204,15 @@ fn band_tint(i: usize) -> egui::Color32 {
 }
 
 /// A centred muted message filling `rect` (analysis-pane fallbacks).
+/// A failed load, centred in the pane. Click-to-focus like [`note_focus`], and the plot's
+/// wording and colour so the same failure reads the same wherever it is reported.
+fn note_error(ui: &mut egui::Ui, rect: egui::Rect, msg: &str) -> bool {
+    let resp = ui.interact(rect, ui.id().with("load_error"), egui::Sense::click());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("Error: {msg}"),
+        egui::FontId::proportional(theme::text::CHANNEL), theme::error());
+    resp.clicked()
+}
+
 fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg,
         egui::FontId::proportional(theme::text::BODY), theme::text_muted());
@@ -2001,4 +2042,37 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         }
     });
     hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::DocId;
+
+    /// Every pane either reports a failed load or has a stated reason not to.
+    ///
+    /// The list is the point. A new pane added without a thought about this inherits `true` from
+    /// the `matches!`, which is the safe default — but the two exemptions are judgement calls,
+    /// and this is what notices if one is extended to a pane that should have reported.
+    #[test]
+    fn only_the_plot_and_recipe_panes_withhold_a_load_error() {
+        let d: DocId = 0;
+        let cases: [(&str, Pane, bool); 8] = [
+            // Renders the error itself, inside its own chrome.
+            ("Plot", Pane::Plot(PlotView::new(d)), false),
+            // Document-independent: it edits the shared recipe and works beside a failed file.
+            ("Recipe", Pane::Recipe(RecipeView::new(d)), false),
+            ("Topo", Pane::Topo(TopoView::new(d)), true),
+            ("Spectrum", Pane::Spectrum(SpectrumView::new(d)), true),
+            ("Spectrogram", Pane::Spectrogram(SpectrogramView::new(d)), true),
+            ("Erp", Pane::Erp(ErpView::new(d)), true),
+            ("Ica", Pane::Ica(IcaView::new(d)), true),
+            ("Infer", Pane::Infer(InferView::new(d)), true),
+        ];
+        for (name, pane, want) in &cases {
+            assert_eq!(pane.shows_load_error(), *want,
+                       "the {name} pane should {} a failed load",
+                       if *want { "report" } else { "withhold" });
+        }
+    }
 }
