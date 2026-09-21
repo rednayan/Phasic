@@ -154,7 +154,14 @@ pub(crate) struct BdfMeta {
     pub(crate) start:         Option<String>,
     /// Byte range (start, len) of the annotation channel within each record,
     /// if the file has one (BDF+).
-    pub(crate) anno:          Option<(usize, usize)>,
+    /// Non-fatal things the header forced on the reader — see [`crate::io::SignalSource::warnings`].
+    pub(crate) warnings:      Vec<String>,
+    /// Byte slice (start, length) within each record for **every** annotation channel.
+    ///
+    /// EDF+ permits more than one, and real files use the extra channels when a record's TALs
+    /// do not fit in one. Reading only the first silently dropped everything in the others —
+    /// they are excluded from the signal set, so their contents were never seen at all.
+    pub(crate) annos:         Vec<(usize, usize)>,
     // ── Original header fields (per signal, indexed 0..ns), kept for export ───
     pub(crate) dims:          Vec<String>,
     pub(crate) phys_min:      Vec<f64>,
@@ -197,6 +204,21 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     let start   = parse_start(ascii_str(&main[168..176]), ascii_str(&main[176..184]));
 
     if ns == 0 { bail!("BDF header reports 0 signals"); }
+
+    // The EDF+/BDF+ reserved field declares whether the records are contiguous
+    // ("EDF+C") or discontinuous ("EDF+D").  Everything below — and every consumer of
+    // `n_records` — assumes record `i` starts at `i * rec_dur`, which is simply untrue
+    // for a `+D` file: its records carry their own start times in the annotation
+    // channel and may sit anywhere on the timeline.  Decoding one as if it were
+    // contiguous does not fail, it produces a plausible-looking timeline that is
+    // silently wrong wherever a gap falls, and every downstream analysis inherits the
+    // error.  Refuse it rather than quietly misplace the data.
+    let reserved = ascii_str(&main[192..236]);
+    if reserved.starts_with("EDF+D") || reserved.starts_with("BDF+D") {
+        bail!("discontinuous recordings ({reserved}) are not supported: their data records \
+               carry individual start times, and reading one as contiguous would place \
+               samples at the wrong times.  Convert it to a continuous file first.");
+    }
 
     let mut shdr = vec![0u8; 256 * ns];
     file.read_exact(&mut shdr).context("reading BDF signal headers")?;
@@ -250,12 +272,36 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
 
     // A degenerate digital span (dmax == dmin, a malformed header) would otherwise
     // yield a ~1e30 gain and decode to ±inf; treat such a channel as flat (gain 0).
+    //
+    // The threshold is a whole unit rather than exact equality, because a span of, say, 0..0.5
+    // is just as unusable and just as clearly malformed — but that also means a channel can be
+    // neutralised without its header looking obviously broken. Flat is the right *value*; the
+    // problem is that it is indistinguishable from a channel that genuinely recorded nothing,
+    // so which channels this happened to is reported (`BdfMeta::warnings`).
+    let mut degenerate: Vec<usize> = Vec::new();
     let gains: Vec<f64> = (0..ns)
         .map(|i| {
             let dspan = dmax[i] - dmin[i];
-            if dspan.abs() < 1.0 { 0.0 } else { (pmax[i] - pmin[i]) / dspan }
+            if dspan.abs() < 1.0 {
+                if keep.contains(&i) { degenerate.push(i); }
+                0.0
+            } else {
+                (pmax[i] - pmin[i]) / dspan
+            }
         })
         .collect();
+
+    let warnings: Vec<String> = if degenerate.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<&str> = degenerate.iter()
+            .map(|&i| if labels[i].is_empty() { "(unnamed)" } else { labels[i].as_str() })
+            .collect();
+        vec![format!(
+            "{} channel{} declare a degenerate digital range in the header and decode flat: {}",
+            names.len(), if names.len() == 1 { "" } else { "s" }, names.join(", "),
+        )]
+    };
     let phys_offsets: Vec<f64> = (0..ns)
         .map(|i| pmin[i] - dmin[i] * gains[i])
         .collect();
@@ -276,15 +322,16 @@ fn parse_header(file: &mut impl Read) -> Result<BdfMeta> {
     let n_ch = keep.len();
     let header_bytes = 256 * (1 + ns);
 
-    // BDF+ annotation channel (label contains "Annotations") — its byte slice
-    // within each record holds the TALs.
-    let anno = (0..ns)
-        .find(|&i| labels[i].contains("Annotations"))
-        .map(|i| (sample_starts[i] * bps, nsr[i] * bps));
+    // BDF+ annotation channels (label contains "Annotations") — their byte slices within each
+    // record hold the TALs. All of them: see `BdfMeta::annos`.
+    let annos: Vec<(usize, usize)> = (0..ns)
+        .filter(|&i| labels[i].contains("Annotations"))
+        .map(|i| (sample_starts[i] * bps, nsr[i] * bps))
+        .collect();
 
     Ok(BdfMeta { channel_names, keep, gains, phys_offsets, scales,
                  sample_starts, n_ch, n_per, src_nsr, uniform_rate, rec_bytes, bps, sfreq,
-                 header_bytes, start, anno,
+                 header_bytes, start, annos, warnings,
                  dims, phys_min: pmin, phys_max: pmax, dig_min: dmin, dig_max: dmax, rec_dur })
 }
 
@@ -609,7 +656,7 @@ impl BdfReader {
     /// (each owns a contiguous record range), mirroring `decode_view`.
     fn parse_annotations(&self) -> Vec<crate::io::Annotation> {
         use rayon::prelude::*;
-        let Some((bstart, blen)) = self.meta.anno else { return Vec::new() };
+        if self.meta.annos.is_empty() { return Vec::new() }
 
         let hb   = self.meta.header_bytes;
         let rb   = self.meta.rec_bytes;
@@ -628,9 +675,15 @@ impl BdfReader {
                 let r1 = ((t + 1) * per).min(n);
                 let mut out = Vec::new();
                 for r in r0..r1 {
-                    let base = hb + r * rb + bstart;
-                    if base + blen > mmap.len() { break; }
-                    parse_tals(&mmap[base..base + blen], &mut out);
+                    // A record's TALs may be spread over several annotation channels; each is a
+                    // separate slice of the same record, so all of them are scanned before
+                    // moving on. `all` is sorted by onset below, which is what puts them in
+                    // order relative to each other.
+                    for &(bstart, blen) in &self.meta.annos {
+                        let base = hb + r * rb + bstart;
+                        if base + blen > mmap.len() { break; }
+                        parse_tals(&mmap[base..base + blen], &mut out);
+                    }
                 }
                 out
             })
@@ -702,6 +755,7 @@ impl crate::io::SignalSource for BdfReader {
     fn format(&self) -> &'static str { if self.meta.bps == 2 { "EDF" } else { "BDF" } }
     fn start_time(&self) -> Option<String> { self.meta.start.clone() }
     fn annotations(&self) -> Vec<crate::io::Annotation> { self.parse_annotations() }
+    fn warnings(&self) -> &[String] { &self.meta.warnings }
 
     fn n_samples(&self) -> usize { self.n_records * self.meta.n_per }
 
@@ -808,7 +862,7 @@ mod edf_tests {
         assert_eq!(meta.channel_names, vec!["Fp1".to_string(), "Fp2".to_string()]);
         assert_eq!(meta.n_ch, 2);
         assert_eq!(meta.sfreq, 2.0, "2 samples / 1 s record");
-        assert!(meta.anno.is_none());
+        assert!(meta.annos.is_empty(), "a plain EDF declares no annotation channel");
     }
 
     /// A minimal EDF+ file: one data channel "Fp1" (2 samples/record) plus an
@@ -957,6 +1011,118 @@ mod edf_tests {
         buf[off..off + 8].copy_from_slice(&f);
     }
 
+    /// Overwrite the 44-byte reserved field (bytes 192..236) that carries "EDF+C"/"EDF+D".
+    fn set_reserved(buf: &mut [u8], s: &str) {
+        let mut f = [b' '; 44];
+        let b = s.as_bytes();
+        let n = b.len().min(44);
+        f[..n].copy_from_slice(&b[..n]);
+        buf[192..236].copy_from_slice(&f);
+    }
+
+    /// A discontinuous (`EDF+D`/`BDF+D`) file must be refused, not read as contiguous.
+    ///
+    /// Its records carry individual start times; laying them out at `i * rec_dur` yields a
+    /// timeline that looks entirely plausible and is wrong wherever a gap falls.  A wrong
+    /// answer nobody can see is worse than a refusal, so this is a hard gate.
+    #[test]
+    fn rejects_discontinuous_recordings() {
+        for tag in ["EDF+D", "BDF+D"] {
+            let mut bytes = tiny_edf();
+            set_reserved(&mut bytes, tag);
+            let path = std::env::temp_dir()
+                .join(format!("phasic_disc_{tag}_{}.edf", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let r = BdfReader::open(&path);
+            let _ = std::fs::remove_file(&path);
+            let e = r.err().unwrap_or_else(|| panic!("{tag} must be rejected"));
+            assert!(format!("{e:#}").contains("discontinuous"), "{e:#}");
+        }
+    }
+
+    /// The gate must not catch ordinary files: "EDF+C" and a blank reserved field both load.
+    #[test]
+    fn contiguous_and_unmarked_files_still_load() {
+        for tag in ["EDF+C", ""] {
+            let mut bytes = tiny_edf();
+            set_reserved(&mut bytes, tag);
+            let path = std::env::temp_dir()
+                .join(format!("phasic_cont_{}_{}.edf", tag.len(), std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let r = BdfReader::open(&path);
+            let _ = std::fs::remove_file(&path);
+            assert!(r.is_ok(), "reserved {tag:?} must still load: {:#}", r.err().unwrap());
+        }
+    }
+
+    /// An EDF+ file with **two** annotation channels, the second holding the earlier event.
+    ///
+    /// EDF+ permits more than one annotation channel, and a file uses the extra ones when a
+    /// record's TALs do not fit in one. Reading only the first dropped the rest silently — they
+    /// are excluded from the signal set, so nothing downstream could notice. Putting the earlier
+    /// onset in the *second* channel also pins the ordering: annotations come back in time order
+    /// across channels, not channel order.
+    fn tiny_edf_two_anno() -> Vec<u8> {
+        let ns = 3usize; // Fp1 + two annotation channels
+        let mut buf = Vec::new();
+        field(&mut buf, "0", 8);
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);
+        field(&mut buf, "12.00.00", 8);
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);
+        field(&mut buf, "1", 8);
+        field(&mut buf, "1", 8);
+        field(&mut buf, &format!("{ns}"), 4);
+        // Both extra channels carry the spec's label, which is what the reader matches on.
+        field(&mut buf, "Fp1", 16);
+        field(&mut buf, "EDF Annotations", 16);
+        field(&mut buf, "EDF Annotations", 16);
+        for _ in 0..ns { field(&mut buf, "", 80); }
+        field(&mut buf, "uV", 8);    field(&mut buf, "", 8);      field(&mut buf, "", 8);
+        field(&mut buf, "-1000", 8); field(&mut buf, "-1", 8);    field(&mut buf, "-1", 8);
+        field(&mut buf, "1000", 8);  field(&mut buf, "1", 8);     field(&mut buf, "1", 8);
+        field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8);
+        field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);
+        for _ in 0..ns { field(&mut buf, "", 80); }
+        field(&mut buf, "2", 8); field(&mut buf, "16", 8); field(&mut buf, "16", 8);
+        for _ in 0..ns { field(&mut buf, "", 32); }
+
+        // One record: Fp1, then each annotation region in turn.
+        for v in [0i16, 100] { buf.extend_from_slice(&v.to_le_bytes()); }
+
+        let mut a1: Vec<u8> = Vec::new();
+        a1.extend_from_slice(b"+0"); a1.push(0x14); a1.push(0x14); a1.push(0x00); // timekeeping
+        a1.extend_from_slice(b"+0.5"); a1.push(0x14);
+        a1.extend_from_slice(b"later"); a1.push(0x14); a1.push(0x00);
+        a1.resize(32, 0x00);
+        buf.extend_from_slice(&a1);
+
+        let mut a2: Vec<u8> = Vec::new();
+        a2.extend_from_slice(b"+0.2"); a2.push(0x14);
+        a2.extend_from_slice(b"earlier"); a2.push(0x14); a2.push(0x00);
+        a2.resize(32, 0x00);
+        buf.extend_from_slice(&a2);
+        buf
+    }
+
+    #[test]
+    fn every_annotation_channel_is_read_and_merged_in_time_order() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("phasic_two_anno_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf_two_anno()).unwrap();
+        let reader = BdfReader::open(&path).unwrap();
+        let anns = SignalSource::annotations(&reader);
+        let _ = std::fs::remove_file(&path);
+
+        let texts: Vec<&str> = anns.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(texts, ["earlier", "later"],
+                   "both annotation channels are read, sorted by onset across them: {texts:?}");
+        assert!((anns[0].onset_s - 0.2).abs() < 1e-9, "{:?}", anns[0].onset_s);
+        assert!((anns[1].onset_s - 0.5).abs() < 1e-9, "{:?}", anns[1].onset_s);
+    }
+
     /// A header whose record duration is 0 gives no positive sample rate and must be
     /// rejected at load (else `1/sfreq` = ∞ poisons every sample time downstream).
     #[test]
@@ -972,6 +1138,40 @@ mod edf_tests {
 
     /// A channel with a degenerate digital span (dig_min == dig_max) must decode to a
     /// finite (flat) trace, not ±inf from a ~1e30 gain.
+    #[test]
+    fn degenerate_digital_span_is_reported_not_just_survived() {
+        use crate::io::SignalSource;
+        let ns = 2usize;
+        let dmin0 = 256 + (16 + 80 + 8 + 8 + 8) * ns;
+        let dmax0 = dmin0 + 8 * ns;
+        let mut bytes = tiny_edf();
+        // Not `dmin == dmax`: a sub-unit span is equally unusable and looks less obviously
+        // broken, which is the case most worth reporting.
+        set8(&mut bytes, dmin0, "5");
+        set8(&mut bytes, dmax0, "5.4");
+        let path = std::env::temp_dir().join(format!("phasic_edf_degen_warn_{}.edf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = BdfReader::open(&path).expect("a degenerate span is not fatal");
+        let warnings = SignalSource::warnings(&reader).to_vec();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(warnings.len(), 1, "one warning for the one affected channel: {warnings:?}");
+        assert!(warnings[0].contains("Fp1"), "names the channel: {}", warnings[0]);
+        assert!(warnings[0].contains("flat"), "says what happened to it: {}", warnings[0]);
+    }
+
+    /// A well-formed file reports nothing — a warning list that is never empty is ignored.
+    #[test]
+    fn an_ordinary_file_has_no_warnings() {
+        use crate::io::SignalSource;
+        let path = std::env::temp_dir().join(format!("phasic_edf_clean_{}.edf", std::process::id()));
+        std::fs::write(&path, tiny_edf()).unwrap();
+        let reader = BdfReader::open(&path).unwrap();
+        let warnings = SignalSource::warnings(&reader).to_vec();
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     #[test]
     fn degenerate_digital_span_decodes_finite() {
         use crate::io::SignalSource;

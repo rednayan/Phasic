@@ -3,6 +3,7 @@
 //! toggled from the toolbar's "i" button.
 
 use eframe::egui;
+use egui_phosphor::regular as icon;
 use crate::data::PlotCache;
 use crate::format::{format_amp, format_bytes};
 use super::{theme, FileInfo};
@@ -39,6 +40,23 @@ pub fn body(ui: &mut egui::Ui, info: Option<&FileInfo>, cache: Option<&PlotCache
                     kv(ui, "Reference", r);
                 }
             });
+
+        // Anything the reader had to accept about this file. Placed above the channel table
+        // because it usually *concerns* a channel: a header with a degenerate digital range
+        // leaves that channel decoding flat, which the table below shows as a legitimate-looking
+        // zero range. Without this the two are indistinguishable.
+        if !info.warnings.is_empty() {
+            ui.add_space(theme::space::MD);
+            ui.separator();
+            ui.add_space(theme::space::SM);
+            for w in &info.warnings {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::space::XS;
+                    ui.label(egui::RichText::new(icon::WARNING).color(theme::warn()));
+                    ui.label(egui::RichText::new(w).color(theme::warn()));
+                });
+            }
+        }
 
         ui.add_space(theme::space::MD);
         ui.separator();

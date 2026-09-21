@@ -407,6 +407,7 @@ impl Document {
             size_bytes:    0,
             power_line_hz: None,
             reference:     None,
+            warnings:      source.warnings().to_vec(),
         };
         Self {
             source:           Some(source),

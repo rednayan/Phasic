@@ -470,6 +470,7 @@ impl App {
                         size_bytes:    src.file_size(),
                         power_line_hz: None,
                         reference:     None,
+                        warnings:      src.warnings().to_vec(),
                     });
                     doc.source        = Some(src);
                     doc.path          = Some(path);

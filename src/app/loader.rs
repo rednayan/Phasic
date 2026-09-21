@@ -1660,6 +1660,7 @@ impl Document {
             size_bytes: source.file_size(),
             power_line_hz: None,
             reference:     None,
+            warnings:      source.warnings().to_vec(),
         });
         self.source = Some(Arc::from(source));
         if let Some(anns) = markers {

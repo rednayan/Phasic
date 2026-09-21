@@ -49,6 +49,19 @@ pub trait SignalSource: Send + Sync {
     }
 
     /// Total number of samples per channel.  For a live source this is the count
+    /// Things the reader had to accept about this recording that the user should know.
+    ///
+    /// Not errors — the file opened and is usable. These are the cases where a header said
+    /// something unusable and the reader substituted a safe default, which is exactly the class
+    /// of problem that is invisible afterwards: the result looks like ordinary data. A channel
+    /// neutralised because its declared digital range was degenerate decodes flat, and nothing
+    /// downstream can tell that apart from a channel that genuinely recorded nothing.
+    ///
+    /// Computed once when the source is opened, so this is cheap to call every frame.
+    fn warnings(&self) -> &[String] {
+        &[]
+    }
+
     /// captured *so far* (it grows); every decode re-queries it, so the trait needs
     /// no notion of a fixed length.
     fn n_samples(&self) -> usize;

@@ -60,6 +60,10 @@ pub struct FileInfo {
     pub power_line_hz: Option<f64>,
     /// EEG reference from a BIDS `_eeg.json`, if known.
     pub reference:     Option<String>,
+    /// Non-fatal things the reader had to accept about this file — see
+    /// [`phasic_core::io::SignalSource::warnings`]. Copied at load rather than queried through
+    /// the source, so the panel does not need one to render.
+    pub warnings:      Vec<String>,
 }
 
 /// Per-frame channel layout for one pane, after the channel projection
