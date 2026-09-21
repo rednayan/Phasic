@@ -469,6 +469,7 @@ mod tests {
     use super::*;
     use crate::dsp::Normalize;
     use crate::infer::graphs::{mean_classifier_bytes, two_input_bytes};
+    use crate::infer::onnx::skip_without_runtime;
     use crate::infer::manifest::{ChannelSelect, GroupSpec, InputSpec, OnMissing,
                                  OutputKind, OutputSpec, MANIFEST_VERSION};
     use crate::infer::tensorize::{Applied, ChannelRef, Recording};
@@ -573,6 +574,7 @@ mod tests {
     /// working exactly as it did before pipelines existed.
     #[test]
     fn v1_manifest_scores_a_recording_end_to_end() {
+        if skip_without_runtime("v1_manifest_scores_a_recording_end_to_end") { return; }
         let m = class_manifest(4.0, false);
         let (_d, input) = staged_input(&m, false);
         assert_eq!(input.tensor.shape, vec![3, 3, 4]);
@@ -601,6 +603,7 @@ mod tests {
     /// return `None` and look correct here.
     #[test]
     fn cancelling_stops_the_run_without_erroring() {
+        if skip_without_runtime("cancelling_stops_the_run_without_erroring") { return; }
         let m = class_manifest(4.0, false);
         let (_d, input) = staged_input(&m, false);
         let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
@@ -617,6 +620,7 @@ mod tests {
     /// old unconditional callback.
     #[test]
     fn never_cancelling_scores_everything() {
+        if skip_without_runtime("never_cancelling_scores_everything") { return; }
         let m = class_manifest(4.0, false);
         let (_d, input) = staged_input(&m, false);
         let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
@@ -629,6 +633,7 @@ mod tests {
     /// detail.  Feeding one window at a time gives identical predictions.
     #[test]
     fn batching_does_not_change_the_result() {
+        if skip_without_runtime("batching_does_not_change_the_result") { return; }
         let m = class_manifest(4.0, false);
         let (_d, input) = staged_input(&m, false);
         let run = |batch| {
@@ -646,6 +651,7 @@ mod tests {
     /// shape on each call and returns.  This test fails by timing out if that ever regresses.
     #[test]
     fn a_session_accepts_a_changing_batch_shape() {
+        if skip_without_runtime("a_session_accepts_a_changing_batch_shape") { return; }
         let mut model = OnnxModel::from_bytes(&mean_classifier_bytes(3, 4)).unwrap();
         let mut last = Vec::new();
         for n in [4usize, 1, 7, 2, 1, 5] {
@@ -665,6 +671,7 @@ mod tests {
     /// binds each group's rows to its own named input.
     #[test]
     fn v1_multi_input_graph_gets_one_tensor_per_group() {
+        if skip_without_runtime("v1_multi_input_graph_gets_one_tensor_per_group") { return; }
         let m = class_manifest(4.0, true);
         assert!(m.is_multi_input());
         let (_d, input) = staged_input(&m, true);
@@ -682,6 +689,7 @@ mod tests {
     /// rather than silently reading a different tensor.
     #[test]
     fn unknown_output_name_errors() {
+        if skip_without_runtime("unknown_output_name_errors") { return; }
         let mut m = class_manifest(4.0, false);
         m.output.output_name = "not_a_real_output".into();
         let (_d, input) = staged_input(&m, false);

@@ -17,20 +17,22 @@ fn runtime_lib_name() -> &'static str {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))] { "libonnxruntime.so" }
 }
 
-/// Locate the ONNX Runtime the app should load — **relative to the app itself**, so a
-/// shipped build is self-contained (no system install, no env var, no `pip`).  Search
-/// order: an explicit `ORT_DYLIB_PATH` override; then next to the executable and the
-/// bundle layouts a packaged app uses (`<exe>/`, `<exe>/runtime/`, `<exe>/../lib/`); then
-/// the vendored `runtime/` dir under the app root so `cargo run/test` works with no setup.
+/// Every path [`locate_runtime`] considers, in order — **relative to the app itself**, so a
+/// shipped build is self-contained (no system install, no env var, no `pip`): an explicit
+/// `ORT_DYLIB_PATH` override; then next to the executable and the bundle layouts a packaged
+/// app uses (`<exe>/`, `<exe>/runtime/`, `<exe>/../lib/`); then the vendored `runtime/` dir
+/// under the app root so `cargo run/test` works with no setup.
 ///
-/// The last of those is resolved at run time by [`crate::paths::app_root`], not baked in at
+/// That last one is resolved at run time by [`crate::paths::app_root`], not baked in at
 /// build time: a compile-time path stops existing the moment the project is moved.
-fn locate_runtime() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") {
-        let p = PathBuf::from(p);
-        if p.exists() { return Some(p); }
-    }
+///
+/// Kept separate from the search itself so [`ensure_runtime`] can *name* these in its error.
+/// "Not found" is only actionable if the reader can see where the app actually looked.
+fn runtime_candidates() -> Vec<PathBuf> {
     let name = runtime_lib_name();
+    let mut out: Vec<PathBuf> = Vec::new();
+    // The override names the library file itself; every root below is a directory.
+    if let Some(p) = std::env::var_os("ORT_DYLIB_PATH") { out.push(PathBuf::from(p)); }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -41,21 +43,52 @@ fn locate_runtime() -> Option<PathBuf> {
         }
     }
     roots.push(crate::paths::runtime_dir());        // vendored copy under the app root
-    roots.into_iter().map(|r| r.join(name)).find(|p| p.exists())
+    out.extend(roots.into_iter().map(|r| r.join(name)));
+    out
 }
 
-/// Point `ort` at the app-bundled runtime the first time a model is loaded.  `ort`'s
-/// `load-dynamic` reads `ORT_DYLIB_PATH` lazily, so setting it here (once, before the
-/// first session) is enough; an already-set value is left untouched.
-fn ensure_runtime() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if std::env::var_os("ORT_DYLIB_PATH").is_none() {
-            if let Some(p) = locate_runtime() {
-                std::env::set_var("ORT_DYLIB_PATH", p);
-            }
+/// The first candidate that exists on disk, if any.
+fn locate_runtime() -> Option<PathBuf> {
+    runtime_candidates().into_iter().find(|p| p.exists())
+}
+
+/// Point `ort` at the app-bundled runtime the first time a model is loaded, and fail loudly
+/// when there is none.  `ort`'s `load-dynamic` reads `ORT_DYLIB_PATH` lazily, so setting it
+/// here (once, before the first session) is enough; an already-valid value is left untouched.
+///
+/// **The error branch is the load-bearing half.**  Handed no library to find, `ort` does not
+/// return an error — it blocks, so an inference run hangs with nothing reported at all.  It
+/// runs on a worker thread, which makes that worse rather than better: the UI stays
+/// responsive and the job simply never finishes, which reads as "slow", not "broken".
+/// `runtime/` is gitignored, so *every* fresh clone starts in exactly that state.  Failing
+/// here turns an unbounded hang into one sentence the reader can act on.
+fn ensure_runtime() -> Result<()> {
+    static RESOLVED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let found = RESOLVED.get_or_init(|| {
+        let found = locate_runtime();
+        if let Some(p) = &found {
+            if std::env::var_os("ORT_DYLIB_PATH").is_none() { std::env::set_var("ORT_DYLIB_PATH", p); }
         }
+        found
     });
+    if found.is_some() { return Ok(()); }
+    let tried: String = runtime_candidates().iter().map(|p| format!("\n  {}", p.display())).collect();
+    bail!("ONNX Runtime ({}) not found, so no model can be loaded.  Looked in:{}\n\
+           Install it once with `./runtime/fetch.sh`, or point ORT_DYLIB_PATH at a copy.",
+          runtime_lib_name(), tried);
+}
+
+/// Whether an ONNX Runtime is installed, for tests that need a real session.
+///
+/// They skip themselves rather than fail: the library is gitignored and fetched by
+/// `runtime/fetch.sh`, so a fresh clone has none, and an absent *dependency* is a setup gap
+/// rather than a broken build.  The name is printed so a skip is never silent — a test that
+/// quietly passes without running is worse than one that fails.
+#[cfg(test)]
+pub(crate) fn skip_without_runtime(test: &str) -> bool {
+    if locate_runtime().is_some() { return false; }
+    eprintln!("SKIP {test}: no ONNX Runtime — run ./runtime/fetch.sh to exercise it");
+    true
 }
 
 /// A loaded ONNX model ready to run.
@@ -107,7 +140,7 @@ pub enum Binding<'a> {
 impl OnnxModel {
     /// Load a model from raw ONNX bytes (an in-memory `.onnx`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        ensure_runtime();
+        ensure_runtime()?;
         let session = session_builder()?
             .commit_from_memory(bytes)
             .context("loading ONNX model from memory")?;
@@ -116,7 +149,7 @@ impl OnnxModel {
 
     /// Load a model from an `.onnx` file on disk.
     pub fn from_path(path: &std::path::Path) -> Result<Self> {
-        ensure_runtime();
+        ensure_runtime()?;
         let session = session_builder()?
             .commit_from_file(path)
             .with_context(|| format!("loading ONNX model {}", path.display()))?;
@@ -205,10 +238,21 @@ mod tests {
     use crate::infer::graphs::identity_bytes;
     use crate::infer::{Tensor, TensorData};
 
+    /// The "not found" error prints this list, so it must never be empty: an error naming
+    /// nowhere to look is barely better than the hang it replaced.
+    #[test]
+    fn the_runtime_search_always_names_somewhere_to_look() {
+        let c = runtime_candidates();
+        assert!(!c.is_empty(), "a failure must be able to say where it looked");
+        assert!(c.contains(&crate::paths::runtime_dir().join(runtime_lib_name())),
+                "the vendored runtime/ dir is always a candidate: {c:?}");
+    }
+
     /// The runtime spike: hand-built ONNX loads, reports its I/O, and an Identity model
     /// returns its input tensor unchanged — proving the `ort` runtime + tensor binding.
     #[test]
     fn identity_model_round_trips_a_tensor() {
+        if skip_without_runtime("identity_model_round_trips_a_tensor") { return; }
         let bytes = identity_bytes(&[1, 4]);
         let mut model = OnnxModel::from_bytes(&bytes).expect("load hand-built ONNX");
         assert_eq!(model.input_names(), vec!["x".to_string()]);

@@ -9,6 +9,10 @@ members = ["crates/phasic-core", "crates/phasic-core-wasm"]
 name = "phasic"
 version = "0.1.0"
 edition = "2021"
+# The floor the dependency tree already demands (`ort`, `image` and `libloading` each declare
+# 1.88).  Stated explicitly so an older toolchain fails with "requires rustc 1.88" instead of
+# an inscrutable type error from deep inside a dependency.
+rust-version = "1.88"
 
 [[bin]]
 name = "phasic"
