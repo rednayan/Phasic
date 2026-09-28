@@ -8,10 +8,13 @@ description: How Phasic's results are verified — conformance oracles, round-tr
 Analysis software is only useful if its numbers can be trusted. This chapter documents what
 is verified, how, and — as importantly — what is not.
 
-Phasic's test suite currently runs **581 tests**, covering the pure signal layers, the
-readers and writers, and a format conformance suite. Tests are expected to pass on a fresh
-checkout with no setup; those needing the optional ONNX runtime skip themselves with a
-printed reason rather than failing.
+Phasic's test suite currently runs **587 tests** with every feature enabled, covering the pure
+signal layers, the readers and writers, model inference, and a format conformance suite. A
+plain `cargo test` runs 481 of them; the rest belong to model inference, which is behind the
+`onnx` feature and needs `cargo test --features onnx`.
+
+Tests are expected to pass on a fresh checkout with no setup; those needing the ONNX Runtime
+library skip themselves with a printed reason rather than failing.
 
 ## Four kinds of verification
 

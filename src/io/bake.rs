@@ -160,6 +160,7 @@ mod tests {
 
     /// The `io → infer` seam: a baked export borrows into the tensorizer and produces a
     /// tensor, with `Applied` telling it what `bake` already did (here: nothing).
+    #[cfg(feature = "onnx")]
     #[test]
     fn baked_export_tensorizes_through_channel_refs() {
         use crate::infer::{manifest::*, tensorize::Applied, tensorize, Recording};

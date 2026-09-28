@@ -9,6 +9,9 @@ Model inference needs the ONNX Runtime shared library. Phasic loads it **from be
 executable** rather than from a system installation, so a packaged build is self-contained:
 no system install, no `pip`, no environment variable.
 
+**This page applies only to a build with the `onnx` feature**, which is off by default. A
+plain `cargo run` contains no inference and never looks for the runtime.
+
 Whether you have to do anything depends on the platform.
 
 ## Linux — once

@@ -35,15 +35,13 @@ pub mod sleep;
 #[cfg(test)]
 pub(crate) mod graphs;
 
-/// In-app ONNX inference (behind the `onnx` cargo feature) — loads a model and runs a
-/// [`Tensor`] through it.  Feature-gated so the pure primitives above (and their tests)
-/// build with no `ort` / ONNX Runtime dependency.
-#[cfg(feature = "onnx")]
+/// The ONNX Runtime boundary — loads a model and runs a [`Tensor`] through it. All `ort`
+/// linkage lives here, so the modules above stay free of it even though the whole of `infer`
+/// is now behind the `onnx` feature.
 pub mod onnx;
 
-/// Drives a compiled [`ModelInput`] through a loaded model and decodes the result.
-/// Feature-gated with [`onnx`] — it is the only other module that touches the runtime.
-#[cfg(feature = "onnx")]
+/// Drives a compiled [`ModelInput`] through a loaded model and decodes the result. The only
+/// other module that touches the runtime.
 pub mod runner;
 
 pub use manifest::{ModelManifest, MANIFEST_VERSION};

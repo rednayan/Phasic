@@ -29,7 +29,7 @@ The last two appear only when a recording is loaded.
 | **Annotations** | Show the annotation list | Annotations have finished parsing |
 | **Annotate mode** | Click or drag on the plot to create markers | Annotations ready |
 | **Crop mode** | Drag on the plot to select a region to keep | A file is open |
-| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open |
+| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
 | **+ View** | Open an analysis pane | A file is open |
 | **Undo** / **Redo** | Step through the edit history | There is something to undo or redo |
 | **Export** | Write the recording with edits applied | A file is open |

@@ -42,18 +42,22 @@ lsl = ["dep:labstream"]
 #   cargo run --features lsl,audio
 audio = ["dep:cpal"]
 
-# In-app model inference (model-inference-plan).  Pulls the `ort` crate (a safe wrapper
-# over ONNX Runtime).  Only the runtime FFI in `infer/{onnx,runner}.rs` is gated; the pure
-# `infer/` manifest / tensorizer / decode layers and their tests compile without it.
-# How the native runtime is obtained differs per platform — see `[dependencies]` below.
+# In-app model inference (model-inference-plan) — the **whole** feature, not just its runtime:
+# the `infer/` module (manifest, tensorizer, windowing, decode, the ONNX runtime), the
+# Inference pane, the Run-model toolbar button, the prediction lanes on the plot, and model
+# recents.  Pulls the `ort` crate (a safe wrapper over ONNX Runtime); how the native runtime is
+# obtained differs per platform — see `[dependencies]` below.  Run with:
+#   cargo run --features onnx
+#
+# Gating all of it rather than only the FFI means a default build carries no model code at all,
+# and nothing in the interface hints at a capability that is not there. The cost is that the
+# pure `infer/` tests (~100 of them) only run with the feature on:
+#   cargo test --features onnx
 onnx = ["dep:ort"]
 
-# On by default: the runtime is *dlopen'd*, not linked, so this costs no build-time native
-# dependency — only the `ort` Rust crate — and a missing `libonnxruntime.so` is reported
-# clearly at model-load time rather than breaking the build.  Without it the inference pane
-# has no run path at all, so the feature would be invisible in a normal `cargo run`.
-# `cargo build --no-default-features` still gives a completely ort-free binary.
-default = ["onnx"]
+# Off by default: models are an optional capability of a viewer/editor, and each one carries
+# its own licence (some non-commercial) that a default build should not be the first to raise.
+default = []
 
 [dependencies]
 # The extraction target (web-plan Phase 1).  Wired up while still empty so 1.0 proves the app
@@ -122,6 +126,11 @@ ort = { version = "=2.0.0-rc.12", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
+
+# Runs a model end to end outside the app, so it needs the inference feature to exist at all.
+[[example]]
+name = "sleepfm_run"
+required-features = ["onnx"]
 
 # Perf-program microbenchmarks (Phase 6).  `harness = false` hands the binary to
 # criterion's own runner.  Run with: cargo bench

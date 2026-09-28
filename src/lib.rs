@@ -9,6 +9,9 @@ pub mod asr;
 pub mod data;
 pub mod dsp;
 pub mod ica;
+// Model inference, as a whole — see the `onnx` feature in Cargo.toml. A default build carries
+// none of it.
+#[cfg(feature = "onnx")]
 pub mod infer;
 pub mod interp;
 pub mod io;

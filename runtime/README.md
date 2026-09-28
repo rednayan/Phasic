@@ -1,6 +1,7 @@
 # Bundled ONNX Runtime
 
-Model inference (the `onnx` feature, on by default) needs the ONNX Runtime shared library.
+Model inference (the `onnx` feature, off by default — build with `--features onnx`) needs the
+ONNX Runtime shared library.
 The app is built to be **standalone**: it loads the runtime **from beside its own
 executable** — no system install, no `pip`, no environment variable.
 

@@ -8,7 +8,7 @@ description: Loading a model, checking it against the recording, running it, and
 ```
 Tab:        ◈ file name
 Opened by:  the Run model button
-Requires:   `onnx` feature (on by default) + the ONNX runtime
+Requires:   `onnx` feature (off by default) + the ONNX runtime
 Applies to: whatever the model's contract requires
 ```
 
@@ -78,12 +78,13 @@ so.
 
 ## Without the ONNX feature
 
-The pane still opens and renders. What disappears is the ability to run:
+**The pane does not exist.** A default build has no Inference pane, no **Run model** button in
+the toolbar, and no prediction lanes on the plot. Build with the feature to get them:
 
-```
-Built without ONNX support — rebuild with the `onnx` feature.
+```sh
+cargo run --features onnx
 ```
 
-The feature is on by default, so this applies only to a deliberately reduced build. A build
-*with* the feature but **without the runtime library** is a different case — see
+A build *with* the feature but **without the runtime library** is a different case: the pane is
+present, and loading a model reports that the runtime is missing — see
 [the ONNX runtime](../installation/onnx-runtime.md).

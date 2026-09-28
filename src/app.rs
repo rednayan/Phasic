@@ -16,6 +16,7 @@ mod loader;
 mod panes;
 mod recipe_view;
 mod spectrogram_view;
+#[cfg(feature = "onnx")]
 mod infer_view;
 mod spectrum_view;
 mod spawn;
@@ -29,6 +30,7 @@ pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
 pub(crate) use live::{LiveSession, XdfPick, XdfScan};
+#[cfg(feature = "onnx")]
 pub(crate) use infer_view::{DocPredictions, InferView, PendingInfer};
 pub(crate) use panes::Pane;
 pub(crate) use recipe_view::RecipeView;
@@ -114,6 +116,10 @@ const SIDEBAR_KEY: &str = "sidebar_collapsed";
 /// Storage key for the persisted theme preference ("auto" / "light" / "dark").
 const THEME_KEY: &str = "theme_mode";
 /// Storage key for the persisted recent model manifests (newline-separated paths).
+///
+/// A build without the `onnx` feature neither reads nor writes it, so a user switching between
+/// builds keeps their recents rather than having one build clear the other's.
+#[cfg(feature = "onnx")]
 const MODEL_RECENT_KEY: &str = "recent_models";
 
 pub(crate) enum LoadMsg {
@@ -420,6 +426,7 @@ impl eframe::App for App {
             if self.sidebar_collapsed { "1" } else { "0" }.to_string(),
         );
         storage.set_string(THEME_KEY, self.theme_mode.as_key().to_string());
+        #[cfg(feature = "onnx")]
         storage.set_string(MODEL_RECENT_KEY, infer_view::recents_blob());
     }
 
@@ -823,6 +830,7 @@ impl App {
         let fi = self.focus_info();
         // "Re-run last" is offered only when the focused document already has a model loaded
         // on an inference pane and a finite file to score.
+        #[cfg(feature = "onnx")]
         let infer_ready = self.focused_doc_id().is_some_and(|id| {
             let scoreable = self.documents.iter().find(|d| d.id == id)
                 .is_some_and(|d| d.source.is_some() && !d.is_live());
@@ -844,6 +852,7 @@ impl App {
                 in_session: self.focused_multi_session().is_some(),
                 session_live: self.focused_multi_session().is_some_and(|sid| self.session_is_live(sid)),
                 eeg_present: fi.eeg,
+                #[cfg(feature = "onnx")]
                 infer_ready,
                 recent: &self.recent,
                 theme_mode: self.theme_mode,
@@ -947,6 +956,7 @@ impl App {
                 self.add_recipe_pane(id);
             }
         }
+        #[cfg(feature = "onnx")]
         if cmd.open_infer {
             if let Some(id) = self.focused_doc_id() {
                 self.add_infer_pane(id);
@@ -954,12 +964,14 @@ impl App {
         }
         // Toolbar quick actions: open/focus the pane, then hand it a pending action to run on
         // its next frame — where it has the egui context and the document it needs.
+        #[cfg(feature = "onnx")]
         if cmd.infer_load_model {
             if let Some(id) = self.focused_doc_id() {
                 self.add_infer_pane(id);
                 if let Some(v) = self.infer_view_mut(id) { v.pending = Some(PendingInfer::PickModel); }
             }
         }
+        #[cfg(feature = "onnx")]
         if cmd.infer_rerun {
             if let Some(id) = self.focused_doc_id() {
                 self.add_infer_pane(id);

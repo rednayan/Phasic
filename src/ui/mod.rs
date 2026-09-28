@@ -156,11 +156,14 @@ pub struct AppCmd {
     pub open_recipe: bool,
     /// Open a model-inference pane (score this recording with a model) for the
     /// focused document.
+    #[cfg(feature = "onnx")]
     pub open_infer: bool,
     /// Open the inference pane and immediately prompt for a model (toolbar "Load model…").
+    #[cfg(feature = "onnx")]
     pub infer_load_model: bool,
     /// Open the inference pane and re-run the loaded model on the focused document
     /// (toolbar "Re-run last").
+    #[cfg(feature = "onnx")]
     pub infer_rerun: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,

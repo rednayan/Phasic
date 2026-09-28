@@ -23,6 +23,7 @@ pub mod xdf;
 /// `montage` — but borrowing its channels as inference input pulls in `infer`, which is
 /// app-only.  A local trait implemented for a foreign type keeps that edge on this side of the
 /// crate boundary without making `phasic-core` know inference exists.
+#[cfg(feature = "onnx")]
 pub trait ChannelRefs {
     /// Borrow these channels as the pure inference layer's input.
     ///
@@ -32,6 +33,7 @@ pub trait ChannelRefs {
     fn channel_refs(&self) -> Vec<crate::infer::ChannelRef<'_>>;
 }
 
+#[cfg(feature = "onnx")]
 impl ChannelRefs for ExportData {
     fn channel_refs(&self) -> Vec<crate::infer::ChannelRef<'_>> {
         self.channels.iter().map(|ch| crate::infer::ChannelRef {

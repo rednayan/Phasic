@@ -406,6 +406,7 @@ impl super::App {
         if let Some(v) = storage.get_string(super::THEME_KEY) {
             self.theme_mode = crate::ui::theme::ThemeMode::from_key(&v);
         }
+        #[cfg(feature = "onnx")]
         if let Some(v) = storage.get_string(super::MODEL_RECENT_KEY) {
             super::infer_view::load_recents(&v);
         }

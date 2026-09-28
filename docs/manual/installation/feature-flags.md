@@ -13,7 +13,7 @@ reference block.
 
 | Flag | Default | Adds | Cost of enabling |
 |------|---------|------|------------------|
-| `onnx` | **on** | Model inference — loading ONNX graphs and scoring recordings | Pulls the `ort` crate. On Linux also needs a [runtime library fetched once](onnx-runtime.md) |
+| `onnx` | off | Model inference — the Inference pane, the **Run model** button, prediction lanes on the plot | Pulls the `ort` crate. On Linux also needs a [runtime library fetched once](onnx-runtime.md) |
 | `lsl` | off | Live stream ingest over Lab Streaming Layer | Pulls `labstream`, a pure-Rust LSL stack. Opens UDP multicast and TCP sockets at run time |
 | `audio` | off | Playback of an incoming audio stream through the speakers | Pulls `cpal`, which **links the system audio library at build time** — ALSA on Linux, CoreAudio or WASAPI elsewhere |
 | `dev-profiler` | off | A developer performance overlay, toggled with **F12**, with allocation counters | Installs a counting global allocator. Not intended for normal use |
@@ -21,11 +21,15 @@ reference block.
 ## Enabling features
 
 ```sh
+cargo run --features onnx                # model inference
 cargo run --features lsl                 # live streaming
 cargo run --features lsl,audio           # live streaming with audio monitoring
 cargo run --features dev-profiler        # performance overlay
-cargo build --no-default-features        # no inference; a completely ort-free binary
+cargo run --features onnx,lsl            # flags combine
 ```
+
+**Every flag is off by default.** A plain `cargo run` is a viewer and editor with no network
+sockets, no system audio dependency and no model code.
 
 ## Why these are optional
 
@@ -34,15 +38,28 @@ sockets. `audio` links a system library and is the only flag that introduces a b
 system dependency. `dev-profiler` replaces the allocator. Leaving them off keeps a default
 build self-contained and quiet.
 
-`onnx` is the exception and is **on by default**: the runtime is loaded dynamically rather
-than linked, so the feature costs no build-time system dependency, and a missing runtime is
-reported clearly when a model is loaded rather than breaking the build. Without it the
-inference pane would have no way to run anything, making the feature invisible in a normal
-build.
+`onnx` gates model inference **as a whole** — not only its runtime. A build without it has no
+Inference pane, no **Run model** button, no prediction lanes on the plot and no model code at
+all. Nothing in the interface points at a capability the build does not have: the controls are
+absent, not greyed out.
+
+It is optional for a reason beyond size. Every model carries its own licence, and some are
+restricted — [SleepFM](../models/zoo.md) is non-commercial only. A default build should not be
+the first thing to raise that question.
 
 ## Testing with features off
 
-The pure layers behind each flag compile and test without it. Only the transport or runtime
-boundary is gated — the LSL ring buffer, the inference manifest and tensorizer, and their
-tests build either way. `cargo test` therefore covers those layers regardless of which
-features are enabled.
+For `lsl` and `audio`, only the transport is gated: the LSL ring buffer, source and spooler and
+their tests build either way, so plain `cargo test` covers them.
+
+**`onnx` is different.** Because it gates the whole inference layer, the manifest, tensorizer
+and decoding tests — about a hundred — only run with it on:
+
+```sh
+cargo test                     # everything except inference
+cargo test --features onnx     # the full suite
+```
+
+Tests that also need the ONNX Runtime *library* skip themselves with a printed reason when it
+is absent, so `--features onnx` on a machine that has not run `runtime/fetch.sh` still reports a
+clean run.

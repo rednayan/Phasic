@@ -37,7 +37,7 @@ recording is EEG. Every page in this manual states what its operation applies to
 - **Analyses** with Welch PSD, spectrograms, event-related potentials and 2D/3D scalp
   topographies
 - **Runs models** — ONNX graphs described by a manifest, scoring a recording and drawing
-  predictions in the app
+  predictions in the app. An optional feature, off by default
 - **Ingests live streams** over Lab Streaming Layer, with audio monitoring and XDF recording
 - **Exports** to BDF and XDF, applying the edit chain, and batch-processes whole datasets
   through saved recipes

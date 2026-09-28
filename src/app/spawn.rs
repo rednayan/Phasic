@@ -17,7 +17,9 @@
 //! The `App` methods live in an `impl` block here rather than in `app.rs`; `App`'s fields
 //! are private to the parent module, which a child module can still see.
 
-use super::{App, DocId, ErpView, IcaView, InferView, Pane, PlotView, RecipeView};
+use super::{App, DocId, ErpView, IcaView, Pane, PlotView, RecipeView};
+#[cfg(feature = "onnx")]
+use super::InferView;
 use super::{SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 use egui_tiles::Tile;
 
@@ -109,9 +111,9 @@ impl App {
                                 || Pane::Recipe(RecipeView::new(doc_id)));
     }
 
-    /// Open (or focus) the model-inference pane for a document.
     /// The inference pane's view for `doc_id`, if one is open — so a toolbar quick action can
     /// hand it a [`PendingInfer`] to act on next frame.
+    #[cfg(feature = "onnx")]
     pub(super) fn infer_view_mut(&mut self, doc_id: DocId) -> Option<&mut InferView> {
         let tid = self.tree.tiles.iter().find_map(|(id, t)| match t {
             Tile::Pane(Pane::Infer(v)) if v.doc == doc_id => Some(*id),
@@ -123,6 +125,8 @@ impl App {
         }
     }
 
+    /// Open (or focus) the model-inference pane for a document.
+    #[cfg(feature = "onnx")]
     pub(crate) fn add_infer_pane(&mut self, doc_id: DocId) {
         self.open_or_focus_pane(|p| matches!(p, Pane::Infer(v) if v.doc == doc_id),
                                 || Pane::Infer(InferView::new(doc_id)));

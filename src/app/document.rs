@@ -56,6 +56,7 @@ pub(crate) struct Document {
     /// Model predictions over this recording, drawn as a track under the traces.  A
     /// *derived result* like `overview`, not an edit — it is produced by running a model,
     /// not authored by the user, so it lives here rather than in `Edits`.
+    #[cfg(feature = "onnx")]
     pub(crate) predictions: Option<super::DocPredictions>,
     /// A moment some pane asked every view of this document to show — set by clicking an
     /// epoch in the inference result, consumed by each `PlotView` on its next update.
@@ -217,6 +218,7 @@ pub(crate) struct Document {
 ///
 /// Holds owned names so it can outlive the borrow of the document — the inference pane caches
 /// one and recompiles against it whenever the edit chain changes.
+#[cfg(feature = "onnx")]
 pub(crate) struct DryChannels {
     pub(crate) names:     Vec<String>,
     pub(crate) kinds:     Vec<crate::signal::ChannelKind>,
@@ -227,6 +229,7 @@ pub(crate) struct DryChannels {
     pub(crate) resampled: bool,
 }
 
+#[cfg(feature = "onnx")]
 impl DryChannels {
     /// Borrow this as a [`Recording`](crate::infer::Recording) for
     /// [`compile`](crate::infer::ModelManifest::compile).  The refs carry **no samples**;
@@ -336,6 +339,7 @@ impl Document {
             group_ema:      Vec::new(),
             ch_meta:        Vec::new(),
             ch_kinds_sig:   0,
+            #[cfg(feature = "onnx")]
             predictions: None,
             seek_request: None,
             live_scale_auto: true,
@@ -600,6 +604,7 @@ impl Document {
     /// off [`Self::export_plan`], and mirrors `ExportData::apply_montage` in giving every
     /// derived channel the first source channel's kind.  A test in `io::bake` holds the two
     /// together.
+    #[cfg(feature = "onnx")]
     pub(crate) fn dry_channels(&self) -> Option<DryChannels> {
         let plan   = self.export_plan()?;
         let source = &plan.source;
@@ -634,6 +639,7 @@ impl Document {
 
     /// Resolved kind of source channel `i`, falling back to the default for a document whose
     /// channels never needed resolving (a plain-EEG file leaves `ch_meta` empty).
+    #[cfg(feature = "onnx")]
     fn kind_at(&self, i: usize) -> crate::signal::ChannelKind {
         self.ch_meta.get(i).map(|m| m.kind).unwrap_or_default()
     }

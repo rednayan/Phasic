@@ -20,7 +20,7 @@ independently — and panes for different recordings can sit side by side.
 | [ERP](erp.md) | Averaged response time-locked to an event | no |
 | [ICA](ica.md) | Independent components and artifact rejection | **yes** |
 | [Recipe](recipe.md) | The processing pipeline as a node graph | no |
-| [Inference](inference.md) | Model predictions | no |
+| [Inference](inference.md) | Model predictions — only in a build with the `onnx` feature | no |
 
 Pane tabs are prefixed by type — `◐` topomap, `∿` spectrum, `▦` spectrogram, `⎍` ERP,
 `⧉` ICA, `⚗` recipe, `◈` inference — so a recording's analysis tabs stay distinguishable
@@ -30,7 +30,8 @@ has unsaved edits.
 ## Opening and placement
 
 Plot panes open when you open a recording. Analysis panes open from **+ View** in the
-toolbar; the inference pane has its own **Run model** button.
+toolbar; the inference pane has its own **Run model** button, present only in a build with
+the [`onnx` feature](../installation/feature-flags.md).
 
 Placement differs by kind, deliberately:
 

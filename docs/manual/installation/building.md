@@ -23,16 +23,20 @@ figures reflect the shipped binary rather than a differently-optimised one.
 ## Tests
 
 ```sh
-cargo test --workspace
+cargo test --workspace                   # everything except model inference
+cargo test --workspace --features onnx   # the full suite
 ```
 
 The suite covers the pure signal layers, the readers and writers, and a conformance suite
 that runs the XDF reader against the reference files the wider ecosystem tests against. See
 the correctness chapter for what is verified and how.
 
-Tests needing the ONNX runtime skip themselves with a printed reason when it is absent, so a
-fresh checkout without [the runtime](onnx-runtime.md) still reports a clean run rather than
-failing or hanging.
+**Inference tests need the feature.** Model inference is gated as a whole, so its hundred-odd
+tests only run with `--features onnx`. A plain `cargo test` passing says nothing about them.
+
+Tests that also need the ONNX Runtime *library* skip themselves with a printed reason when it
+is absent, so a fresh checkout without [the runtime](onnx-runtime.md) still reports a clean run
+rather than failing or hanging.
 
 ## Benchmarks
 

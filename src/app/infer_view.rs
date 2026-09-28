@@ -72,8 +72,7 @@ pub(crate) struct DocPredictions {
 }
 
 impl DocPredictions {
-    /// Built by the inference worker, which only exists in a build with a runtime.
-    #[cfg(feature = "onnx")]
+    /// Built by the inference worker.
     pub(crate) fn new(model: String, raw: Predictions, adaptations: Vec<String>,
                       elapsed: std::time::Duration, windows: usize,
                       phase_secs: Option<[Option<f32>; 4]>) -> Self {
@@ -239,7 +238,6 @@ impl Default for Progress {
 
 impl Progress {
     /// Record the phase the worker just entered, at `elapsed_ms` into the run.
-    #[cfg(feature = "onnx")]
     pub(crate) fn set_phase(&self, p: Phase, elapsed_ms: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         self.phase.store(p.as_u8(), Relaxed);
@@ -1331,9 +1329,6 @@ fn detect_events(curve: &[(f64, f64, f32)], thr: f32) -> Vec<Event> {
 /// says why, instead of failing on a worker thread thirty seconds later.
 fn run_blocker(manifest: &Option<ModelManifest>, ctx: &InferContext,
                contract: Option<&ContractState>) -> Option<String> {
-    if !cfg!(feature = "onnx") {
-        return Some("Built without ONNX support — rebuild with the `onnx` feature.".into());
-    }
     if manifest.is_none() { return Some("No model loaded.".into()); }
     if !ctx.can_run       { return Some("This document has no file to score.".into()); }
     match contract {
@@ -2224,10 +2219,6 @@ fn fmt_dur(d: std::time::Duration) -> String {
 ///
 /// The **whole run** happens here, including the model: an ONNX session is perfectly happy
 /// on a worker thread, and keeping it here is what stops a slow model from freezing the UI.
-///
-/// Gated with the runtime: without it there is nothing to spawn, and the pane says so
-/// instead of offering a Run button.
-#[cfg(feature = "onnx")]
 pub(crate) fn spawn_run(
     plan:     super::document::ExportPlan,
     model:    LoadedModel,
@@ -2248,7 +2239,6 @@ pub(crate) fn spawn_run(
 
 /// Bake → tensorize → load → run → decode, off the render thread.  Errors come back as
 /// text because that is all the pane can do with them.
-#[cfg(feature = "onnx")]
 fn run_blocking(
     plan:     super::document::ExportPlan,
     model:    LoadedModel,
@@ -2325,7 +2315,6 @@ fn run_blocking(
 /// Open every graph the manifest needs.  Three sources, because a pipeline's graphs can
 /// come from two places: files named by a v2 manifest relative to itself, or the single
 /// `.onnx` a v1 manifest could not name.
-#[cfg(feature = "onnx")]
 fn load_pipeline(model: &LoadedModel) -> Result<crate::infer::runner::Pipeline, String> {
     use crate::infer::onnx::OnnxModel;
     use crate::infer::runner::Pipeline;

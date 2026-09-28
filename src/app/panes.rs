@@ -12,7 +12,9 @@ use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use crate::ui::theme::RichTextExt;
-use super::{Band, Dim, Document, DocId, ErpView, IcaView, InferView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+#[cfg(feature = "onnx")]
+use super::InferView;
 use crate::recipe::Recipe;
 
 /// A meta action from a recipe pane that acts on the focused document / a file
@@ -100,6 +102,9 @@ pub(crate) enum Pane {
     Erp(ErpView),
     Ica(IcaView),
     Recipe(RecipeView),
+    /// Model inference. The variant does not exist in a build without the `onnx` feature, so
+    /// no code path can construct, route to or title one.
+    #[cfg(feature = "onnx")]
     Infer(InferView),
 }
 
@@ -114,6 +119,7 @@ impl Pane {
             Pane::Erp(v) => v.doc,
             Pane::Ica(v) => v.doc,
             Pane::Recipe(v) => v.doc,
+            #[cfg(feature = "onnx")]
             Pane::Infer(v) => v.doc,
         }
     }
@@ -303,6 +309,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             }
             // Running a model attaches its predictions to the document, so this pane needs
             // mutable access (like the plot and ICA).
+            #[cfg(feature = "onnx")]
             Pane::Infer(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc| render_infer_pane(ui, view, doc)),
         };
@@ -332,6 +339,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // Distinguish a recipe tab likewise.
             Pane::Recipe(_) => format!("⚗ {name}").into(),
             // Distinguish an inference tab likewise.
+            #[cfg(feature = "onnx")]
             Pane::Infer(_) => format!("◈ {name}").into(),
         }
     }
@@ -1015,12 +1023,10 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
     interacted
 }
 
-/// Render the recipe pane: draw the editor against the shared working `recipe`,
-/// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
-/// up to `App` via `meta`.  Returns whether the pane was interacted with.
 /// Bridge between the inference pane and its document: gather the context the view needs,
 /// render it, poll a running job, and store a finished result on the document so the plot
 /// pane can draw it.
+#[cfg(feature = "onnx")]
 fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document) -> bool {
     let egui_ctx = ui.ctx().clone();
 
@@ -1105,32 +1111,32 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
     resp.clicked()
 }
 
-/// Kick off a run for this document, if the build has a runtime at all.
+/// Kick off a run for this document.
+///
+/// There used to be a second arm here for a build without the runtime, which set a "built
+/// without ONNX support" error. It could only be reached from a pane that now does not exist in
+/// such a build, so it is gone rather than kept as unreachable code.
+#[cfg(feature = "onnx")]
 fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
-    #[cfg(feature = "onnx")]
-    {
-        let Some(plan) = doc.export_plan() else {
-            view.error = Some("this document has no file to score".into());
-            return;
-        };
-        let Some(model) = view.model.clone() else {
-            view.error = Some("no model loaded".into());
-            return;
-        };
-        // The whole run — bake, tensorize, load, score — happens on the worker.  The pane
-        // holds only the receiver and the shared progress counters.
-        let progress = std::sync::Arc::new(super::infer_view::Progress::default());
-        let rx = super::infer_view::spawn_run(
-            plan, model, progress.clone(), egui_ctx.clone());
-        view.job = Some(super::infer_view::InferJob { rx, progress });
-    }
-    #[cfg(not(feature = "onnx"))]
-    {
-        let (_, _) = (doc, egui_ctx);
-        view.error = Some("built without ONNX support".into());
-    }
+    let Some(plan) = doc.export_plan() else {
+        view.error = Some("this document has no file to score".into());
+        return;
+    };
+    let Some(model) = view.model.clone() else {
+        view.error = Some("no model loaded".into());
+        return;
+    };
+    // The whole run — bake, tensorize, load, score — happens on the worker.  The pane
+    // holds only the receiver and the shared progress counters.
+    let progress = std::sync::Arc::new(super::infer_view::Progress::default());
+    let rx = super::infer_view::spawn_run(
+        plan, model, progress.clone(), egui_ctx.clone());
+    view.job = Some(super::infer_view::InferJob { rx, progress });
 }
 
+/// Render the recipe pane: draw the editor against the shared working `recipe`,
+/// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
+/// up to `App` via `meta`.  Returns whether the pane was interacted with.
 fn render_recipe(
     ui:      &mut egui::Ui,
     view:    &mut RecipeView,
@@ -1478,19 +1484,28 @@ fn render_pane(
         // Model predictions as timeline bars.  `merge_runs` collapses consecutive
         // same-class windows first, so a 10-hour night is a handful of bouts rather than
         // thousands of abutting one-window rectangles.
-        let pred_spans: Vec<ui::plot::PredSpan> = doc.predictions.as_ref()
-            .map(|p| p.spans.iter().map(|(span, label)| ui::plot::PredSpan {
-                start_s: span.start_s, end_s: span.end_s, class: span.class, label,
-            }).collect())
-            .unwrap_or_default();
-        // A detector's lane draws the probability instead; built from the *unmerged* windows,
-        // so it survives the `merge_runs` above rather than being collapsed by it.
-        let pred_points: Vec<(f64, f64, f32)> = doc.predictions.as_ref()
-            .and_then(|p| p.track_class.map(|c| p.raw.class_curve(c)))
-            .unwrap_or_default();
-        let pred_curve = doc.predictions.as_ref().and_then(|p| p.track_class)
-            .map(|class| ui::plot::PredCurve { points: &pred_points, class });
-        let pred_label = doc.predictions.as_ref().map(|p| p.lane_label()).unwrap_or_default();
+        //
+        // Without the `onnx` feature there are never any, and the lanes stay empty — the plot's
+        // drawing code already treats "no predictions" as "no track", so nothing else changes.
+        #[cfg(feature = "onnx")]
+        let (pred_spans, pred_points, pred_track, pred_label) = {
+            let p = doc.predictions.as_ref();
+            let spans: Vec<ui::plot::PredSpan> = p
+                .map(|p| p.spans.iter().map(|(span, label)| ui::plot::PredSpan {
+                    start_s: span.start_s, end_s: span.end_s, class: span.class, label,
+                }).collect())
+                .unwrap_or_default();
+            // A detector's lane draws the probability instead; built from the *unmerged*
+            // windows, so it survives the `merge_runs` above rather than being collapsed by it.
+            let points: Vec<(f64, f64, f32)> = p
+                .and_then(|p| p.track_class.map(|c| p.raw.class_curve(c)))
+                .unwrap_or_default();
+            (spans, points, p.and_then(|p| p.track_class), p.map(|p| p.lane_label()).unwrap_or_default())
+        };
+        #[cfg(not(feature = "onnx"))]
+        let (pred_spans, pred_points, pred_track, pred_label): (Vec<ui::plot::PredSpan>, Vec<(f64, f64, f32)>, Option<usize>, String)
+            = Default::default();
+        let pred_curve = pred_track.map(|class| ui::plot::PredCurve { points: &pred_points, class });
 
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
@@ -2057,7 +2072,8 @@ mod tests {
     #[test]
     fn only_the_plot_and_recipe_panes_withhold_a_load_error() {
         let d: DocId = 0;
-        let cases: [(&str, Pane, bool); 8] = [
+        #[allow(unused_mut)]
+        let mut cases: Vec<(&str, Pane, bool)> = vec![
             // Renders the error itself, inside its own chrome.
             ("Plot", Pane::Plot(PlotView::new(d)), false),
             // Document-independent: it edits the shared recipe and works beside a failed file.
@@ -2067,8 +2083,9 @@ mod tests {
             ("Spectrogram", Pane::Spectrogram(SpectrogramView::new(d)), true),
             ("Erp", Pane::Erp(ErpView::new(d)), true),
             ("Ica", Pane::Ica(IcaView::new(d)), true),
-            ("Infer", Pane::Infer(InferView::new(d)), true),
         ];
+        #[cfg(feature = "onnx")]
+        cases.push(("Infer", Pane::Infer(InferView::new(d)), true));
         for (name, pane, want) in &cases {
             assert_eq!(pane.shows_load_error(), *want,
                        "the {name} pane should {} a failed load",

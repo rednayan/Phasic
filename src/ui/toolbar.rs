@@ -37,6 +37,7 @@ pub struct ToolbarState<'a> {
     pub eeg_present: bool,
     /// Whether the focused document already has a model loaded on an inference pane and a
     /// scoreable file — gates the "Re-run last" quick action.
+    #[cfg(feature = "onnx")]
     pub infer_ready: bool,
     /// Most-recently-opened file paths (newest first) for the recent menu.
     pub recent:     &'a [PathBuf],
@@ -252,6 +253,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         // quick actions (load a model / re-run) without it.  This group sits in
                         // the toolbar's right-to-left flow, so the caret is added *first* to
                         // land on the right, with the label to its left.
+                        //
+                        // Absent entirely without the `onnx` feature — not greyed out. A disabled
+                        // button would advertise a capability the build does not have.
+                        #[cfg(feature = "onnx")]
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.menu_button(icon::CARET_DOWN, |ui| {
@@ -287,7 +292,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_infer = true;
                             }
                         });
-
+                        #[cfg(feature = "onnx")]
                         ui.separator();
 
                         // Crop mode — an on-plot interaction mode (drag to select).

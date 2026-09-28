@@ -32,8 +32,20 @@ that is worth reporting as a bug rather than waiting.
 The pane shows `Error: <message>` in place of its content, and the file's name turns red in
 the inspector's **FILES** list. The red name says *which* recording failed; the pane says why.
 
-A supporting sign: the toolbar goes quiet for a failed document. If Export, Undo, **+ View**
-and **Run model** have all disappeared while a recording is open, that recording did not load.
+A supporting sign: the toolbar goes quiet for a failed document. If Export, Undo and **+ View**
+have all disappeared while a recording is open, that recording did not load.
+
+## There is no Run model button
+
+Model inference is an optional feature and is **off by default**. A default build has no
+Inference pane, no **Run model** button and no prediction lanes. Build with it:
+
+```sh
+cargo run --features onnx
+```
+
+On Linux the feature also needs the runtime library once — see
+[the ONNX runtime](../installation/onnx-runtime.md).
 
 ## An analysis pane asks me to open a plot pane
 
