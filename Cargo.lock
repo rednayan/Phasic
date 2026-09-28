@@ -2178,9 +2178,9 @@ dependencies = [
 
 [[package]]
 name = "labstream"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6771ce7d03caaaaa89b2510b6a36c5e4aff7119871dabc986b5c9f79fb830746"
+checksum = "11bfa2e5b273b50cc37c03c158e7da15d73ff06cf2f068cfacfbcf8c985b175a"
 dependencies = [
  "labstream-net",
  "labstream-wire",
@@ -2188,9 +2188,9 @@ dependencies = [
 
 [[package]]
 name = "labstream-net"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d54e009a76464fc68f0f3e404bcd8d3ebbbea044230a2abf51d1d4bd425cbce"
+checksum = "db4e666b23d6e1ba601f0b755203b1ff1df2eb5cb185019e1712b8ea186c34e2"
 dependencies = [
  "labstream-proto",
  "labstream-time",
@@ -2201,24 +2201,24 @@ dependencies = [
 
 [[package]]
 name = "labstream-proto"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c72d5795919bf5b4b6b788be8256f62b6a1ee56234fae8bb91b792a15905956"
+checksum = "1de62cf43715119c7426315e61d54fd18f3b31677e27f809e6bd3fe99515a72f"
 dependencies = [
  "labstream-wire",
 ]
 
 [[package]]
 name = "labstream-time"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d08774edb0f4cfd3c0053d128aa6c480fcb214e91b50a000ba2a622d1ba1acbf"
+checksum = "15ec77560db095fc428025755b3ee351b9da8c59704f4382b2119db7cc89cf03"
 
 [[package]]
 name = "labstream-wire"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1886efdb22d913a5de78b9af1a740625c036f2d66f7966bdc5eef964f3980300"
+checksum = "c144a76b359144310aa7dcaafbaff962b9e121d3f1a20d2acfd14b56ab706479"
 
 [[package]]
 name = "libc"
@@ -3927,12 +3927,12 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.5.10"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
