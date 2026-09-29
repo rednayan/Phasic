@@ -383,9 +383,20 @@ impl BdfReader {
     /// whole decode path already go through.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).context("opening BDF file")?;
+        Self::from_file(file)
+    }
+
+    /// Open an already-open file, mapping it exactly as [`open`](Self::open) does.  For hosts
+    /// that hand over a file rather than a path — Android's document picker gives a descriptor
+    /// whose path, where there is one, the app is not permitted to reopen.  Reads from the
+    /// start of the file whatever the descriptor's current offset.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(mut file: File) -> Result<Self> {
+        use std::io::Seek;
         let t0 = Instant::now();
 
-        let file = File::open(path).context("opening BDF file")?;
+        file.rewind().context("seeking to the start of the BDF file")?;
         let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
 
         let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -974,6 +985,30 @@ mod edf_tests {
         let n = SignalSource::n_samples(&from_mem);
         assert_eq!(from_mem.read_raw(0, n), from_file.read_raw(0, n), "decoded samples differ");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A handed-over file opens the same as a path, even when its read offset has already
+    /// moved — a descriptor from another owner (Android's document picker) can arrive anywhere.
+    #[test]
+    fn from_file_ignores_the_current_offset() {
+        use crate::io::SignalSource;
+        use std::io::Read;
+        let bytes = tiny_edf();
+        let path = std::env::temp_dir().join(format!("phasic_fromfile_test_{}.edf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let by_path = BdfReader::open(&path).expect("open by path");
+        let mut file = File::open(&path).unwrap();
+        file.read_exact(&mut [0u8; 100]).unwrap();
+        let by_file = BdfReader::from_file(file).expect("open a moved file");
+
+        assert_eq!(by_path.meta.channel_names, by_file.meta.channel_names);
+        assert_eq!(by_path.n_records,          by_file.n_records);
+        let n = SignalSource::n_samples(&by_path);
+        assert_eq!(by_path.read_raw(0, n), by_file.read_raw(0, n), "decoded samples differ");
+
+        drop((by_path, by_file));
         let _ = std::fs::remove_file(&path);
     }
 
