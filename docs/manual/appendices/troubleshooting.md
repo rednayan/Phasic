@@ -115,8 +115,14 @@ The error lists every location searched. See [the ONNX runtime](../installation/
 
 ## Undo does not respond to Ctrl+Z
 
-**`Ctrl+Z` is not bound.** Undo and redo exist only as toolbar buttons. See
-[shortcuts](../interface/shortcuts.md#what-is-not-bound).
+`Ctrl+Z` (macOS `⌘Z`) undoes the last edit. If nothing happens, check these:
+
+- **A text field has focus.** The keys then undo your typing in that field. Click outside the
+  field, then press the keys again.
+- **No pane is focused.** Undo acts on the document of the focused pane. Click a pane first.
+- **There is nothing to undo.** The toolbar Undo button is grey when there is nothing to undo.
+
+See [shortcuts](../interface/shortcuts.md#keyboard).
 
 ## Bad-channel detection produces nothing
 

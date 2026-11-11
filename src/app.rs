@@ -1651,6 +1651,15 @@ impl App {
         if ctx.wants_keyboard_input() {
             return;
         }
+        // Undo / redo go through the toolbar's command path.  This runs after the panes
+        // have drawn, so ask for a frame to show the result.
+        use crate::ui::shortcuts::{history_from_event, History};
+        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+        let history = ctx.input(|i| i.events.iter().find_map(|e| history_from_event(e, mac)));
+        if let Some(h) = history {
+            self.apply_toolbar_cmd(AppCmd { undo: h == History::Undo, redo: h == History::Redo, ..Default::default() });
+            ctx.request_repaint();
+        }
         let (amp_up, amp_down, delete, save) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),

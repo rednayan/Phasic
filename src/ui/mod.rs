@@ -19,6 +19,7 @@ pub mod plotnav;
 pub mod preprocess;
 pub mod recipe;
 pub mod scalp;
+pub mod shortcuts;
 pub mod side_panel;
 pub mod spectrogram;
 pub mod spectrum;

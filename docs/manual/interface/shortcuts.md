@@ -7,10 +7,12 @@ description: Every binding, and an honest account of what is not bound.
 
 ## Keyboard
 
-Phasic binds **five keys**. This is the complete list.
+Phasic binds **seven actions**. This is the complete list.
 
 | Key | Action | Condition |
 |---|---|---|
+| `Ctrl+Z` · macOS `⌘Z` | Undo | A pane is focused |
+| `Ctrl+Y` or `Ctrl+Shift+Z` · macOS `⌘⇧Z` | Redo | A pane is focused |
 | `+` / `=` | Increase trace amplitude | A plot pane is focused |
 | `-` | Decrease trace amplitude | A plot pane is focused |
 | `Delete` | Delete the selected annotation | **Annotate mode only** |
@@ -19,14 +21,16 @@ Phasic binds **five keys**. This is the complete list.
 
 All except `F12` are suppressed while a text field has focus.
 
+Undo and redo apply to the document of the focused pane, the same as the toolbar buttons. Any
+pane type counts. One press is one step: holding the keys down does not repeat. `⌘Y` does
+not redo on macOS.
+
+**In a text field, the undo keys undo your typing, not the document.** Click outside the
+field first to undo a document edit.
+
 ### What is not bound
 
-Stated explicitly so you do not hunt for them:
-
-**There is no `Ctrl+Z` or `Ctrl+Y`.** Undo and redo exist **only as toolbar buttons**. This
-is the most commonly missed binding in Phasic.
-
-Also unbound: opening a file, closing a pane or file, toggling either side panel, switching
+Stated explicitly so you do not hunt for them. These have no key: opening a file, closing a pane or file, toggling either side panel, switching
 theme, moving between panes or tabs, zooming or panning the time axis, scrolling channels,
 switching between annotate and crop modes, and deleting a crop region.
 
