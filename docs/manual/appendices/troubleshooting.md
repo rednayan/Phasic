@@ -103,6 +103,24 @@ normalised, so `EEG C3-M2` satisfies `C3`, but an entirely different naming sche
 A **live** recording has no fixed channel set to compile against, so inference is unavailable
 until the session is stopped.
 
+## Get models fails
+
+The window names the step that failed:
+
+- **Getting conversion tools** — no usable `uv`. On Windows install it from
+  <https://docs.astral.sh/uv/>; elsewhere check the network, since Phasic downloads it.
+- **Downloading from the authors** — the network, a proxy, or GitHub is unreachable. Try again;
+  nothing was installed.
+- **Verifying files** — a file did not match its pinned hash. The download is deleted so the
+  next attempt fetches it fresh. If it fails again, the authors' files have changed and Phasic
+  needs an updated recipe.
+- **Converting and checking accuracy** — the message includes the converter's last lines. "Did
+  not reproduce the original" means the parity check failed and the model was deliberately not
+  installed. "Is the disk full?" means a file could not be written: the first install needs
+  about 1.4 GB.
+
+On a computer without internet access, convert elsewhere and use **Import converted folder…**.
+
 ## Model inference fails with "ONNX Runtime not found"
 
 On Linux the runtime is fetched once:

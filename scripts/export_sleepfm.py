@@ -89,6 +89,33 @@ TOKENS_PER_CHUNK = 60  # 300 s / 5 s — one embedding (and one prediction) per 
 # below run the exported graph at other counts to keep that honest.
 TRACE_CHANNELS = 5
 
+# ── Headless mode (model-installer-plan Phase 1) ──
+# The app runs this script unattended and reads two things back: JSON-lines progress on
+# stdout, and the exit status.  Distinct codes let it say *which* thing went wrong in plain
+# words instead of dumping a traceback on the user.
+EXIT_CHECKOUT = 2   # not a usable upstream checkout, or its modules failed to import
+EXIT_PARITY   = 3   # the export does not reproduce PyTorch — never install that
+EXIT_IO       = 4   # could not read inputs or write outputs
+
+# Where JSON progress goes when `--json-progress` is on (the real stdout; ordinary prints are
+# moved to stderr so the two never interleave on one stream).  `None` = human mode.
+_PROGRESS = None
+
+
+def progress(step: str, frac: float, msg: str) -> None:
+    """Report one milestone: a JSON line in headless mode, a no-op otherwise."""
+    if _PROGRESS is not None:
+        _PROGRESS.write(json.dumps({"step": step, "frac": round(frac, 3), "msg": msg}) + "\n")
+        _PROGRESS.flush()
+
+
+def fail(code: int, msg: str):
+    """Stop with a specific exit status and a one-line reason on stderr."""
+    progress("error", 1.0, msg)
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
 # Sleep-stage class order.  From notebooks/demo.ipynb cell-33, corroborated by the
 # StageName/StageNumber pairs in notebooks/demo_data/demo_psg.csv (Wake,0 … REM,4).
 # NOT the mapping in preprocessing.py:32 — that one belongs to an unrelated annotation
@@ -106,11 +133,14 @@ def import_repo(repo: Path):
     """
     pkg = repo / "sleepfm"
     if not (pkg / "models" / "models.py").exists():
-        sys.exit(f"not a sleepfm-clinical checkout: {repo}")
+        fail(EXIT_CHECKOUT, f"not a sleepfm-clinical checkout: {repo}")
     sys.path[:0] = [str(repo), str(pkg)]
-    from models.models import SetTransformer, SleepEventLSTMClassifier   # noqa: E402
-    from models.dataset import SetTransformerDataset, collate_fn         # noqa: E402
-    from preprocessing.preprocessing import EDFToHDF5Converter           # noqa: E402
+    try:
+        from models.models import SetTransformer, SleepEventLSTMClassifier   # noqa: E402
+        from models.dataset import SetTransformerDataset, collate_fn         # noqa: E402
+        from preprocessing.preprocessing import EDFToHDF5Converter           # noqa: E402
+    except ImportError as e:
+        fail(EXIT_CHECKOUT, f"could not import the upstream model code: {e}")
     return (SetTransformer, SleepEventLSTMClassifier,
             SetTransformerDataset, collate_fn, EDFToHDF5Converter)
 
@@ -122,7 +152,10 @@ def load_state_dict(path: Path) -> dict:
     `"state_dict"` key while the finetuned heads are bare; and all three were saved through
     `nn.DataParallel`, so every key carries a `module.` prefix that a plain module rejects.
     """
-    blob = torch.load(path, map_location="cpu")
+    # `weights_only=True`: a checkpoint is a pickle, and an unrestricted unpickle runs
+    # whatever code the file carries.  The app verifies every input's sha256 before it ever
+    # launches this script; this is the second wall, not the first.
+    blob = torch.load(path, map_location="cpu", weights_only=True)
     if isinstance(blob, dict) and "state_dict" in blob:
         blob = blob["state_dict"]
     return {k[len("module."):] if k.startswith("module.") else k: v for k, v in blob.items()}
@@ -161,9 +194,11 @@ class EncoderEmbedding(nn.Module):
     whole subgraph rather than merely ignoring it — a smaller graph computing strictly the
     same thing.
 
-    The body is upstream's, with `einops.rearrange` spelled as `reshape`/`permute`; einops
-    lowers to those anyway, and writing them out keeps the exporter's shape inference on
-    ground it handles well.
+    Licence hygiene: this calls upstream's own `forward` and selects an output — it does
+    **not** restate upstream's body.  Upstream is CC BY-NC (code as well as weights), and this
+    script ships inside the app (model-installer-plan), so it must contain none of their
+    code; it only imports and drives it at run time.  The exporter traces only what the
+    selected output depends on, so `temporal_pooling` still drops out of the graph.
     """
 
     def __init__(self, enc: nn.Module):
@@ -171,18 +206,7 @@ class EncoderEmbedding(nn.Module):
         self.enc = enc
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        e = self.enc
-        x = e.patch_embedding(x)                       # [B, C, S, E]
-        B, C, S, E = x.shape
-        x = x.permute(0, 2, 1, 3).reshape(B * S, C, E)  # 'b c s e -> (b s) c e'
-
-        m = mask.unsqueeze(1).expand(-1, S, -1).reshape(B * S, C).bool()
-
-        x = e.spatial_pooling(x, m)                    # branches on C — see module docstring
-        x = x.view(B, S, E)
-        x = e.positional_encoding(x)
-        x = e.layer_norm(x)
-        return e.transformer_encoder(x)                # [B, S, E] == `embedding`
+        return self.enc(x, mask)[1]                    # [B, S, E] == `embedding`
 
 
 class Stager(nn.Module):
@@ -311,7 +335,7 @@ def check_layer_rewrite(tol: float) -> None:
         status = "ok " if err <= tol else "FAIL"
         print(f"  {status} attention rewrite (norm_first={norm_first!s:<5}) max|Δ| = {err:.3e}")
         if err > tol:
-            sys.exit("the shape-agnostic attention is not equivalent — export aborted")
+            fail(EXIT_PARITY, "the shape-agnostic attention is not equivalent — export aborted")
 
 
 def force_exportable_attention(module: nn.Module) -> None:
@@ -374,7 +398,7 @@ def encode_recording(dataset_cls, collate_fn, enc: nn.Module, cfg: dict,
     """
     ds = dataset_cls(cfg, channel_groups, hdf5_paths=[str(hdf5)], split="test")
     if len(ds) == 0:
-        sys.exit(f"no usable chunks in {hdf5} — every modality group must match ≥1 channel")
+        fail(EXIT_CHECKOUT, f"no usable chunks in {hdf5} — every modality group must match ≥1 channel")
     loader = torch.utils.data.DataLoader(ds, batch_size=16, shuffle=False,
                                          num_workers=0, collate_fn=collate_fn)
 
@@ -456,12 +480,12 @@ def check(path: Path, feeds: dict, want: np.ndarray, tol: float,
     names = [(i.name, "Bool" if i.type == "tensor(bool)" else "F32") for i in sess.get_inputs()]
     got = sess.run(None, {n: feeds[n] for n, _ in names})[0]
     if got.shape != want.shape:
-        sys.exit(f"FAIL {what}: shape {got.shape} != torch {want.shape}")
+        fail(EXIT_PARITY, f"FAIL {what}: shape {got.shape} != torch {want.shape}")
     err = float(np.abs(got - want).max())
     status = "ok " if err <= tol else "FAIL"
     print(f"  {status} {what:<28} max|Δ| = {err:.3e}  shape {tuple(got.shape)}")
     if err > tol:
-        sys.exit(f"{what} exceeds tolerance {tol:.1e} — the export does not match PyTorch")
+        fail(EXIT_PARITY, f"{what} exceeds tolerance {tol:.1e} — the export does not match PyTorch")
     return err, names
 
 
@@ -604,9 +628,25 @@ def main() -> None:
                     help="max allowed |ONNX - PyTorch| elementwise")
     ap.add_argument("--keep-work", action="store_true",
                     help="keep the intermediate HDF5 instead of using a temp dir")
+    ap.add_argument("--json-progress", action="store_true",
+                    help="headless: JSON-lines progress on stdout, human output on stderr")
     a = ap.parse_args()
 
+    global _PROGRESS
+    if a.json_progress:
+        _PROGRESS, sys.stdout = sys.stdout, sys.stderr
+    try:
+        run(a)
+    except OSError as e:
+        fail(EXIT_IO, f"file error: {e}")
+    progress("done", 1.0, "model converted and verified")
+
+
+def run(a) -> None:
+    """The conversion proper — `main` only parses arguments and maps failures to codes."""
+
     repo = a.repo.resolve()
+    progress("load", 0.02, "loading the model code and weights")
     (SetTransformer, SleepEventLSTM, DatasetCls, collate_fn, Converter) = import_repo(repo)
     torch.manual_seed(0)
 
@@ -637,6 +677,7 @@ def main() -> None:
     # Rewrite the attention blocks so no dimension is frozen by tracing, and check that
     # the rewrite computes the same function before anything depends on it.
     print()
+    progress("check", 0.10, "checking the export rewrite")
     check_layer_rewrite(a.tol)
 
     # Whole-model equivalence, not just layer-by-layer.  Everything downstream compares
@@ -661,16 +702,18 @@ def main() -> None:
         print(f"  {'ok ' if err <= a.tol else 'FAIL'} {name} unchanged by the rewrite"
               f"        max|Δ| = {err:.3e}")
         if err > a.tol:
-            sys.exit("the attention rewrite changed the model — export aborted")
+            fail(EXIT_PARITY, "the attention rewrite changed the model — export aborted")
 
     # ── reference run on a real recording ──
     edf = a.edf or (repo / "notebooks" / "demo_data" / "demo_psg.edf")
     work = Path(tempfile.mkdtemp(prefix="sleepfm-")) if not a.keep_work else a.out / "work"
     try:
         hdf5 = work / "recording.hdf5"
+        progress("preprocess", 0.20, "preparing the reference recording")
         print(f"\npreprocessing {edf.name} → {base_cfg['sampling_freq']} Hz")
         preprocess(Converter, edf, hdf5, base_cfg["sampling_freq"])
 
+        progress("reference", 0.35, "running the original model for comparison")
         print("running the PyTorch reference")
         embeddings, sample_inputs = encode_recording(
             DatasetCls, collate_fn, enc_wrap, base_cfg, channel_groups, hdf5)
@@ -686,6 +729,7 @@ def main() -> None:
             print(f"  {g:<5} {x.shape[1]} channel(s)")
 
         # ── export ──
+        progress("export", 0.55, "converting the encoder")
         print("\nexporting")
         a.out.mkdir(parents=True, exist_ok=True)
         errors: dict[str, float] = {}
@@ -733,6 +777,7 @@ def main() -> None:
             check(a.out / "encoder.onnx", {"x": xs, "mask": ms}, wantc, a.tol,
                   f"encoder @ {c_real} channels")
 
+        progress("export", 0.75, "converting the single-channel encoder")
         # ── single-channel encoder: the C == 1 branch, which reads no mask at all ──
         xs_np = rng.standard_normal((2, 1, T)).astype(np.float32)
         ms_np = np.zeros((2, 1), dtype=bool)
@@ -750,6 +795,7 @@ def main() -> None:
         check(a.out / "encoder_1ch.onnx", {"x": x1b, "mask": np.zeros((5, 1), bool)},
               want1b, a.tol, "encoder_1ch @ 5 windows")
 
+        progress("export", 0.88, "converting the staging head")
         export(head_wrap, (torch.from_numpy(x_stage), torch.from_numpy(mask_stage)),
                a.out / "staging.onnx", ["x", "mask"], ["logits"],
                {"x": {2: "tokens"}, "mask": {2: "tokens"}, "logits": {1: "tokens"}})
@@ -765,6 +811,7 @@ def main() -> None:
         check(a.out / "staging.onnx", {"x": xs2, "mask": ms2}, want2, a.tol,
               f"staging @ {s2} tokens")
 
+        progress("manifest", 0.97, "writing the manifest")
         write_manifest(a.out, base_cfg, stage_cfg, channel_groups, errors, graph_inputs)
 
         stages = np.asarray(CLASS_LABELS)[logits[0].argmax(-1)]

@@ -53,7 +53,7 @@ audio = ["dep:cpal"]
 # and nothing in the interface hints at a capability that is not there. The cost is that the
 # pure `infer/` tests (~100 of them) only run with the feature on:
 #   cargo test --features onnx
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "dep:sha2", "dep:ureq", "dep:flate2", "dep:tar"]
 
 # Off by default: models are an optional capability of a viewer/editor, and each one carries
 # its own licence (some non-commercial) that a default build should not be the first to raise.
@@ -99,6 +99,14 @@ labstream  = { version = "0.1", optional = true }
 # Cross-platform audio output for live audio-stream monitoring — optional, behind the
 # `audio` feature (see [features]).
 cpal       = { version = "0.15", optional = true }
+
+# The model installer (model-installer-plan), all behind `onnx`: `sha2` verifies every
+# downloaded file against its pinned hash, `ureq` fetches (rustls, no OpenSSL), and
+# `flate2` + `tar` unpack the upstream source archive and the uv release.
+sha2       = { version = "0.10", optional = true }
+ureq       = { version = "2", optional = true }
+flate2     = { version = "1", optional = true }
+tar        = { version = "0.4", optional = true }
 
 # ── ONNX Runtime, per platform ───────────────────────────────────────────────────────
 # `ort` (optional, behind the `onnx` feature) needs the native ONNX Runtime.  How it is

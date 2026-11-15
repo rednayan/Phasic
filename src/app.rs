@@ -18,6 +18,10 @@ mod recipe_view;
 mod spectrogram_view;
 #[cfg(feature = "onnx")]
 mod infer_view;
+#[cfg(feature = "onnx")]
+pub(crate) mod model_install;
+#[cfg(feature = "onnx")]
+mod model_library;
 mod spectrum_view;
 mod spawn;
 mod tools;
@@ -1527,6 +1531,10 @@ impl App {
 
         // XDF stream picker: which of a scanned file's streams to open.
         self.show_xdf_window(ctx);
+
+        // "Get models" — the licence-clean model installer.
+        #[cfg(feature = "onnx")]
+        model_library::show(ctx);
 
         // Channel-types editor (manual kind/unit overrides).
         if self.show_channel_types {

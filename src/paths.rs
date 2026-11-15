@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 /// The prefix a persisted path carries when it was found to live under [`app_root`].
 const ROOT_PREFIX: &str = "@root/";
 
+/// The prefix a persisted path carries when it lives under the per-user [`user_dir`] —
+/// where installed models go, since an installed app's own directory may not be writable.
+const USER_PREFIX: &str = "@user/";
+
 /// How deep to climb looking for the root.  `<root>/target/debug/phasic` needs three; the
 /// extra room covers `target/<triple>/release/` and bundle layouts (`Phasic.app/Contents/
 /// MacOS/phasic`) without ever climbing out to `/`.
@@ -77,13 +81,29 @@ pub fn models_dir() -> PathBuf { app_root().join("models") }
 /// The vendored ONNX Runtime directory — `<root>/runtime`.
 pub fn runtime_dir() -> PathBuf { app_root().join("runtime") }
 
-/// The model manifests present in the local zoo, sorted by directory name.
+/// The per-user data directory — `~/.local/share/phasic`, `~/Library/Application Support/
+/// Phasic`, `%APPDATA%\Phasic\data` — the same place eframe keeps the app's persisted state.
 ///
-/// Discovery, not configuration: whatever `models/` holds *right now* is what the app can
-/// offer, wherever the project happens to sit.  An absent or unreadable `models/` yields an
-/// empty list rather than an error — the zoo is optional.
-pub fn zoo_manifests() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(models_dir()) else { return Vec::new() };
+/// `PHASIC_USER_DIR` overrides it (tests, portable installs).  `None` only on a platform
+/// with no notion of a home directory.
+pub fn user_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PHASIC_USER_DIR") {
+        return Some(PathBuf::from(p));
+    }
+    eframe::storage_dir("Phasic")
+}
+
+/// Models installed by the in-app installer (`app::model_install`) — `<user_dir>/models`.
+pub fn user_models_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("models")) }
+
+/// The installer's working area — the uv toolchain, its package cache, downloaded sources.
+/// Everything here is disposable: "Free conversion tools" deletes it wholesale.
+pub fn tools_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("tools")) }
+
+/// `<dir>/*/manifest.json`, sorted.  An absent or unreadable `dir` is an empty list — a
+/// model directory is optional, never an error.
+pub fn manifests_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path().join("manifest.json"))
@@ -93,16 +113,33 @@ pub fn zoo_manifests() -> Vec<PathBuf> {
     out
 }
 
+/// The model manifests present in the project's own zoo, sorted by directory name.
+///
+/// Discovery, not configuration: whatever `models/` holds *right now* is what the app can
+/// offer, wherever the project happens to sit.  An absent or unreadable `models/` yields an
+/// empty list rather than an error — the zoo is optional.
+pub fn zoo_manifests() -> Vec<PathBuf> { manifests_in(&models_dir()) }
+
+/// The manifests of models installed for this user, sorted by directory name.
+pub fn installed_manifests() -> Vec<PathBuf> {
+    user_models_dir().map(|d| manifests_in(&d)).unwrap_or_default()
+}
+
 /// Serialise a path for persistence, root-relative when it lives inside the project.
 ///
 /// A path under the root becomes `@root/models/sleepfm/manifest.json`, which survives the
 /// project being moved.  Anything outside (a recording in the user's home directory, say)
 /// is stored absolute, because for those the absolute path *is* the stable one.
-pub fn portable(path: &Path) -> String {
-    match path.strip_prefix(app_root()) {
-        Ok(rel) => format!("{ROOT_PREFIX}{}", rel.to_string_lossy().replace('\\', "/")),
-        Err(_)  => path.to_string_lossy().into_owned(),
+pub fn portable(path: &Path) -> String { portable_in(path, app_root(), user_dir().as_deref()) }
+
+/// [`portable`] against explicit roots, so it is testable without touching the environment.
+fn portable_in(path: &Path, root: &Path, user: Option<&Path>) -> String {
+    let rel = |r: &Path| r.to_string_lossy().replace('\\', "/");
+    if let Ok(r) = path.strip_prefix(root) { return format!("{ROOT_PREFIX}{}", rel(r)); }
+    if let Some(Ok(r)) = user.map(|u| path.strip_prefix(u)) {
+        return format!("{USER_PREFIX}{}", rel(r));
     }
+    path.to_string_lossy().into_owned()
 }
 
 /// Inverse of [`portable`], with a rescue for paths saved before this existed.
@@ -114,6 +151,10 @@ pub fn portable(path: &Path) -> String {
 pub fn resolve(saved: &str) -> PathBuf {
     if let Some(rel) = saved.strip_prefix(ROOT_PREFIX) {
         return app_root().join(rel);
+    }
+    if let Some(rel) = saved.strip_prefix(USER_PREFIX) {
+        // No user dir on this platform: hand back something that will simply not exist.
+        return user_dir().map(|u| u.join(rel)).unwrap_or_else(|| PathBuf::from(saved));
     }
     let p = PathBuf::from(saved);
     if p.exists() { return p; }
@@ -185,6 +226,38 @@ mod tests {
         }
         assert_eq!(tail_from_models(Path::new(stale)),
                    Some(PathBuf::from("models/sleepfm/manifest.json")));
+    }
+
+    #[test]
+    fn portable_marks_user_dir_paths() {
+        let root = Path::new("/opt/phasic");
+        let user = Path::new("/home/u/.local/share/phasic");
+        let p = user.join("models/sleepfm/manifest.json");
+        assert_eq!(portable_in(&p, root, Some(user)), "@user/models/sleepfm/manifest.json");
+        // The project root wins when both could claim a path.
+        assert_eq!(portable_in(&root.join("models/x/manifest.json"), root, Some(root)),
+                   "@root/models/x/manifest.json");
+        // No user dir: absolute, as before.
+        assert_eq!(portable_in(&p, root, None), p.to_string_lossy());
+        // And `resolve` re-anchors an `@user/` entry on whatever the user dir is now.
+        if let Some(u) = user_dir() {
+            assert_eq!(resolve("@user/models/a/manifest.json"), u.join("models/a/manifest.json"));
+        }
+    }
+
+    #[test]
+    fn manifests_in_lists_only_dirs_with_a_manifest() {
+        let dir = std::env::temp_dir().join(format!("phasic-manifests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (m, has) in [("b", true), ("a", true), ("empty", false)] {
+            std::fs::create_dir_all(dir.join(m)).unwrap();
+            if has { std::fs::write(dir.join(m).join("manifest.json"), "{}").unwrap(); }
+        }
+        std::fs::write(dir.join("stray.txt"), "").unwrap();
+        let got = manifests_in(&dir);
+        assert_eq!(got, vec![dir.join("a/manifest.json"), dir.join("b/manifest.json")]);
+        assert!(manifests_in(&dir.join("absent")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

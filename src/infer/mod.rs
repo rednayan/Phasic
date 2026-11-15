@@ -30,6 +30,10 @@ pub mod predict;
 /// clinical stage ordering, sleep architecture, and agreement against a reference scoring.
 pub mod sleep;
 
+/// Install recipes: how a model reaches disk without Phasic distributing it — pinned
+/// upstream, file hashes, licence, and the converter run on the user's machine.
+pub mod catalog;
+
 /// Hand-built ONNX graphs for the runtime tests — pure bytes, no fixture files, no
 /// network.  Test-gated: nothing here is a model to score a recording with.
 #[cfg(test)]

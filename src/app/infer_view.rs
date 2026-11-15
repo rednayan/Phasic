@@ -523,7 +523,7 @@ fn recents() -> Vec<std::path::PathBuf> {
 }
 
 /// Promote `path` to the front, deduped and capped.
-fn push_recent(path: &std::path::Path) {
+pub(super) fn push_recent(path: &std::path::Path) {
     if let Ok(mut r) = MODEL_RECENTS.lock() {
         r.retain(|p| p != path);
         r.insert(0, path.to_path_buf());
@@ -1809,27 +1809,47 @@ fn fmt_hms(secs: f64) -> String {
     if h > 0 { format!("{h} h {m:02} m") } else { format!("{m} m {s:02} s") }
 }
 
-/// The MODEL module with nothing loaded: the recents list, then the file picker.
+/// The MODEL module with nothing loaded: one list of every model on this computer, then
+/// the ways to get more.
 ///
-/// Recents lead because a model is picked from a small stable set — you run the same two or
-/// three against everything — and hunting a manifest path through a file dialog every session
-/// was the single largest piece of friction in the old pane.
+/// One list, not one per provenance.  Separate RECENT / IN THIS PROJECT / INSTALLED sections
+/// made a model jump between headings once it was used, and showed two identical "sleepfm"
+/// rows with nothing to tell them apart.  Where a model came from is a tag on its row;
+/// recency survives as the order, because a model is picked from a small stable set — you
+/// run the same two or three against everything.
 fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
     ui.label(egui::RichText::new("No model loaded").size(sz(theme::text::SUBHEAD))
                  .color(theme::text_faint()));
 
-    let recent = recents();
-    if !recent.is_empty() {
-        model_list(ui, view, "RECENT", &recent);
+    let installed = crate::paths::installed_manifests();
+    let entries = model_entries(&recents(), &installed, &crate::paths::zoo_manifests(),
+                                &crate::paths::models_dir(),
+                                crate::paths::user_models_dir().as_deref());
+    // The same model in two places (a developer export and an installed copy) is one row:
+    // the user picks a *model*, and which copy runs is decided by a fixed rule, not by them.
+    let entries = collapse_copies(&entries, |p| manifest_brief(p).map(|b| b.name));
+    if !entries.is_empty() {
+        ui.add_space(theme::space::SM);
+        ui.label(egui::RichText::new(format!("MODELS · {}", entries.len()))
+                     .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+        ui.add_space(theme::space::XS);
+        for (path, source, others) in &entries {
+            model_row(ui, view, path, *source, others);
+        }
+        ui.add_space(theme::space::SM);
     }
 
-    // The zoo that ships with this checkout, found relative to the app itself rather than
-    // remembered — so the models are offered wherever the project has been moved to, and on
-    // a machine that has never picked one.  Entries already in RECENT are not repeated.
-    let zoo: Vec<_> = crate::paths::zoo_manifests().into_iter()
-                          .filter(|p| !recent.contains(p)).collect();
-    if !zoo.is_empty() {
-        model_list(ui, view, "IN THIS PROJECT", &zoo);
+    // The count answers "do I already have it?" before the window is even opened.
+    let get = if installed.is_empty() { format!("{}  Get models…", icon::DOWNLOAD_SIMPLE) }
+              else { format!("{}  Get models…  ({} installed)", icon::DOWNLOAD_SIMPLE, installed.len()) };
+    if ui.add_sized([ui.available_width(), 0.0], egui::Button::new(get))
+         .on_hover_text("Download a model from its authors and convert it on this computer")
+         .clicked()
+    {
+        super::model_library::open();
+        // The window is drawn by `App` after the panes; without this it would only appear
+        // on the next input event.
+        ui.ctx().request_repaint();
     }
 
     if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Load from file…"))
@@ -1840,23 +1860,160 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
     }
 }
 
-/// One labelled column of pickable manifests — the shape both RECENT and the project zoo
-/// use, so the two read as one list split by provenance rather than two different widgets.
-fn model_list(ui: &mut egui::Ui, view: &mut InferView, label: &str, paths: &[std::path::PathBuf]) {
-    ui.add_space(theme::space::SM);
-    ui.label(egui::RichText::new(label).size(sz(theme::text::MICRO))
-                 .color(theme::text_faint()));
-    ui.add_space(theme::space::XS);
-    for path in paths {
-        let r = ui.add_sized([ui.available_width(), 0.0],
-                             egui::Button::new(egui::RichText::new(recent_label(path))
-                                                   .size(sz(theme::text::BODY)))
-                                 .wrap_mode(egui::TextWrapMode::Truncate));
-        if r.on_hover_text(path.to_string_lossy()).clicked() {
-            load_manifest(view, path.clone());
+/// Where a listed model lives — shown as a tag, since the same model can exist in more
+/// than one place (a project export and an installed copy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSource {
+    /// Installed for this user by Get models.
+    Installed,
+    /// In the project's own `models/` (a developer export).
+    Project,
+    /// A manifest loaded from anywhere else.
+    File,
+}
+
+impl ModelSource {
+    /// Which copy wins when one model exists in several places: the installed one (what a
+    /// user of a release has, converted and checked on this machine), then a project export,
+    /// then a loose file.
+    fn rank(self) -> u8 {
+        match self { Self::Installed => 0, Self::Project => 1, Self::File => 2 }
+    }
+
+    /// A sentence for the loaded-model card: where this copy came from.
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Installed => "Installed with Get models",
+            Self::Project   => "Developer copy, from the source tree's models/ folder",
+            Self::File      => "Opened from a file",
         }
     }
-    ui.add_space(theme::space::SM);
+
+    /// The row's tag — only for the unusual cases.  An installed model is the normal case
+    /// for every user of a release, so it carries no tag at all: a tag on every row is a word
+    /// to decode on every row.  A developer copy only exists in a source checkout (a release
+    /// ships no models), and a file-loaded model is one the user chose by hand.
+    fn tag(self) -> Option<&'static str> {
+        match self { Self::Installed => None, Self::Project => Some("dev copy"), Self::File => Some("from file") }
+    }
+
+    fn of(path: &std::path::Path, project_dir: &std::path::Path, user_dir: Option<&std::path::Path>) -> Self {
+        if user_dir.is_some_and(|u| path.starts_with(u)) { Self::Installed }
+        else if path.starts_with(project_dir)              { Self::Project }
+        else                                               { Self::File }
+    }
+}
+
+/// Every model on this computer, once each: recently used first (most recent on top), then
+/// installed, then the project's, each group in its discovery order.
+fn model_entries(
+    recent:      &[std::path::PathBuf],
+    installed:   &[std::path::PathBuf],
+    project:     &[std::path::PathBuf],
+    project_dir: &std::path::Path,
+    user_dir:    Option<&std::path::Path>,
+) -> Vec<(std::path::PathBuf, ModelSource)> {
+    let mut out: Vec<(std::path::PathBuf, ModelSource)> = Vec::new();
+    for p in recent.iter().chain(installed).chain(project) {
+        if !out.iter().any(|(q, _)| q == p) {
+            out.push((p.clone(), ModelSource::of(p, project_dir, user_dir)));
+        }
+    }
+    out
+}
+
+/// Fold copies of the same model (same manifest `name`) into one row each.
+///
+/// The row keeps the position of the model's first appearance — so recency still orders the
+/// list — but runs the best-ranked copy ([`ModelSource::rank`]); the rest are returned beside
+/// it so the row can say they exist.  A manifest whose name cannot be read is never merged.
+fn collapse_copies(
+    entries: &[(std::path::PathBuf, ModelSource)],
+    name:    impl Fn(&std::path::Path) -> Option<String>,
+) -> Vec<(std::path::PathBuf, ModelSource, Vec<std::path::PathBuf>)> {
+    // (model name, every copy of it in list order)
+    type Group = (Option<String>, Vec<(std::path::PathBuf, ModelSource)>);
+    let mut groups: Vec<Group> = Vec::new();
+    for (p, src) in entries {
+        let n = name(p);
+        match groups.iter_mut().find(|(g, _)| n.is_some() && *g == n) {
+            Some((_, copies)) => copies.push((p.clone(), *src)),
+            None              => groups.push((n, vec![(p.clone(), *src)])),
+        }
+    }
+    groups.into_iter().map(|(_, mut copies)| {
+        copies.sort_by_key(|(_, s)| s.rank());            // stable: ties keep list order
+        let (best, src) = copies.remove(0);
+        (best, src, copies.into_iter().map(|(p, _)| p).collect())
+    }).collect()
+}
+
+/// `~/…` for a path under the home directory — the readable form of a location.
+fn pretty_path(p: &std::path::Path) -> String {
+    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap_or(p).display()),
+        _ => p.display().to_string(),
+    }
+}
+
+/// What a row needs from a manifest — read once per file version, not every frame.
+#[derive(Clone)]
+struct ManifestBrief { name: String, restrictive: bool, licence: Option<String> }
+
+/// One cached read: the manifest path, the modification time it was read at, the result.
+type BriefEntry = (std::path::PathBuf, Option<std::time::SystemTime>, Option<ManifestBrief>);
+
+/// Per-path cache of [`ManifestBrief`], keyed on modification time so a reinstall shows up.
+static BRIEFS: std::sync::Mutex<Vec<BriefEntry>> = std::sync::Mutex::new(Vec::new());
+
+/// The manifest's own name and licence; `None` if it cannot be read (the row then falls back
+/// to the directory name, and loading it reports the actual error).
+fn manifest_brief(path: &std::path::Path) -> Option<ManifestBrief> {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut cache = BRIEFS.lock().ok()?;
+    if let Some((_, t, b)) = cache.iter().find(|(p, _, _)| p == path) {
+        if *t == mtime { return b.clone(); }
+    }
+    let brief = std::fs::read_to_string(path).ok()
+        .and_then(|s| serde_json::from_str::<ModelManifest>(&s).ok())
+        .map(|m| ManifestBrief { restrictive: m.licence_is_restrictive(), licence: m.license.clone(), name: m.name });
+    cache.retain(|(p, _, _)| p != path);
+    cache.push((path.to_path_buf(), mtime, brief.clone()));
+    brief
+}
+
+/// One pickable model: its name, where it lives, and a NON-COMMERCIAL mark when its licence
+/// says so — the mark belongs at the point of choice, not only after loading.
+fn model_row(ui: &mut egui::Ui, view: &mut InferView, path: &std::path::Path, source: ModelSource,
+             others: &[std::path::PathBuf]) {
+    let brief = manifest_brief(path);
+    let name  = brief.as_ref().map(|b| b.name.clone()).unwrap_or_else(|| recent_label(path));
+
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |size: f32, color: egui::Color32| egui::TextFormat {
+        font_id: egui::FontId::proportional(sz(size)), color, ..Default::default()
+    };
+    job.append(&name, 0.0, fmt(theme::text::BODY, theme::text_primary()));
+    if let Some(tag) = source.tag() {
+        job.append(tag, 8.0, fmt(theme::text::SMALL, theme::text_faint()));
+    }
+    if brief.as_ref().is_some_and(|b| b.restrictive) {
+        job.append("NC", 6.0, fmt(theme::text::MICRO, theme::warn()));
+    }
+
+    let mut hover = format!("{}\n{}", source.origin(), pretty_path(path.parent().unwrap_or(path)));
+    if let Some(l) = brief.as_ref().and_then(|b| b.licence.as_deref()) {
+        hover = format!("{l}\n{hover}");
+    }
+    if !others.is_empty() {
+        hover.push_str("\n\nAnother copy of this model is not used:");
+        for o in others { hover.push_str(&format!("\n{}", pretty_path(o.parent().unwrap_or(o)))); }
+    }
+    let r = ui.add_sized([ui.available_width(), 0.0],
+                         egui::Button::new(job).wrap_mode(egui::TextWrapMode::Truncate));
+    if r.on_hover_text(hover).clicked() {
+        load_manifest(view, path.to_path_buf());
+    }
 }
 
 /// The MODEL module with a model loaded — its identity, what it predicts, and where it
@@ -1880,6 +2037,14 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, spa
               .on_hover_text(diag);
             ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
                          .color(theme::text_muted()));
+            // Where this copy lives, always visible: the same model can exist in more than one
+            // place, and "which one is running?" should never need a tooltip to answer.
+            let dir = loaded.path.parent().unwrap_or(&loaded.path);
+            let src = ModelSource::of(&loaded.path, &crate::paths::models_dir(),
+                                      crate::paths::user_models_dir().as_deref());
+            ui.label(egui::RichText::new(format!("{}  {} · {}", icon::FOLDER_SIMPLE, src.origin(), pretty_path(dir)))
+                         .size(sz(theme::text::SMALL)).color(theme::text_faint()))
+              .on_hover_text(dir.to_string_lossy());
         });
     };
 
@@ -2434,6 +2599,55 @@ pub(crate) fn refresh_contract(view: &mut InferView, doc: &super::Document) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn model_entries_are_one_deduped_list_recent_first() {
+        use std::path::PathBuf;
+        use super::{model_entries, ModelSource};
+        let proj = PathBuf::from("/proj/models");
+        let user = PathBuf::from("/home/u/.local/share/phasic/models");
+        let p_sleep = proj.join("sleepfm/manifest.json");
+        let p_chb   = proj.join("chbmit/manifest.json");
+        let u_sleep = user.join("sleepfm/manifest.json");
+        let file    = PathBuf::from("/tmp/mine/manifest.json");
+
+        let got = model_entries(&[u_sleep.clone(), file.clone()], std::slice::from_ref(&u_sleep),
+                                &[p_chb.clone(), p_sleep.clone()], &proj, Some(&user));
+        assert_eq!(got, vec![
+            (u_sleep, ModelSource::Installed),   // recent, and not repeated as installed
+            (file,    ModelSource::File),
+            (p_chb,   ModelSource::Project),
+            (p_sleep, ModelSource::Project),     // same model, different place: both listed
+        ]);
+        assert!(model_entries(&[], &[], &[], &proj, None).is_empty());
+    }
+
+    #[test]
+    fn copies_of_one_model_collapse_to_the_installed_one() {
+        use std::path::{Path, PathBuf};
+        use super::{collapse_copies, ModelSource as S};
+        let p_sleep = PathBuf::from("/proj/models/sleepfm/manifest.json");
+        let p_biot  = PathBuf::from("/proj/models/chbmit/manifest.json");
+        let u_sleep = PathBuf::from("/user/models/sleepfm/manifest.json");
+        let broken  = PathBuf::from("/x/a/manifest.json");
+        let broken2 = PathBuf::from("/x/b/manifest.json");
+        let name = |p: &Path| match p.parent()?.file_name()?.to_str()? {
+            "sleepfm" => Some("SleepFM".to_string()),
+            "chbmit"  => Some("BIOT".to_string()),
+            _         => None,
+        };
+        // The project copy was used more recently, so it is listed first — but the row runs
+        // the installed copy and names the other one.
+        let got = collapse_copies(&[(p_sleep.clone(), S::Project), (p_biot.clone(), S::Project),
+                                    (u_sleep.clone(), S::Installed),
+                                    (broken.clone(), S::File), (broken2.clone(), S::File)], name);
+        assert_eq!(got, vec![
+            (u_sleep, S::Installed, vec![p_sleep]),
+            (p_biot,  S::Project,   vec![]),
+            (broken,  S::File,      vec![]),   // unreadable names never merge
+            (broken2, S::File,      vec![]),
+        ]);
+    }
     use super::{fmt_clock, fmt_dur, fmt_eta, time_ticks, Phase};
     use std::time::Duration;
 
