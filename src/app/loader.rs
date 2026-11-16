@@ -707,7 +707,79 @@ impl super::App {
 
 }
 
+/// Survey windows used to estimate a file's vertical scale, and each one's length (s).
+const SURVEY_WINDOWS: usize = 8;
+const SURVEY_WIN_S:   f64   = 6.0;   // = the default view width (`view::DEFAULT_VIEW_S`)
+
 impl Document {
+    /// Estimate a **finite** document's canonical vertical scale from the whole recording,
+    /// not from whichever window happens to decode first.
+    ///
+    /// The old rule froze the scale from the first decoded window (the first ~9 s): a
+    /// movement artifact or electrode settling at the start of a file left every later trace
+    /// flat for good, and a quiet start left them overlapping.  Instead this decodes
+    /// `SURVEY_WINDOWS` short windows spread evenly across the file (through the current
+    /// filter / montage, so it matches what's drawn), takes each channel's **median** spread
+    /// across them — one bad window can't move it — and turns those into a row height with
+    /// the same median-channel rule as everywhere else (`data::row_height_from_spreads`).
+    /// Returns `(row_height, per-channel spread)`; `None` for a live / empty / all-flat source.
+    pub(crate) fn survey_scale(&self) -> Option<(f64, Vec<f64>)> {
+        if self.is_live() { return None; }
+        let src = self.decode_source()?;
+        let dur = src.duration_s();
+        if dur <= 0.0 { return None; }
+        let win     = SURVEY_WIN_S.min(dur);
+        let montage = self.montage.as_deref().map(Vec::as_slice);
+        let fast    = self.montage_fast.as_ref();
+        // Enough points that each window decodes (nearly) raw — an envelope's min/max pairs
+        // read wider than the trace they summarise.
+        let target  = ((win * src.sfreq() as f64) as usize * 2).clamp(512, 8192);
+        let mut per_ch: Vec<Vec<f64>> = Vec::new();
+        for k in 0..SURVEY_WINDOWS {
+            let t0 = (dur - win) * (k as f64 + 0.5) / SURVEY_WINDOWS as f64;
+            let c  = src.decode_view(t0, t0 + win, target, None, montage, self.chain.as_deref(), fast);
+            if per_ch.len() < c.ch_range.len() { per_ch.resize(c.ch_range.len(), Vec::new()); }
+            for (i, &r) in c.ch_range.iter().enumerate() {
+                if r.is_finite() { per_ch[i].push(r); }
+            }
+        }
+        let spread: Vec<f64> = per_ch.into_iter().map(|mut v| {
+            if v.is_empty() { return 0.0; }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v[v.len() / 2]
+        }).collect();
+        let rh = crate::data::row_height_from_spreads(&spread)?;
+        Some((rh, spread))
+    }
+
+    /// Fix a finite document's scale from [`survey_scale`](Self::survey_scale) if it has
+    /// none yet, or once a debounced processing change (`rescale_after`) has settled at
+    /// `now`.  Bumps `scale_gen` (so views re-decode) and drops the overview when the scale
+    /// actually changes.  A no-op for a live source (it auto-ranges instead).
+    pub(crate) fn ensure_row_height(&mut self, now: f64) {
+        if self.is_live() { return; }
+        let due = self.rescale_after.is_some_and(|t| now >= t);
+        if self.row_height.is_some() && !due { return; }
+        self.rescale_after = None;
+        let Some((rh, spread)) = self.survey_scale() else { return };
+        self.ch_spread = spread;
+        if self.row_height != Some(rh) {
+            let had = self.row_height.replace(rh).is_some();
+            self.scale_gen += 1;
+            // Per-group gains are `row_height / group scale`, fixed when derived — re-derive
+            // them against the new reference (the pane does so when they're empty).
+            self.ch_gain.clear();
+            self.group_scales.clear();
+            self.group_ema.clear();
+            if had {
+                // The overview was decoded at the old scale — rebuild it at the new one.
+                self.overview      = None;
+                self.overview_orig = None;
+                self.overview_rx   = None;
+            }
+        }
+    }
+
     /// Kick off the whole-file overview build once the first window has fixed
     /// the canonical scale.  Runs once per file, on a background thread.
     pub(crate) fn ensure_overview(&mut self) {

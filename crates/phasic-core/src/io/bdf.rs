@@ -72,10 +72,13 @@ fn interp_raw(rec: &[u8], base: usize, nsr: usize, n_master: usize, bps: usize, 
 /// Convert a bin's raw integer min/max to µV and push them in ascending order
 /// (gain may be negative, which swaps which raw extreme is the larger µV value).
 #[inline]
-fn push_minmax(out: &mut Vec<f64>, raw_lo: i32, raw_hi: i32, gs: f64, os: f64) {
+/// Push one envelope bin's two extremes, converted to µV, **in the order they occurred**
+/// (`hi_first` = the raw max came before the raw min) — see `data::in_time_order` for why.
+/// Time order also covers a negative gain, where the raw max is the µV minimum.
+fn push_minmax(out: &mut Vec<f64>, raw_lo: i32, raw_hi: i32, hi_first: bool, gs: f64, os: f64) {
     let a = raw_lo as f64 * gs + os;
     let z = raw_hi as f64 * gs + os;
-    if a <= z { out.push(a); out.push(z); } else { out.push(z); out.push(a); }
+    if hi_first { out.push(z); out.push(a); } else { out.push(a); out.push(z); }
 }
 
 fn ascii_str(bytes: &[u8]) -> &str {
@@ -538,17 +541,22 @@ impl BdfReader {
                 if envelope {
                     let mut out = Vec::with_capacity((n_raw / raw_per_bin + 1) * 2);
                     let (mut lo, mut hi, mut cnt) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
+                    let (mut lo_at, mut hi_at) = (0usize, 0usize);
                     for gj in 0..n_raw {
                         let v = interp_raw(rec_at(gj / n_per_m), base, nsr, n_per_m, bps, gj % n_per_m) * g + o;
-                        if v < lo { lo = v; }
-                        if v > hi { hi = v; }
+                        if v < lo { lo = v; lo_at = cnt; }
+                        if v > hi { hi = v; hi_at = cnt; }
                         cnt += 1;
                         if cnt == raw_per_bin {
-                            out.push(lo); out.push(hi);
+                            let (a, b) = crate::data::in_time_order(lo, lo_at, hi, hi_at);
+                            out.push(a); out.push(b);
                             lo = f64::INFINITY; hi = f64::NEG_INFINITY; cnt = 0;
                         }
                     }
-                    if cnt > 0 { out.push(lo); out.push(hi); }
+                    if cnt > 0 {
+                        let (a, b) = crate::data::in_time_order(lo, lo_at, hi, hi_at);
+                        out.push(a); out.push(b);
+                    }
                     out
                 } else {
                     (0..n_raw)
@@ -584,6 +592,9 @@ impl BdfReader {
                 let mut lo  = vec![i32::MAX; n_ch];
                 let mut hi  = vec![i32::MIN; n_ch];
                 let mut cnt = vec![0usize;  n_ch];
+                // Position (within the current bin) of the running min / max, for time order.
+                let mut lo_at = vec![0usize; n_ch];
+                let mut hi_at = vec![0usize; n_ch];
 
                 for r in rec0..rec1 {
                     let rec     = &data[r * meta.rec_bytes .. (r + 1) * meta.rec_bytes];
@@ -592,24 +603,26 @@ impl BdfReader {
                     for (ch, &si) in meta.keep.iter().enumerate() {
                         let base = meta.sample_starts[si];
                         let (mut clo, mut chi, mut ccnt) = (lo[ch], hi[ch], cnt[ch]);
+                        let (mut clo_at, mut chi_at) = (lo_at[ch], hi_at[ch]);
                         for j in j_start..j_end {
                             let b   = (base + j) * bps;
                             let raw = read_sample(&rec[b..b + bps], bps);
-                            if raw < clo { clo = raw; }
-                            if raw > chi { chi = raw; }
+                            if raw < clo { clo = raw; clo_at = ccnt; }
+                            if raw > chi { chi = raw; chi_at = ccnt; }
                             ccnt += 1;
                             if ccnt == raw_per_bin {
-                                push_minmax(&mut out[ch], clo, chi, gs[ch], os[ch]);
+                                push_minmax(&mut out[ch], clo, chi, chi_at < clo_at, gs[ch], os[ch]);
                                 clo = i32::MAX; chi = i32::MIN; ccnt = 0;
                             }
                         }
                         lo[ch] = clo; hi[ch] = chi; cnt[ch] = ccnt;
+                        lo_at[ch] = clo_at; hi_at[ch] = chi_at;
                     }
                 }
                 // Trailing partial bin (only ever the final thread's final bin).
                 for ch in 0..n_ch {
                     if cnt[ch] > 0 {
-                        push_minmax(&mut out[ch], lo[ch], hi[ch], gs[ch], os[ch]);
+                        push_minmax(&mut out[ch], lo[ch], hi[ch], hi_at[ch] < lo_at[ch], gs[ch], os[ch]);
                     }
                 }
                 out

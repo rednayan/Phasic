@@ -455,6 +455,11 @@ pub struct XdfStream {
     /// This stream's Samples chunks, ascending by `sample_start`.
     chunks:     Vec<ChunkRef>,
     meta:       Vec<ChannelMeta>,
+    /// Per-channel factor into display space (`signal::uv_factor` of the declared unit:
+    /// V → ×1e6, mV → ×1e3, anything non-voltage → 1), applied as samples are read — the
+    /// same conversion `BdfReader` does, so a stream recorded in volts plots (and scales,
+    /// and labels) as microvolts instead of as numbers ~1e-5 wide.
+    to_display: Vec<f32>,
     sfreq:      f32,
     n_samples:  usize,
     duration_s: f64,
@@ -478,6 +483,7 @@ impl XdfStream {
 
         let n_samples = s.chunks.iter().map(|c| c.n).sum();
         let meta      = s.info.channel_meta();
+        let to_display = meta.iter().map(|m| crate::signal::uv_factor(&m.unit) as f32).collect();
         let first     = d.timestamps.first().copied().unwrap_or(session_origin);
         XdfStream {
             duration_s: if sfreq > 0.0 { n_samples as f64 / sfreq as f64 } else { 0.0 },
@@ -486,6 +492,7 @@ impl XdfStream {
             buf,
             chunks:     s.chunks,
             meta,
+            to_display,
             sfreq,
             n_samples,
         }
@@ -520,7 +527,8 @@ impl XdfStream {
                     continue;
                 }
                 for ch in 0..n_ch {
-                    f(ch, idx, read_value(&mut r, self.info.format)?);
+                    let k = self.to_display.get(ch).copied().unwrap_or(1.0);
+                    f(ch, idx, read_value(&mut r, self.info.format)? * k);
                 }
             }
         }
@@ -607,22 +615,32 @@ impl SignalSource for XdfStream {
             }
         }
 
+        // Where (sample index) each bin's min / max was taken, parallel to `traces_uv`, so
+        // the pair can be put back in time order (`data::in_time_order`).
+        let mut at: Vec<Vec<usize>> = if envelope {
+            vec![vec![0; n_raw.div_ceil(raw_per_bin) * 2]; n_ch]
+        } else {
+            Vec::new()
+        };
         let _ = self.walk(i0, i1, |ch, idx, v| {
             let k = idx - i0;
             if envelope {
                 let b = (k / raw_per_bin) * 2;
                 let t = &mut traces_uv[ch];
-                if (v as f64) < t[b]     { t[b]     = v as f64; }
-                if (v as f64) > t[b + 1] { t[b + 1] = v as f64; }
+                if (v as f64) < t[b]     { t[b]     = v as f64; at[ch][b]     = k; }
+                if (v as f64) > t[b + 1] { t[b + 1] = v as f64; at[ch][b + 1] = k; }
             } else {
                 traces_uv[ch][k] = v as f64;
             }
         });
         // A bin no sample landed in keeps its sentinels; flatten those to zero so the trace
-        // does not leap to infinity.
+        // does not leap to infinity.  Then emit each pair in the order it occurred.
         if envelope {
-            for t in traces_uv.iter_mut() {
+            for (t, a) in traces_uv.iter_mut().zip(&at) {
                 for v in t.iter_mut() { if !v.is_finite() { *v = 0.0; } }
+                for b in (0..t.len()).step_by(2) {
+                    if a[b + 1] < a[b] { t.swap(b, b + 1); }
+                }
             }
         }
 
@@ -647,8 +665,12 @@ impl FiniteSource for XdfStream {
         let all = self.read_raw(0, self.n_samples);
         let channels = self.info.channel_names.iter().cloned().zip(all)
             .enumerate()
-            .map(|(ch, (name, samples))| {
+            .map(|(ch, (name, mut samples))| {
                 let meta = self.meta.get(ch);
+                // `read_raw` returns display space (V → µV); export in the declared unit so
+                // the stamped dimension and the numbers agree (as `BdfReader::export` does).
+                let k = self.to_display.get(ch).copied().unwrap_or(1.0);
+                if k != 1.0 { for v in samples.iter_mut() { *v /= k; } }
                 ExportChannel {
                     name,
                     // The channel's own unit and kind, never a blanket "uV"/EEG — mirrors

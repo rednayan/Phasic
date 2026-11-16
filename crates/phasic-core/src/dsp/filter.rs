@@ -57,6 +57,21 @@ struct BiquadState {
 }
 
 impl BiquadState {
+    /// The state a section settles into after a long constant input `x` — so starting from
+    /// it, a constant input produces its steady output from the first sample (no transient).
+    /// DF2T fixed point: `y = g·x` with `g = Σb / (1 + a1 + a2)`, then
+    /// `s2 = b2·x − a2·y`, `s1 = b1·x − a1·y + s2`.
+    fn steady(c: &BiquadCoeffs, x: f64) -> Self {
+        let den = 1.0 + c.a1 + c.a2;
+        if !x.is_finite() || den.abs() < 1e-12 {
+            return Self::default();
+        }
+        let y  = x * (c.b0 + c.b1 + c.b2) / den;
+        let s2 = c.b2 * x - c.a2 * y;
+        let s1 = c.b1 * x - c.a1 * y + s2;
+        BiquadState { s1, s2 }
+    }
+
     /// Process one sample through `c` (DF2T), advancing the state.
     #[inline]
     fn step(&mut self, c: &BiquadCoeffs, x: f64) -> f64 {
@@ -120,11 +135,13 @@ impl FilterChain {
         self.warmup
     }
 
-    /// Apply the cascade forward through `buf` (mutating in place).  One fresh
-    /// state per section; sections are applied in series.
+    /// Apply the cascade forward through `buf` (mutating in place), each section's state
+    /// started at **steady state for its first input sample** (scipy's `lfilter_zi`), so a
+    /// DC level already present at the start doesn't ring as if it were a step from zero.
     fn run(&self, buf: &mut [f64]) {
         for c in &self.sections {
-            let mut st = BiquadState::default();
+            let Some(&x0) = buf.first() else { return };
+            let mut st = BiquadState::steady(c, x0);
             for x in buf.iter_mut() {
                 *x = st.step(c, *x);
             }
@@ -134,20 +151,43 @@ impl FilterChain {
     /// Zero-phase filtering (filtfilt): forward then reverse pass, cancelling
     /// phase distortion at the cost of squaring the magnitude response (so the
     /// effective order is doubled — expected for a viewer).  No-op when empty.
+    ///
+    /// Edges are handled like scipy's `filtfilt(padtype="odd")`: the buffer is extended by
+    /// an odd reflection about each end sample (up to [`warmup_samples`](Self::warmup_samples)
+    /// long), filtered from steady state, and the padding dropped.  Without it a window at
+    /// the very start / end of a recording — where there is no real margin to read — rang
+    /// with the full DC offset (tens of mV on an unfiltered amplifier), which then also set
+    /// the plot's vertical scale.  Callers that *do* pass real margins are unaffected (the
+    /// padding lands in the margin they discard).
     pub fn apply_zero_phase(&self, buf: &mut [f64]) {
-        if self.sections.is_empty() {
+        if self.sections.is_empty() || buf.is_empty() {
             return;
         }
-        self.run(buf);
-        buf.reverse();
-        self.run(buf);
-        buf.reverse();
+        let n   = buf.len();
+        let pad = self.warmup.min(n - 1);
+        if pad == 0 {
+            self.run(buf);
+            buf.reverse();
+            self.run(buf);
+            buf.reverse();
+            return;
+        }
+        let (first, last) = (buf[0], buf[n - 1]);
+        let mut ext = Vec::with_capacity(n + 2 * pad);
+        ext.extend((1..=pad).rev().map(|k| 2.0 * first - buf[k]));
+        ext.extend_from_slice(buf);
+        ext.extend((1..=pad).map(|k| 2.0 * last - buf[n - 1 - k]));
+        self.run(&mut ext);
+        ext.reverse();
+        self.run(&mut ext);
+        ext.reverse();
+        buf.copy_from_slice(&ext[pad..pad + n]);
     }
 
     /// A fresh streaming state for this chain (every section zeroed) — see [`FilterState`].
     /// Keep one per channel and feed it successive blocks as they arrive.
     pub fn stream_state(&self) -> FilterState {
-        FilterState { sections: vec![BiquadState::default(); self.sections.len()] }
+        FilterState { sections: vec![BiquadState::default(); self.sections.len()], primed: false }
     }
 }
 
@@ -163,6 +203,8 @@ impl FilterChain {
 /// only this state advances.
 pub struct FilterState {
     sections: Vec<BiquadState>,
+    /// Whether the states have been seeded from the stream's first sample yet.
+    primed:   bool,
 }
 
 impl FilterState {
@@ -172,13 +214,21 @@ impl FilterState {
     /// Applied section-by-section over the whole block (each section's persistent state advances
     /// across it) — identical to a per-sample cascade because the sections are linear and in
     /// series, but cache-friendlier.  A `chain` whose section count no longer matches (its specs
-    /// changed) resets the state to fit, restarting the transient — which a filter change should.
-    /// Empty chain = no-op.
+    /// changed) resets the state to fit, re-priming on the next sample.  Empty chain = no-op.
+    ///
+    /// The very first block **primes** each section at steady state for its first input sample
+    /// (as if that level had always been there).  A live amplifier commonly sits at a DC offset
+    /// of tens of mV; started from zero, a high-pass turned that offset into a decaying
+    /// transient thousands of µV tall that dominated the live auto-scale for ~30 s.
     pub fn process(&mut self, chain: &FilterChain, buf: &mut [f64]) {
         if chain.sections.len() != self.sections.len() {
             self.sections = vec![BiquadState::default(); chain.sections.len()];
+            self.primed   = false;
         }
+        let prime = !self.primed && !buf.is_empty();
+        if prime { self.primed = true; }
         for (c, st) in chain.sections.iter().zip(self.sections.iter_mut()) {
+            if prime { *st = BiquadState::steady(c, buf[0]); }
             for x in buf.iter_mut() {
                 *x = st.step(c, *x);
             }
@@ -278,9 +328,67 @@ fn compute_warmup(specs: &[FilterSpec], fs: f64) -> usize {
     n.min((fs * 10.0) as usize)
 }
 
+/// Pass band (Hz) of the one-click EEG display preset — the common clinical/viewer default:
+/// drift and DC below 0.5 Hz and muscle / high-frequency noise above 40 Hz removed.
+pub const EEG_PRESET_BAND: (f64, f64) = (0.5, 40.0);
+
+/// The one-click **EEG preset** for `sfreq`: a 0.5–40 Hz band-pass (Butterworth, order 2 →
+/// effectively 4 zero-phase on a file) plus a notch at the mains frequency `mains_hz`
+/// (50 or 60 Hz).  What most EEG viewers show by default; without it a raw stream is
+/// dominated by mains hum and drift.
+///
+/// Clamped to what the rate can carry: the upper edge stays below 0.8 × Nyquist, and the
+/// notch is dropped when mains is at or above Nyquist (or already outside the pass band
+/// with plenty of margin — then the low-pass removes it anyway).
+pub fn eeg_preset(mains_hz: f64, sfreq: f64) -> Vec<FilterSpec> {
+    let nyq  = sfreq * 0.5;
+    let high = EEG_PRESET_BAND.1.min(nyq * 0.8);
+    let mut v = vec![FilterSpec {
+        kind: FilterKind::BandPass { low_hz: EEG_PRESET_BAND.0, high_hz: high, order: 2 },
+        enabled: true,
+    }];
+    if mains_hz > 0.0 && mains_hz < nyq * 0.95 {
+        // Q 10 rather than the manual notch's 30: everything above the 40 Hz edge is already
+        // gone, so the wider notch costs nothing, and it rings in ~3× faster — the narrow one
+        // left a visible burst of hum for the first ~0.3 s of a stream.
+        v.push(FilterSpec { kind: FilterKind::Notch { freq_hz: mains_hz, q: 10.0 }, enabled: true });
+    }
+    v
+}
+
+/// The mains frequency (50 / 60) if `specs` is exactly the [`eeg_preset`] for `sfreq`, so a
+/// UI can show the preset as on (and offer to switch it off).  `None` for anything else —
+/// including the preset after the user has edited it.
+pub fn eeg_preset_mains(specs: &[FilterSpec], sfreq: f64) -> Option<f64> {
+    [50.0, 60.0].into_iter().find(|&m| specs == eeg_preset(m, sfreq).as_slice())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eeg_preset_band_plus_notch_and_round_trips() {
+        let p = eeg_preset(50.0, 250.0);
+        assert_eq!(p.len(), 2);
+        assert!(matches!(p[0].kind, FilterKind::BandPass { low_hz, high_hz, .. } if low_hz == 0.5 && high_hz == 40.0));
+        assert!(matches!(p[1].kind, FilterKind::Notch { freq_hz, .. } if freq_hz == 50.0));
+        assert_eq!(eeg_preset_mains(&p, 250.0), Some(50.0));
+        assert_eq!(eeg_preset_mains(&eeg_preset(60.0, 250.0), 250.0), Some(60.0));
+        // Edited → no longer "the preset".
+        let mut q = p.clone();
+        q[1].enabled = false;
+        assert_eq!(eeg_preset_mains(&q, 250.0), None);
+        assert_eq!(eeg_preset_mains(&[], 250.0), None);
+    }
+
+    #[test]
+    fn eeg_preset_respects_low_sample_rates() {
+        // 64 Hz: Nyquist 32 → band capped at 25.6 Hz, mains notch dropped (can't exist).
+        let p = eeg_preset(50.0, 64.0);
+        assert_eq!(p.len(), 1);
+        assert!(matches!(p[0].kind, FilterKind::BandPass { high_hz, .. } if (high_hz - 25.6).abs() < 1e-9));
+    }
 
     fn hp(cutoff_hz: f64, order: u32) -> FilterSpec {
         FilterSpec { kind: FilterKind::HighPass { cutoff_hz, order }, enabled: true }

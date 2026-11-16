@@ -165,15 +165,19 @@ impl SweepScope {
             let off  = (b - first) * r;
             for ch in 0..n_ch {
                 let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut lo_at, mut hi_at) = (0usize, 0usize);
                 if let Some(src_ch) = raw.get(ch) {
-                    for &v in &src_ch[off..(off + r).min(src_ch.len())] {
-                        if v < lo { lo = v; }
-                        if v > hi { hi = v; }
+                    for (k, &v) in src_ch[off..(off + r).min(src_ch.len())].iter().enumerate() {
+                        if v < lo { lo = v; lo_at = k; }
+                        if v > hi { hi = v; hi_at = k; }
                     }
                 }
                 if !lo.is_finite() { lo = 0.0; hi = 0.0; }
-                self.lo[ch * p + slot] = lo;
-                self.hi[ch * p + slot] = hi;
+                // Stored in the order the extremes occurred (`lo` slot = first, `hi` = second),
+                // so the materialized polyline follows the waveform — see `data::in_time_order`.
+                let (a, b) = crate::data::in_time_order(lo, lo_at, hi, hi_at);
+                self.lo[ch * p + slot] = a;
+                self.hi[ch * p + slot] = b;
             }
             // A bin is valid only if every raw sample in it is (one dropped sample taints
             // the min/max it helped produce — the same rule as `io::view_valid`).
@@ -309,9 +313,23 @@ mod tests {
         // The last bin (samples 190..200) is well past the high-pass settle → ~0.
         assert!(filt.hi[19].abs() < 1.0 && filt.lo[19].abs() < 1.0,
                 "high-passed scope removes DC, got [{},{}]", filt.lo[19], filt.hi[19]);
-        // ...and it is a real filter, not a zeroing bug: the first bin still carries the
-        // transient (the DC level hasn't decayed yet), so it is nowhere near 0.
-        assert!(filt.hi[0] > 50.0, "the transient survives in the first bin, got {}", filt.hi[0]);
+        // The stream's starting level is not a step: the state is primed at steady state for
+        // the first sample, so even the first bin is ~0 (no DC-offset transient on connect).
+        assert!(filt.hi[0].abs() < 1.0 && filt.lo[0].abs() < 1.0,
+                "primed filter: no start-up transient, got [{},{}]", filt.lo[0], filt.hi[0]);
+
+        // ...and it is a real filter, not a zeroing bug: a genuine mid-stream step (100 → 300)
+        // still comes through as a transient in the bin right after it.
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], 100.0, 100.0)));
+        let src  = LiveSource::new(ring.clone());
+        ring.lock().unwrap().push(&[vec![100.0f32; 100]]);
+        ring.lock().unwrap().push(&[vec![300.0f32; 100]]);
+        let mut step = SweepScope::new();
+        step.update(&src, 2.0, 40, Some(&hp));
+        // The slots hold the bin's two extremes in *time order* (`data::in_time_order`), not
+        // min/max — the step's peak comes first — so test the larger of the pair.
+        let peak = step.lo[10].max(step.hi[10]);
+        assert!(peak > 50.0, "the step's transient survives, got {peak}");
     }
 
     /// Bins are anchored to the absolute sample index, so a bin's value never changes

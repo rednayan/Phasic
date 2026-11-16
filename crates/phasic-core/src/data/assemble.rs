@@ -94,6 +94,17 @@ pub fn processed_cache(
     cache
 }
 
+/// A bin's two extremes in the order they **occurred** (`lo_at`/`hi_at` = positions within
+/// the bin).  Every envelope emits its pair this way rather than always min-then-max: the
+/// plot joins consecutive points with a line, so on a falling slope a fixed min→max order
+/// draws a full-height back-stroke into every pixel column (measured: 9–13× the true number
+/// of direction reversals at 2–3 samples/bin — the default 6 s view), which reads as a
+/// fuzzy, hairy trace.  Time order makes the polyline follow the actual waveform.
+#[inline]
+pub fn in_time_order<T: Copy>(lo: T, lo_at: usize, hi: T, hi_at: usize) -> (T, T) {
+    if hi_at < lo_at { (hi, lo) } else { (lo, hi) }
+}
+
 /// Min/max envelope of `w`: for each consecutive run of `raw_per_bin` samples,
 /// emit that bin's minimum then its maximum.  Output length is
 /// `2 * ceil(w.len() / raw_per_bin)`.  Preserves the trace's true vertical
@@ -108,12 +119,14 @@ pub fn envelope_minmax(w: &[f64], raw_per_bin: usize) -> Vec<f64> {
     while i < n {
         let end = (i + step).min(n);
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &v in &w[i..end] {
-            if v < lo { lo = v; }
-            if v > hi { hi = v; }
+        let (mut lo_at, mut hi_at) = (0usize, 0usize);
+        for (k, &v) in w[i..end].iter().enumerate() {
+            if v < lo { lo = v; lo_at = k; }
+            if v > hi { hi = v; hi_at = k; }
         }
-        out.push(lo);
-        out.push(hi);
+        let (a, b) = in_time_order(lo, lo_at, hi, hi_at);
+        out.push(a);
+        out.push(b);
         i = end;
     }
     out
@@ -138,13 +151,15 @@ pub fn envelope_minmax_into(w: &[f64], raw_per_bin: usize, dst: &mut [f32]) {
     while i < n && o + 1 < dst.len() {
         let end = (i + step).min(n);
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &v in &w[i..end] {
-            if v < lo { lo = v; }
-            if v > hi { hi = v; }
+        let (mut lo_at, mut hi_at) = (0usize, 0usize);
+        for (k, &v) in w[i..end].iter().enumerate() {
+            if v < lo { lo = v; lo_at = k; }
+            if v > hi { hi = v; hi_at = k; }
         }
         if !lo.is_finite() { lo = 0.0; hi = 0.0; }
-        dst[o]     = lo as f32;
-        dst[o + 1] = hi as f32;
+        let (a, b) = in_time_order(lo, lo_at, hi, hi_at);
+        dst[o]     = a as f32;
+        dst[o + 1] = b as f32;
         o += 2;
         i  = end;
     }

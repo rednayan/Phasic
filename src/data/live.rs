@@ -294,12 +294,14 @@ impl crate::io::SignalSource for LiveSource {
                 while s < n_raw {
                     let e = (s + raw_per_bin).min(n_raw);
                     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                    for &v in &src[s..e] {
-                        if v < lo { lo = v; }
-                        if v > hi { hi = v; }
+                    let (mut lo_at, mut hi_at) = (0usize, 0usize);
+                    for (k, &v) in src[s..e].iter().enumerate() {
+                        if v < lo { lo = v; lo_at = k; }
+                        if v > hi { hi = v; hi_at = k; }
                     }
-                    out.push(lo);
-                    out.push(hi);
+                    let (a, b) = crate::data::in_time_order(lo, lo_at, hi, hi_at);
+                    out.push(a);
+                    out.push(b);
                     s = e;
                 }
                 out
@@ -341,7 +343,12 @@ impl crate::io::FiniteSource for LiveSource {
         // twice), so iterating them directly would export each sample double.
         let samples  = r.read(i0, i1);
         let channels = samples.into_iter().enumerate().zip(r.names.iter())
-            .map(|((ch, samples), name)| {
+            .map(|((ch, mut samples), name)| {
+                // The ring holds display space (µV for a voltage channel — `io::lsl` scales on
+                // ingest); export in the channel's declared unit, so the stamp and the numbers
+                // agree.
+                let k = self.meta.get(ch).map_or(1.0, |m| crate::signal::uv_factor(&m.unit)) as f32;
+                if k != 1.0 { for v in samples.iter_mut() { *v /= k; } }
                 crate::io::ExportChannel {
                     name:    name.clone(),
                     kind:    self.meta.get(ch).map(|m| m.kind).unwrap_or_default(),

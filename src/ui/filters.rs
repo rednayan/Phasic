@@ -28,6 +28,8 @@ pub struct FilterBuffers<'a> {
     pub q:      &'a mut f64,
     /// Butterworth order (high-/low-/band-pass).
     pub order:  &'a mut u32,
+    /// Mains frequency (50 / 60 Hz) the EEG preset notches — the document's setting.
+    pub mains:  &'a mut f64,
 }
 
 /// User actions emitted by the filters section this frame.
@@ -43,6 +45,9 @@ pub struct FiltersResult {
     pub delete:   Option<usize>,
     /// Commit new parameters for the selected filter.
     pub set_kind: Option<(usize, FilterKind)>,
+    /// EEG preset: `Some(Some(mains))` = replace the chain with the preset at that mains
+    /// frequency; `Some(None)` = switch it off (clear the chain).
+    pub preset:   Option<Option<f64>>,
 }
 
 /// Selectable Butterworth orders offered in the editor.
@@ -59,6 +64,39 @@ pub fn body(
 ) -> FiltersResult {
     let mut res = FiltersResult::default();
     let sel = selected.filter(|&i| i < rows.len());
+
+    // ── One-click EEG preset ──────────────────────────────────────────────────
+    // The usual viewing filters in one go (0.5–40 Hz band-pass + mains notch), as a
+    // toggle: on replaces the chain with the preset, off clears it.  It lands as ordinary
+    // filters in the list below, so it can still be tweaked (which turns it into a custom
+    // chain).  The 50/60 Hz choice is the document's, and re-applies a live preset.
+    let sfreq = nyquist * 2.0;
+    let specs: Vec<crate::dsp::FilterSpec> =
+        rows.iter().map(|r| crate::dsp::FilterSpec { kind: r.kind, enabled: r.enabled }).collect();
+    let preset_on = crate::dsp::eeg_preset_mains(&specs, sfreq);
+    ui.horizontal(|ui| {
+        let (lo, hi) = crate::dsp::EEG_PRESET_BAND;
+        let label = format!("{}  EEG preset", if preset_on.is_some() { icon::CHECK_CIRCLE } else { icon::CIRCLE });
+        let text = if preset_on.is_some() { egui::RichText::new(label).color(theme::accent()).strong() }
+                   else { egui::RichText::new(label) };
+        let hint = format!("Standard EEG viewing filters: {lo}–{hi} Hz band-pass + {:.0} Hz mains notch. \
+                            Click again to remove.  Replaces the current filters (undoable).", *bufs.mains);
+        if ui.add(egui::Button::new(text).selected(preset_on.is_some())).on_hover_text(hint).clicked() {
+            res.preset = Some(if preset_on.is_some() { None } else { Some(*bufs.mains) });
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for m in [60.0, 50.0] {
+                if ui.selectable_label(*bufs.mains == m, format!("{m:.0} Hz"))
+                    .on_hover_text("Mains frequency to notch (50 Hz: Europe, Asia, Africa, Australia; 60 Hz: the Americas)")
+                    .clicked() && *bufs.mains != m
+                {
+                    *bufs.mains = m;
+                    if preset_on.is_some() { res.preset = Some(Some(m)); }
+                }
+            }
+        });
+    });
+    ui.add_space(theme::space::SM);
 
     // Editor pinned at the bottom (a uniquely-id'd `TopBottomPanel`, no nested
     // `CentralPanel` — that would clash ids with the other sections and leave a

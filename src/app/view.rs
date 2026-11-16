@@ -73,6 +73,13 @@ pub(crate) struct PlotView {
     /// Phosphor-trail intensity for this pane's live-following paint (oscilloscope look).
     /// Applied only while following a live source; the live bar's "Trail" menu sets it.
     pub(crate) phosphor:       crate::ui::trace::Phosphor,
+    /// The document `scale_gen` this view last decoded at; a mismatch forces one re-decode
+    /// so the view picks up a re-surveyed scale (see `Document::ensure_row_height`).
+    pub(crate) scale_gen_seen: u64,
+    /// Scroll-zoom accumulated on a following live view since its last window step — the
+    /// live window moves along [`LIVE_WINDOWS_S`] one rung at a time, so small wheel/touchpad
+    /// deltas build up here until they amount to one step (see [`live_zoom_scroll`](Self::live_zoom_scroll)).
+    pub(crate) zoom_accum:     f64,
 }
 
 impl PlotView {
@@ -101,6 +108,8 @@ impl PlotView {
             link_group:     None,
             linked:         false,
             phosphor:       crate::ui::trace::Phosphor::default(),
+            scale_gen_seen: 0,
+            zoom_accum:     1.0,
         }
     }
 
@@ -133,26 +142,49 @@ pub(crate) const DEFAULT_VIEW_S: f64 = 6.0;
 /// → features cross more slowly); narrow it to see finer detail.
 pub(crate) const LIVE_WINDOW_S: f64 = 6.0;
 
+/// The live window widths (s) a following live view zooms between — one rung per zoom
+/// step, so zooming in and back out returns to exactly where it was, the read-out stays a
+/// round number, and the window can't run off to a fraction of a second or past the ring
+/// buffer (`data::live::RING_SECONDS`).  Contains [`LIVE_WINDOW_S`], the default.
+pub(crate) const LIVE_WINDOWS_S: [f64; 12] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0];
+
+/// Accumulated scroll-zoom factor that counts as one live window step (≈ two wheel ticks
+/// of the plot's ×0.85 scroll-zoom).
+const LIVE_ZOOM_STEP: f64 = 1.35;
+
 /// Live animation mode: `true` = sweep (oscilloscope — a fixed window whose write
 /// head wraps, overwriting the oldest ink), `false` = scroll (the window slides so the
 /// newest sample stays at the right edge).  Sweep only moves the newest ink, so packet
 /// jitter can't judder the whole trace; scroll reads more like a paper chart.
 pub(crate) const LIVE_SWEEP: bool = true;
 
-/// Default vertical gain for a live view — starts more zoomed-in than a file (whose
-/// `1.0` fits the whole recording) so streaming traces read large without a manual
-/// gain bump.  The user can still shift-scroll to adjust.
-const LIVE_AMPLITUDE: f64 = 1.3;
+/// Default vertical gain for a live view.  `1.0`, like a file: the auto-range already
+/// sizes traces to their rows (`data::ROW_HEADROOM`).  It used to be 1.3 to make live
+/// traces read larger, which also turned every round scale into an odd label (50 µV rows
+/// printed as "38 µV/div") and pushed busy streams into overlapping their neighbours.
+const LIVE_AMPLITUDE: f64 = 1.0;
 
 /// Time constant (s) of the live auto-range: the amplitude estimate is EMA-smoothed
 /// with this τ so the scale reacts slowly and steadily rather than tracking every
 /// noisy window.  Larger = calmer/slower to adapt.
 const SCALE_TAU: f64 = 4.0;
 
+/// While a live stream holds less than [`SCALE_WARMUP_S`] of data the auto-range uses this
+/// much shorter time constant: the first estimates come from a fraction of a second of
+/// signal, and with the full τ the scale then crept for ~10 s and stepped visibly once it
+/// had real data.  Converging during the first couple of seconds hides that settling.
+const SCALE_TAU_WARMUP: f64 = 0.3;
+const SCALE_WARMUP_S:   f64 = 2.0;
+
 /// Hysteresis band for the live auto-range's round-µV/div stepping: the committed
 /// scale only changes once the smoothed estimate drifts past this factor of it, so
 /// it holds a level instead of flickering between two adjacent ones.
-const SCALE_HYST: f64 = 1.4;
+///
+/// 1.25, sized to the auto-scale ladder (`data::nice_scale`, steps ≤ ×1.5): just wider than
+/// half a step (√1.5 ≈ 1.22), so a re-committed rung always contains the estimate (no
+/// flicker), yet the held rung is never more than ×1.25 off it.  The 1.4 used with the old
+/// 1/2/5 ladder let live EEG sit a whole rung too tight (50 µV rows for 70 µV of signal).
+pub(crate) const SCALE_HYST: f64 = 1.25;
 
 /// How far (s) the smoothed display edge trails the live write head — the playback
 /// buffer.  Samples up to the write head are already decoded, so the edge glides
@@ -177,6 +209,50 @@ const POINTS_PER_PX: f64 = 2.0;
 const MIN_TARGET_POINTS: usize = 512;
 
 impl PlotView {
+    /// Index of the [`LIVE_WINDOWS_S`] rung nearest (in log space) to the current width.
+    fn live_rung(&self) -> usize {
+        let w = self.view_width.max(1e-6).ln();
+        (0..LIVE_WINDOWS_S.len())
+            .min_by(|&a, &b| (LIVE_WINDOWS_S[a].ln() - w).abs()
+                .partial_cmp(&(LIVE_WINDOWS_S[b].ln() - w).abs()).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0)
+    }
+
+    /// Step a live view's window one rung along [`LIVE_WINDOWS_S`]: `dir > 0` widens (zoom
+    /// out), `dir < 0` narrows (zoom in).  Follow is left as it is — zooming a following
+    /// view changes how many seconds are on screen, it doesn't stop it following.
+    pub(crate) fn live_zoom_step(&mut self, dir: i32) {
+        let i = self.live_rung() as i32 + dir.signum();
+        self.view_width = LIVE_WINDOWS_S[i.clamp(0, LIVE_WINDOWS_S.len() as i32 - 1) as usize];
+        self.zoom_accum = 1.0;
+    }
+
+    /// Feed one scroll-zoom `factor` (< 1 = zoom in) to a following live view.  Deltas
+    /// accumulate until they amount to one window step, so a smooth touchpad scroll and a
+    /// notched wheel both land on the same rungs.
+    pub(crate) fn live_zoom_scroll(&mut self, factor: f64) {
+        self.zoom_accum *= factor;
+        if self.zoom_accum >= LIVE_ZOOM_STEP {
+            self.live_zoom_step(1);
+        } else if self.zoom_accum <= 1.0 / LIVE_ZOOM_STEP {
+            self.live_zoom_step(-1);
+        }
+    }
+
+    /// Back to the default live view in one go: following the live edge at the default
+    /// window ([`LIVE_WINDOW_S`]), default gain, and the vertical scale back on auto-range
+    /// (re-fitted from scratch).  The way out after any amount of zooming / panning / manual
+    /// gain while inspecting a stream.
+    pub(crate) fn go_live(&mut self, doc: &mut Document) {
+        self.follow      = true;
+        self.view_width  = LIVE_WINDOW_S;
+        self.amplitude   = LIVE_AMPLITUDE;
+        self.zoom_accum  = 1.0;
+        self.follow_head = None;
+        doc.live_scale_auto = true;
+        doc.live_scale_ema  = None;
+    }
+
     /// Points to decode for this view: sized to the plot's actual pixel width (see
     /// [`POINTS_PER_PX`]), capped by the global `TARGET_POINTS` ceiling and floored so a
     /// tiny or unpainted pane still gets a usable trace.
@@ -227,6 +303,19 @@ impl PlotView {
         // Per-frame wall-clock delta, shared by the follow glide and the scale EMA.
         let dt = self.prev_t.map_or(0.0, |p| (now - p).clamp(0.0, 0.25));
         self.prev_t = Some(now);
+
+        // Live auto-range time constant: fast while the stream is still warming up.
+        let scale_tau = if dur < SCALE_WARMUP_S { SCALE_TAU_WARMUP } else { SCALE_TAU };
+
+        // A file's scale comes from a survey of the whole recording (once, and again after a
+        // processing change settles); when it changes, re-decode this view at the new scale.
+        if !live { doc.ensure_row_height(now); }
+        if self.scale_gen_seen != doc.scale_gen {
+            self.scale_gen_seen = doc.scale_gen;
+            self.decoded_window = (f64::INFINITY, f64::INFINITY);
+            self.pending_window = None;
+            self.decode_rx      = None;
+        }
 
         // On first sight of the loaded file, fit the view to the default window.
         if !self.initialized {
@@ -384,7 +473,7 @@ impl PlotView {
                     src.channel_names(), dur, if live_auto { None } else { doc.row_height });
                 let rh = if live_auto {
                     let (rh, ema) = crate::data::step_auto_scale(
-                        doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, SCALE_TAU, SCALE_HYST);
+                        doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, scale_tau, SCALE_HYST);
                     doc.live_scale_ema = Some(ema);
                     rh
                 } else {
@@ -455,7 +544,7 @@ impl PlotView {
                 dec_t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             let rh = if live_auto {
                 let (committed, ema) = crate::data::step_auto_scale(
-                    doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, SCALE_TAU, SCALE_HYST);
+                    doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, scale_tau, SCALE_HYST);
                 doc.live_scale_ema = Some(ema);
                 cache.row_height_uv = committed;
                 doc.row_height = Some(committed);

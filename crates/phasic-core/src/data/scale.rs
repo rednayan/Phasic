@@ -14,6 +14,61 @@ pub(crate) fn pick_round_scale(value: f64) -> f64 {
     10.0 * base
 }
 
+/// Mantissas of the **auto-scale ladder** — finer than 1/2/5 so the fitted scale lands
+/// within ×1.22 of the ideal instead of up to ×2.5 above it (the 1/2/5 round-*up* made the
+/// same signal fill anywhere from 36 % to 83 % of its row depending only on where its
+/// amplitude fell between rungs).  Every step is ≤ ×1.5 and every value still reads as a
+/// clean number on the scale bar.
+const NICE: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0];
+
+/// Nearest (in log space) value on the [`NICE`] ladder × 10ⁿ.  Any positive magnitude —
+/// a stream in volts gets `5e-5`, not a floor.  `1.0` for a non-positive / non-finite input.
+pub fn nice_scale(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 { return 1.0; }   // NaN is not finite
+    let exp  = value.log10().floor();
+    let base = 10f64.powf(exp);
+    let m    = value / base;                       // 1 ≤ m < 10
+    let mut best = (f64::INFINITY, 1.0);
+    for &c in NICE.iter().chain(std::iter::once(&10.0)) {
+        let d = (m.ln() - c.ln()).abs();
+        if d < best.0 { best = (d, c); }
+    }
+    best.1 * base
+}
+
+/// Row height = this × a *typical* channel's p2→p98 spread.  For Gaussian-ish EEG that puts
+/// the visible p1→p99 excursion at ~0.5–0.75 of a row after [`nice_scale`] rounding: big
+/// enough to read, small enough that neighbouring rows rarely touch.
+pub const ROW_HEADROOM: f64 = 1.8;
+
+/// The vertical scale (signal units per row) for a set of per-channel robust spreads
+/// (p2→p98, see `stats::spread_p2_p98`).
+///
+/// Uses the **median** channel, not the loudest.  The previous p90 rule picked the
+/// *maximum* channel whenever there were ≤ 10 of them — so one disconnected electrode,
+/// a trigger/AUX line or a 20× noisy channel set the scale for everything and flattened
+/// every other trace.  Near-flat channels (< 5 % of the first-pass median: dead leads,
+/// constant status lines) are then dropped and the median retaken, so a few of them can't
+/// pull it down.  (If *most* channels are near-flat the first-pass median is itself small and
+/// nothing is dropped — the scale then fits those, which is what the recording mostly is.)
+/// Outliers that are now *louder* than their row are clipped at draw time instead.
+///
+/// No absolute floor: the scale follows the data's own magnitude (µV, V, mV, a.u.).
+/// `None` when no channel has any spread (all flat / empty) — the caller picks a default.
+pub fn row_height_from_spreads(spreads: &[f64]) -> Option<f64> {
+    let median = |v: &mut Vec<f64>| -> Option<f64> {
+        if v.is_empty() { return None; }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = v.len();
+        Some(if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) })
+    };
+    let mut live: Vec<f64> = spreads.iter().copied().filter(|r| r.is_finite() && *r > 0.0).collect();
+    let m0 = median(&mut live)?;
+    let mut typical: Vec<f64> = live.into_iter().filter(|&r| r >= m0 * 0.05).collect();
+    let m = median(&mut typical)?;
+    Some(nice_scale(m * ROW_HEADROOM))
+}
+
 /// The 1/2/5×10ⁿ ladder value one step from `value` in direction `dir` (`+1` = coarser /
 /// bigger µV per division, `-1` = finer).  The manual −/+ gain steps along this so the
 /// scale lands on clean numbers (…50 → 100 → 200…) rather than an arbitrary ×1.25.
@@ -65,7 +120,7 @@ pub fn step_auto_scale(
     };
     let committed = match committed {
         Some(cur) if ema <= cur * hyst && ema >= cur / hyst => cur,
-        _ => pick_round_scale(ema),
+        _ => nice_scale(ema),
     };
     (committed, ema)
 }
@@ -86,6 +141,28 @@ mod scale_tests {
         // An off-ladder value snaps to the ladder first.
         assert_eq!(round_ladder(73.0,  1), 100.0);     // up → next rung ≥ it
         assert_eq!(round_ladder(73.0, -1), 50.0);      // down → rung below it
+    }
+
+    #[test]
+    fn nice_scale_rounds_to_nearest_rung_at_any_magnitude() {
+        assert_eq!(nice_scale(100.0), 100.0);
+        assert_eq!(nice_scale(130.0), 150.0);
+        assert_eq!(nice_scale(80.0),  70.0);
+        assert_eq!(nice_scale(90.0),  100.0);
+        assert!((nice_scale(4.4e-5) - 4e-5).abs() < 1e-12);   // a stream in volts — no floor
+        assert_eq!(nice_scale(0.0), 1.0);
+    }
+
+    #[test]
+    fn row_height_ignores_one_loud_and_one_flat_channel() {
+        // 6 ordinary channels (spread 40), one 20× noisy, one dead.
+        let s = [40.0, 41.0, 39.0, 40.0, 42.0, 38.0, 800.0, 0.0];
+        let rh = row_height_from_spreads(&s).unwrap();
+        assert_eq!(rh, nice_scale(40.5 * ROW_HEADROOM));      // the median, not the outlier
+        // A trigger line that is flat except for rare steps doesn't drag it down either.
+        let s = [40.0, 41.0, 39.0, 40.0, 0.1, 0.1, 0.1];
+        assert_eq!(row_height_from_spreads(&s).unwrap(), nice_scale(40.0 * ROW_HEADROOM));
+        assert_eq!(row_height_from_spreads(&[0.0, 0.0]), None);
     }
 
     #[test]

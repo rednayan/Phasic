@@ -239,6 +239,9 @@ pub struct App {
     pub(crate) filter_freq_buf: f64,
     pub(crate) filter_q_buf: f64,
     pub(crate) filter_order_buf: u32,
+    /// Mains frequency (50 / 60 Hz) the one-click EEG filter preset notches — set in the
+    /// Filters panel, used by it and by the live bar's Filter toggle.
+    pub(crate) mains_hz: f64,
     /// What a plot-body drag does (pan / annotate / crop).
     pub(crate) plot_mode: crate::ui::PlotMode,
     /// Onset of an in-progress drag-to-create span, if any.
@@ -361,6 +364,7 @@ impl Default for App {
             filter_freq_buf: 50.0,
             filter_q_buf: 30.0,
             filter_order_buf: 2,
+            mains_hz: 50.0,
             plot_mode: crate::ui::PlotMode::default(),
             ann_pending_onset: None,
             crop_pending: None,
@@ -596,7 +600,15 @@ impl App {
                 doc.overview = None;
                 doc.overview_orig = None;
                 doc.overview_rx = None;
-                doc.row_height = None;
+                if doc.is_live() || doc.row_height.is_none() {
+                    doc.row_height = None;
+                } else {
+                    // A file keeps its current scale while the processing settles, then
+                    // re-surveys once (`Document::ensure_row_height`) — a per-change survey
+                    // would stutter while a cutoff slider is dragged.
+                    doc.rescale_after = Some(ctx.input(|i| i.time) + 0.35);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(400));
+                }
                 reprocessed.push(doc.id);
             }
         }
@@ -674,6 +686,9 @@ impl App {
                                 .as_ref()
                                 .is_some_and(|s| s.window_bytes(0.0, s.duration_s()) <= SYNC_BYTES);
                             if small_file || view.cache.is_some() {
+                                // Scale first, so the overview decodes at the surveyed scale
+                                // rather than deriving (and imposing) its own.
+                                doc.ensure_row_height(now);
                                 doc.ensure_overview();
                             }
                             doc.ensure_annotations();
@@ -1375,9 +1390,10 @@ impl App {
                 plot_mode,
                 recipe,
                 wgpu,
+                mains_hz,
                 ..
             } = self;
-            let (mode, wgpu) = (*plot_mode, *wgpu);
+            let (mode, wgpu, mains_hz) = (*plot_mode, *wgpu, *mains_hz);
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut behavior = panes::PaneBehavior {
                     documents,
@@ -1392,6 +1408,7 @@ impl App {
                     session_multi: &session_multi,
                     calibrate_asr: &mut calibrate_asr_req,
                     wgpu,
+                    mains_hz,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -1678,6 +1695,13 @@ impl App {
         });
         if save {
             self.request_export();
+        }
+        // Home: back to the default live view (follow · default window · auto scale) — the
+        // one-key way out after zooming / panning / re-gaining a live stream.
+        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            if let Some((doc, view)) = self.focused_doc_view_mut() {
+                if doc.is_live() { view.go_live(doc); }
+            }
         }
         let annotate = self.plot_mode == PlotMode::Annotate;
         if let Some(view) = self.focused_view_mut() {

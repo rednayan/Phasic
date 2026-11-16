@@ -218,13 +218,15 @@ pub fn decode_ram_fast(
             while s < hi && o + 1 < dst.len() {
                 let e = (s + raw_per_bin).min(hi);
                 let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
-                for &v in &src[s..e] {
-                    if v < mn { mn = v; }
-                    if v > mx { mx = v; }
+                let (mut mn_at, mut mx_at) = (0usize, 0usize);
+                for (k, &v) in src[s..e].iter().enumerate() {
+                    if v < mn { mn = v; mn_at = k; }
+                    if v > mx { mx = v; mx_at = k; }
                 }
                 if !mn.is_finite() { mn = 0.0; mx = 0.0; }
-                dst[o]     = mn;
-                dst[o + 1] = mx;
+                let (a, b) = crate::data::in_time_order(mn, mn_at, mx, mx_at);
+                dst[o]     = a;
+                dst[o + 1] = b;
                 o += 2;
                 s  = e;
             }

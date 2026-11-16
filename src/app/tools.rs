@@ -198,6 +198,7 @@ impl App {
                 filter_freq_buf,
                 filter_q_buf,
                 filter_order_buf,
+                mains_hz,
                 montage_pair_a,
                 montage_pair_b,
                 asr_cutoff_buf,
@@ -270,6 +271,7 @@ impl App {
                         freq: filter_freq_buf,
                         q: filter_q_buf,
                         order: filter_order_buf,
+                        mains: mains_hz,
                     },
                     montage: crate::ui::montage::MontageBuffers {
                         pair_a: montage_pair_a,
@@ -492,6 +494,13 @@ impl App {
         }
         if let Some(i) = res.toggle {
             doc.commit(|e| e.toggle_filter(i));
+        }
+        // EEG preset on (replace the chain with it) / off (clear the chain).
+        if let Some(p) = res.preset {
+            let sfreq = doc.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
+            let specs = match p { Some(m) if sfreq > 0.0 => crate::dsp::eeg_preset(m, sfreq), _ => Vec::new() };
+            doc.commit(|e| e.set_filters(specs));
+            new_sel = Some(None);
         }
         if let Some((i, kind)) = res.set_kind {
             if doc.edits.filters.get(i).is_some_and(|f| f.kind != kind) {

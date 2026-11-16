@@ -10,8 +10,7 @@ mod scale;
 pub mod session_clock;
 pub mod stats;
 
-pub use assemble::{envelope_minmax, envelope_minmax_into, flatten_traces_f32, processed_cache,
-                   view_n_points};
+pub use assemble::{envelope_minmax, envelope_minmax_into, flatten_traces_f32, in_time_order,
+                   processed_cache, view_n_points};
 pub use cache::{assemble_cache, empty_cache, PlotCache};
-pub use scale::{round_ladder, step_auto_scale};
-pub(crate) use scale::pick_round_scale;
+pub use scale::{nice_scale, round_ladder, row_height_from_spreads, step_auto_scale, ROW_HEADROOM};

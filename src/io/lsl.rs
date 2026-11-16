@@ -244,6 +244,13 @@ mod backend {
         // below allocates nothing per pass.
         let mut chunk = Chunk::<f32>::new(n_ch, CHUNK_MAX);
         let mut chans: Vec<Vec<f32>> = vec![Vec::with_capacity(CHUNK_MAX); n_ch];
+        // Per-channel factor into display space (V → µV etc., `signal::uv_factor`), applied to
+        // the *ring* copy only: the plot, scale and label then agree with a BDF/XDF of the same
+        // data, while the XDF spool below keeps the stream's own declared units untouched.
+        let to_display: Vec<f32> = desc.channel_meta().iter()
+            .map(|m| crate::signal::uv_factor(&m.unit) as f32).collect();
+        let needs_scale = to_display.iter().any(|&k| k != 1.0);
+        let mut scaled: Vec<Vec<f32>> = if needs_scale { vec![Vec::with_capacity(CHUNK_MAX); n_ch] } else { Vec::new() };
 
         // One inlet per selected marker stream (irregular, string-valued) — only the anchor
         // carries any, so a multi-stream session pulls markers once.  Each is resolved by the
@@ -341,7 +348,15 @@ mod backend {
                     out.clear();
                     out.extend(chunk.channel(c));
                 }
-                ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
+                if needs_scale {
+                    for ((dst, src), &k) in scaled.iter_mut().zip(&chans).zip(&to_display) {
+                        dst.clear();
+                        dst.extend(src.iter().map(|&v| v * k));
+                    }
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&scaled);
+                } else {
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
+                }
                 // `ts` is already ClockSync-corrected (see the postprocessing above), which is
                 // exactly why the file carries no ClockOffset chunks — a reader applying them
                 // would correct these a second time.  See `io/xdf/write.rs`.

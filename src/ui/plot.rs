@@ -718,14 +718,15 @@ fn draw_plot(
         // stale ink ahead of the write head (which is also what breaks the wrap seam).
         let emit = |verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>,
                     t: &[f64], v: &[f32], valid: &[bool], i0: usize, i1: usize, off: f64, gain: f64| {
+            let lim = clip_limit(s.uv_per_div, gain);
             for (a, b) in runs(valid, i0, i1) {
                 let (t, v) = (&t[a..b], &v[a..b]);
                 if s.sweep {
                     let cut = t.partition_point(|&x| x < x0);
-                    push_strip(verts, chans, &t[..cut], &v[..cut], epoch, off, gain, page); // stale
-                    push_strip(verts, chans, &t[cut..], &v[cut..], epoch, off, gain, 0.0);  // fresh
+                    push_strip(verts, chans, &t[..cut], &v[..cut], epoch, off, gain, page, lim); // stale
+                    push_strip(verts, chans, &t[cut..], &v[cut..], epoch, off, gain, 0.0, lim);  // fresh
                 } else {
-                    push_strip(verts, chans, t, v, epoch, off, gain, 0.0);
+                    push_strip(verts, chans, t, v, epoch, off, gain, 0.0, lim);
                 }
             }
         };
@@ -804,9 +805,11 @@ fn draw_plot(
         // the fallback is a pixel-for-pixel stand-in rather than a different plot.
         let line = |t: &[f64], v: &[f32], valid: &[bool], i0: usize, i1: usize,
                     offset: f64, gain: f64, stroke: egui::Stroke| {
+            let lim = clip_limit(s.uv_per_div, gain) as f64;
             let run = |t: &[f64], v: &[f32], shift: f64| {
                 let pts: Vec<egui::Pos2> = t.iter().zip(v.iter())
-                    .map(|(&t, &v)| egui::pos2(to_px_x(t + shift), to_px_y(v as f64 * amp * gain + offset)))
+                    .map(|(&t, &v)| egui::pos2(to_px_x(t + shift),
+                                               to_px_y((v as f64).clamp(-lim, lim) * amp * gain + offset)))
                     .collect();
                 if pts.len() >= 2 {
                     painter.add(egui::Shape::line(pts, stroke));
@@ -1216,8 +1219,10 @@ fn draw_chip(
 /// buffer is viewport-independent and survives a pan or gain change untouched.
 /// `t_shift` moves a run bodily along the time axis — used by sweep mode to redraw the
 /// previous page's stale ink one page to the right.
+///
+/// `lim` clips each value to `±lim` (raw units) — see [`clip_limit`].
 #[allow(clippy::too_many_arguments)]
-fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>, ts: &[f64], vals: &[f32], epoch: f64, offset: f64, gain: f64, t_shift: f64) {
+fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>, ts: &[f64], vals: &[f32], epoch: f64, offset: f64, gain: f64, t_shift: f64, lim: f32) {
     let n = ts.len().min(vals.len());
     if n < 2 {
         return;
@@ -1228,12 +1233,28 @@ fn push_strip(verts: &mut Vec<f32>, chans: &mut Vec<super::trace::Chan>, ts: &[f
         // on the epoch.  `y` doesn't — the samples are already f32 all the way from
         // `read_raw`, which is the point of the flat cache.
         verts.push((ts[i] + t_shift - epoch) as f32);
-        verts.push(vals[i]);
+        verts.push(vals[i].clamp(-lim, lim));
     }
     // `count` is a point count; the draw issues `count - 1` segment instances.
     chans.push(super::trace::Chan {
         first, count: n as i32, offset: offset as f32, gain: gain as f32,
     });
+}
+
+/// How far (in rows) a trace may swing from its baseline before it is clipped flat.  The
+/// auto-scale fits the *typical* channel, so an outlier — a 20× noisy lead, a blink, a
+/// trigger line — would otherwise scribble across every other row; clamping it at 1.5 rows
+/// (MNE's default clipping) keeps it visibly "too big" while the rest stay readable.
+/// Rescaling (−/+, Shift-scroll) moves the clip with the scale, so nothing is hidden for good.
+const CLIP_ROWS: f64 = 1.5;
+
+/// The clip bound in a row's **raw** units (pre-gain µV): `CLIP_ROWS` rows on screen is
+/// `CLIP_ROWS · uv_per_div / gain` of signal.  `uv_per_div = row_height / amplitude` folds
+/// in the view's amplitude, so the bound tracks the −/+ gain.
+fn clip_limit(uv_per_div: f64, gain: f64) -> f32 {
+    let g = gain.abs().max(1e-12);
+    let lim = CLIP_ROWS * uv_per_div / g;
+    if lim.is_finite() && lim > 0.0 { lim as f32 } else { f32::MAX }
 }
 
 /// The colour of on-screen row `k`.  A multi-modal document colours by axis (so the three

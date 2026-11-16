@@ -30,6 +30,17 @@ pub(crate) struct Document {
     /// don't shift across views/windows of this file.  In the *reference group's* unit —
     /// for a single-modality document (every file) that is simply µV.
     pub(crate) row_height:     Option<f64>,
+    /// Per-channel robust spread (p2→p98, median across the survey windows) measured by
+    /// [`survey_scale`](Self::survey_scale).  Window decodes at a fixed scale don't measure
+    /// spreads, so this is what per-group gains fall back on for a file.
+    pub(crate) ch_spread:      Vec<f64>,
+    /// A processing change (filter / montage) on a *finite* document asks for a re-survey of
+    /// the scale at this egui time — debounced, so dragging a cutoff slider doesn't re-survey
+    /// every frame; the previous scale is held meanwhile.  `None` = nothing pending.
+    pub(crate) rescale_after:  Option<f64>,
+    /// Bumped whenever `row_height` is replaced on a file, so each view re-decodes once at
+    /// the new scale (views compare it to their own `scale_gen_seen`).
+    pub(crate) scale_gen:      u64,
     /// Per-channel display gain putting each channel *group* on its own vertical scale, so
     /// an accelerometer and a gyroscope in one stream are both readable instead of the
     /// smaller being a flat line.  Empty ⇒ all 1.0 (a single-modality document, i.e. every
@@ -334,6 +345,9 @@ impl Document {
             overview_orig:  None,
             overview_rx:    None,
             row_height:     None,
+            ch_spread:      Vec::new(),
+            rescale_after:  None,
+            scale_gen:      0,
             ch_gain:        Vec::new(),
             group_scales:   Vec::new(),
             group_ema:      Vec::new(),

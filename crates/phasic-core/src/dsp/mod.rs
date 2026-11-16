@@ -9,7 +9,7 @@ pub mod dejitter;
 pub mod normalize;
 pub mod spectrum;
 
-pub use filter::{FilterChain, FilterKind, FilterSpec, FilterState};
+pub use filter::{eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterSpec, FilterState, EEG_PRESET_BAND};
 pub use normalize::Normalize;
 pub use resample::{resample, resample_poly, resample_with, resampled_len, resampled_len_with,
                    ResampleMethod};

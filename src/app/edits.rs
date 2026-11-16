@@ -396,6 +396,11 @@ impl Edits {
         self.filters.push(FilterSpec { kind, enabled: true });
     }
 
+    /// Replace the whole filter chain (the one-click EEG preset on / off).
+    pub fn set_filters(&mut self, specs: Vec<FilterSpec>) {
+        self.filters = specs;
+    }
+
     pub fn delete_filter(&mut self, i: usize) {
         if i < self.filters.len() { self.filters.remove(i); }
     }

@@ -30,7 +30,7 @@ const PAN_STEP:  f64 = 0.25;
 /// Time constant (s) and hysteresis for the live per-group auto-range — the same feel as
 /// the EEG live scale, applied to each IMU group so they adapt smoothly, not per-frame.
 const GROUP_TAU:  f64 = 4.0;
-const GROUP_HYST: f64 = 1.4;
+const GROUP_HYST: f64 = super::view::SCALE_HYST;   // same ladder, same band (see there)
 
 /// How often (s) the live throughput read-out re-samples the stream's sample count.
 /// Long enough that a burst of chunk arrivals averages out rather than being read as a
@@ -225,6 +225,8 @@ pub(crate) struct PaneBehavior<'a> {
     /// Whether the wgpu render state came up (`App::wgpu`).  `false` sends the traces to
     /// the CPU polyline painter in `ui::plot` instead of the GPU paint-callback.
     pub wgpu:          bool,
+    /// Mains frequency for the live bar's one-click EEG filter (`App::mains_hz`).
+    pub mains_hz:      f64,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -263,7 +265,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 .is_some_and(|doc|
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
                                 self.stop_live, self.stop_session, self.session_multi,
-                                self.calibrate_asr, self.wgpu)),
+                                self.calibrate_asr, self.wgpu, self.mains_hz)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
@@ -1271,11 +1273,12 @@ fn render_pane(
     session_multi: &HashSet<SessionId>,
     calibrate_asr: &mut Option<DocId>,
     wgpu:          bool,
+    mains_hz:      f64,
 ) -> bool {
     // ── Live control bar (only while this document is a growing live recording) ─
     let mut live_bar = false;
     if doc.is_live() {
-        live_bar = render_live_bar(ui, view, doc, stop_live, stop_session, session_multi, calibrate_asr);
+        live_bar = render_live_bar(ui, view, doc, stop_live, stop_session, session_multi, calibrate_asr, mains_hz);
     } else if view.link_group.is_some() {
         // A finished session's pane (an XDF file's streams): no live controls, but it
         // still shares a clock with its siblings, so it still gets Link.
@@ -1310,8 +1313,14 @@ fn render_pane(
         [] => crate::signal::format_scale(uv_per_div, "µV"),
         // `per_row` is in display space (µV for electrophys); divide back to the group's
         // own unit so a mV / % / °C channel reads a realistic number, not the µV magnitude.
-        [one] => crate::signal::format_scale(
-            one.per_row / crate::signal::uv_factor(&one.unit) / view.amplitude, &one.unit),
+        // A single *unbounded* group (unity gains) simply is the reference scale, so read the
+        // current row height rather than `per_row` — that was captured when the gains were
+        // derived and went stale as soon as the scale moved (live auto-range, a re-survey).
+        [one] => {
+            let per_row = if doc.ch_gain.iter().all(|&g| g == 1.0) { row_height_uv } else { one.per_row };
+            crate::signal::format_scale(
+                per_row / crate::signal::uv_factor(&one.unit) / view.amplitude, &one.unit)
+        }
         _ => String::new(),
     };
     let zoomed_in  = view.cache.is_some() && view.view_width < dur * 0.9999;
@@ -1332,7 +1341,12 @@ fn render_pane(
     }
     if doc.ch_gain.is_empty() {
         if let Some(c) = view.cache.as_deref() {
-            if !c.ch_range.is_empty() {
+            // A file decodes at its surveyed fixed scale, which measures no spreads — use the
+            // survey's own per-channel spreads then (`Document::survey_scale`).
+            let ranges: &[f64] = if !c.ch_range.is_empty() { &c.ch_range }
+                                 else if doc.ch_spread.len() == c.n_channels { &doc.ch_spread }
+                                 else { &[] };
+            if !ranges.is_empty() {
                 let base: Vec<crate::signal::ChannelMeta> = doc.source.as_ref()
                     .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
                     .unwrap_or_else(|| c.channel_names.iter()
@@ -1340,7 +1354,7 @@ fn render_pane(
                 // Layer any manual per-channel overrides on top of what the stream told us.
                 let meta = doc.edits.effective_meta(&base);
                 let (gains, scales) =
-                    crate::signal::group_gains(&meta, &c.ch_range, c.row_height_uv);
+                    crate::signal::group_gains(&meta, ranges, c.row_height_uv);
                 doc.ch_gain      = gains;
                 doc.group_scales = scales;
                 doc.ch_meta      = meta;
@@ -1369,14 +1383,22 @@ fn render_pane(
                 if kind.is_some_and(|k| k.display_span().is_some()) {
                     continue;
                 }
-                // This group's current spread over the window (widest robust range in it).
-                let fresh = doc.ch_meta.iter().enumerate()
+                // This group's current scale estimate — the same median-channel rule as the
+                // reference scale (`data::row_height_from_spreads`), so one loud axis or
+                // lead can't flatten the rest of its group.
+                let spreads: Vec<f64> = doc.ch_meta.iter().enumerate()
                     .filter(|(_, m)| m.group == g.group)
                     .filter_map(|(i, _)| c.ch_range.get(i).copied())
-                    .fold(0.0_f64, f64::max) * 1.25;
-                if fresh <= 0.0 { continue; }
+                    .collect();
+                let axes = doc.ch_meta.iter().filter(|m| m.group == g.group)
+                    .all(|m| crate::signal::axis_index(&m.name).is_some());
+                let Some(fresh) = crate::signal::group_scale(&spreads, axes) else { continue };
                 let (per_row, ema) = crate::data::step_auto_scale(
-                    Some(g.per_row), Some(doc.group_ema[gi]), fresh, dt, GROUP_TAU, GROUP_HYST);
+                    Some(g.per_row), Some(doc.group_ema[gi]), fresh, dt,
+                    // Fast while the stream is still warming up (same rule as the reference
+                    // scale in `view.rs`): the group scales are first derived from a fraction
+                    // of a second of data, and at the full τ they took ~10 s to catch up.
+                    if c.duration_s < 2.0 { 0.3 } else { GROUP_TAU }, GROUP_HYST);
                 doc.group_scales[gi].per_row = per_row;
                 doc.group_ema[gi] = ema;
             }
@@ -1621,14 +1643,24 @@ fn render_pane(
     // A manual gain change takes the live scale out of auto-range (it then holds
     // fixed at whatever the user sets); the live bar's Auto toggle re-enables it.
     if let Some(f)  = cmd.amp_multiply { view.amplitude *= f; doc.live_scale_auto = false; }
-    // Any manual time navigation (drag / h-scrollbar / scroll-zoom) leaves follow
-    // mode so the user can inspect the past; the live bar toggles it back on.
-    if cmd.new_view_x0.is_some() || cmd.zoom.is_some() { view.follow = false; }
+    // Moving through time (drag / h-scrollbar) leaves follow mode so the user can inspect
+    // the past; the live bar's Follow / Live view bring it back.  *Zooming* a following
+    // live view does not: it only changes how many seconds are on screen, stepping along
+    // the fixed live windows (`view::LIVE_WINDOWS_S`) so it's always one step back to where
+    // it was.  (It used to pause the stream and zoom by arbitrary ×0.85 steps, which made
+    // getting back to a good live view a hunt.)
+    let live_follow = view.follow && doc.is_live();
+    if cmd.new_view_x0.is_some() { view.follow = false; }
     if let Some(x0) = cmd.new_view_x0  { view.view_x0 = x0; }
     if let Some((factor, anchor)) = cmd.zoom {
-        let ax = view.view_x0 + anchor * view.view_width;
-        view.view_width = (view.view_width * factor).clamp(min_view, dur);
-        view.view_x0 = ax - anchor * view.view_width;
+        if live_follow {
+            view.live_zoom_scroll(factor);
+        } else {
+            view.follow = false;
+            let ax = view.view_x0 + anchor * view.view_width;
+            view.view_width = (view.view_width * factor).clamp(min_view, dur);
+            view.view_x0 = ax - anchor * view.view_width;
+        }
     }
     if let Some((s, sf)) = cmd.ch_scroll {
         view.ch_scroll = s;
@@ -1681,21 +1713,36 @@ fn render_pane(
         let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
         nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
             let mut hit = false;
-            // These act on the time axis, so they also leave live-follow mode.
-            if ui::paneoverlay::tool(ui, icon::ARROWS_OUT, "Fit the whole recording").clicked() {
-                view.view_x0 = 0.0;
-                view.view_width = dur;
-                view.follow = false;
+            // Fit: a file fits the whole recording; a live stream has no "whole", so the same
+            // button is the way back to the default live view (Home does the same).
+            let live = doc.is_live();
+            let fit_hint = if live { "Live view: follow the live edge at the default window and scale  ·  Home" }
+                           else    { "Fit the whole recording" };
+            if ui::paneoverlay::tool(ui, icon::ARROWS_OUT, fit_hint).clicked() {
+                if live {
+                    view.go_live(doc);
+                } else {
+                    view.view_x0 = 0.0;
+                    view.view_width = dur;
+                    view.follow = false;
+                }
                 hit = true;
             }
+            // Zoom keeps a following live view following (one live-window step per click);
+            // anywhere else it's the usual centre zoom, which leaves follow mode.
+            let live_follow = view.follow && live;
             if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
-                zoom_view(view, ZOOM_IN, dur, min_view);
-                view.follow = false;
+                if live_follow { view.live_zoom_step(-1); } else {
+                    zoom_view(view, ZOOM_IN, dur, min_view);
+                    view.follow = false;
+                }
                 hit = true;
             }
             if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
-                zoom_view(view, ZOOM_OUT, dur, min_view);
-                view.follow = false;
+                if live_follow { view.live_zoom_step(1); } else {
+                    zoom_view(view, ZOOM_OUT, dur, min_view);
+                    view.follow = false;
+                }
                 hit = true;
             }
             ui.separator();
@@ -1835,7 +1882,7 @@ fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) ->
 
 fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>,
                    stop_session: &mut Option<SessionId>, session_multi: &HashSet<SessionId>,
-                   calibrate_asr: &mut Option<DocId>) -> bool {
+                   calibrate_asr: &mut Option<DocId>, mains_hz: f64) -> bool {
     let (n, sfreq, lost) = doc.source.as_ref()
         .map(|s| (s.n_samples(), s.sfreq(), s.lost_samples()))
         .unwrap_or((0, 1.0, 0));
@@ -1908,10 +1955,54 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         }
         ui.separator();
         if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))
-            .on_hover_text("Keep the view pinned to the live edge (any pan/zoom pauses it)")
+            .on_hover_text("Keep the view pinned to the live edge (dragging back in time pauses it; zoom doesn't)")
             .clicked()
         {
             view.follow = !view.follow;
+            hit = true;
+        }
+        // Window width: pick a live window directly (the same rungs scroll-zoom steps along).
+        let w_label = if view.view_width >= 1.0 { format!("{:.0} s", view.view_width) }
+                      else { format!("{:.2} s", view.view_width) };
+        ui.menu_button(format!("{}  {w_label}", icon::ARROWS_HORIZONTAL), |ui| {
+            for &w in &super::view::LIVE_WINDOWS_S {
+                if ui.selectable_label((view.view_width - w).abs() < 1e-6, format!("{w:.0} s")).clicked() {
+                    view.view_width = w;
+                    view.zoom_accum = 1.0;
+                    hit = true;
+                    ui.close_menu();
+                }
+            }
+        }).response.on_hover_text("Seconds of signal on screen  ·  scroll to step");
+        // One-click EEG filter (0.5–40 Hz + mains notch) — the same preset as the Filters
+        // panel, as a toggle.  A raw stream is usually dominated by mains hum and drift;
+        // this is what other EEG viewers show by default.  Undoable; display/export only
+        // (the XDF recording keeps the raw samples).
+        let preset_on = crate::dsp::eeg_preset_mains(&doc.edits.filters, sfreq as f64).is_some();
+        let custom = !preset_on && doc.edits.filters.iter().any(|f| f.enabled);
+        let f_label = format!("{}  {}", icon::FUNNEL, if custom { "Filter: custom" } else { "Filter" });
+        let (lo, hi) = crate::dsp::EEG_PRESET_BAND;
+        if ui.selectable_label(preset_on, f_label)
+            .on_hover_text(format!("EEG filter: {lo}–{hi} Hz band-pass + {mains_hz:.0} Hz mains notch \
+                                    (mains frequency: Filters panel).  Click again to show the raw signal."))
+            .clicked()
+        {
+            let specs = if preset_on { Vec::new() } else { crate::dsp::eeg_preset(mains_hz, sfreq as f64) };
+            doc.commit(|e| e.set_filters(specs));
+            hit = true;
+        }
+        // One click back to the default live view — follow, default window, auto scale.
+        // Highlighted whenever the view has drifted from it, so it's obvious it's there.
+        let off_default = !view.follow
+            || (view.view_width - super::view::LIVE_WINDOW_S).abs() > 1e-6
+            || !doc.live_scale_auto;
+        let reset = egui::RichText::new(format!("{}  Live view", icon::ARROW_COUNTER_CLOCKWISE));
+        let reset = if off_default { reset.color(theme::accent()) } else { reset };
+        if ui.add_enabled(off_default, egui::Button::new(reset).frame(false))
+            .on_hover_text("Back to the default live view: follow the live edge, 6 s window, auto scale  ·  Home")
+            .clicked()
+        {
+            view.go_live(doc);
             hit = true;
         }
         // Phosphor "trail" intensity — how strongly older ink fades toward the live write

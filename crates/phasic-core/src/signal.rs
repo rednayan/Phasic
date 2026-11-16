@@ -250,10 +250,10 @@ pub fn canonical_unit(unit: &str) -> String {
 /// back by it — so the internal magnitude and the printed unit always agree.
 pub fn uv_factor(unit: &str) -> f64 {
     match unit.trim().to_ascii_lowercase().as_str() {
-        "uv" | "µv" | "μv" => 1.0,
-        "mv"               => 1e3,
-        "v"                => 1e6,
-        "nv"               => 1e-3,
+        "uv" | "µv" | "μv" | "microvolt" | "microvolts" => 1.0,
+        "mv" | "millivolt" | "millivolts"               => 1e3,
+        "v"  | "volt" | "volts"                         => 1e6,
+        "nv" | "nanovolt" | "nanovolts"                 => 1e-3,
         _                  => 1.0,
     }
 }
@@ -407,25 +407,27 @@ pub fn group_gains(
     }
 
     // One scale per group.  A group whose kind has an *inherent* range (orientation) is
-    // pinned to it; everything else takes the widest robust spread in the group, with
-    // headroom, rounded to a readable number — the same treatment a single-modality
-    // document gets.  `fixed` carries a bounded group's span so it survives the rounding
-    // pass below untouched.
-    let mut groups: Vec<(GroupScale, Option<f64>)> = Vec::new();
+    // pinned to it; everything else gets the same treatment a single-modality document
+    // does — the *median* channel's robust spread with headroom, on the fine ladder
+    // (`data::row_height_from_spreads`), so one loud or dead channel in a group can't
+    // flatten the rest of it.  `fixed` carries a bounded group's span untouched.
+    let mut groups: Vec<(GroupScale, Option<f64>, Vec<f64>)> = Vec::new();
     for (i, m) in meta.iter().enumerate() {
         let r = ranges[i].max(0.0);
-        match groups.iter_mut().find(|(g, _)| g.group == m.group) {
-            Some((g, _)) => g.per_row = g.per_row.max(r),
+        match groups.iter_mut().find(|(g, _, _)| g.group == m.group) {
+            Some((_, _, rs)) => rs.push(r),
             None => groups.push((
-                GroupScale { group: m.group.clone(), unit: m.unit.clone(), per_row: r },
+                GroupScale { group: m.group.clone(), unit: m.unit.clone(), per_row: 0.0 },
                 m.kind.display_span(),
+                vec![r],
             )),
         }
     }
-    let mut groups: Vec<GroupScale> = groups.into_iter().map(|(mut g, fixed)| {
+    let mut groups: Vec<GroupScale> = groups.into_iter().map(|(mut g, fixed, rs)| {
+        let axes = meta.iter().filter(|m| m.group == g.group).all(|m| axis_index(&m.name).is_some());
         g.per_row = match fixed {
             Some(span) => span,                                             // inherent range
-            None => crate::data::pick_round_scale((g.per_row * 1.25).max(1e-9)),
+            None => group_scale(&rs, axes).unwrap_or(1.0),
         };
         g
     }).collect();
@@ -449,6 +451,22 @@ pub fn group_gains(
         if span > 0.0 { row_height / span } else { 1.0 }
     }).collect();
     (gains, groups)
+}
+
+/// One channel group's vertical scale from its channels' robust spreads.
+///
+/// Separate leads (EEG, EMG, …) use the median-channel rule (`data::row_height_from_spreads`)
+/// so one bad lead can't flatten the rest.  The axes of **one sensor** (`axes`: every channel
+/// named …x/…y/…z) are different: they share a scale so they stay comparable, and the axis
+/// that is actually moving is the one that matters — the median would let it clip.  So an
+/// axis group fits its largest axis (with the classic 1.25 headroom, it *is* the max).
+pub fn group_scale(spreads: &[f64], axes: bool) -> Option<f64> {
+    if axes {
+        let m = spreads.iter().copied().filter(|r| r.is_finite()).fold(0.0_f64, f64::max);
+        (m > 0.0).then(|| crate::data::nice_scale(m * 1.25))
+    } else {
+        crate::data::row_height_from_spreads(spreads)
+    }
 }
 
 /// What one plot row means for a channel group, in that group's own unit — the scale
@@ -509,10 +527,12 @@ pub fn format_scale(value: f64, unit: &str) -> String {
         if value >= 1_000_000.0 {
             return format!("{:.0} V/div", value / 1_000_000.0);
         }
-        return if value < 1.0 {
-            format!("{value:.2} µV/div")
-        } else {
+        return if value >= 10.0 || value.fract() == 0.0 {
             format!("{value:.0} µV/div")
+        } else if value >= 1.0 {
+            format!("{value:.1} µV/div")                 // the fine ladder's 1.5 µV
+        } else {
+            format!("{} µV/div", fmt_small(value))
         };
     }
     // Audio is pinned to full scale, so `value` is the ± linear amount one lane edge sits
@@ -531,8 +551,15 @@ pub fn format_scale(value: f64, unit: &str) -> String {
     } else if value >= 1.0 {
         format!("{value:.1}{sep}{unit}/div")
     } else {
-        format!("{value:.2}{sep}{unit}/div")
+        format!("{}{sep}{unit}/div", fmt_small(value))
     }
+}
+
+/// A sub-unit scale value: two decimals while that still shows something (`0.25`), an
+/// exponent once it's tiny (`5e-5`).  The auto-scale now follows the data's own magnitude,
+/// so a stream in volts lands near 1e-5, which a fixed `{:.2}` printed as `0.00`.
+fn fmt_small(v: f64) -> String {
+    if v.abs() >= 0.01 || v == 0.0 { format!("{v:.2}") } else { format!("{v:.1e}").replace(".0e", "e") }
 }
 
 #[cfg(test)]

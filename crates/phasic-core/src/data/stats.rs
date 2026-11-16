@@ -15,13 +15,16 @@
 //! ~1e9, where an `f32` ulp is ~64 s.  That's why `ui::plot` rebases to an epoch before
 //! narrowing for the GPU.)
 
-/// Mean, accumulated in `f64`.  `0.0` for an empty slice.
+/// Mean of the **finite** values, accumulated in `f64`.  `0.0` for an empty (or all
+/// non-finite) slice.  Skipping NaN/±∞ matters: the cache mean-subtracts every point by
+/// this, so a single NaN sample used to turn a whole channel's trace into NaN (blank).
 pub fn mean(xs: &[f32]) -> f64 {
-    if xs.is_empty() {
-        return 0.0;
-    }
     // The f64 accumulator is the whole point — see the module docs.
-    xs.iter().map(|&v| v as f64).sum::<f64>() / xs.len() as f64
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for &v in xs {
+        if v.is_finite() { sum += v as f64; n += 1; }
+    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
 }
 
 /// `(min, max)`.  `(0.0, 0.0)` for an empty slice, matching what the cache wants for a
@@ -48,7 +51,10 @@ pub fn spread_p2_p98(xs: &[f32], scratch: &mut Vec<f32>) -> f64 {
         return 0.0;
     }
     scratch.clear();
-    scratch.extend_from_slice(xs);
+    scratch.extend(xs.iter().copied().filter(|v| v.is_finite()));
+    if scratch.is_empty() {
+        return 0.0;
+    }
     let cmp  = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
     let m    = scratch.len();
     let lo_i = (m as f64 * 0.02) as usize;

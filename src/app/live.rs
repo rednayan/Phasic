@@ -344,7 +344,18 @@ impl App {
 
         let id = self.next_doc_id;
         self.next_doc_id += 1;
-        self.documents.push(Document::live(id, source, desc.name.clone()));
+        let mut doc = Document::live(id, source, desc.name.clone());
+        // Start an EEG stream with the standard viewing filters on (0.5–40 Hz + mains notch)
+        // — a raw stream is usually dominated by mains hum and drift, and that's what other
+        // EEG viewers show first.  Only when *every* channel is electrophysiological: the
+        // chain applies to all channels, and a band-pass would wreck an accelerometer or a
+        // temperature sharing the stream.  The starting state, not an edit — the live bar's
+        // Filter toggle (undoable) switches it off.  Display/export only: the XDF spool
+        // records the raw samples regardless.
+        if sfreq > 0.0 && !meta.is_empty() && meta.iter().all(|m| m.kind.is_electrophys()) {
+            doc.edits.filters = crate::dsp::eeg_preset(self.mains_hz, sfreq as f64);
+        }
+        self.documents.push(doc);
         let stream = LiveStream {
             doc: id, ring: ring.clone(), worker, origin_set: false,
             markers: is_anchor.then_some(mrx),   // only the anchor drains markers

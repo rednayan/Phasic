@@ -172,12 +172,10 @@ pub fn assemble_cache(
         data_max_uv.push(mx);
     }
 
+    // Median-channel spread × headroom on the fine ladder (see `row_height_from_spreads`);
+    // an all-flat window falls back to the historical 100 µV.
     let row_height_uv = fixed_row_height.unwrap_or_else(|| {
-        let mut sr = ranges.clone();
-        sr.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p90  = ((n_ch as f64 * 0.9) as usize).min(n_ch.saturating_sub(1));
-        let base = sr.get(p90).map_or(10.0, |&r| (r * 1.25).max(10.0));
-        super::pick_round_scale(base)
+        super::row_height_from_spreads(&ranges).unwrap_or(100.0)
     });
     #[cfg(feature = "dev-profiler")]
     crate::profiler::ASSEMBLE_NS.fetch_add(
