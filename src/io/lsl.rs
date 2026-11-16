@@ -214,6 +214,11 @@ mod backend {
     /// the app falls behind a fast stream.  Whatever is left stays queued for the next one.
     const CHUNK_MAX: usize = 8192;
 
+    /// Longest one signal pull waits for a first sample.  Data ends the wait at once, so this
+    /// only matters for a quiet stream: it bounds how late `stop` is seen and how late a
+    /// marker is picked up (≤ 20 ms, against ~16 ms for one UI frame).
+    const PULL_WAIT: Duration = Duration::from_millis(20);
+
     /// The acquisition loop: open the signal inlet, pull chunks until `stop`, pushing
     /// samples to the ring + spool.  Only the session **anchor** carries `marker_streams` (the
     /// marker sources the user picked), so N signal streams don't each pull markers; the anchor
@@ -257,7 +262,25 @@ mod backend {
         // chosen stream's own id/name (so with several marker sources on the network the
         // recording captures exactly the ones the user picked) and records to its own XDF
         // marker stream (`spool_id`), tagged by source name when fanned to annotations.
-        struct MarkerIn { inlet: Inlet, correction: f64, spool_id: StreamId, tag: String }
+        //
+        // The marker inlet has no post-processing, so its stamps are in *its* clock; they are
+        // mapped onto the local (session) clock with the inlet's measured offset.  The first
+        // measurement is kept for the whole session — the offset keeps updating in the
+        // background, but the recording wants one stable mapping.  That first measurement
+        // takes a clock burst (~0.4 s with labstream 0.1.2), so it is *not* waited for here:
+        // markers that arrive before it are held in `pending` and stamped once it lands.  Past
+        // `deadline` (5 s, liblsl's own `time_correction` wait) the source is taken as
+        // unmeasurable and maps with 0 — the old behaviour, now the exception rather than the
+        // rule (a 200 ms wait here used to give 0 almost every time).
+        struct MarkerIn {
+            inlet:      Inlet,
+            correction: Option<f64>,
+            deadline:   std::time::Instant,
+            pending:    Vec<(f64, String)>,
+            spool_id:   StreamId,
+            tag:        String,
+        }
+        const MARKER_OFFSET_WAIT: Duration = Duration::from_secs(5);
         let mut marker_ins: Vec<MarkerIn> = marker_streams.iter().filter_map(|ms| {
             let info  = resolve_one(&ms.desc, 0.5).ok()?;
             // Irregular, so this buffer is a plain sample count — `Buffer` says so in the
@@ -266,12 +289,14 @@ mod backend {
                 .buffer(Buffer::Samples(360))
                 .open(secs(0.5))
                 .ok()?;
-            // The marker inlet has no post-processing, so its stamps are in *its* clock; map
-            // them onto the local (session) clock explicitly.  Measured once here, as before
-            // — the offset keeps updating in the background but the recording wants one
-            // stable mapping for the session.
-            let correction = inlet.wait_for_time_correction(Duration::from_millis(200)).unwrap_or(0.0);
-            Some(MarkerIn { inlet, correction, spool_id: ms.spool_id, tag: ms.desc.name.clone() })
+            let correction = inlet.time_correction();
+            Some(MarkerIn {
+                inlet, correction,
+                deadline: std::time::Instant::now() + MARKER_OFFSET_WAIT,
+                pending:  Vec::new(),
+                spool_id: ms.spool_id,
+                tag:      ms.desc.name.clone(),
+            })
         }).collect();
         let tag_markers = marker_ins.len() > 1;   // disambiguate only when several sources
 
@@ -279,10 +304,12 @@ mod backend {
         let mut last_ts: Option<f64> = None;
 
         while !stop.load(Ordering::Relaxed) {
-            // Drain what is queued right now.  `Duration::ZERO` never blocks, so an empty
-            // return means "nothing waiting" and not "the stream is slow".
+            // Wait for data rather than poll for it: the pull returns as soon as the first
+            // sample is queued (it never waits for the buffer to fill), and takes everything
+            // queued by then.  The timeout only bounds how long a quiet stream holds the loop,
+            // so `stop` and the marker inlets below are still served every `PULL_WAIT`.
             chunk.clear();
-            inlet.pull_chunk(&mut chunk, Duration::ZERO).context("pull")?;
+            inlet.pull_chunk(&mut chunk, PULL_WAIT).context("pull")?;
             let ts = chunk.timestamps();
             if chunk.is_empty() {
                 // A source that ended for good, rather than one that is merely quiet: the
@@ -291,7 +318,6 @@ mod backend {
                 if inlet.is_finished() {
                     return Err(anyhow!("stream '{}' ended", desc.name));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             } else {
                 // Anchor this stream on the session clock the first time real data lands:
                 // sample 0's (already ClockSync'd) local timestamp.  Set-once
@@ -376,7 +402,22 @@ mod backend {
                 while let Some((at, values)) = mi.inlet.pull_text(Duration::ZERO).ok().flatten() {
                     let text = values.first().map(|t| t.trim()).unwrap_or_default().to_string();
                     if text.is_empty() { continue }
-                    let stamped = at + mi.correction;
+                    mi.pending.push((at, text));
+                }
+                // Fix the session's offset for this source the first time one is measured
+                // (see `MarkerIn`); until then its markers wait in `pending`.
+                if mi.correction.is_none() {
+                    mi.correction = mi.inlet.time_correction();
+                    if mi.correction.is_none() && std::time::Instant::now() >= mi.deadline {
+                        eprintln!("[lsl] marker stream '{}': no clock offset after {}s; \
+                                   its markers use the source clock", mi.tag,
+                                   MARKER_OFFSET_WAIT.as_secs());
+                        mi.correction = Some(0.0);
+                    }
+                }
+                let Some(correction) = mi.correction else { continue };
+                for (at, text) in mi.pending.drain(..) {
+                    let stamped = at + correction;
                     let r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let onset = match r.first_local() {
                         Some(first) => stamped - first,
