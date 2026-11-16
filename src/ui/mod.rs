@@ -94,7 +94,7 @@ pub struct ViewLayout {
     /// On-screen rows → a signal-quality dot colour, or `None` for a healthy (or unmeasured)
     /// channel.  Populated only for a live raw view; a struggling electrode (flat / railed /
     /// mains-noisy) gets an amber or red dot in the gutter, healthy channels stay unmarked.
-    pub vis_quality: Vec<Option<eframe::egui::Color32>>,
+    pub vis_quality: Vec<Option<(eframe::egui::Color32, String)>>,
     /// On-screen rows → this group's scale caption ("30 a.u./div"), set only on a group's
     /// first visible row so it's drawn once in the gutter beside its rows.  Empty rows and
     /// single-group documents carry no caption (the corner `scale_label` covers those).

@@ -1467,12 +1467,17 @@ fn render_pane(
         // channel to its measured quality.  Skipped under a montage (the display channels are
         // derived, so a per-electrode verdict no longer lines up with a row) — quality is a raw
         // property.  Healthy channels get `None` (no dot), keeping the gutter quiet.
-        let vis_quality: Vec<Option<egui::Color32>> =
+        let vis_quality: Vec<Option<(egui::Color32, String)>> =
             if doc.is_live() && doc.montage.is_none() && !doc.live_quality.is_empty() {
-                vis_src.iter().map(|&s| doc.live_quality.get(s).and_then(|q| match q.status() {
-                    crate::dsp::quality::QualityStatus::Good => None,
-                    crate::dsp::quality::QualityStatus::Fair => Some(theme::warn()),
-                    crate::dsp::quality::QualityStatus::Bad  => Some(theme::error()),
+                vis_src.iter().zip(&vis_names).map(|(&s, name)| doc.live_quality.get(s).and_then(|q| {
+                    let col = match q.status() {
+                        crate::dsp::quality::QualityStatus::Good => return None,
+                        crate::dsp::quality::QualityStatus::Fair => theme::warn(),
+                        crate::dsp::quality::QualityStatus::Bad  => theme::error(),
+                    };
+                    let (tag, why) = q.explain()?;
+                    Some((col, format!("{name}: {tag}\n{why}\n\nAbout the electrode / signal, \
+                                        not the LSL connection.")))
                 })).collect()
             } else {
                 Vec::new()
@@ -1914,44 +1919,77 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
             .small().num().color(theme::text_muted()));
 
-        // Delivered rate, warned when it drifts >10% from nominal (the stream is not
-        // keeping up, or is not what it claimed to be).
-        if let Some(rate) = doc.live_rate {
-            let off = sfreq > 0.0 && (rate - sfreq as f64).abs() > sfreq as f64 * 0.1;
-            ui.label(egui::RichText::new(format!("· {rate:.0} Hz"))
-                .small().num()
-                .color(if off { theme::error() } else { theme::text_muted() }))
-                .on_hover_text(format!(
-                    "Measured throughput — the rate samples are actually arriving.\n\
-                     Nominal: {sfreq:.0} Hz"));
+        // Two separate verdicts, deliberately kept apart so neither reads as the other:
+        //  • **Stream** — is the LSL link delivering?  (rate vs nominal, lost samples, stalls)
+        //  • **Electrodes** — is what it delivers good signal?  (flat / saturated / mains hum)
+        // A perfect connection can carry a hum-ridden channel, and a flaky one can carry clean
+        // EEG with gaps; one "poor" badge next to the rate used to read as "weak connection".
+
+        // ── Stream (connection / delivery) ───────────────────────────────────────
+        match doc.live_seen {
+            Some((sn, _)) if sn == n => {}
+            _ => doc.live_seen = Some((n, now)),
         }
-        // Lost samples — only shown once there are any, so a healthy link stays quiet.
-        if lost > 0 {
-            ui.label(egui::RichText::new(format!("· {lost} lost")).small().num().color(theme::error()))
-                .on_hover_text(
-                    "Samples the stream never delivered.  Their time is still reserved, so\n\
-                     the timeline stays correct; the trace breaks over the gap.");
+        let stalled_s = doc.live_seen.map_or(0.0, |(_, t)| now - t);
+        let stalled   = stalled_s > 1.0;
+        // The delivered-rate EMA needs a few seconds after connect to settle, so don't call
+        // the link slow before then (it read ~460 of 512 Hz at 4 s on a perfect stream).
+        let rate_off  = secs > 5.0 && doc.live_rate
+            .is_some_and(|r| sfreq > 0.0 && (r - sfreq as f64).abs() > sfreq as f64 * 0.1);
+        let (mark, col) = if stalled { (icon::WARNING, theme::error()) }
+                          else if rate_off || lost > 0 { (icon::WARNING, theme::warn()) }
+                          else { (icon::CHECK, theme::text_muted()) };
+        let mut stream_txt = format!("{}  Stream {mark}", icon::PLUGS_CONNECTED);
+        if stalled {
+            stream_txt.push_str(&format!(" no data {stalled_s:.0} s"));
+        } else if let Some(rate) = doc.live_rate {
+            stream_txt.push_str(&format!(" {rate:.0} Hz"));
         }
-        // Signal-quality summary: how many electrodes are struggling (flat / railed / mains
-        // noise), with the offending channels named on hover.  Quiet when all are healthy.
+        if lost > 0 { stream_txt.push_str(&format!(" · {lost} lost")); }
+        // Not `.num()`: the numeric font has no icon glyphs (the marks rendered as "?").
+        ui.label(egui::RichText::new(stream_txt).small().color(col))
+            .on_hover_text(format!(
+                "Stream — the LSL connection: are samples arriving from the device over the \
+                 network?\n\n\
+                 Arriving at: {}\nNominal rate: {sfreq:.0} Hz\nLost samples: {lost}\n\n\
+                 Says nothing about signal quality — see Electrodes for that.\n\
+                 ⚠ = slower than the nominal rate, dropped samples, or no data for over a \
+                 second (device off, out of range, network trouble).",
+                doc.live_rate.map_or("—".to_string(), |r| format!("{r:.0} Hz"))));
+
+        // ── Electrodes (signal content) ──────────────────────────────────────────
         if !doc.live_quality.is_empty() {
-            use crate::dsp::quality::QualityStatus;
             let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
-            let (mut bad, mut fair, mut detail) = (0usize, 0usize, String::new());
+            let mut counts: Vec<(&'static str, usize)> = Vec::new();
+            let (mut detail, mut any_bad) = (String::new(), false);
             for (i, q) in doc.live_quality.iter().enumerate() {
-                let tag = match q.status() {
-                    QualityStatus::Good => continue,
-                    QualityStatus::Fair => { fair += 1; "mains noise" }
-                    QualityStatus::Bad  => { bad += 1; if q.flat() { "flat / dead" } else { "railed" } }
-                };
+                let Some((tag, why)) = q.explain() else { continue };
+                any_bad |= q.status() == crate::dsp::quality::QualityStatus::Bad;
+                match counts.iter_mut().find(|(t, _)| *t == tag) {
+                    Some((_, c)) => *c += 1,
+                    None => counts.push((tag, 1)),
+                }
                 let name = names.get(i).cloned().unwrap_or_else(|| format!("ch{i}"));
-                detail.push_str(&format!("{name}: {tag}\n"));
+                detail.push_str(&format!("• {name}: {tag} — {why}\n"));
             }
-            if bad + fair > 0 {
-                let col = if bad > 0 { theme::error() } else { theme::warn() };
-                ui.label(egui::RichText::new(format!("· {} poor", bad + fair)).small().num().color(col))
-                    .on_hover_text(format!("Signal quality — struggling channels:\n{}", detail.trim_end()));
-            }
+            ui.separator();
+            let (txt, col) = if counts.is_empty() {
+                (format!("{}  Electrodes {}", icon::WAVE_SINE, icon::CHECK), theme::text_muted())
+            } else {
+                let parts: Vec<String> = counts.iter().map(|(t, c)| format!("{c} {t}")).collect();
+                (format!("{}  Electrodes: {}", icon::WAVE_SINE, parts.join(" · ")),
+                 if any_bad { theme::error() } else { theme::warn() })
+            };
+            let hover = if detail.is_empty() {
+                "Electrodes — the signal itself: no channel looks flat, saturated or \
+                 hum-ridden over the last 2 s.\n\nMeasured on the raw signal (before display \
+                 filters); it is about electrode contact, not the LSL connection.".to_string()
+            } else {
+                format!("Electrodes — the signal itself, per channel (last 2 s, raw — before \
+                         display filters).\nThis is about electrode contact and the amplifier, \
+                         not the LSL connection.\n\n{}", detail.trim_end())
+            };
+            ui.label(egui::RichText::new(txt).small().color(col)).on_hover_text(hover);
         }
         ui.separator();
         if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))

@@ -64,6 +64,29 @@ impl Quality {
     }
 }
 
+impl Quality {
+    /// A plain-language reading of a struggling channel: `(short tag, likely cause + what to
+    /// do)`, or `None` when it's fine.  Worded about the **electrode / signal**, never the
+    /// connection — these metrics only see the samples' content, and a perfect LSL link can
+    /// still carry a hum-ridden or dead channel (the live bar reports delivery separately).
+    pub fn explain(&self) -> Option<(&'static str, &'static str)> {
+        if self.flat() {
+            Some(("flat", "Almost no signal — electrode disconnected, cable unplugged, or the \
+                           channel is off.  Check the lead and connector."))
+        } else if self.railed() {
+            Some(("saturated", "Pinned at the amplifier's limit — usually a large electrode \
+                                offset (dry or lifting electrode, poor reference/ground).  \
+                                Re-seat or re-gel it."))
+        } else if self.noisy() {
+            Some(("mains hum", "Strong 50/60 Hz pickup — usually poor skin contact (high \
+                                impedance) or moving cables.  Improve contact, keep cables \
+                                still, move away from mains-powered equipment."))
+        } else {
+            None
+        }
+    }
+}
+
 /// Reduce a window of one channel's samples to its [`Quality`].  A window shorter than a couple
 /// of mains cycles can't measure line noise, so `line_ratio` is 0 then (never a false alarm).
 pub fn channel_quality(samples: &[f64], fs: f64) -> Quality {

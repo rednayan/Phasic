@@ -86,6 +86,9 @@ pub(crate) struct Document {
     pub(crate) live_rate:       Option<f64>,
     /// `(n_samples, egui time)` at the previous rate sample, for the delta.
     pub(crate) live_rate_prev:  Option<(usize, f64)>,
+    /// `(sample count, egui time)` when the live sample count last grew — how long the
+    /// stream has gone without delivering anything (the live bar's "no data" warning).
+    pub(crate) live_seen:       Option<(usize, f64)>,
     /// Per-**source**-channel live signal quality (flat / railed / mains noise), recomputed on a
     /// throttle from the recent raw window.  Empty until first measured; source order (a montage
     /// changes the *display* set, but quality is always about the raw electrode).
@@ -360,6 +363,7 @@ impl Document {
             live_scale_ema:  None,
             live_rate:       None,
             live_rate_prev:  None,
+            live_seen:       None,
             live_quality:    Vec::new(),
             live_quality_t:  None,
             live_psd:        Vec::new(),

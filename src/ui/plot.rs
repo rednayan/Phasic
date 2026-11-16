@@ -120,7 +120,7 @@ pub struct PlotState<'a> {
     /// On-screen rows → a signal-quality dot colour in the gutter, or `None` for a healthy /
     /// unmeasured channel.  Empty on a file view; on a live view a flat / railed / mains-noisy
     /// electrode gets a coloured dot so a failing channel is spotted at a glance.
-    pub vis_quality: &'a [Option<egui::Color32>],
+    pub vis_quality: &'a [Option<(egui::Color32, String)>],
     pub n_total: usize,
     pub max_scroll: usize,
     pub ch_scroll: usize,
@@ -293,8 +293,16 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
             );
             // Live signal-quality dot at the gutter's left edge — only for a struggling channel
             // (healthy rows carry no dot, so the gutter stays quiet).
-            if let Some(Some(col)) = s.vis_quality.get(k) {
-                lp.circle_filled(egui::pos2(labels_rect.left() + 5.0, y), 3.0, *col);
+            // Hovering the dot explains it — and that it's the electrode, not the connection.
+            if let Some(Some((col, tip))) = s.vis_quality.get(k) {
+                let c = egui::pos2(labels_rect.left() + 5.0, y);
+                lp.circle_filled(c, 3.0, *col);
+                let hot = ui.ctx().pointer_hover_pos()
+                    .is_some_and(|p| p.distance(c) < 8.0 && labels_rect.contains(p));
+                if hot {
+                    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(),
+                        ui.id().with(("quality_dot", k)), |ui| { ui.label(tip.as_str()); });
+                }
             }
             // This group's scale caption, in its own unit, tucked under the channel name at
             // the group's first row — so each modality's scale reads next to its own trace
