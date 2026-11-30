@@ -269,6 +269,27 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
         }
     }
 
+    // Bottom-right Phasic logo + wordmark branding
+    let bx = margin_left + plot_w + margin_right - 14.0;
+    let by = total_h - 14.0;
+    let icon_x = bx - 68.0;
+    let icon_y = by - 13.0;
+    let _ = writeln!(
+        svg,
+        r##"  <g transform="translate({icon_x:.1} {icon_y:.1}) scale(0.25)">
+    <rect width="64" height="64" rx="14" fill="#1B3A4B"/>
+    <g transform="translate(12 12)" fill="none" stroke-linecap="round">
+      <path d="M3 8 H22" stroke="#6E8C9B" stroke-width="3.2"/>
+      <path d="M3 17 H31" stroke="#6E8C9B" stroke-width="3.2"/>
+      <path d="M3 36 H17" stroke="#6E8C9B" stroke-width="3.2"/>
+      <path d="M3 27 H13 C15 27 16 13 18.5 13 C21 13 22 22 25 25.5 C27.5 27.5 31 27 37 27" stroke="#3FD1B0" stroke-width="3.8"/>
+    </g>
+  </g>
+  <text class="sub" x="{:.1}" y="{:.1}" font-weight="600" fill="#1b3a4b">Phasic</text>"##,
+        icon_x + 21.0,
+        by - 1.0,
+    );
+
     let _ = writeln!(svg, "</svg>");
     svg
 }
@@ -313,6 +334,7 @@ mod tests {
         assert!(out.contains("Stim &lt;S1&gt;"));
         assert!(out.contains("100 µV"));
         assert!(out.contains(r#"class="trace""#));
+        assert!(out.contains(">Phasic</text>"));
         assert!(out.trim_end().ends_with("</svg>"));
     }
 }

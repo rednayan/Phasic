@@ -1763,6 +1763,9 @@ fn render_pane(
     // Docked to this pane's own body, acting directly on this view.  Mutations
     // land next frame (the viewport is re-clamped at the top of render_pane),
     // exactly as the mouse gestures above.
+    if hide_overlay && view.cache.is_some() {
+        paint_phasic_watermark(ui.painter(), body);
+    }
     let mut nav_used = false;
     if view.cache.is_some() && !hide_overlay {
         let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
@@ -1918,6 +1921,58 @@ fn render_pane(
     }
 
     cmd.focus_requested || nav_used || live_bar
+}
+
+/// Paint a crisp, HiDPI Phasic logo + wordmark badge in the top-right corner of a plot
+/// body during PNG screenshot export.
+fn paint_phasic_watermark(p: &egui::Painter, body: egui::Rect) {
+    let pad = 10.0_f32;
+    let icon_sz = 18.0_f32;
+    let font_id = egui::FontId::proportional(12.5);
+    let text_col = egui::Color32::from_rgba_unmultiplied(235, 242, 246, 230);
+    let galley = p.layout_no_wrap("Phasic".to_string(), font_id, text_col);
+    let pill_w = 8.0 + icon_sz + 6.0 + galley.size().x + 9.0;
+    let pill_h = 26.0_f32;
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(body.right() - pad - pill_w, body.top() + pad),
+        egui::vec2(pill_w, pill_h),
+    );
+    p.rect(
+        pill,
+        6.0,
+        egui::Color32::from_rgba_unmultiplied(15, 25, 33, 195),
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(63, 209, 176, 90)),
+    );
+
+    // Mini Phasic icon mark (scaled from 64×64 brand SVG)
+    let icon_min = egui::pos2(pill.left() + 8.0, pill.center().y - icon_sz * 0.5);
+    let icon_rect = egui::Rect::from_min_size(icon_min, egui::vec2(icon_sz, icon_sz));
+    let s = icon_sz / 64.0;
+    let pt = |x: f32, y: f32| egui::pos2(icon_min.x + x * s, icon_min.y + y * s);
+    p.rect_filled(icon_rect, 4.0, egui::Color32::from_rgb(0x1B, 0x3A, 0x4B));
+    let muted = egui::Stroke::new(3.2 * s, egui::Color32::from_rgb(0x6E, 0x8C, 0x9B));
+    p.line_segment([pt(15.0, 20.0), pt(34.0, 20.0)], muted);
+    p.line_segment([pt(15.0, 29.0), pt(43.0, 29.0)], muted);
+    p.line_segment([pt(15.0, 48.0), pt(29.0, 48.0)], muted);
+    let wave = egui::Stroke::new(3.8 * s, egui::Color32::from_rgb(0x3F, 0xD1, 0xB0));
+    p.add(egui::Shape::line(
+        vec![
+            pt(15.0, 39.0),
+            pt(25.0, 39.0),
+            pt(30.5, 25.0),
+            pt(37.0, 37.5),
+            pt(43.0, 39.0),
+            pt(49.0, 39.0),
+        ],
+        wave,
+    ));
+
+    // Wordmark
+    p.galley(
+        egui::pos2(icon_rect.right() + 6.0, pill.center().y - galley.size().y * 0.5),
+        galley,
+        text_col,
+    );
 }
 
 /// The live-recording control bar: a "● LIVE" indicator with the running sample
