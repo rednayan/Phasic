@@ -226,6 +226,19 @@ impl XdfSpooler {
     /// Have every declared stream been closed?
     pub fn all_finished(&self) -> bool { self.streams.values().all(|s| s.closed) }
 
+    /// Write footers for every stream that is still open and flush the file.
+    pub fn finish_all(&mut self) -> Result<u64> {
+        let ids: Vec<StreamId> = self.streams.iter()
+            .filter(|(_, s)| !s.closed)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.finish_stream(id)?;
+        }
+        self.w.flush().with_context(|| format!("flushing {}", self.path.display()))?;
+        Ok(self.len)
+    }
+
     // ── framing ───────────────────────────────────────────────────────────────
 
     fn stream_header(&mut self, id: StreamId, xml: &str) -> Result<()> {

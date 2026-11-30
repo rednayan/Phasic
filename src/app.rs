@@ -270,6 +270,10 @@ pub struct App {
     pub(crate) pending_badchan_apply: Option<DocId>,
     /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
     pub(crate) batch: Option<Batch>,
+    /// In-flight background Save As + move/copy for finalized live XDF recordings, so the
+    /// live plot keeps scrolling smoothly while the user picks a file or copies across drives.
+    pub(crate) rec_saving:
+        Vec<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
     /// Active live-acquisition sessions, keyed by their document id.  Present only
     /// while a stream is recording; removed when it stops (and the doc becomes an
     /// ordinary file).
@@ -400,6 +404,7 @@ impl Default for App {
             recipe: crate::recipe::Recipe::default(),
             pending_badchan_apply: None,
             batch: None,
+            rec_saving: Vec::new(),
             live_sessions: Vec::new(),
             next_session_id: 0,
             active_session: None,
@@ -511,6 +516,7 @@ impl App {
         self.poll_datasets(ctx);
         self.poll_xdf(ctx);
         self.poll_live(ctx);
+        self.poll_rec_save(ctx);
         self.poll_audio();
         self.poll_lsl_resolve(ctx);
         self.poll_lsl_describe(ctx);
@@ -1406,10 +1412,15 @@ impl App {
         let mut recipe_meta: Option<(DocId, panes::RecipeMeta)> = None;
         let mut stop_req: Option<DocId> = None;
         let mut stop_session_req: Option<SessionId> = None;
+        let mut record_toggle_req: Option<SessionId> = None;
         let mut calibrate_asr_req: Option<DocId> = None;
-        // Sessions holding more than one stream — the only ones offered a "Stop session".
+        // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
             .filter(|s| s.streams.len() > 1).map(|s| s.id).collect();
+        // Active recording durations (seconds) per live session, for the live bar's REC timer.
+        let session_rec_s: std::collections::HashMap<SessionId, f64> = self.live_sessions.iter()
+            .filter_map(|s| s.rec_started.map(|t| (s.id, t.elapsed().as_secs_f64())))
+            .collect();
         {
             let Self {
                 tree,
@@ -1435,7 +1446,9 @@ impl App {
                     recipe_meta: &mut recipe_meta,
                     stop_live: &mut stop_req,
                     stop_session: &mut stop_session_req,
+                    record_toggle: &mut record_toggle_req,
                     session_multi: &session_multi,
+                    session_rec_s: &session_rec_s,
                     calibrate_asr: &mut calibrate_asr_req,
                     wgpu,
                     mains_hz,
@@ -1449,6 +1462,9 @@ impl App {
         }
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(doc_id, meta);
+        }
+        if let Some(sid) = record_toggle_req {
+            self.toggle_recording(sid);
         }
         if let Some(sid) = stop_session_req {
             self.stop_session(sid);

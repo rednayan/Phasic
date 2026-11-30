@@ -75,7 +75,15 @@ pub(crate) struct Document {
     /// On the document rather than on one view because several plot panes can target the
     /// same recording, and "show me that" means all of them.
     pub(crate) seek_request: Option<f64>,
+    /// `true` while this document is actively receiving samples from an LSL worker;
+    /// cleared on Disconnect so the retained RAM window stays inspectable as a frozen view.
+    pub(crate) live_active:     bool,
+    /// Continuous live auto-scale (`true` by default — log-space, spike-clamped EMA with
+    /// wide hysteresis; toggle off or use `Fit` / `−/+` gain to lock a fixed scale).
     pub(crate) live_scale_auto: bool,
+    /// One-shot fit pending: `true` during the initial ~2 s connect warmup or right after
+    /// clicking `Fit` on the live bar.  Cleared automatically once the scale settles/snaps.
+    pub(crate) live_scale_fit:  bool,
     /// Smoothed (EMA) amplitude estimate driving the live auto-range; `None` until the
     /// first live window, and reset when Auto is (re)enabled so it re-fits.
     pub(crate) live_scale_ema:  Option<f64>,
@@ -367,7 +375,9 @@ impl Document {
             #[cfg(feature = "onnx")]
             predictions: None,
             seek_request: None,
+            live_active:     false,
             live_scale_auto: true,
+            live_scale_fit:  false,
             live_scale_ema:  None,
             live_rate:       None,
             live_rate_prev:  None,
@@ -447,15 +457,17 @@ impl Document {
             loading:          None,
             info:             Some(info),
             annotations_done: true,        // markers come from the live stream, not a scan
+            live_active:      true,
+            live_scale_auto:  true,
             ..Self::loading(id, Some(name), None, rx)
         }
     }
 
     /// Whether this document is a live, still-growing recording (backed by a
     /// `LiveSource`).  Distinguishes the in-progress live session from the ordinary
-    /// file it becomes once stopped and reopened.
+    /// file it becomes once stopped/disconnected.
     pub(crate) fn is_live(&self) -> bool {
-        self.source.as_ref().is_some_and(|s| s.format() == "LIVE")
+        self.live_active && self.source.as_ref().is_some_and(|s| s.format() == "LIVE")
     }
 
     /// While a live-ASR model is loading — from "Stop calibration" until the cleaned trace

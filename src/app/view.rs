@@ -176,15 +176,10 @@ const SCALE_TAU: f64 = 4.0;
 const SCALE_TAU_WARMUP: f64 = 0.3;
 const SCALE_WARMUP_S:   f64 = 2.0;
 
-/// Hysteresis band for the live auto-range's round-µV/div stepping: the committed
-/// scale only changes once the smoothed estimate drifts past this factor of it, so
-/// it holds a level instead of flickering between two adjacent ones.
-///
-/// 1.25, sized to the auto-scale ladder (`data::nice_scale`, steps ≤ ×1.5): just wider than
-/// half a step (√1.5 ≈ 1.22), so a re-committed rung always contains the estimate (no
-/// flicker), yet the held rung is never more than ×1.25 off it.  The 1.4 used with the old
-/// 1/2/5 ladder let live EEG sit a whole rung too tight (50 µV rows for 70 µV of signal).
-pub(crate) const SCALE_HYST: f64 = 1.25;
+/// Hysteresis band for the opt-in continuous live auto-range: wide enough (`×1.55`) that
+/// normal waxing/waning never causes twitchy stepping, while sustained amplitude changes
+/// still adapt cleanly.
+pub(crate) const SCALE_HYST: f64 = 1.55;
 
 /// How far (s) the smoothed display edge trails the live write head — the playback
 /// buffer.  Samples up to the write head are already decoded, so the edge glides
@@ -249,8 +244,9 @@ impl PlotView {
         self.amplitude   = LIVE_AMPLITUDE;
         self.zoom_accum  = 1.0;
         self.follow_head = None;
-        doc.live_scale_auto = true;
-        doc.live_scale_ema  = None;
+        doc.live_scale_fit = true;
+        doc.live_scale_ema = None;
+        doc.row_height     = None;
     }
 
     /// Points to decode for this view: sized to the plot's actual pixel width (see
@@ -467,15 +463,31 @@ impl PlotView {
         let live_filter = doc.chain.as_deref();
         if live && self.follow && incremental {
             if self.scope.update(src.as_ref(), self.view_width, target, live_filter) {
-                // The live scale still auto-ranges / holds, exactly as on the decode path.
+                // Live vertical scale: continuous opt-in Auto, one-shot Fit / initial
+                // warmup settle, or rock-steady fixed hold.
                 let live_auto = doc.live_scale_auto;
+                let fitting   = doc.live_scale_fit;
+                let need_fresh = live_auto || fitting || doc.row_height.is_none();
                 let mut cache = self.scope.materialize(
-                    src.channel_names(), dur, if live_auto { None } else { doc.row_height });
+                    src.channel_names(), dur, if need_fresh { None } else { doc.row_height });
                 let rh = if live_auto {
                     let (rh, ema) = crate::data::step_auto_scale(
                         doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, scale_tau, SCALE_HYST);
                     doc.live_scale_ema = Some(ema);
                     rh
+                } else if fitting {
+                    if dur < SCALE_WARMUP_S {
+                        // Converge smoothly during initial connect warmup.
+                        let (rh, ema) = crate::data::step_auto_scale(
+                            doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, SCALE_TAU_WARMUP, 1.15);
+                        doc.live_scale_ema = Some(ema);
+                        rh
+                    } else {
+                        // Warmup done (or user clicked Fit): snap cleanly once and hold.
+                        doc.live_scale_fit = false;
+                        doc.live_scale_ema = Some(cache.row_height_uv);
+                        cache.row_height_uv
+                    }
                 } else {
                     *doc.row_height.get_or_insert(cache.row_height_uv)
                 };
@@ -528,10 +540,13 @@ impl PlotView {
             //    only thing that changes it.
             // A finite file always keeps its canonical fixed scale.
             let live_auto = live && doc.live_scale_auto;
-            let decode_rh = match (live, live_auto) {
-                (true, true)  => None,           // auto: re-derive a fresh estimate
-                (true, false) => doc.row_height, // manual: hold the frozen scale
-                (false, _)    => row_h,          // finite file: fixed scale
+            let fitting   = live && doc.live_scale_fit;
+            let decode_rh = if live && (live_auto || fitting || doc.row_height.is_none()) {
+                None
+            } else if live {
+                doc.row_height
+            } else {
+                row_h
             };
             // Times only the *synchronous* decode — the one that lands on the render
             // thread.  The async branch below hands the same work to a worker, where it
@@ -549,8 +564,22 @@ impl PlotView {
                 cache.row_height_uv = committed;
                 doc.row_height = Some(committed);
                 committed
+            } else if fitting {
+                let rh = if dur < SCALE_WARMUP_S {
+                    let (committed, ema) = crate::data::step_auto_scale(
+                        doc.row_height, doc.live_scale_ema, cache.row_height_uv, dt, SCALE_TAU_WARMUP, 1.15);
+                    doc.live_scale_ema = Some(ema);
+                    committed
+                } else {
+                    doc.live_scale_fit = false;
+                    doc.live_scale_ema = Some(cache.row_height_uv);
+                    cache.row_height_uv
+                };
+                cache.row_height_uv = rh;
+                doc.row_height = Some(rh);
+                rh
             } else if live {
-                // Manual: hold the frozen scale (the decode already used it).
+                // Fixed: hold the frozen scale (the decode already used it).
                 let rh = *doc.row_height.get_or_insert(cache.row_height_uv);
                 cache.row_height_uv = rh;
                 rh

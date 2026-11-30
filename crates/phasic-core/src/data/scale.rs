@@ -37,9 +37,9 @@ pub fn nice_scale(value: f64) -> f64 {
 }
 
 /// Row height = this × a *typical* channel's p2→p98 spread.  For Gaussian-ish EEG that puts
-/// the visible p1→p99 excursion at ~0.5–0.75 of a row after [`nice_scale`] rounding: big
-/// enough to read, small enough that neighbouring rows rarely touch.
-pub const ROW_HEADROOM: f64 = 1.8;
+/// the visible p1→p99 excursion at ~0.45–0.65 of a row after [`nice_scale`] rounding: big
+/// enough to read cleanly, with comfortable breathing room so bursts rarely touch neighbours.
+pub const ROW_HEADROOM: f64 = 2.2;
 
 /// The vertical scale (signal units per row) for a set of per-channel robust spreads
 /// (p2→p98, see `stats::spread_p2_p98`).
@@ -102,10 +102,13 @@ fn ladder_next(rung: f64, steps: i32) -> f64 {
 }
 
 /// One step of the **smooth auto-range**, shared by the live EEG scale and each IMU
-/// group so they behave identically — adaptive, but without the frame-to-frame jitter a
-/// raw per-window peak would give.  EMA the fresh per-window estimate toward the target
-/// (time constant `tau`), then step the *committed* round scale only when the smoothed
-/// value leaves its hysteresis band (`hyst`×).  Returns `(committed, ema)` to store back.
+/// group so they behave identically — adaptive, but without the frame-to-frame jitter or
+/// post-artifact flattening a linear EMA gives.
+///
+/// Runs the EMA in **log space** with per-step spike clamping (±ln(3)): `×10` and `÷10`
+/// are symmetric, and a brief 1–2 s electrode touch or blink cannot hijack the scale and
+/// flatten the view for 15 seconds.  The *committed* round scale only steps once the
+/// smoothed value leaves its hysteresis band (`hyst`×).  Returns `(committed, ema)`.
 pub fn step_auto_scale(
     committed: Option<f64>,
     ema:       Option<f64>,
@@ -114,9 +117,22 @@ pub fn step_auto_scale(
     tau:       f64,
     hyst:      f64,
 ) -> (f64, f64) {
-    let ema = match ema {
-        Some(e) => e + (fresh - e) * (1.0 - (-dt / tau.max(1e-6)).exp()),
-        None    => fresh,
+    let fresh = if fresh.is_finite() && fresh > 0.0 {
+        fresh
+    } else {
+        let fallback = ema.or(committed).unwrap_or(1.0);
+        return (committed.unwrap_or_else(|| nice_scale(fallback)), fallback);
+    };
+    let ema = match ema.filter(|e| e.is_finite() && *e > 0.0) {
+        Some(e) => {
+            // Clamp instantaneous log-pull to ±ln(3) so a huge transient artifact spike
+            // pulls gently instead of launching the EMA by 50×.
+            const MAX_LOG_PULL: f64 = 1.098_612_288_668_109_8; // ln(3.0)
+            let delta = (fresh.ln() - e.ln()).clamp(-MAX_LOG_PULL, MAX_LOG_PULL);
+            let alpha = 1.0 - (-dt / tau.max(1e-6)).exp();
+            (e.ln() + delta * alpha).exp()
+        }
+        None => fresh,
     };
     let committed = match committed {
         Some(cur) if ema <= cur * hyst && ema >= cur / hyst => cur,
@@ -184,10 +200,22 @@ mod scale_tests {
 
         // A big, sustained rise eventually steps it up, settling on the round level whose
         // band contains it (600 ∈ [357, 700] → 500), not every frame.
-        for _ in 0..800 {
+        for _ in 0..1000 {
             let (nc, ne) = step_auto_scale(c, e, 600.0, 0.016, 4.0, 1.4);
             c = Some(nc); e = Some(ne);
         }
         assert_eq!(c, Some(500.0));
+    }
+
+    /// A brief 1 s 50× electrode-touch spike must not hijack the scale and flatten the plot.
+    #[test]
+    fn spike_does_not_flatten_auto_scale() {
+        let (mut c, mut e) = (Some(100.0), Some(100.0));
+        // 1 second of 5000 µV artifact at ~60 fps.
+        for _ in 0..60 {
+            let (nc, ne) = step_auto_scale(c, e, 5000.0, 0.016, 4.0, 1.55);
+            c = Some(nc); e = Some(ne);
+        }
+        assert_eq!(c, Some(100.0), "1 s artifact spike must not hijack the committed scale (ema={e:?})");
     }
 }

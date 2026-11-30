@@ -185,7 +185,7 @@ fn live_metadata_round_trip() {
     let mut sp = phasic::io::xdf::write::XdfSpooler::create(&spool_path).expect("spool");
     sp.add_stream(1, &negotiated.name, &negotiated.stream_type, negotiated.sfreq as f64, &negotiated.channel_meta())
         .expect("add_stream");
-    let spool = Arc::new(Mutex::new(sp));
+    let spool = Arc::new(Mutex::new(Some(sp)));
     let (mtx, _mrx) = std::sync::mpsc::channel();
 
     let handle = phasic::io::lsl::spawn_worker(

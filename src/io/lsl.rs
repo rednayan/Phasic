@@ -21,9 +21,12 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use anyhow::Result;
-use crate::io::xdf::write::SpoolSnapshot;
+
+/// Shared optional XDF spooler for a live session: `None` while monitoring, `Some(spooler)`
+/// while an explicit recording is active.  Toggled by the UI without reconnecting workers.
+pub type LiveSpool = Arc<Mutex<Option<crate::io::xdf::write::XdfSpooler>>>;
 
 /// `true` when built with the `lsl` feature (the LSL transport compiled in).  Callers check this
 /// before offering / starting a live session.
@@ -153,10 +156,10 @@ impl DoctorReport {
 }
 
 /// A running acquisition worker: set [`stop`](Self::stop) to end it, then poll
-/// [`done`](Self::done) for its snapshot of the session file (or an error string).
+/// [`done`](Self::done) for completion (or an error string).
 pub struct WorkerHandle {
     stop: Arc<AtomicBool>,
-    pub done: Receiver<std::result::Result<SpoolSnapshot, String>>,
+    pub done: Receiver<std::result::Result<(), String>>,
 }
 
 impl WorkerHandle {
@@ -176,7 +179,6 @@ mod backend {
     use labstream::{Buffer, Chunk, Inlet, InletHealth, Post, Query, StreamInfo};
     use crate::data::live::{LinkHealth, LiveMetadataEntry, LiveRing, TransportKind};
     use crate::io::xdf::header::StreamId;
-    use crate::io::xdf::write::XdfSpooler;
 
     fn to_link_health(h: InletHealth, live_metadata: bool) -> LinkHealth {
         let transport = if h.on_shm {
@@ -345,7 +347,7 @@ mod backend {
         opened:         OpenInlet,
         stream_id:      StreamId,
         ring:           Arc<Mutex<LiveRing>>,
-        spool:          Arc<Mutex<XdfSpooler>>,
+        spool:          LiveSpool,
         markers:        Sender<(f64, String)>,
         marker_streams: Vec<super::MarkerStream>,
     ) -> Result<WorkerHandle> {
@@ -353,36 +355,20 @@ mod backend {
         let (done_tx, done_rx) = mpsc::channel();
         let desc = desc.clone();
         let stop_w = stop.clone();
-        // The marker spool ids to close alongside this stream when it stops.
+        // The marker spool ids to close alongside this stream if a recording is active when
+        // it stops.
         let marker_ids: Vec<StreamId> = marker_streams.iter().map(|m| m.spool_id).collect();
         std::thread::Builder::new().name("lsl-worker".into()).spawn(move || {
             let res = pump(&desc, opened.inlet, stream_id, &ring, &spool, &markers, &marker_streams, &stop_w);
-            // Close this stream either way: an errored worker has still recorded whatever it
-            // got, and a footer is what lets the rest of the session read it back.  Unlike the
-            // BDF spool there is nothing to patch, so nothing is lost by stopping early.
-            let done = finish(&spool, stream_id, &marker_ids).map_err(|e| e.to_string());
-            let done = match res {
-                Ok(())  => done,
-                // The worker's own failure is the more useful thing to report; the close
-                // still happened above.
-                Err(e)  => Err(e.to_string()),
-            };
-            let _ = done_tx.send(done);
+            // If a recording is active when this worker exits, flush its stream footer so
+            // partial data is intact before the session opens the Save As dialog.
+            if let Some(ref mut g) = *spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                for &m in &marker_ids { let _ = g.finish_stream(m); }
+                let _ = g.finish_stream(stream_id);
+            }
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
         }).context("spawning lsl worker")?;
         Ok(WorkerHandle { stop, done: done_rx })
-    }
-
-    /// Close this worker's stream (and, for the anchor, the marker streams that die with it)
-    /// and snapshot the file.
-    fn finish(spool: &Arc<Mutex<XdfSpooler>>, stream_id: StreamId, marker_ids: &[StreamId])
-        -> anyhow::Result<crate::io::xdf::write::SpoolSnapshot>
-    {
-        let mut g = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Only the anchor pulls markers, so when it stops no more can arrive: its marker
-        // streams end with it.
-        for &m in marker_ids { let _ = g.finish_stream(m); }
-        let len = g.finish_stream(stream_id)?;
-        Ok(crate::io::xdf::write::SpoolSnapshot { path: g.path().to_path_buf(), stream_id, len })
     }
 
     /// At most this many samples in one drain, so a pass can't allocate without bound when
@@ -403,7 +389,7 @@ mod backend {
         mut inlet:      Inlet,
         stream_id:      StreamId,
         ring:           &Arc<Mutex<LiveRing>>,
-        spool:          &Arc<Mutex<XdfSpooler>>,
+        spool:          &LiveSpool,
         markers:        &Sender<(f64, String)>,
         marker_streams: &[super::MarkerStream],
         stop:           &Arc<AtomicBool>,
@@ -543,8 +529,9 @@ mod backend {
                     // that actually matters. It is what the BDF spool did too.
                     let fill_ts: Vec<f64> =
                         (1..=n).map(|k| prev + k as f64 / sfreq as f64).collect();
-                    let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(stream_id, &vec![vec![0.0; n]; n_ch], &fill_ts);
+                    if let Some(ref mut g) = *spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        let _ = g.push(stream_id, &vec![vec![0.0; n]; n_ch], &fill_ts);
+                    }
                 }
                 last_ts = ts.last().copied();
 
@@ -573,8 +560,9 @@ mod backend {
                 // `ts` is already ClockSync-corrected (see the postprocessing above), which is
                 // exactly why the file carries no ClockOffset chunks — a reader applying them
                 // would correct these a second time.  See `io/xdf/write.rs`.
-                let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(stream_id, &chans, ts);
+                if let Some(ref mut g) = *spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                    let _ = g.push(stream_id, &chans, ts);
+                }
             }
 
             // In-band live metadata (`meta/1`): drain any updates on every tick (even when
@@ -631,9 +619,10 @@ mod backend {
                     };
                     drop(r);
                     // Into the file on the same clock as the samples (this source's own marker
-                    // stream), so the recording is self-contained and preserves provenance.
-                    let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push_marker(mi.spool_id, stamped, &text);
+                    // stream), when a recording is active.
+                    if let Some(ref mut g) = *spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        let _ = g.push_marker(mi.spool_id, stamped, &text);
+                    }
                     // Fan to the annotation overlay; tag with the source when several marker
                     // streams share the timeline so they stay distinguishable.
                     let text = if tag_markers { format!("[{}] {}", mi.tag, text) } else { text };
@@ -689,7 +678,7 @@ pub fn spawn_worker(
     opened:         OpenInlet,
     stream_id:      crate::io::xdf::header::StreamId,
     ring:           Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
-    spool:          Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
+    spool:          LiveSpool,
     markers:        std::sync::mpsc::Sender<(f64, String)>,
     marker_streams: Vec<MarkerStream>,
 ) -> Result<WorkerHandle> {
@@ -702,7 +691,7 @@ pub fn spawn_worker(
     _opened:         OpenInlet,
     _stream_id:      crate::io::xdf::header::StreamId,
     _ring:           Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
-    _spool:          Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
+    _spool:          LiveSpool,
     _markers:        std::sync::mpsc::Sender<(f64, String)>,
     _marker_streams: Vec<MarkerStream>,
 ) -> Result<WorkerHandle> {

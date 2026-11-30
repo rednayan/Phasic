@@ -213,12 +213,16 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set to the live document a plot pane's Stop button was pressed for; `App`
     /// finalizes its spool and swaps in the recorded file after the tree renders.
     pub stop_live:     &'a mut Option<DocId>,
-    /// Set to the session a plot pane's "Stop session" button was pressed for; `App`
+    /// Set to the session a plot pane's "Disconnect all" button was pressed for; `App`
     /// stops every stream in it after the tree renders.
     pub stop_session:  &'a mut Option<SessionId>,
+    /// Set to the session whose Record / Stop rec button was pressed.
+    pub record_toggle: &'a mut Option<SessionId>,
     /// Live sessions that currently hold more than one stream — only these panes show a
-    /// "Stop session" button (a lone stream's Stop already stops the whole session).
+    /// "Disconnect all" button.
     pub session_multi: &'a HashSet<SessionId>,
+    /// Elapsed recording time (s) for live sessions that are currently recording to XDF.
+    pub session_rec_s: &'a std::collections::HashMap<SessionId, f64>,
     /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
     /// fits the model on the recent window after the tree renders.
     pub calibrate_asr: &'a mut Option<DocId>,
@@ -264,7 +268,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc|
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
-                                self.stop_live, self.stop_session, self.session_multi,
+                                self.stop_live, self.stop_session, self.record_toggle,
+                                self.session_multi, self.session_rec_s,
                                 self.calibrate_asr, self.wgpu, self.mains_hz)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
@@ -1270,7 +1275,9 @@ fn render_pane(
     crop_pending:  &mut Option<f64>,
     stop_live:     &mut Option<DocId>,
     stop_session:  &mut Option<SessionId>,
+    record_toggle: &mut Option<SessionId>,
     session_multi: &HashSet<SessionId>,
+    session_rec_s: &std::collections::HashMap<SessionId, f64>,
     calibrate_asr: &mut Option<DocId>,
     wgpu:          bool,
     mains_hz:      f64,
@@ -1278,7 +1285,10 @@ fn render_pane(
     // ── Live control bar (only while this document is a growing live recording) ─
     let mut live_bar = false;
     if doc.is_live() {
-        live_bar = render_live_bar(ui, view, doc, stop_live, stop_session, session_multi, calibrate_asr, mains_hz);
+        live_bar = render_live_bar(
+            ui, view, doc, stop_live, stop_session, record_toggle,
+            session_multi, session_rec_s, calibrate_asr, mains_hz,
+        );
     } else if view.link_group.is_some() {
         // A finished session's pane (an XDF file's streams): no live controls, but it
         // still shares a clock with its siblings, so it still gets Link.
@@ -1939,7 +1949,9 @@ fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) ->
 }
 
 fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>,
-                   stop_session: &mut Option<SessionId>, session_multi: &HashSet<SessionId>,
+                   stop_session: &mut Option<SessionId>, record_toggle: &mut Option<SessionId>,
+                   session_multi: &HashSet<SessionId>,
+                   session_rec_s: &std::collections::HashMap<SessionId, f64>,
                    calibrate_asr: &mut Option<DocId>, mains_hz: f64) -> bool {
     let (n, sfreq, lost) = doc.source.as_ref()
         .map(|s| (s.n_samples(), s.sfreq(), s.lost_samples()))
@@ -2198,7 +2210,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         // Highlighted whenever the view has drifted from it, so it's obvious it's there.
         let off_default = !view.follow
             || (view.view_width - super::view::LIVE_WINDOW_S).abs() > 1e-6
-            || !doc.live_scale_auto;
+            || (view.amplitude - 1.0).abs() > 1e-6;
         let reset = egui::RichText::new(format!("{}  Live view", icon::ARROW_COUNTER_CLOCKWISE));
         let reset = if off_default { reset.color(theme::accent()) } else { reset };
         if ui.add_enabled(off_default, egui::Button::new(reset).frame(false))
@@ -2224,14 +2236,32 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             "Phosphor trail — fade older ink toward the live edge, brightest at the write \
              head (oscilloscope look).  GPU only.");
         hit |= link_toggle(ui, view);
-        // Vertical-scale mode: auto slow-range vs a frozen manual scale.  Re-enabling
-        // Auto clears the EMA so it re-fits the current signal.
-        if ui.selectable_label(doc.live_scale_auto, format!("{}  Auto scale", icon::ARROWS_VERTICAL))
-            .on_hover_text("Auto: the µV/div scale slowly fits the signal.  Off: fixed — set it with −/+ gain")
+        // Vertical scaling: one-click `Fit` snaps cleanly to the current window and holds
+        // rock-steady; opt-in `Auto` continuously adapts using spike-resistant log-space EMA.
+        if ui.button(format!("{}  Fit", icon::ARROWS_VERTICAL))
+            .on_hover_text("Fit the vertical scale to the current window once, then hold it steady")
+            .clicked()
+        {
+            doc.live_scale_auto = false;
+            doc.live_scale_fit  = true;
+            doc.live_scale_ema  = None;
+            doc.row_height      = None;
+            doc.group_ema.clear();
+            doc.group_scales.clear();
+            view.amplitude      = 1.0;
+            view.decoded_window = (f64::INFINITY, f64::INFINITY);
+            hit = true;
+        }
+        if ui.selectable_label(doc.live_scale_auto, "Auto")
+            .on_hover_text("Continuous auto-scale (on by default): slowly adapts in log space \
+                            and ignores brief spikes.  Off: fixed scale — use Fit or −/+ gain.")
             .clicked()
         {
             doc.live_scale_auto = !doc.live_scale_auto;
-            if doc.live_scale_auto { doc.live_scale_ema = None; }
+            if doc.live_scale_auto {
+                doc.live_scale_fit = false;
+                doc.live_scale_ema = None;
+            }
             hit = true;
         }
         // Live ASR — online artifact-subspace cleaning.  Enabling arms it; the trace stays
@@ -2331,18 +2361,42 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             }
         }
 
-        if ui.button(egui::RichText::new(format!("{}  Stop", icon::STOP)).color(theme::error()))
-            .on_hover_text("Stop recording and reopen this stream as a file")
+        // ── Record / Stop recording (XDF) ────────────────────────────────────────
+        if let Some(sid) = view.link_group {
+            ui.separator();
+            if let Some(&rec_s) = session_rec_s.get(&sid) {
+                let mins = (rec_s as u64) / 60;
+                let secs = (rec_s as u64) % 60;
+                ui.label(egui::RichText::new(format!("{} REC {mins:02}:{secs:02}", icon::CIRCLE))
+                    .small().strong().color(theme::error()));
+                if ui.button(egui::RichText::new(format!("{}  Stop rec", icon::STOP)).color(theme::error()))
+                    .on_hover_text("Stop recording, save the XDF file, and open it (stays connected to live stream)")
+                    .clicked()
+                {
+                    *record_toggle = Some(sid);
+                    hit = true;
+                }
+            } else if ui.button(egui::RichText::new(format!("{}  Record", icon::CIRCLE)).color(theme::error()))
+                .on_hover_text("Start recording this live session to XDF (Save As opens when you stop)")
+                .clicked()
+            {
+                *record_toggle = Some(sid);
+                hit = true;
+            }
+        }
+
+        ui.separator();
+        if ui.button(egui::RichText::new(format!("{}  Disconnect", icon::PLUGS_CONNECTED)).color(theme::text_muted()))
+            .on_hover_text("Disconnect from this live stream (saves any active recording first)")
             .clicked()
         {
             *stop_live = Some(doc.id);
             hit = true;
         }
-        // "Stop session" — end every stream of a multi-stream session at once.  Omitted for
-        // a lone stream, where the plain Stop already ends the whole session.
+        // "Disconnect session" — end every stream of a multi-stream session at once.
         if let Some(sid) = view.link_group.filter(|s| session_multi.contains(s)) {
-            if ui.button(egui::RichText::new(format!("{}  Stop session", icon::STOP_CIRCLE)).color(theme::error()))
-                .on_hover_text("Stop every stream in this live session")
+            if ui.button(egui::RichText::new(format!("{}  Disconnect all", icon::STOP_CIRCLE)).color(theme::text_muted()))
+                .on_hover_text("Disconnect every stream in this live session (saves any active recording first)")
                 .clicked()
             {
                 *stop_session = Some(sid);
