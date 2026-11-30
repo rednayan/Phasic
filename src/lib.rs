@@ -40,6 +40,9 @@ pub fn run() -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
+        // Don't let a previously persisted smaller window rect override `.with_maximized(true)`
+        // (app state like theme & recent files still persists via `cc.storage`).
+        persist_window: false,
         // A depth buffer so the 3D topomap pane can depth-test its head mesh.  eframe maps
         // this bit count onto `TextureFormat::Depth24Plus` for the wgpu render pass — which
         // is the format `ui::topo3d_wgpu`'s pipeline must declare to match.
@@ -58,6 +61,7 @@ pub fn run() -> eframe::Result<()> {
         "Phasic",
         options,
         Box::new(|cc| {
+            cc.egui_ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Maximized(true));
             ui::theme::install_fonts(&cc.egui_ctx);
             let mut app = app::App::default();
             // Whether the wgpu render state came up.  Normally always true — eframe fails to
