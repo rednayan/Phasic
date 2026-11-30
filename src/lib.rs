@@ -30,7 +30,8 @@ pub mod ui;
 pub fn run() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Phasic")
-        .with_inner_size([1280.0, 720.0]);
+        .with_inner_size([1280.0, 720.0])
+        .with_maximized(true);
     // Window / taskbar icon, rasterised from the brand SVG (absent → platform default).
     if let Some(icon) = ui::window_icon::load() {
         viewport = viewport.with_icon(icon);
