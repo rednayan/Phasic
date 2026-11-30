@@ -89,10 +89,18 @@ pub(crate) struct Document {
     /// `(sample count, egui time)` when the live sample count last grew — how long the
     /// stream has gone without delivering anything (the live bar's "no data" warning).
     pub(crate) live_seen:       Option<(usize, f64)>,
-    /// Per-**source**-channel live signal quality (flat / railed / mains noise), recomputed on a
-    /// throttle from the recent raw window.  Empty until first measured; source order (a montage
-    /// changes the *display* set, but quality is always about the raw electrode).
-    pub(crate) live_quality:    Vec<crate::dsp::quality::Quality>,
+    /// Latest LSL transport health snapshot copied from the stream's `LiveRing` in
+    /// `poll_live` (transport path, latency, lost/resent counts, drift, encryption).
+    pub(crate) live_health:     Option<crate::data::live::LinkHealth>,
+    /// Latest in-band live metadata (`meta/1`) per key, synced from `LiveRing` when
+    /// `live_metadata_ver` advances.
+    pub(crate) live_metadata:     std::collections::BTreeMap<String, crate::data::live::LiveMetadataEntry>,
+    pub(crate) live_metadata_ver: u64,
+    /// Per-**source**-channel live signal quality (flat / railed / heavy mains hum) for
+    /// electrophysiology channels only (`None` for non-electrophys channels like Audio/IMU),
+    /// recomputed on a throttle from the recent raw window.  Empty until first measured or
+    /// when a stream has no electrophysiology channels; source order.
+    pub(crate) live_quality:    Vec<Option<crate::dsp::quality::Quality>>,
     /// Wall-clock (egui time) of the last `live_quality` refresh, for the throttle.
     pub(crate) live_quality_t:  Option<f64>,
     /// Per-**source**-channel Welch PSD over the recent live window, recomputed on a throttle —
@@ -364,6 +372,9 @@ impl Document {
             live_rate:       None,
             live_rate_prev:  None,
             live_seen:       None,
+            live_health:     None,
+            live_metadata:     std::collections::BTreeMap::new(),
+            live_metadata_ver: 0,
             live_quality:    Vec::new(),
             live_quality_t:  None,
             live_psd:        Vec::new(),
@@ -470,6 +481,20 @@ impl Document {
         if !self.is_live() { return; }
         if self.live_quality_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
         let Some(src) = self.source.clone() else { return };
+        // Gate passive EEG-µV quality metrics to electrophysiology channels only so Audio,
+        // Orientation, IMU, and other modalities never get flagged as disconnected electrodes.
+        let electrophys: Vec<bool> = if !self.ch_meta.is_empty() {
+            self.ch_meta.iter().map(|m| m.kind.is_electrophys()).collect()
+        } else if let Some(meta) = src.channel_meta() {
+            meta.iter().map(|m| m.kind.is_electrophys()).collect()
+        } else {
+            Vec::new()
+        };
+        if !electrophys.iter().any(|&e| e) {
+            self.live_quality.clear();
+            self.live_quality_t = Some(now);
+            return;
+        }
         let fs = src.sfreq() as f64;
         if fs <= 0.0 { return; }
         let n = src.n_samples();
@@ -477,10 +502,26 @@ impl Document {
         if n < (fs as usize).max(1) { return; }   // need ≳ 1 s before a verdict is meaningful
         let i0  = n.saturating_sub(w);
         let raw = src.read_raw(i0, n);             // per source channel, f32
-        self.live_quality = raw.par_iter().map(|ch| {
+        let fresh: Vec<Option<crate::dsp::quality::Quality>> = raw.par_iter().enumerate().map(|(i, ch)| {
+            if !electrophys.get(i).copied().unwrap_or(false) {
+                return None;
+            }
             let buf: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
-            crate::dsp::quality::channel_quality(&buf, fs)
+            Some(crate::dsp::quality::channel_quality(&buf, fs))
         }).collect();
+        // Smooth metrics across updates so channels sitting near a threshold don't flicker
+        // every 0.4 s, while real disconnects still cross within ~1 s.
+        const SMOOTH_ALPHA: f64 = 0.35;
+        if self.live_quality.len() == fresh.len() {
+            for (prev, cur) in self.live_quality.iter_mut().zip(fresh) {
+                *prev = match (*prev, cur) {
+                    (Some(p), Some(c)) => Some(crate::dsp::quality::Quality::smooth(p, c, SMOOTH_ALPHA)),
+                    (_, c) => c,
+                };
+            }
+        } else {
+            self.live_quality = fresh;
+        }
         self.live_quality_t = Some(now);
     }
 

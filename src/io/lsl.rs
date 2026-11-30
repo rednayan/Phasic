@@ -83,6 +83,75 @@ pub struct MarkerStream {
     pub desc:     StreamDesc,
 }
 
+/// Optional `select/1` channel subset and integer decimation factor requested at
+/// connect time.  A `labstream` outlet projects the channels and applies a low-pass
+/// FIR decimator before sending; a plain `liblsl` outlet ignores the offer and delivers
+/// the full stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamSelect {
+    /// 0-based channel indices to request.  Empty means "all channels".
+    pub channels: Vec<usize>,
+    /// Integer decimation factor (`0` or `1` = native rate, `2` = half rate, …).
+    pub decimate: u32,
+}
+
+impl StreamSelect {
+    /// `true` when either a channel subset or decimation > 1 is requested.
+    pub fn is_active(&self) -> bool {
+        !self.channels.is_empty() || self.decimate > 1
+    }
+
+    /// Effective integer decimation factor (always ≥ 1).
+    pub fn factor(&self) -> u32 {
+        self.decimate.max(1)
+    }
+}
+
+/// An opened LSL signal inlet ready to hand to [`spawn_worker`].  Feature-independent
+/// wrapper so `App` can carry it across threads without `#[cfg(feature = "lsl")]`
+/// spreading into the UI layer.
+pub struct OpenInlet {
+    #[cfg(feature = "lsl")]
+    inlet: labstream::Inlet,
+    /// `true` when the outlet accepted a requested `select/1` projection/decimation.
+    pub select_accepted: bool,
+}
+
+/// Outcome of one LSL network diagnostic check (feature-independent mirror of
+/// `labstream::doctor::Status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoctorStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// One diagnostic check from [`diagnose`].
+#[derive(Clone, Debug)]
+pub struct DoctorCheck {
+    pub name:    String,
+    pub status:  DoctorStatus,
+    pub summary: String,
+    pub cause:   Option<String>,
+    pub fix:     Option<String>,
+}
+
+/// Structured LSL network diagnostic report from [`diagnose`].
+#[derive(Clone, Debug)]
+pub struct DoctorReport {
+    pub session_id:         String,
+    pub features:           Vec<String>,
+    pub fallback_discovery: String,
+    pub streams_found:      usize,
+    pub checks:             Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn has_failures(&self) -> bool {
+        self.checks.iter().any(|c| c.status == DoctorStatus::Fail)
+    }
+}
+
 /// A running acquisition worker: set [`stop`](Self::stop) to end it, then poll
 /// [`done`](Self::done) for its snapshot of the session file (or an error string).
 pub struct WorkerHandle {
@@ -104,10 +173,63 @@ mod backend {
     use std::sync::Mutex;
     use std::time::Duration;
     use anyhow::{anyhow, Context};
-    use labstream::{Buffer, Chunk, Inlet, Post, Query, StreamInfo};
-    use crate::data::live::LiveRing;
+    use labstream::{Buffer, Chunk, Inlet, InletHealth, Post, Query, StreamInfo};
+    use crate::data::live::{LinkHealth, LiveMetadataEntry, LiveRing, TransportKind};
     use crate::io::xdf::header::StreamId;
     use crate::io::xdf::write::XdfSpooler;
+
+    fn to_link_health(h: InletHealth, live_metadata: bool) -> LinkHealth {
+        let transport = if h.on_shm {
+            TransportKind::Shm
+        } else if h.on_udp {
+            TransportKind::Udp
+        } else {
+            TransportKind::Tcp
+        };
+        LinkHealth {
+            transport,
+            connected:         h.connected,
+            latency_s:         h.latency,
+            lost_wire:         h.lost,
+            dropped_buf:       h.dropped,
+            resent:            h.resent,
+            recoveries:        h.recoveries,
+            compressed:        h.compressed,
+            compression_ratio: h.compression_ratio,
+            encrypted:         h.encrypted,
+            clock_drift:       h.clock_drift,
+            clock_uncertainty: h.clock_uncertainty,
+            buffered:          h.buffered,
+            buffer_capacity:   h.buffer_capacity,
+            live_metadata,
+        }
+    }
+
+    pub fn diagnose(peers: &[String], timeout_s: f64) -> Result<DoctorReport> {
+        let opts = labstream::doctor::Options {
+            peers:   peers.to_vec(),
+            timeout: secs(timeout_s),
+        };
+        let rep = labstream::doctor::diagnose(&opts);
+        let checks = rep.checks.into_iter().map(|c| DoctorCheck {
+            name:    c.name,
+            status:  match c.status {
+                labstream::doctor::Status::Ok   => DoctorStatus::Ok,
+                labstream::doctor::Status::Warn => DoctorStatus::Warn,
+                labstream::doctor::Status::Fail => DoctorStatus::Fail,
+            },
+            summary: c.summary,
+            cause:   c.cause,
+            fix:     c.fix,
+        }).collect();
+        Ok(DoctorReport {
+            session_id:         rep.session_id,
+            features:           rep.features,
+            fallback_discovery: rep.fallback_discovery.as_str().to_string(),
+            streams_found:      rep.streams.len(),
+            checks,
+        })
+    }
 
     /// A wait in seconds as a `Duration`; a negative wait is no wait.
     fn secs(s: f64) -> Duration { Duration::from_secs_f64(s.max(0.0)) }
@@ -155,19 +277,72 @@ mod backend {
     pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
         let full = resolve_one(desc, wait_s)?
             .fetch(secs(wait_s)).context("read stream info")?;
+        Ok(desc_from_full(desc, &full))
+    }
+
+    fn desc_from_full(base: &StreamDesc, full: &StreamInfo) -> StreamDesc {
         // `channels()` reads <label>, falls back to <name> (explorepy and others write
         // that), and pads to the channel count — the walk this module used to carry.
         let channels = full.channels();
-        Ok(StreamDesc {
+        StreamDesc {
             channel_names: channels.iter().map(|c| c.label.clone()).collect(),
             channel_decl:  channels.iter().map(|c| (c.kind.clone(), c.unit.clone())).collect(),
             sfreq:         full.rate() as f32,
+            ..base.clone()
+        }
+    }
+
+    /// Resolve, fetch full XML, and open a signal inlet with optional `select/1` channel
+    /// projection and decimation.  Returns the **negotiated** [`StreamDesc`] (with the
+    /// projected channels and decimated rate when the outlet accepted `select/1`, or the
+    /// full stream if a `liblsl` outlet ignored it) alongside the ready [`OpenInlet`].
+    pub fn open(desc: &StreamDesc, select: &StreamSelect, wait_s: f64)
+        -> Result<(StreamDesc, OpenInlet)>
+    {
+        let resolved = resolve_one(desc, wait_s)?;
+        // Fetch `<desc><channels>` for real channel labels/units/types.  Keep `resolved`
+        // for `Inlet::builder` below: `LSL:fullinfo` XML omits the client-observed peer
+        // IP (`v4address`/`v6address`), so opening from `full` would lose remote/IPv6
+        // endpoints and fall back to `127.0.0.1`.
+        let full = resolved.fetch(secs(wait_s)).context("read stream info")?;
+        // Clock sync already maps this inlet's timestamps onto the local clock (it adds the
+        // measured offset), so every stream's `ts` share one timebase directly — the basis
+        // of the session clock (see `crate::data::session_clock`).  We therefore take signal
+        // stamps as-is; no manual correction (adding it again would double-count).
+        // `Post::ALL` is clock sync + dejitter + monotonize; `Post::DRIFT` adds Huber-weighted
+        // linear drift estimation (removing the 2 s burst step), and `Post::DEVICE_DELAY`
+        // subtracts `<desc><synchronization><offset_mean>` when the source declares one.
+        let mut b = Inlet::builder(&resolved)
+            .buffer(Buffer::Seconds(8.0))
+            .postprocess(Post::ALL | Post::DRIFT | Post::DEVICE_DELAY);
+        if !select.channels.is_empty() {
+            b = b.channels(select.channels.iter().copied());
+        }
+        if select.factor() > 1 {
+            b = b.decimate(select.factor());
+        }
+        let inlet = b.open(secs(wait_s)).context("open inlet")?;
+        let active_sel = inlet.selection();
+        let select_accepted = active_sel.is_some();
+        let all_channels = full.channels();
+        let kept: Vec<_> = match active_sel.as_ref().filter(|s| !s.channels.is_empty()) {
+            Some(sel) => sel.channels.iter()
+                .filter_map(|&idx| all_channels.get(idx as usize).cloned())
+                .collect(),
+            None => all_channels,
+        };
+        let negotiated = StreamDesc {
+            channel_names: kept.iter().map(|c| c.label.clone()).collect(),
+            channel_decl:  kept.iter().map(|c| (c.kind.clone(), c.unit.clone())).collect(),
+            sfreq:         inlet.info().rate() as f32,
             ..desc.clone()
-        })
+        };
+        Ok((negotiated, OpenInlet { inlet, select_accepted }))
     }
 
     pub fn spawn_worker(
         desc:           &StreamDesc,
+        opened:         OpenInlet,
         stream_id:      StreamId,
         ring:           Arc<Mutex<LiveRing>>,
         spool:          Arc<Mutex<XdfSpooler>>,
@@ -181,7 +356,7 @@ mod backend {
         // The marker spool ids to close alongside this stream when it stops.
         let marker_ids: Vec<StreamId> = marker_streams.iter().map(|m| m.spool_id).collect();
         std::thread::Builder::new().name("lsl-worker".into()).spawn(move || {
-            let res = pump(&desc, stream_id, &ring, &spool, &markers, &marker_streams, &stop_w);
+            let res = pump(&desc, opened.inlet, stream_id, &ring, &spool, &markers, &marker_streams, &stop_w);
             // Close this stream either way: an errored worker has still recorded whatever it
             // got, and a footer is what lets the rest of the session read it back.  Unlike the
             // BDF spool there is nothing to patch, so nothing is lost by stopping early.
@@ -225,6 +400,7 @@ mod backend {
     /// stamps every marker onset on the session clock and sends them out.
     fn pump(
         desc:           &StreamDesc,
+        mut inlet:      Inlet,
         stream_id:      StreamId,
         ring:           &Arc<Mutex<LiveRing>>,
         spool:          &Arc<Mutex<XdfSpooler>>,
@@ -234,17 +410,12 @@ mod backend {
     ) -> Result<()> {
         let n_ch  = desc.n_channels();
         let sfreq = desc.sfreq.max(1e-6);
-        let info  = resolve_one(desc, 5.0)?;
-        // Clock sync already maps this inlet's timestamps onto the local clock (it adds the
-        // measured offset), so every stream's `ts` share one timebase directly — the basis
-        // of the session clock (see `crate::data::session_clock`).  We therefore take signal
-        // stamps as-is; no manual correction (adding it again would double-count).
-        // `Post::ALL` is exactly clock sync + dejitter + monotonize.
-        let mut inlet = Inlet::builder(&info)
-            .buffer(Buffer::Seconds(8.0))       // named unit: 8 s of slack, converted by rate
-            .postprocess(Post::ALL)
-            .open(secs(5.0))
-            .context("open inlet")?;
+        // Publish an initial health snapshot immediately so the live bar shows transport/state
+        // even before the first chunk lands.
+        ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_health(to_link_health(inlet.health(), inlet.has_live_metadata()));
+        let mut last_health_at = std::time::Instant::now();
+        const HEALTH_QUIET_INTERVAL: Duration = Duration::from_millis(250);
         // One buffer for the whole session: `pull_chunk` fills it in place, so the loop
         // below allocates nothing per pass.
         let mut chunk = Chunk::<f32>::new(n_ch, CHUNK_MAX);
@@ -267,11 +438,10 @@ mod backend {
         // mapped onto the local (session) clock with the inlet's measured offset.  The first
         // measurement is kept for the whole session — the offset keeps updating in the
         // background, but the recording wants one stable mapping.  That first measurement
-        // takes a clock burst (~0.4 s with labstream 0.1.2), so it is *not* waited for here:
-        // markers that arrive before it are held in `pending` and stamped once it lands.  Past
-        // `deadline` (5 s, liblsl's own `time_correction` wait) the source is taken as
-        // unmeasurable and maps with 0 — the old behaviour, now the exception rather than the
-        // rule (a 200 ms wait here used to give 0 almost every time).
+        // takes a clock burst (~40 ms on loopback with labstream 0.2), so it is *not* waited
+        // for here: markers that arrive before it are held in `pending` and stamped once it
+        // lands.  Past `deadline` (5 s, liblsl's own `time_correction` wait) the source is
+        // taken as unmeasurable and maps with 0.
         struct MarkerIn {
             inlet:      Inlet,
             correction: Option<f64>,
@@ -318,7 +488,14 @@ mod backend {
                 if inlet.is_finished() {
                     return Err(anyhow!("stream '{}' ended", desc.name));
                 }
+                if last_health_at.elapsed() >= HEALTH_QUIET_INTERVAL {
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_health(to_link_health(inlet.health(), inlet.has_live_metadata()));
+                    last_health_at = std::time::Instant::now();
+                }
             } else {
+                let health = inlet.health();
+                let gaps = inlet.take_gaps();
                 // Anchor this stream on the session clock the first time real data lands:
                 // sample 0's (already ClockSync'd) local timestamp.  Set-once
                 // (`set_first_local` ignores later calls), so the origin can't drift.
@@ -331,38 +508,43 @@ mod backend {
                 // samples lost in transit (device hiccup, network stall, an inlet buffer
                 // overflow) must not be silently skipped: the samples after them would
                 // slide earlier and every later timestamp — and marker — would be wrong.
-                // LSL stamps each sample, so compare the chunk's first stamp against the
-                // one we expect and reserve the missing indices as flagged filler.  The
-                // plot then breaks its trace over them instead of drawing a straight line
-                // across data that was never measured.
-                if let (Some(prev), Some(&first)) = (last_ts, ts.first()) {
-                    let missing = ((first - prev) * sfreq as f64).round() as i64 - 1;
-                    // Ignore sub-sample jitter (≤ 0); cap absurd gaps at the ring depth —
-                    // a longer stall has nothing recoverable to show anyway, and we must
-                    // not try to allocate hours of filler.
-                    if missing > 0 {
-                        let cap = (crate::data::live::RING_SECONDS * sfreq as f64) as i64;
-                        let n = missing.min(cap) as usize;
-                        if missing > cap {
-                            eprintln!("[lsl] stream stalled ~{:.1}s; {} samples lost",
-                                (first - prev), missing);
-                        }
-                        ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_gap(n);
-                        // Keep the spool's timeline true as well, so the recording doesn't
-                        // compress the gap away.
-                        //
-                        // Written as zero-filled samples at the instants they *would* have
-                        // arrived, rather than simply omitted. XDF could express the gap
-                        // honestly as a hole in the timestamps, but a reader derives time from
-                        // the sample index: a gap under the dejitter break threshold (~2 s at
-                        // 250 Hz) would be absorbed by the fit and silently drag every later
-                        // sample earlier. Filler keeps `index == time`, which is the invariant
-                        // that actually matters. It is what the BDF spool did too.
-                        let fill_ts: Vec<f64> =
-                            (1..=n).map(|k| prev + k as f64 / sfreq as f64).collect();
-                        let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(stream_id, &vec![vec![0.0; n]; n_ch], &fill_ts);
+                //
+                // When `seq/1` is negotiated (`health.lost.is_some()`), `inlet.take_gaps()`
+                // gives exact counts for both wire/outlet loss and local buffer drops.
+                // For plain `liblsl` peers without `seq/1`, fall back to comparing the
+                // chunk's first timestamp against the previous sample's timestamp.
+                let missing: i64 = if health.lost.is_some() {
+                    gaps.iter().map(|g| g.count as i64).sum()
+                } else if let (Some(prev), Some(&first)) = (last_ts, ts.first()) {
+                    ((first - prev) * sfreq as f64).round() as i64 - 1
+                } else {
+                    0
+                };
+                if missing > 0 {
+                    let cap = (crate::data::live::RING_SECONDS * sfreq as f64) as i64;
+                    let n = missing.min(cap) as usize;
+                    let prev = last_ts
+                        .or_else(|| gaps.first().map(|g| g.start))
+                        .unwrap_or_else(|| ts[0] - (missing + 1) as f64 / sfreq as f64);
+                    if missing > cap {
+                        eprintln!("[lsl] stream stalled ~{:.1}s; {} samples lost",
+                            ts[0] - prev, missing);
                     }
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_gap(n);
+                    // Keep the spool's timeline true as well, so the recording doesn't
+                    // compress the gap away.
+                    //
+                    // Written as zero-filled samples at the instants they *would* have
+                    // arrived, rather than simply omitted. XDF could express the gap
+                    // honestly as a hole in the timestamps, but a reader derives time from
+                    // the sample index: a gap under the dejitter break threshold (~2 s at
+                    // 250 Hz) would be absorbed by the fit and silently drag every later
+                    // sample earlier. Filler keeps `index == time`, which is the invariant
+                    // that actually matters. It is what the BDF spool did too.
+                    let fill_ts: Vec<f64> =
+                        (1..=n).map(|k| prev + k as f64 / sfreq as f64).collect();
+                    let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(stream_id, &vec![vec![0.0; n]; n_ch], &fill_ts);
                 }
                 last_ts = ts.last().copied();
 
@@ -374,20 +556,41 @@ mod backend {
                     out.clear();
                     out.extend(chunk.channel(c));
                 }
-                if needs_scale {
-                    for ((dst, src), &k) in scaled.iter_mut().zip(&chans).zip(&to_display) {
-                        dst.clear();
-                        dst.extend(src.iter().map(|&v| v * k));
+                {
+                    let mut r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if needs_scale {
+                        for ((dst, src), &k) in scaled.iter_mut().zip(&chans).zip(&to_display) {
+                            dst.clear();
+                            dst.extend(src.iter().map(|&v| v * k));
+                        }
+                        r.push(&scaled);
+                    } else {
+                        r.push(&chans);
                     }
-                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&scaled);
-                } else {
-                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(&chans);
+                    r.set_health(to_link_health(health, inlet.has_live_metadata()));
                 }
+                last_health_at = std::time::Instant::now();
                 // `ts` is already ClockSync-corrected (see the postprocessing above), which is
                 // exactly why the file carries no ClockOffset chunks — a reader applying them
                 // would correct these a second time.  See `io/xdf/write.rs`.
                 let _ = spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(stream_id, &chans, ts);
+            }
+
+            // In-band live metadata (`meta/1`): drain any updates on every tick (even when
+            // the stream is momentarily quiet) so impedance / battery / gain changes land
+            // in the live UI promptly.
+            if inlet.has_live_metadata() {
+                let updates = inlet.pull_metadata();
+                if !updates.is_empty() {
+                    ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .apply_metadata(updates.into_iter().map(|u| LiveMetadataEntry {
+                            key:       u.key,
+                            value:     u.value,
+                            seq:       u.seq,
+                            timestamp: u.timestamp,
+                        }));
+                }
             }
 
             // Markers: stamp on the session clock.  The anchor's first sample is session
@@ -415,9 +618,12 @@ mod backend {
                         mi.correction = Some(0.0);
                     }
                 }
-                let Some(correction) = mi.correction else { continue };
+                let Some(fallback) = mi.correction else { continue };
                 for (at, text) in mi.pending.drain(..) {
-                    let stamped = at + correction;
+                    // Use the drift-smoothed offset at the marker's own remote timestamp when
+                    // available, falling back to the initial offset (or 0.0 past deadline).
+                    let corr = mi.inlet.smooth_time_correction(at).unwrap_or(fallback);
+                    let stamped = at + corr;
                     let r = ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let onset = match r.first_local() {
                         Some(first) => stamped - first,
@@ -454,8 +660,24 @@ pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
     #[cfg(not(feature = "lsl"))] { let _ = (desc, wait_s); Err(unavailable()) }
 }
 
-/// Start pumping `desc` into `ring` + the session's shared `spool` (as stream `stream_id`),
-/// sending markers `(onset_s, text)` over `markers`.
+/// Resolve and open a signal inlet with optional `select/1` channel/rate selection,
+/// returning the negotiated [`StreamDesc`] and ready [`OpenInlet`].
+pub fn open(desc: &StreamDesc, select: &StreamSelect, wait_s: f64)
+    -> Result<(StreamDesc, OpenInlet)>
+{
+    #[cfg(feature = "lsl")] { backend::open(desc, select, wait_s) }
+    #[cfg(not(feature = "lsl"))] { let _ = (desc, select, wait_s); Err(unavailable()) }
+}
+
+/// Run LSL network diagnostics (`labstream doctor`): checks interfaces, multicast,
+/// broadcast/fallback discovery, and visible streams.
+pub fn diagnose(peers: &[String], timeout_s: f64) -> Result<DoctorReport> {
+    #[cfg(feature = "lsl")] { backend::diagnose(peers, timeout_s) }
+    #[cfg(not(feature = "lsl"))] { let _ = (peers, timeout_s); Err(unavailable()) }
+}
+
+/// Start pumping `desc` (from `opened`) into `ring` + the session's shared `spool` (as stream
+/// `stream_id`), sending markers `(onset_s, text)` over `markers`.
 ///
 /// `marker_streams` is non-empty only for a session's **anchor** stream — the one that owns the
 /// file's marker streams and stamps onsets on the session clock.  Each entry pulls one marker
@@ -464,18 +686,20 @@ pub fn describe(desc: &StreamDesc, wait_s: f64) -> Result<StreamDesc> {
 #[cfg(feature = "lsl")]
 pub fn spawn_worker(
     desc:           &StreamDesc,
+    opened:         OpenInlet,
     stream_id:      crate::io::xdf::header::StreamId,
     ring:           Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     spool:          Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,
     markers:        std::sync::mpsc::Sender<(f64, String)>,
     marker_streams: Vec<MarkerStream>,
 ) -> Result<WorkerHandle> {
-    backend::spawn_worker(desc, stream_id, ring, spool, markers, marker_streams)
+    backend::spawn_worker(desc, opened, stream_id, ring, spool, markers, marker_streams)
 }
 
 #[cfg(not(feature = "lsl"))]
 pub fn spawn_worker(
     _desc:           &StreamDesc,
+    _opened:         OpenInlet,
     _stream_id:      crate::io::xdf::header::StreamId,
     _ring:           Arc<std::sync::Mutex<crate::data::live::LiveRing>>,
     _spool:          Arc<std::sync::Mutex<crate::io::xdf::write::XdfSpooler>>,

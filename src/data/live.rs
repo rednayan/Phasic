@@ -25,6 +25,66 @@ use crate::data::PlotCache;
 /// back the live view can scroll.  ~300 s at 512 Hz × 32 ch ≈ 20 MB.  Tunable.
 pub const RING_SECONDS: f64 = 300.0;
 
+/// Active transport path carrying a live LSL stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransportKind {
+    #[default]
+    Tcp,
+    Udp,
+    Shm,
+}
+
+impl TransportKind {
+    pub fn short(self) -> &'static str {
+        match self {
+            TransportKind::Tcp => "TCP",
+            TransportKind::Udp => "UDP",
+            TransportKind::Shm => "SHM",
+        }
+    }
+
+    pub fn long(self) -> &'static str {
+        match self {
+            TransportKind::Tcp => "TCP (standard LSL)",
+            TransportKind::Udp => "UDP datagrams (dgram/1)",
+            TransportKind::Shm => "Shared memory (shm/1)",
+        }
+    }
+}
+
+/// Snapshot of the LSL transport health for a live stream (mapped from
+/// `labstream::InletHealth`).  Feature-independent so the ring, live bar, and
+/// unit tests compile without `--features lsl`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkHealth {
+    pub transport:         TransportKind,
+    pub connected:         bool,
+    pub latency_s:         Option<f64>,
+    pub lost_wire:         Option<u64>,
+    pub dropped_buf:       u64,
+    pub resent:            Option<u64>,
+    pub recoveries:        u64,
+    pub compressed:        bool,
+    pub compression_ratio: Option<f64>,
+    pub encrypted:         bool,
+    pub clock_drift:       Option<f64>,
+    pub clock_uncertainty: Option<f64>,
+    pub buffered:          usize,
+    pub buffer_capacity:   usize,
+    pub live_metadata:     bool,
+}
+
+/// One in-band live metadata entry (`meta/1`), e.g. `impedance/Fp1 = 4.2 kOhm` or
+/// `battery = 87%`.  Feature-independent so `LiveRing`, `Document`, and the live bar
+/// compile without `--features lsl`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveMetadataEntry {
+    pub key:       String,
+    pub value:     String,
+    pub seq:       u64,
+    pub timestamp: f64,
+}
+
 /// A bounded, per-channel ring of the most recent samples.  Sample indices are
 /// *absolute* (count from the first sample ever pushed); the ring retains only the
 /// last `cap` of them.
@@ -58,6 +118,12 @@ pub struct LiveRing {
     /// the session origin.  `0.0` for the anchor (and for any solo stream); set once by
     /// the app when the session origin is known.
     time_origin:  f64,
+    /// Latest LSL transport health snapshot pushed by the worker, if any.
+    health:       Option<LinkHealth>,
+    /// Latest in-band live metadata (`meta/1`) per key, pushed by the worker.
+    metadata:     std::collections::BTreeMap<String, LiveMetadataEntry>,
+    /// Monotonic counter bumped whenever `metadata` changes so the UI only clones on updates.
+    metadata_ver: u64,
 }
 
 impl LiveRing {
@@ -67,7 +133,8 @@ impl LiveRing {
         let chans = names.iter().map(|_| vec![0.0; cap * 2]).collect();
         let valid = vec![false; cap * 2];
         Self { names, sfreq, cap, chans, valid, total: 0, dropped: 0, lost: 0,
-               first_local: None, time_origin: 0.0 }
+               first_local: None, time_origin: 0.0, health: None,
+               metadata: std::collections::BTreeMap::new(), metadata_ver: 0 }
     }
 
     pub fn channel_names(&self) -> &[String] { &self.names }
@@ -97,6 +164,25 @@ impl LiveRing {
     pub fn time_origin(&self) -> f64 { self.time_origin }
     /// Set this stream's session-clock offset; the app calls this once the origin is known.
     pub fn set_time_origin(&mut self, o: f64) { self.time_origin = o; }
+    /// Latest LSL transport health snapshot from the acquisition worker.
+    pub fn health(&self) -> Option<LinkHealth> { self.health }
+    /// Update the LSL transport health snapshot (called by the worker).
+    pub fn set_health(&mut self, h: LinkHealth) { self.health = Some(h); }
+    /// Merge new in-band live metadata updates (`meta/1`), bumping `metadata_ver`.
+    pub fn apply_metadata(&mut self, updates: impl IntoIterator<Item = LiveMetadataEntry>) {
+        let mut changed = false;
+        for u in updates {
+            self.metadata.insert(u.key.clone(), u);
+            changed = true;
+        }
+        if changed {
+            self.metadata_ver = self.metadata_ver.wrapping_add(1);
+        }
+    }
+    /// Monotonic version of [`metadata`](Self::metadata); changes only when an update lands.
+    pub fn metadata_version(&self) -> u64 { self.metadata_ver }
+    /// Latest in-band live metadata value for each key (`meta/1`).
+    pub fn metadata(&self) -> &std::collections::BTreeMap<String, LiveMetadataEntry> { &self.metadata }
 
     /// Write `n` samples at absolute index `total..total + n`, taking each channel's
     /// values from `f` (and validity from `ok`), then advance the head.  The dual write

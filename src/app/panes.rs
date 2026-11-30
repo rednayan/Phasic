@@ -1463,22 +1463,55 @@ fn render_pane(
         } else {
             Vec::new()
         };
-        // Per-row signal-quality dot, live raw views only: map each visible row's source
-        // channel to its measured quality.  Skipped under a montage (the display channels are
-        // derived, so a per-electrode verdict no longer lines up with a row) — quality is a raw
-        // property.  Healthy channels get `None` (no dot), keeping the gutter quiet.
+        // Per-row signal-quality dot, live raw views only: combines passive signal quality
+        // (flat / saturated / heavy mains hum) with hardware `impedance/<ch>` from `meta/1`
+        // when the amplifier publishes it.  Skipped under a montage (the display channels are
+        // derived, so a per-electrode verdict no longer lines up with a row).  Healthy channels
+        // get `None` (no dot), keeping the gutter quiet.
         let vis_quality: Vec<Option<(egui::Color32, String)>> =
-            if doc.is_live() && doc.montage.is_none() && !doc.live_quality.is_empty() {
-                vis_src.iter().zip(&vis_names).map(|(&s, name)| doc.live_quality.get(s).and_then(|q| {
-                    let col = match q.status() {
-                        crate::dsp::quality::QualityStatus::Good => return None,
-                        crate::dsp::quality::QualityStatus::Fair => theme::warn(),
-                        crate::dsp::quality::QualityStatus::Bad  => theme::error(),
+            if doc.is_live() && doc.montage.is_none() && (!doc.live_quality.is_empty() || !doc.live_metadata.is_empty()) {
+                use crate::dsp::quality::{impedance_status, QualityStatus};
+                vis_src.iter().zip(&vis_names).map(|(&s, name)| {
+                    let q = doc.live_quality.get(s).and_then(|o| o.as_ref());
+                    let imp = channel_impedance(&doc.live_metadata, name);
+                    let q_st = q.map_or(QualityStatus::Good, |q| q.status());
+                    let z_st = imp.and_then(|(_, k)| k).map_or(QualityStatus::Good, impedance_status);
+                    let worst = match (q_st, z_st) {
+                        (QualityStatus::Bad, _) | (_, QualityStatus::Bad) => QualityStatus::Bad,
+                        (QualityStatus::Fair, _) | (_, QualityStatus::Fair) => QualityStatus::Fair,
+                        _ => QualityStatus::Good,
                     };
-                    let (tag, why) = q.explain()?;
-                    Some((col, format!("{name}: {tag}\n{why}\n\nAbout the electrode / signal, \
-                                        not the LSL connection.")))
-                })).collect()
+                    let col = match worst {
+                        QualityStatus::Good => return None,
+                        QualityStatus::Fair => theme::warn(),
+                        QualityStatus::Bad  => theme::error(),
+                    };
+                    let mut tip = String::new();
+                    if let Some((raw_z, kohm)) = imp {
+                        tip.push_str(&format!("{name}: impedance {raw_z}"));
+                        if let Some(k) = kohm {
+                            let grade = match impedance_status(k) {
+                                QualityStatus::Good => "good",
+                                QualityStatus::Fair => "elevated",
+                                QualityStatus::Bad  => "high",
+                            };
+                            tip.push_str(&format!(" ({grade})"));
+                        }
+                        tip.push('\n');
+                    }
+                    if let Some(q) = q {
+                        if let Some((tag, why)) = q.explain() {
+                            if tip.is_empty() {
+                                tip.push_str(&format!("{name}: {tag}\n{why}\n"));
+                            } else {
+                                tip.push_str(&format!("Signal: {tag} — {why}\n"));
+                            }
+                        }
+                        tip.push_str(&format!("Measured: {}\n", q.detail()));
+                    }
+                    tip.push_str("\nAbout the electrode / signal, not the LSL connection.");
+                    Some((col, tip))
+                }).collect()
             } else {
                 Vec::new()
             };
@@ -1867,6 +1900,26 @@ fn link_toggle(ui: &mut egui::Ui, view: &mut PlotView) -> bool {
 ///
 /// Only Link: the live bar's other controls (Stop, throughput, live ASR, trail) are all
 /// about a recording still in progress, and none of them mean anything for a finished one.
+/// Look up a channel's hardware impedance published via `meta/1` under `impedance/<ch>`
+/// (case-insensitive fallback), returning `(raw_value, parsed_kohm)`.
+fn channel_impedance<'a>(
+    meta: &'a std::collections::BTreeMap<String, crate::data::live::LiveMetadataEntry>,
+    ch_name: &str,
+) -> Option<(&'a str, Option<f64>)> {
+    let exact = format!("impedance/{ch_name}");
+    if let Some(entry) = meta.get(&exact) {
+        return Some((entry.value.as_str(), crate::dsp::quality::parse_impedance_kohm(&entry.value)));
+    }
+    for (k, entry) in meta {
+        if let Some(rest) = k.strip_prefix("impedance/").or_else(|| k.strip_prefix("Impedance/")) {
+            if rest.eq_ignore_ascii_case(ch_name) {
+                return Some((entry.value.as_str(), crate::dsp::quality::parse_impedance_kohm(&entry.value)));
+            }
+        }
+    }
+    None
+}
+
 fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) -> bool {
     let mut hit = false;
     ui.horizontal(|ui| {
@@ -1936,41 +1989,110 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         // the link slow before then (it read ~460 of 512 Hz at 4 s on a perfect stream).
         let rate_off  = secs > 5.0 && doc.live_rate
             .is_some_and(|r| sfreq > 0.0 && (r - sfreq as f64).abs() > sfreq as f64 * 0.1);
+        let health = doc.live_health;
+        let reconnecting = health.is_some_and(|h| !h.connected);
+        let resent = health.and_then(|h| h.resent).unwrap_or(0);
         let (mark, col) = if stalled { (icon::WARNING, theme::error()) }
-                          else if rate_off || lost > 0 { (icon::WARNING, theme::warn()) }
+                          else if reconnecting || rate_off || lost > 0 { (icon::WARNING, theme::warn()) }
                           else { (icon::CHECK, theme::text_muted()) };
         let mut stream_txt = format!("{}  Stream {mark}", icon::PLUGS_CONNECTED);
-        if stalled {
+        if reconnecting {
+            stream_txt.push_str(" reconnecting…");
+        } else if stalled {
             stream_txt.push_str(&format!(" no data {stalled_s:.0} s"));
         } else if let Some(rate) = doc.live_rate {
             stream_txt.push_str(&format!(" {rate:.0} Hz"));
         }
+        if let Some(h) = health {
+            stream_txt.push_str(&format!(" · {}", h.transport.short()));
+            if h.encrypted { stream_txt.push_str(" · ENC"); }
+        }
         if lost > 0 { stream_txt.push_str(&format!(" · {lost} lost")); }
+        if resent > 0 { stream_txt.push_str(&format!(" · {resent} recovered")); }
+        let mut hover = format!(
+            "Stream — the LSL connection: are samples arriving from the device over the \
+             network?\n\n\
+             Arriving at: {}\nNominal rate: {sfreq:.0} Hz\nLost samples: {lost}",
+            doc.live_rate.map_or("—".to_string(), |r| format!("{r:.0} Hz")),
+        );
+        if let Some(h) = health {
+            hover.push_str(&format!("\nTransport: {}", h.transport.long()));
+            if let Some(lat) = h.latency_s {
+                hover.push_str(&format!("\nArrival latency: {:.1} ms", lat * 1e3));
+            }
+            if let Some(w) = h.lost_wire {
+                hover.push_str(&format!("\nWire lost (seq/1): {w}"));
+            }
+            if h.dropped_buf > 0 {
+                hover.push_str(&format!("\nInlet buffer dropped: {}", h.dropped_buf));
+            }
+            if let Some(r) = h.resent {
+                hover.push_str(&format!("\nRecovered (resume/1): {r}"));
+            }
+            if h.recoveries > 0 {
+                hover.push_str(&format!("\nReconnects: {}", h.recoveries));
+            }
+            if h.compressed {
+                match h.compression_ratio {
+                    Some(ratio) => hover.push_str(&format!("\nCompression (comp/1): {:.0}% of raw", ratio * 100.0)),
+                    None        => hover.push_str("\nCompression (comp/1): active"),
+                }
+            }
+            if h.encrypted {
+                hover.push_str("\nEncryption (enc/1): active");
+            }
+            if let Some(drift) = h.clock_drift {
+                hover.push_str(&format!("\nClock drift: {:+.1} ppm", drift * 1e6));
+            }
+            if let Some(rtt) = h.clock_uncertainty {
+                hover.push_str(&format!("\nClock RTT: {:.2} ms", rtt * 1e3));
+            }
+            if h.buffer_capacity > 0 {
+                hover.push_str(&format!("\nInlet queue: {} / {} samples", h.buffered, h.buffer_capacity));
+            }
+            if h.live_metadata {
+                hover.push_str("\nLive metadata (meta/1): active");
+            }
+        }
+        hover.push_str(
+            "\n\nSays nothing about signal quality — see Electrodes for that.\n\
+             ⚠ = slower than the nominal rate, dropped samples, reconnecting, or no data for \
+             over a second (device off, out of range, network trouble).",
+        );
         // Not `.num()`: the numeric font has no icon glyphs (the marks rendered as "?").
         ui.label(egui::RichText::new(stream_txt).small().color(col))
-            .on_hover_text(format!(
-                "Stream — the LSL connection: are samples arriving from the device over the \
-                 network?\n\n\
-                 Arriving at: {}\nNominal rate: {sfreq:.0} Hz\nLost samples: {lost}\n\n\
-                 Says nothing about signal quality — see Electrodes for that.\n\
-                 ⚠ = slower than the nominal rate, dropped samples, or no data for over a \
-                 second (device off, out of range, network trouble).",
-                doc.live_rate.map_or("—".to_string(), |r| format!("{r:.0} Hz"))));
+            .on_hover_text(hover);
 
-        // ── Electrodes (signal content) ──────────────────────────────────────────
-        if !doc.live_quality.is_empty() {
-            let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
+        // ── Electrodes (electrophysiology signal quality + optional meta/1 impedance) ──
+        let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
+        let has_passive = doc.live_quality.iter().any(Option::is_some);
+        let has_imp = names.iter().any(|name| channel_impedance(&doc.live_metadata, name).is_some());
+        if has_passive || has_imp {
+            use crate::dsp::quality::{impedance_status, QualityStatus};
             let mut counts: Vec<(&'static str, usize)> = Vec::new();
             let (mut detail, mut any_bad) = (String::new(), false);
-            for (i, q) in doc.live_quality.iter().enumerate() {
+            let mut imp_lines = String::new();
+            let mut high_z_count = 0usize;
+            for (i, name) in names.iter().enumerate() {
+                if let Some((raw_z, kohm)) = channel_impedance(&doc.live_metadata, name) {
+                    let z_st = kohm.map_or(QualityStatus::Good, impedance_status);
+                    if z_st != QualityStatus::Good {
+                        high_z_count += 1;
+                        any_bad |= z_st == QualityStatus::Bad;
+                    }
+                    imp_lines.push_str(&format!("• {name}: {raw_z}\n"));
+                }
+                let Some(q) = doc.live_quality.get(i).and_then(|o| o.as_ref()) else { continue };
                 let Some((tag, why)) = q.explain() else { continue };
-                any_bad |= q.status() == crate::dsp::quality::QualityStatus::Bad;
+                any_bad |= q.status() == QualityStatus::Bad;
                 match counts.iter_mut().find(|(t, _)| *t == tag) {
                     Some((_, c)) => *c += 1,
                     None => counts.push((tag, 1)),
                 }
-                let name = names.get(i).cloned().unwrap_or_else(|| format!("ch{i}"));
-                detail.push_str(&format!("• {name}: {tag} — {why}\n"));
+                detail.push_str(&format!("• {name}: {tag} ({}) — {why}\n", q.detail()));
+            }
+            if high_z_count > 0 {
+                counts.push(("high Z", high_z_count));
             }
             ui.separator();
             let (txt, col) = if counts.is_empty() {
@@ -1980,16 +2102,59 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 (format!("{}  Electrodes: {}", icon::WAVE_SINE, parts.join(" · ")),
                  if any_bad { theme::error() } else { theme::warn() })
             };
-            let hover = if detail.is_empty() {
-                "Electrodes — the signal itself: no channel looks flat, saturated or \
-                 hum-ridden over the last 2 s.\n\nMeasured on the raw signal (before display \
-                 filters); it is about electrode contact, not the LSL connection.".to_string()
+            let mut hover = if !has_passive {
+                "Electrodes — hardware impedance reported via meta/1.".to_string()
+            } else if detail.is_empty() {
+                "Electrodes — passive signal quality (last 2 s, raw before display filters): \
+                 no electrophysiology channel looks flat, saturated or heavy in 50/60 Hz hum.".to_string()
             } else {
-                format!("Electrodes — the signal itself, per channel (last 2 s, raw — before \
+                format!("Electrodes — passive signal quality, per channel (last 2 s, raw — before \
                          display filters).\nThis is about electrode contact and the amplifier, \
                          not the LSL connection.\n\n{}", detail.trim_end())
             };
+            if !imp_lines.is_empty() {
+                hover.push_str(&format!("\n\nHardware impedance (meta/1):\n{}", imp_lines.trim_end()));
+            }
             ui.label(egui::RichText::new(txt).small().color(col)).on_hover_text(hover);
+        }
+
+        // ── Live metadata (`meta/1`) ─────────────────────────────────────────────
+        if !doc.live_metadata.is_empty() {
+            ui.separator();
+            let count = doc.live_metadata.len();
+            let mut preview = String::from("In-band live metadata (meta/1)\n");
+            for (i, (k, entry)) in doc.live_metadata.iter().enumerate() {
+                if i >= 8 {
+                    preview.push_str(&format!("… and {} more (click to view all)", count - 8));
+                    break;
+                }
+                preview.push_str(&format!("\n{k}: {}", entry.value));
+            }
+            ui.menu_button(
+                egui::RichText::new(format!("{}  Meta ({count})", icon::INFO))
+                    .small().color(theme::accent()),
+                |ui| {
+                    ui.label(egui::RichText::new("Live metadata (meta/1)")
+                        .small().strong().color(theme::text_primary()));
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("live_meta_scroll", doc.id))
+                        .auto_shrink([false, true])
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new(("live_meta_grid", doc.id))
+                                .num_columns(2)
+                                .spacing([12.0, 3.0])
+                                .show(ui, |ui| {
+                                    for (k, entry) in &doc.live_metadata {
+                                        ui.label(egui::RichText::new(k).small().color(theme::text_muted()));
+                                        ui.label(egui::RichText::new(&entry.value).small().strong().color(theme::text_primary()));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                },
+            ).response.on_hover_text(preview);
         }
         ui.separator();
         if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))

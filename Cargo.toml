@@ -95,7 +95,7 @@ resvg      = { version = "0.44", default-features = false }
 # it pulls the protocol crates of `labstream-core` itself.
 # To develop the two repos together, point this at a checkout instead:
 #   labstream = { path = "../lsl-project/labstream", optional = true }
-labstream  = { version = "0.1", optional = true }
+labstream  = { version = "0.2", optional = true }
 # Cross-platform audio output for live audio-stream monitoring — optional, behind the
 # `audio` feature (see [features]).
 cpal       = { version = "0.15", optional = true }

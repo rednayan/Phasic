@@ -303,13 +303,34 @@ pub struct App {
     pub(crate) lsl_streams: Result<Vec<crate::io::lsl::StreamDesc>, String>,
     /// In-flight background stream scan (resolving blocks ~1 s, so it runs
     /// off-thread and the browser shows a spinner meanwhile).
-    /// An in-flight connect: `describe` (opening the stream to read its real channel
-    /// labels + rate) blocks up to a few seconds, so it runs off-thread.  `(display name,
-    /// result channel)`; while set, the browser shows a "Connecting…" spinner.
-    pub(crate) lsl_connecting:
-        Option<(String, std::sync::mpsc::Receiver<Result<crate::io::lsl::StreamDesc, String>>)>,
+    /// In-flight connect: opens the inlet (with optional `select/1` projection/decimation)
+    /// off-thread so the UI never freezes.  `(display name, select_requested, result channel)`.
+    pub(crate) lsl_connecting: Option<(
+        String,
+        bool,
+        std::sync::mpsc::Receiver<Result<(crate::io::lsl::StreamDesc, crate::io::lsl::OpenInlet), String>>,
+    )>,
     pub(crate) lsl_resolving:
         Option<std::sync::mpsc::Receiver<Result<Vec<crate::io::lsl::StreamDesc>, String>>>,
+    /// Per-stream `select/1` channel/rate selection configured in the Connect browser,
+    /// keyed by `StreamDesc::key()`.
+    pub(crate) lsl_select: std::collections::HashMap<String, crate::io::lsl::StreamSelect>,
+    /// Full stream descriptions (real channel names) fetched on demand when expanding
+    /// a stream card's channel/rate picker, keyed by `StreamDesc::key()`.
+    pub(crate) lsl_described: std::collections::HashMap<String, crate::io::lsl::StreamDesc>,
+    /// In-flight off-thread `describe` for the expanded stream card's channel picker.
+    pub(crate) lsl_describing:
+        Option<(String, std::sync::mpsc::Receiver<Result<crate::io::lsl::StreamDesc, String>>)>,
+    /// Stream key whose `select/1` options drawer is currently expanded in the browser.
+    pub(crate) lsl_expanded: Option<String>,
+    /// Last connect error, shown inline inside the Connect browser so failures are never silent.
+    pub(crate) lsl_connect_error: Option<String>,
+    /// Last LSL network diagnostics report (`labstream doctor`), when requested from the
+    /// Connect browser.
+    pub(crate) lsl_doctor: Option<Result<crate::io::lsl::DoctorReport, String>>,
+    /// In-flight background LSL diagnostics run.
+    pub(crate) lsl_diagnosing:
+        Option<std::sync::mpsc::Receiver<Result<crate::io::lsl::DoctorReport, String>>>,
     /// Developer performance overlay (only built with the `dev-profiler` feature).
     #[cfg(feature = "dev-profiler")]
     pub(crate) profiler: crate::profiler::ProfilerHud,
@@ -392,6 +413,13 @@ impl Default for App {
             lsl_streams: Ok(Vec::new()),
             lsl_connecting: None,
             lsl_resolving: None,
+            lsl_select: std::collections::HashMap::new(),
+            lsl_described: std::collections::HashMap::new(),
+            lsl_describing: None,
+            lsl_expanded: None,
+            lsl_connect_error: None,
+            lsl_doctor: None,
+            lsl_diagnosing: None,
             #[cfg(feature = "dev-profiler")]
             profiler: crate::profiler::ProfilerHud::default(),
         }
@@ -485,7 +513,9 @@ impl App {
         self.poll_live(ctx);
         self.poll_audio();
         self.poll_lsl_resolve(ctx);
+        self.poll_lsl_describe(ctx);
         self.poll_lsl_connect(ctx);
+        self.poll_lsl_doctor(ctx);
         // Each open pane declares its background data need (`Pane::data_need`), so
         // this scheduler stays agnostic of pane-internal fields.  Fold the needs into
         // per-doc want-maps: sets for the pane-agnostic caches, last-writer-wins maps

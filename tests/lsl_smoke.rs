@@ -54,7 +54,7 @@ fn round_trip() {
         .expect("resolve").expect("the stream");
     let mut inlet = Inlet::builder(&resolved)
         .buffer(Buffer::Samples(2000))
-        .postprocess(Post::ALL)
+        .postprocess(Post::ALL | Post::DRIFT | Post::DEVICE_DELAY)
         .open(Duration::from_secs(5))
         .expect("inlet");
     assert!(outlet.wait_for_consumers(Duration::from_secs(2)), "outlet saw no consumer");
@@ -105,6 +105,13 @@ fn round_trip() {
     println!("mean dt = {dt:.6}s (nominal {:.6})", 1.0 / FS);
     assert!((dt - 1.0 / FS).abs() < 1e-4, "dejittered rate is off: {dt}");
     println!("time_correction = {:?}", inlet.time_correction());
+    let health = inlet.health();
+    println!("health = connected:{} shm:{} udp:{} lost:{:?} resent:{:?} latency:{:?}",
+             health.connected, health.on_shm, health.on_udp,
+             health.lost, health.resent, health.latency);
+    assert!(health.connected, "inlet should report connected");
+    assert_eq!(health.lost, Some(0), "seq/1 should report 0 lost samples");
+    assert!(inlet.take_gaps().is_empty(), "expected no gaps on clean loopback");
 
     // ── and the verdict the live view's status dots show ────────────────────────
     for (c, ch) in chans.iter().enumerate() {
@@ -114,4 +121,101 @@ fn round_trip() {
         assert_eq!(q.status(), phasic::dsp::quality::QualityStatus::Good,
                    "healthy 20 µV alpha read as {:?} on ch{c}", q.status());
     }
+}
+
+/// `select/1` channel projection + integer decimation through `phasic::io::lsl::open`.
+#[test]
+fn select_channels_and_decimate() {
+    const FS: f64 = 500.0;
+    const LABELS: [&str; 6] = ["Fp1", "Fp2", "C3", "C4", "O1", "O2"];
+
+    let info = StreamInfo::builder("PhasicSelectSmoke", "EEG", Format::Float32)
+        .rate(FS)
+        .source_id("phasic-select-smoke-1")
+        .channels(LABELS.iter().map(|l| Channel::new(l).unit("microvolts").kind("EEG")))
+        .build()
+        .expect("a description");
+    let _outlet = Outlet::new(info).expect("outlet");
+
+    let found = phasic::io::lsl::resolve(2.0).expect("resolve failed");
+    let desc = found.iter().find(|d| d.source_id == "phasic-select-smoke-1")
+        .expect("outlet not discovered");
+
+    let sel = phasic::io::lsl::StreamSelect {
+        channels: vec![0, 2, 5],
+        decimate: 2,
+    };
+    let (negotiated, opened) = phasic::io::lsl::open(desc, &sel, 5.0).expect("open selected");
+    assert!(opened.select_accepted, "labstream outlet must accept select/1");
+    assert_eq!(negotiated.channel_names, vec!["Fp1", "C3", "O2"]);
+    assert!((negotiated.sfreq - 250.0).abs() < 1e-3, "got {}", negotiated.sfreq);
+}
+
+/// In-band live metadata (`meta/1`) end-to-end through `open` → `spawn_worker` → `LiveRing`.
+#[test]
+fn live_metadata_round_trip() {
+    use std::sync::{Arc, Mutex};
+    const FS: f64 = 100.0;
+
+    let info = StreamInfo::builder("PhasicMetaSmoke", "EEG", Format::Float32)
+        .rate(FS)
+        .source_id("phasic-meta-smoke-1")
+        .channels([Channel::new("Fp1").unit("microvolts").kind("EEG")])
+        .build()
+        .expect("a description");
+    let outlet = Outlet::new(info).expect("outlet");
+
+    let found = phasic::io::lsl::resolve(2.0).expect("resolve failed");
+    let desc = found.iter().find(|d| d.source_id == "phasic-meta-smoke-1")
+        .expect("outlet not discovered");
+
+    let (negotiated, opened) = phasic::io::lsl::open(
+        desc,
+        &phasic::io::lsl::StreamSelect::default(),
+        5.0,
+    ).expect("open");
+    assert!(outlet.wait_for_consumers(Duration::from_secs(2)), "outlet saw no consumer");
+
+    let ring = Arc::new(Mutex::new(phasic::data::live::LiveRing::new(
+        negotiated.channel_names.clone(),
+        negotiated.sfreq,
+        10.0,
+    )));
+    let spool_path = std::env::temp_dir().join(format!("phasic_meta_smoke_{}.xdf", std::process::id()));
+    let mut sp = phasic::io::xdf::write::XdfSpooler::create(&spool_path).expect("spool");
+    sp.add_stream(1, &negotiated.name, &negotiated.stream_type, negotiated.sfreq as f64, &negotiated.channel_meta())
+        .expect("add_stream");
+    let spool = Arc::new(Mutex::new(sp));
+    let (mtx, _mrx) = std::sync::mpsc::channel();
+
+    let handle = phasic::io::lsl::spawn_worker(
+        &negotiated, opened, 1, ring.clone(), spool, mtx, Vec::new(),
+    ).expect("spawn_worker");
+
+    outlet.push_metadata("impedance/Fp1", "4.2 kOhm");
+    outlet.push_metadata("battery", "92%");
+    outlet.push_at(&[10.0f32], clock()).expect("push");
+    outlet.push_metadata("impedance/Fp1", "2.8 kOhm");
+    outlet.push_at(&[11.0f32], clock() + 1.0 / FS).expect("push");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ready = {
+            let r = ring.lock().unwrap();
+            r.metadata().get("impedance/Fp1").is_some_and(|e| e.value == "2.8 kOhm")
+                && r.metadata().get("battery").is_some_and(|e| e.value == "92%")
+        };
+        if ready { break; }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for live metadata");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let r = ring.lock().unwrap();
+    assert!(r.health().is_some_and(|h| h.live_metadata), "health should report live_metadata=true");
+    assert!(r.metadata_version() > 0);
+    drop(r);
+
+    handle.stop();
+    let _ = handle.done.recv_timeout(Duration::from_secs(3));
+    let _ = std::fs::remove_file(&spool_path);
 }

@@ -93,6 +93,8 @@ impl App {
         // Session markers, stamped on the session clock, fanned out to *every* doc in the
         // session: `(session index, onset_session_s, text)`.
         let mut markers:  Vec<(usize, f64, String)> = Vec::new();
+        let mut healths:  Vec<(DocId, crate::data::live::LinkHealth)> = Vec::new();
+        let mut metas:    Vec<(DocId, u64, std::collections::BTreeMap<String, crate::data::live::LiveMetadataEntry>)> = Vec::new();
         let mut finished: Vec<(DocId, Result<crate::io::xdf::write::SpoolSnapshot, String>)> =
             Vec::new();
         for (si, sess) in self.live_sessions.iter_mut().enumerate() {
@@ -116,6 +118,18 @@ impl App {
             // Drain the anchor's markers (the only stream that resolves the inlet); they
             // already arrive stamped on the session clock (see `pump`).
             for st in &sess.streams {
+                {
+                    let r = st.ring.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(h) = r.health() {
+                        healths.push((st.doc, h));
+                    }
+                    let ver = r.metadata_version();
+                    let cur_ver = self.documents.iter().find(|d| d.id == st.doc)
+                        .map_or(0, |d| d.live_metadata_ver);
+                    if ver != cur_ver {
+                        metas.push((st.doc, ver, r.metadata().clone()));
+                    }
+                }
                 if let Some(rx) = &st.markers {
                     while let Ok((onset, text)) = rx.try_recv() {
                         markers.push((si, onset, text));
@@ -140,6 +154,17 @@ impl App {
                     let local = onset - doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
                     doc.edits.add_annotation(local.max(0.0), text.clone());
                 }
+            }
+        }
+        for (id, h) in healths {
+            if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                doc.live_health = Some(h);
+            }
+        }
+        for (id, ver, m) in metas {
+            if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
+                doc.live_metadata = m;
+                doc.live_metadata_ver = ver;
             }
         }
         for (id, res) in finished { self.finish_live(id, res); }
@@ -202,11 +227,61 @@ impl App {
         }
     }
 
-    /// Begin connecting to `desc`.  `describe` (opening the stream to read its real
-    /// channel labels + rate) can block a few seconds, so it runs off-thread; the browser
-    /// shows a "Connecting…" spinner until it lands in `poll_lsl_connect`, which then
-    /// finishes the wiring.  This is what gives the Connect button immediate feedback
-    /// instead of freezing the UI.
+    /// Run `labstream doctor` network diagnostics off-thread (multicast, broadcast,
+    /// interfaces, and visible streams).
+    pub(crate) fn diagnose_lsl(&mut self) {
+        if self.lsl_diagnosing.is_some() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::io::lsl::diagnose(&[], 1.2).map_err(|e| e.to_string()));
+        });
+        self.lsl_diagnosing = Some(rx);
+    }
+
+    /// Receive a finished LSL diagnostics report (if any).
+    pub(super) fn poll_lsl_doctor(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.lsl_diagnosing else { return };
+        match rx.try_recv() {
+            Ok(res) => { self.lsl_doctor = Some(res); self.lsl_diagnosing = None; ctx.request_repaint(); }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lsl_diagnosing = None,
+        }
+    }
+
+    /// Fetch a stream's full channel list off-thread when the user expands its `select/1`
+    /// channel/rate options in the Connect browser.
+    pub(crate) fn describe_lsl_stream(&mut self, desc: crate::io::lsl::StreamDesc) {
+        let key = desc.key().to_string();
+        if self.lsl_described.contains_key(&key) { return; }
+        if self.lsl_describing.as_ref().is_some_and(|(k, _)| k == &key) { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::io::lsl::describe(&desc, 3.0).map_err(|e| e.to_string()));
+        });
+        self.lsl_describing = Some((key, rx));
+    }
+
+    /// Receive a finished on-demand channel description for the Connect browser.
+    pub(super) fn poll_lsl_describe(&mut self, ctx: &egui::Context) {
+        let Some((key, rx)) = &self.lsl_describing else { return };
+        match rx.try_recv() {
+            Ok(Ok(full)) => {
+                let k = key.clone();
+                self.lsl_described.insert(k, full);
+                self.lsl_describing = None;
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lsl_describing = None;
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+        }
+    }
+
+    /// Begin connecting to `desc`.  Opens the inlet off-thread (with any configured
+    /// `select/1` channel/rate selection) so the UI never freezes; the negotiated
+    /// `StreamDesc` and ready `OpenInlet` land in `poll_lsl_connect`.
     pub(crate) fn connect_lsl(&mut self, desc: crate::io::lsl::StreamDesc) {
         if !crate::io::lsl::AVAILABLE {
             self.notice = Some(("Built without LSL support — rebuild with --features lsl".into(),
@@ -216,25 +291,45 @@ impl App {
         if self.lsl_connecting.is_some() {
             return;                                       // one connect at a time
         }
+        let sel = self.lsl_select.get(desc.key()).cloned().unwrap_or_default();
+        let select_requested = sel.is_active();
         let (tx, rx) = std::sync::mpsc::channel();
         let d = desc.clone();
+        self.lsl_connect_error = None;
         std::thread::spawn(move || {
-            let _ = tx.send(crate::io::lsl::describe(&d, 5.0).map_err(|e| e.to_string()));
+            let _ = tx.send(crate::io::lsl::open(&d, &sel, 5.0).map_err(|e| format!("{e:#}")));
         });
-        self.lsl_connecting = Some((desc.name.clone(), rx));
+        self.lsl_connecting = Some((desc.name.clone(), select_requested, rx));
     }
 
-    /// Poll the in-flight connect's `describe`; when it lands, finish the wiring (or
+    /// Poll the in-flight connect's `open`; when it lands, finish the wiring (or
     /// surface the error).
     pub(super) fn poll_lsl_connect(&mut self, ctx: &egui::Context) {
-        let Some((_, rx)) = &self.lsl_connecting else { return };
+        let Some((name, select_requested, rx)) = &self.lsl_connecting else { return };
         match rx.try_recv() {
             Ok(res) => {
+                let name = name.clone();
+                let select_requested = *select_requested;
                 self.lsl_connecting = None;
                 match res {
-                    Ok(d) if d.is_signal() => self.finish_connect(d),
-                    Ok(_)  => self.live_notice("stream has no sample rate (not a signal stream)"),
-                    Err(e) => self.live_notice(&format!("LSL: {e}")),
+                    Ok((d, opened)) if d.is_signal() => {
+                        if select_requested && !opened.select_accepted {
+                            self.live_notice(&format!(
+                                "'{name}' does not support select/1 — connected at full rate & channels"
+                            ));
+                        }
+                        self.finish_connect(d, opened);
+                    }
+                    Ok(_) => {
+                        let msg = format!("'{name}' has no sample rate (not a signal stream)");
+                        self.lsl_connect_error = Some(msg.clone());
+                        self.live_notice(&msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("Connect '{name}' failed: {e}");
+                        self.lsl_connect_error = Some(msg.clone());
+                        self.live_notice(&msg);
+                    }
                 }
                 self.pump_connect_queue();   // start the next stream of a multi-select batch
                 ctx.request_repaint();
@@ -242,6 +337,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.lsl_connecting = None;
+                self.lsl_connect_error = Some("LSL connect thread exited unexpectedly".into());
                 self.pump_connect_queue();
             }
         }
@@ -256,10 +352,10 @@ impl App {
         }
     }
 
-    /// Finish a connect once the stream has been described: build the ring + live source,
+    /// Finish a connect once the stream has been opened: build the ring + live source,
     /// declare the stream in its session's spool, spawn the acquisition worker, and open a
     /// following live plot pane.
-    fn finish_connect(&mut self, desc: crate::io::lsl::StreamDesc) {
+    fn finish_connect(&mut self, desc: crate::io::lsl::StreamDesc, opened: crate::io::lsl::OpenInlet) {
         use crate::data::live::{LiveRing, LiveSource, RING_SECONDS};
         let sfreq = desc.sfreq;
         // Resolve what this stream's channels actually *are* (kind / unit / group) from the
@@ -337,7 +433,7 @@ impl App {
 
         let (mtx, mrx) = std::sync::mpsc::channel();
         let worker = match crate::io::lsl::spawn_worker(
-            &desc, stream_id, ring.clone(), Arc::clone(&spool), mtx, marker_streams) {
+            &desc, opened, stream_id, ring.clone(), Arc::clone(&spool), mtx, marker_streams) {
             Ok(w)  => w,
             Err(e) => { self.live_notice(&format!("LSL: {e}")); return; }
         };
@@ -494,6 +590,9 @@ impl App {
                     doc.asr_live      = None;
                     doc.asr_source    = None;
                     doc.asr_for       = None;
+                    doc.live_health   = None;
+                    doc.live_metadata.clear();
+                    doc.live_metadata_ver = 0;
                 }
                 for tile in self.tree.tiles.tiles_mut() {
                     if let Tile::Pane(Pane::Plot(v)) = tile {
@@ -540,10 +639,15 @@ impl App {
         use egui_phosphor::regular as icon;
         let mut open = true;
         let mut refresh = false;
+        let mut diagnose = false;
+        let mut clear_doctor = false;
         // Selected streams (mirrored so the render closure can toggle without borrowing
         // `self`), and the batch to connect when the footer button is pressed.
         let mut selected = self.lsl_selected.clone();
         let mut marker_pick = self.lsl_marker.clone();
+        let mut stream_selects = self.lsl_select.clone();
+        let mut expanded = self.lsl_expanded.clone();
+        let mut describe_req: Option<crate::io::lsl::StreamDesc> = None;
         let mut connect_batch: Vec<crate::io::lsl::StreamDesc> = Vec::new();
         // Additive join: a new connect joins the active session unless the user opts out.
         // Only offered once a session actually exists to join.
@@ -575,12 +679,18 @@ impl App {
                         }
                     }
                     let scanning = self.lsl_resolving.is_some();
+                    let diagnosing = self.lsl_diagnosing.is_some();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if scanning {
                             crate::ui::loading::Busy::new("Scanning").inline(ui, 14.0, true);
                         } else if ui.button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
                             .on_hover_text("Re-scan the network for LSL sources")
                             .clicked() { refresh = true; }
+                        if diagnosing {
+                            crate::ui::loading::Busy::new("Diagnosing").inline(ui, 14.0, true);
+                        } else if ui.button(format!("{}  Diagnose", icon::PULSE))
+                            .on_hover_text("Run LSL network diagnostics (interfaces, multicast, fallback discovery)")
+                            .clicked() { diagnose = true; }
                     });
                 });
                 ui.label(egui::RichText::new("Lab Streaming Layer sources on the network")
@@ -602,7 +712,7 @@ impl App {
                 // ── Body: connecting / scanning / error / empty / list ────────────
                 // A connect in progress takes over the body with its own spinner — the
                 // immediate feedback the Connect click was missing.
-                if let Some((name, _)) = &self.lsl_connecting {
+                if let Some((name, _, _)) = &self.lsl_connecting {
                     let rect = ui.available_rect_before_wrap();
                     let rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 96.0));
                     ui.allocate_rect(rect, egui::Sense::hover());
@@ -626,7 +736,7 @@ impl App {
                     Err(e) => lsl_state_note(ui, icon::WARNING_CIRCLE, theme::error(), e),
                     Ok(streams) if streams.is_empty() => lsl_state_note(
                         ui, icon::WIFI_SLASH, theme::text_faint(),
-                        "No streams found. Start an LSL source, then Refresh.",
+                        "No streams found. Start an LSL source, then Refresh — or run Diagnose.",
                     ),
                     Ok(streams) => {
                         // The marker stream currently in effect (for the radios' selected
@@ -637,10 +747,32 @@ impl App {
                             .show(ui, |ui| {
                                 for s in streams {
                                     if s.is_signal() {
-                                        let mut sel = selected.contains(&s.source_id);
-                                        lsl_stream_card(ui, s, &mut sel);
-                                        if sel { selected.insert(s.source_id.clone()); }
-                                        else   { selected.remove(&s.source_id); }
+                                        let key = s.key().to_string();
+                                        let mut sel = selected.contains(&key);
+                                        let is_expanded = expanded.as_deref() == Some(key.as_str());
+                                        let cfg = stream_selects.entry(key.clone()).or_default();
+                                        let full_desc = self.lsl_described.get(&key);
+                                        let loading_ch = self.lsl_describing.as_ref()
+                                            .is_some_and(|(k, _)| k == &key);
+                                        let toggled = lsl_stream_card(
+                                            ui, s, full_desc, loading_ch,
+                                            &mut sel, cfg, is_expanded,
+                                        );
+                                        if toggled {
+                                            if is_expanded {
+                                                expanded = None;
+                                            } else {
+                                                expanded = Some(key.clone());
+                                                if full_desc.is_none() {
+                                                    describe_req = Some(s.clone());
+                                                }
+                                            }
+                                        }
+                                        if !cfg.is_active() {
+                                            stream_selects.remove(&key);
+                                        }
+                                        if sel { selected.insert(key); }
+                                        else   { selected.remove(&key); }
                                     } else {
                                         // Marker stream: a checkbox includes it in the session's
                                         // markers (several may be captured, all on the anchor).
@@ -653,7 +785,7 @@ impl App {
                             });
                         // Footer: connect the checked streams together as one session.
                         let picked: Vec<&crate::io::lsl::StreamDesc> = streams.iter()
-                            .filter(|s| s.is_signal() && selected.contains(&s.source_id)).collect();
+                            .filter(|s| s.is_signal() && selected.contains(s.key())).collect();
                         ui.add_space(theme::space::XS);
                         ui.separator();
                         ui.add_space(theme::space::XS);
@@ -675,31 +807,71 @@ impl App {
                         });
                     }
                 }
+
+                if let Some(err) = &self.lsl_connect_error {
+                    ui.add_space(theme::space::XS);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(icon::WARNING_CIRCLE).small().color(theme::error()));
+                        ui.label(egui::RichText::new(err).small().color(theme::error()));
+                    });
+                }
+
+                // ── Network diagnostics report (`labstream doctor`) ───────────────
+                if let Some(doc_res) = &self.lsl_doctor {
+                    ui.add_space(theme::space::SM);
+                    ui.separator();
+                    ui.add_space(theme::space::XS);
+                    if lsl_doctor_panel(ui, doc_res) {
+                        clear_doctor = true;
+                    }
+                }
             });
 
         self.lsl_new_session = new_session;
         self.lsl_selected = selected;
         self.lsl_marker = marker_pick;
-        if refresh { self.resolve_lsl(); }
+        self.lsl_select = stream_selects;
+        self.lsl_expanded = expanded;
+        if let Some(d) = describe_req { self.describe_lsl_stream(d); }
+        if refresh {
+            self.lsl_described.clear();
+            self.lsl_connect_error = None;
+            self.resolve_lsl();
+        }
+        if diagnose { self.diagnose_lsl(); }
+        if clear_doctor { self.lsl_doctor = None; }
         // Queue the batch and kick off the first; the rest join it via additive join.
         if !connect_batch.is_empty() {
             self.lsl_selected.clear();
             self.lsl_connect_queue = connect_batch;
             self.pump_connect_queue();
         }
-        if !open { self.show_lsl = false; }
+        if !open {
+            self.show_lsl = false;
+            self.lsl_connect_error = None;
+        }
     }
 }
 
 /// One resolved LSL stream, drawn as a themed card: name + metadata on the left, and on
-/// the right a **select** checkbox (continuous streams — several can be picked and
-/// connected together as one session) or a faint "markers" tag (irregular streams, which
-/// are co-resolved automatically).  `selected` is toggled in place.
-fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: &mut bool) {
+/// the right a `select/1` options toggle (rate decimation + channel subset) and a
+/// **select** checkbox.  Returns `true` if the options toggle was clicked.
+fn lsl_stream_card(
+    ui: &mut egui::Ui,
+    s: &crate::io::lsl::StreamDesc,
+    full_desc: Option<&crate::io::lsl::StreamDesc>,
+    loading_channels: bool,
+    selected: &mut bool,
+    select: &mut crate::io::lsl::StreamSelect,
+    expanded: bool,
+) -> bool {
     use crate::ui::theme;
+    use egui_phosphor::regular as icon;
+    let mut toggle_expand = false;
+    let active = select.is_active();
     egui::Frame::none()
         .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+        .stroke(egui::Stroke::new(theme::BORDER_W, if expanded { theme::accent() } else { theme::border() }))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
@@ -708,25 +880,129 @@ fn lsl_stream_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(egui::RichText::new(&s.name)
                         .size(theme::text::BODY).strong().color(theme::text_primary()));
-                    let meta = if s.sfreq > 0.0 {
+                    let mut meta = if s.sfreq > 0.0 {
                         format!("{}  ·  {:.0} Hz  ·  {} ch", s.stream_type, s.sfreq, s.n_channels())
                     } else {
                         format!("{}  ·  irregular", s.stream_type)
                     };
-                    ui.label(egui::RichText::new(meta).small().color(theme::text_muted()));
+                    if active {
+                        let eff_hz = s.sfreq / select.factor() as f32;
+                        let ch_n = if select.channels.is_empty() { s.n_channels() } else { select.channels.len() };
+                        meta.push_str(&format!("  →  {eff_hz:.0} Hz · {ch_n} ch"));
+                    }
+                    ui.label(egui::RichText::new(meta).small()
+                        .color(if active { theme::accent() } else { theme::text_muted() }));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Only continuous (rate-bearing) streams can be ingested as a signal.
                     if s.is_signal() {
                         ui.checkbox(selected, "")
                             .on_hover_text("Select to record — check several to capture them as one session");
+                        let btn_text = egui::RichText::new(icon::SLIDERS_HORIZONTAL)
+                            .color(if active || expanded { theme::accent() } else { theme::text_muted() });
+                        if ui.add(egui::Button::new(btn_text).frame(false))
+                            .on_hover_text("Channel & rate selection (select/1)")
+                            .clicked()
+                        {
+                            toggle_expand = true;
+                        }
                     } else {
                         ui.label(egui::RichText::new("markers").small().color(theme::text_faint()));
                     }
                 });
             });
+
+            if expanded && s.is_signal() {
+                ui.add_space(theme::space::XS);
+                ui.separator();
+                ui.add_space(theme::space::XS);
+
+                // ── Rate decimation (select/1) ───────────────────────────────
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Rate:").small().color(theme::text_muted()));
+                    let cur = select.factor();
+                    for factor in [1u32, 2, 4, 8, 16] {
+                        let eff = s.sfreq / factor as f32;
+                        if factor > 1 && eff < 1.0 { break; }
+                        let label = if factor == 1 {
+                            format!("Native ({:.0} Hz)", s.sfreq)
+                        } else {
+                            format!("÷{factor} ({eff:.0} Hz)")
+                        };
+                        if ui.selectable_label(cur == factor, egui::RichText::new(label).small()).clicked() {
+                            select.decimate = factor;
+                        }
+                    }
+                });
+
+                // ── Channel subset (select/1) ────────────────────────────────
+                ui.add_space(theme::space::XS);
+                let labels: &[String] = full_desc
+                    .map(|d| d.channel_names.as_slice())
+                    .unwrap_or(&s.channel_names);
+                let n_ch = labels.len();
+                ui.horizontal(|ui| {
+                    let count_txt = if select.channels.is_empty() {
+                        format!("Channels: all ({n_ch})")
+                    } else {
+                        format!("Channels: {} / {n_ch}", select.channels.len())
+                    };
+                    ui.label(egui::RichText::new(count_txt).small().color(theme::text_muted()));
+                    if loading_channels {
+                        crate::ui::loading::Busy::new("Loading names").inline(ui, 12.0, true);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("All").clicked() {
+                            select.channels.clear();
+                        }
+                        if n_ch > 16 && ui.small_button("First 16").clicked() {
+                            select.channels = (0..16).collect();
+                        }
+                        if n_ch > 8 && ui.small_button("First 8").clicked() {
+                            select.channels = (0..8).collect();
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("lsl_ch_pick", s.key()))
+                    .auto_shrink([false, true])
+                    .max_height(96.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                            for (idx, name) in labels.iter().enumerate() {
+                                let picked = select.channels.is_empty()
+                                    || select.channels.binary_search(&idx).is_ok();
+                                if ui.selectable_label(picked, egui::RichText::new(name).small()).clicked() {
+                                    if select.channels.is_empty() {
+                                        if n_ch > 1 {
+                                            select.channels = (0..n_ch).filter(|&i| i != idx).collect();
+                                        }
+                                    } else if let Ok(pos) = select.channels.binary_search(&idx) {
+                                        if select.channels.len() > 1 {
+                                            select.channels.remove(pos);
+                                        }
+                                    } else {
+                                        select.channels.push(idx);
+                                        select.channels.sort_unstable();
+                                        if select.channels.len() == n_ch {
+                                            select.channels.clear();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(
+                    "Uses labstream select/1 (FIR decimation + channel projection on the sender). \
+                     Plain liblsl outlets ignore this and send the full stream."
+                ).small().color(theme::text_faint()));
+            }
         });
     ui.add_space(theme::space::SM);
+    toggle_expand
 }
 
 /// A marker-stream row in the connect browser: like [`lsl_stream_card`], with a checkbox that
@@ -757,6 +1033,73 @@ fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
         });
     ui.add_space(theme::space::SM);
     changed
+}
+
+/// Render the inline `labstream doctor` diagnostics report in the Connect browser.
+/// Returns `true` when the user clicks Dismiss.
+fn lsl_doctor_panel(
+    ui: &mut egui::Ui,
+    report: &Result<crate::io::lsl::DoctorReport, String>,
+) -> bool {
+    use crate::io::lsl::DoctorStatus;
+    use crate::ui::theme;
+    use egui_phosphor::regular as icon;
+    let mut dismiss = false;
+    egui::Frame::none()
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+        .rounding(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("{}  Network diagnostics", icon::PULSE))
+                    .small().strong().color(theme::text_primary()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() { dismiss = true; }
+                });
+            });
+            match report {
+                Err(e) => {
+                    ui.label(egui::RichText::new(e).small().color(theme::error()));
+                }
+                Ok(rep) => {
+                    let meta = format!(
+                        "session: {}  ·  fallback: {}  ·  features: {{{}}}  ·  {} stream(s)",
+                        if rep.session_id.is_empty() { "default" } else { &rep.session_id },
+                        rep.fallback_discovery,
+                        rep.features.join(", "),
+                        rep.streams_found,
+                    );
+                    ui.label(egui::RichText::new(meta).small().color(theme::text_muted()));
+                    ui.add_space(theme::space::XS);
+                    egui::ScrollArea::vertical().id_salt("lsl_doctor_scroll")
+                        .auto_shrink([false, true]).max_height(180.0)
+                        .show(ui, |ui| {
+                            for c in &rep.checks {
+                                let (glyph, col) = match c.status {
+                                    DoctorStatus::Ok   => (icon::CHECK_CIRCLE, theme::text_muted()),
+                                    DoctorStatus::Warn => (icon::WARNING, theme::warn()),
+                                    DoctorStatus::Fail => (icon::WARNING_CIRCLE, theme::error()),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(glyph).small().color(col));
+                                    ui.label(egui::RichText::new(&c.name).small().strong().color(theme::text_primary()));
+                                    ui.label(egui::RichText::new(&c.summary).small().color(col));
+                                });
+                                if let Some(cause) = &c.cause {
+                                    ui.label(egui::RichText::new(format!("    Cause: {cause}"))
+                                        .small().color(theme::text_muted()));
+                                }
+                                if let Some(fix) = &c.fix {
+                                    ui.label(egui::RichText::new(format!("    Fix: {fix}"))
+                                        .small().color(theme::accent()));
+                                }
+                            }
+                        });
+                }
+            }
+        });
+    dismiss
 }
 
 /// A centered icon + message for the browser's empty / error states.

@@ -2188,9 +2188,9 @@ dependencies = [
 
 [[package]]
 name = "labstream"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11bfa2e5b273b50cc37c03c158e7da15d73ff06cf2f068cfacfbcf8c985b175a"
+checksum = "d96517b52dcfa2bd23e122a726bc7fe4c9c4e8eeff4a4c8c9d2b869db090743d"
 dependencies = [
  "labstream-net",
  "labstream-wire",
@@ -2198,37 +2198,38 @@ dependencies = [
 
 [[package]]
 name = "labstream-net"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db4e666b23d6e1ba601f0b755203b1ff1df2eb5cb185019e1712b8ea186c34e2"
+checksum = "52c06f2890ae5abfb306ab472e1b246e1fc092efbbf16959351b8e86ff440fb1"
 dependencies = [
  "labstream-proto",
  "labstream-time",
  "labstream-wire",
  "libc",
+ "ring",
  "socket2",
 ]
 
 [[package]]
 name = "labstream-proto"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1de62cf43715119c7426315e61d54fd18f3b31677e27f809e6bd3fe99515a72f"
+checksum = "c9056dadb4436f7fa51606fd54ccfe30b947abc386525d1e5295093274ec9299"
 dependencies = [
  "labstream-wire",
 ]
 
 [[package]]
 name = "labstream-time"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15ec77560db095fc428025755b3ee351b9da8c59704f4382b2119db7cc89cf03"
+checksum = "062231337ad5ae873ded207f0c603106bc2572c04479d4f670d4731b2810efdf"
 
 [[package]]
 name = "labstream-wire"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c144a76b359144310aa7dcaafbaff962b9e121d3f1a20d2acfd14b56ab706479"
+checksum = "115df7991a235e2f7a9a4255b9b6eb89873c18a4482ad5bb321d2231627cbae0"
 
 [[package]]
 name = "libc"
