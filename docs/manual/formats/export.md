@@ -33,8 +33,9 @@ crosses a crop boundary and the exported result matches the zero-phase view on s
 Where a montage defines the output channel set, channel selection is skipped — the montage
 already determines which channels exist.
 
-ASR is applied only where its output length matches the source; a mismatch leaves that
-channel's raw signal untouched rather than substituting something of the wrong length.
+ASR is applied only when its output channel count and sample lengths match the source; any
+mismatch refuses the export with an explicit error rather than silently writing mixed raw and
+cleaned channels.
 
 ## Choosing a format
 
@@ -65,8 +66,8 @@ another still starts two seconds later when the file is reopened.
 
 ## Things to know
 
-**Ragged channels are truncated silently.** When channels have different lengths, the export
-is cut to the shortest rather than being refused.
+**Ragged channels are refused.** When channels have different sample lengths, export fails
+with an explicit error rather than silently truncating to the shortest channel.
 
 **Empty exports are refused** — `nothing to write (no channels)`, or `nothing to write (no
 streams)` for a session.
@@ -91,3 +92,10 @@ start_s,end_s,class,p_<label>,…
 One row per epoch at the grain shown on screen, with times to three decimal places and
 per-class probabilities to six. This is the only CSV Phasic writes, and it cannot be read
 back in.
+
+## Plot image export (PNG)
+
+Click the **Export PNG** button in a plot pane's overlay bar to save the current waveform view
+as a compressed PNG image. Phasic hides the floating overlay buttons for the capture frame,
+crops to the active plot area (including channel labels, scale bar, and time axis), and writes
+the PNG off-thread via a native Save As dialog.

@@ -1421,15 +1421,84 @@ impl App {
     // ── Central tiling area ───────────────────────────────────────────────────
     fn show_plots(&mut self, ctx: &egui::Context) {
         if self.tree.is_empty() {
+            let mut want_open = false;
+            let mut want_lsl = false;
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new("Open a .bdf, .edf, or .xdf file to get started.")
-                            .size(crate::ui::theme::text::PLACEHOLDER)
-                            .color(crate::ui::theme::text_faint()),
-                    );
-                });
+                let rect = ui.available_rect_before_wrap();
+                let font_size = crate::ui::theme::text::PLACEHOLDER;
+                let font_id = egui::FontId::proportional(font_size);
+                let faint = crate::ui::theme::text_faint();
+                let hover_col = crate::ui::theme::text_primary();
+
+                let open_text = format!(
+                    "{}  Open a .bdf, .edf, .xdf, or .vhdr file",
+                    egui_phosphor::regular::FOLDER_OPEN,
+                );
+                let sep_text = "|";
+                let lsl_text = format!(
+                    "{}  LSL visualizer",
+                    egui_phosphor::regular::BROADCAST,
+                );
+
+                let g_open = ui.painter().layout_no_wrap(open_text, font_id.clone(), egui::Color32::PLACEHOLDER);
+                let g_sep = ui.painter().layout_no_wrap(sep_text.to_string(), font_id.clone(), egui::Color32::PLACEHOLDER);
+                let g_lsl = ui.painter().layout_no_wrap(lsl_text, font_id, egui::Color32::PLACEHOLDER);
+
+                let gap = 16.0_f32;
+                let total_w = g_open.size().x + gap + g_sep.size().x + gap + g_lsl.size().x;
+                let line_h = g_open.size().y.max(g_sep.size().y).max(g_lsl.size().y);
+                let start_x = rect.center().x - total_w * 0.5;
+                let start_y = rect.center().y - line_h * 0.5;
+
+                let open_rect = egui::Rect::from_min_size(
+                    egui::pos2(start_x, start_y),
+                    egui::vec2(g_open.size().x, line_h),
+                );
+                let sep_pos = egui::pos2(
+                    open_rect.right() + gap,
+                    rect.center().y - g_sep.size().y * 0.5,
+                );
+                let lsl_rect = egui::Rect::from_min_size(
+                    egui::pos2(sep_pos.x + g_sep.size().x + gap, start_y),
+                    egui::vec2(g_lsl.size().x, line_h),
+                );
+
+                let open_resp = ui
+                    .interact(open_rect.expand(4.0), ui.id().with("welcome_open"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open a biosignal recording file");
+                let lsl_resp = ui
+                    .interact(lsl_rect.expand(4.0), ui.id().with("welcome_lsl"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Connect and visualize live LSL streams");
+
+                let p = ui.painter();
+                p.galley(
+                    egui::pos2(open_rect.left(), rect.center().y - g_open.size().y * 0.5),
+                    g_open,
+                    if open_resp.hovered() { hover_col } else { faint },
+                );
+                p.galley(sep_pos, g_sep, faint.gamma_multiply(0.6));
+                p.galley(
+                    egui::pos2(lsl_rect.left(), rect.center().y - g_lsl.size().y * 0.5),
+                    g_lsl,
+                    if lsl_resp.hovered() { hover_col } else { faint },
+                );
+
+                if open_resp.clicked() {
+                    want_open = true;
+                }
+                if lsl_resp.clicked() {
+                    want_lsl = true;
+                }
             });
+            if want_open {
+                self.open_file();
+            }
+            if want_lsl {
+                self.show_lsl = true;
+                self.resolve_lsl();
+            }
             return;
         }
 
@@ -1927,7 +1996,7 @@ fn draw_drop_hint(ctx: &egui::Context) {
     painter.text(
         screen.center(),
         egui::Align2::CENTER_CENTER,
-        "Drop a BIDS dataset folder, or .bdf / .edf / .xdf files",
+        "Drop a BIDS dataset folder, or .bdf / .edf / .xdf / .vhdr files",
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );

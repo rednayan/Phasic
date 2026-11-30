@@ -184,7 +184,7 @@ pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        egui::RichText::new("Open a .bdf or .xdf file to get started.")
+                        egui::RichText::new("Open a .bdf, .edf, .xdf, or .vhdr file to get started.")
                             .size(theme::text::PLACEHOLDER)
                             .color(theme::text_faint()),
                     );

@@ -11,14 +11,16 @@ description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL a
 [Installation Guide](installation/index.md){ .md-button }
 [GitHub Repository](https://github.com/rednayan/Phasic){ .md-button }
 
+![Phasic workspace](assets/screenshots/hero-console.webp)
+
 ---
 
 ## Highlights
 
-- **Native multimodal formats:** Read & lossless write for **BDF/BDF+**, **EDF/EDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), plus **BIDS** dataset browsing.
-- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace pipeline with min/max envelope decimation, phosphor trail mode, time-linked multi-stream panes, and spike-resistant log-space auto-scaling.
+- **Native multimodal formats:** Read & lossless write for **BDF/BDF+**, **EDF/EDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), native read support for **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing.
+- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace pipeline with min/max envelope decimation, phosphor trail mode, time-linked multi-stream panes, spike-resistant log-space auto-scaling, and clean overlay-free **PNG plot export**.
 - **Signal processing & analysis:** Montages (CAR, bipolar, reference, 10–20), IIR filters & mains notch, Welch PSD spectrum, spectrogram, 2D & 3D scalp topomaps, ERP averaging, FastICA, bad-channel detection & spherical spline interpolation, offline & live ASR, and reusable batch recipes.
-- **Built-in pure-Rust LSL live streaming:** Powered by [`labstream`](https://rednayan.github.io/labstream/) (`SHM` / `UDP` / `TCP`, `resume/1` dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, and `doctor` network diagnostics), with explicit **Record / Stop** XDF capture.
+- **Built-in pure-Rust LSL live streaming:** Powered by [`labstream`](https://rednayan.github.io/labstream/) (`SHM` / `UDP` / `TCP`, `resume/1` dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, optional `enc/1` transport encryption, and `doctor` network diagnostics), with explicit **Record / Stop** XDF capture.
 - **Optional ONNX model inference (`--features onnx`):** Run pretrained biosignal models with a licence-clean on-device "Get models" installer.
 
 ---

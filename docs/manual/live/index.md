@@ -6,8 +6,8 @@ description: Ingesting Lab Streaming Layer sources, what a session is, and how i
 # Live and streaming
 
 ```
-Opened by:  Connect LSL in the toolbar
-Requires:   `lsl` feature (off by default); audio monitoring also needs `audio`
+Opened by:  Connect LSL in the toolbar, or "LSL visualizer" on the welcome screen
+Requires:   `lsl` feature (enabled by default); audio monitoring also needs `audio`
 Applies to: all channel kinds
 ```
 
@@ -17,11 +17,14 @@ with the same processing chain a file gets — montage, filters, ASR, spectral v
 **Phasic ingests but does not transmit.** There is no LSL outlet and no closed-loop control;
 those were considered and deliberately dropped as out of scope. See [About](../about.md).
 
-The `lsl` feature is **off by default**, because a plain file viewer has no business opening
-network sockets. Build with `--features lsl`.
+The `lsl` feature is **enabled by default** (and included in all prebuilt release binaries).
+To build an offline-only viewer with no network sockets, pass `--no-default-features`.
 
-No C library is needed. The transport is a pure-Rust LSL implementation — an ordinary
-dependency with nothing to install or locate.
+No C library is needed. The transport is a pure-Rust LSL implementation (`labstream`) — an
+ordinary dependency with nothing to install or locate. It supports `SHM` / `UDP` / `TCP`,
+`resume/1` dropout recovery, `select/1` channel and rate selection, `meta/1` live metadata
+and hardware impedance reporting, optional `enc/1` transport encryption, and built-in
+`doctor` network diagnostics.
 
 ## Sessions
 
@@ -52,18 +55,32 @@ retention window, not by session length.
 
 ## Recording
 
-Everything received is written to a single XDF file as it arrives.
+Live streams are visualized without writing to disk until you click **Record** in the live
+control bar. While recording, everything received is spooled continuously to a single XDF
+file as it arrives.
 
 **The file is complete at every moment.** There is no finalisation step, so an interrupted
 session — a crash, a power loss — leaves a readable recording of everything up to that point.
 Streams may start and stop independently while the file continues.
 
-When a session ends, the spooled file is reopened as an ordinary recording, so you move
-directly from monitoring to analysis.
+When you click **Stop rec**, Phasic prompts for a save location off-thread, saves the XDF
+file, and reopens it as an ordinary recording so you move directly from monitoring to
+analysis.
 
 See [XDF](../formats/xdf.md#recording-xdf) for what the written file contains — in particular
 that Phasic deliberately writes no clock-offset chunks, because its inputs are already
 corrected as they arrive.
+
+## Encrypted streams (`enc/1`)
+
+In the **Connect live stream** browser, you can configure optional `labstream` `enc/1`
+transport encryption:
+
+- **Off** *(default)* — standard unencrypted LSL connections.
+- **Opportunistic** — encrypts when the outlet supports `enc/1`, otherwise connects unencrypted.
+- **Required** — refuses unencrypted outlets.
+
+Enter a **pre-shared key** (masked field) when connecting to outlets configured with a PSK.
 
 ## Live processing
 

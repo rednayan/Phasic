@@ -5,7 +5,7 @@ description: Which formats Phasic reads and writes, and the behaviour that diffe
 
 # Data and formats
 
-Phasic opens three recording formats and browses one dataset layout. What it can *write* is
+Phasic opens four recording formats and browses one dataset layout. What it can *write* is
 a smaller set than what it can read, and the two are worth checking before you plan a
 workflow around them.
 
@@ -14,7 +14,8 @@ workflow around them.
 | [EDF](bdf-edf.md) (16-bit) | yes | **no** | upsampled to a master grid | EDF+ annotations, read only |
 | [BDF](bdf-edf.md) (24-bit) | yes | yes | upsampled to a master grid | BDF+ annotations, read and write |
 | [XDF](xdf.md) 1.0 | yes | yes | **native — each stream keeps its own** | marker streams |
-| [BIDS](bids.md) | metadata, plus EDF/BDF recordings | no | — | `events.tsv` |
+| BrainVision (`.vhdr`/`.eeg`/`.vmrk`) | yes (binary `INT_16`, `UINT_16`, `IEEE_FLOAT_32`; multiplexed & vectorized) | **no** | single recording rate | `.vmrk` markers, read only |
+| [BIDS](bids.md) | metadata, plus EDF/BDF/BrainVision recordings | no | — | `events.tsv` |
 
 **There is no CSV import or export of signal data.** The only CSV Phasic writes is a
 prediction table from the inference pane. TSV appears solely as BIDS sidecar metadata, never
@@ -22,11 +23,11 @@ as a signal source.
 
 ## Opening a file
 
-Phasic accepts `.bdf`, `.edf` and `.xdf`, by drag-and-drop or through **Open File…**. Any
+Phasic accepts `.bdf`, `.edf`, `.xdf`, and `.vhdr`, by drag-and-drop or through **Open File…**. Any
 other extension is refused:
 
 ```
-Unsupported file type. Please choose a .bdf, .edf or .xdf file.
+Unsupported file type. Please choose a .bdf, .edf, .xdf or .vhdr file.
 ```
 
 A directory, or a `dataset_description.json`, is treated as a [BIDS dataset](bids.md).

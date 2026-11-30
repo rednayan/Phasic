@@ -4,13 +4,25 @@ A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace f
 
 **[Documentation](https://rednayan.github.io/Phasic/)** · **[Releases](https://github.com/rednayan/Phasic/releases)**
 
+![Phasic workspace](docs/manual/assets/screenshots/hero-console.webp)
+
 ## Highlights
 
-- **Formats:** Native read & lossless write for **EDF/EDF+**, **BDF/BDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), plus **BIDS** dataset browsing.
-- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace renderer with smooth pan/zoom, linked multi-stream panes, phosphor trail mode, and spike-resistant log-space auto-scaling.
+- **Formats:** Native read & lossless write for **EDF/EDF+**, **BDF/BDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), read support for **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing.
+- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace renderer with smooth pan/zoom, linked multi-stream panes, phosphor trail mode, spike-resistant log-space auto-scaling, and clean overlay-free **PNG plot export**.
 - **Signal processing & analysis:** Re-referencing & montages (CAR, bipolar, 10–20 presets), causal/zero-phase IIR filters & mains notch, Welch PSD spectrum, spectrogram, 2D & 3D scalp topomaps, ERP averaging, FastICA, bad-channel detection & spherical spline interpolation, offline & live ASR, and reusable batch recipes.
-- **Live LSL streaming (built-in):** Pure-Rust Lab Streaming Layer ingest via [`labstream`](https://crates.io/crates/labstream) (`SHM` / `UDP` / `TCP`, dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, and built-in network diagnostics), with explicit **Record / Stop** XDF capture.
+- **Live LSL streaming (built-in):** Pure-Rust Lab Streaming Layer ingest via [`labstream`](https://crates.io/crates/labstream) (`SHM` / `UDP` / `TCP`, dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, optional `enc/1` transport encryption, and built-in `doctor` network diagnostics), with explicit **Record / Stop** XDF capture.
 - **Optional model inference (`--features onnx`):** Run pretrained ONNX biosignal models with a licence-clean on-device model installer ("Get models") — no restricted model weights are ever bundled.
+
+## Screenshots
+
+| Waveform viewer | Live LSL streaming |
+| :---: | :---: |
+| ![Waveform plot](docs/manual/assets/screenshots/plot-console.webp) | ![Live LSL streaming](docs/manual/assets/screenshots/lsl-console.webp) |
+
+| 2D & 3D scalp topomap | FastICA & BIDS workspace |
+| :---: | :---: |
+| ![Scalp topomap](docs/manual/assets/screenshots/topo-console.webp) | ![ICA review](docs/manual/assets/screenshots/ica-console.webp) |
 
 ## Quick start
 
