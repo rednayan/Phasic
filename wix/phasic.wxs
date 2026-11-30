@@ -47,18 +47,22 @@
                     Advertise="yes" />
         </File>
 
-        <ProgId Id="Phasic.Biosignal.1"
-                Description="Phasic Biosignal Recording"
-                Icon="PhasicExe">
+        <ProgId Id="Phasic.BDF" Description="BDF Biosignal Recording" Icon="PhasicExe">
           <Extension Id="bdf">
             <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
           </Extension>
+        </ProgId>
+        <ProgId Id="Phasic.EDF" Description="EDF Biosignal Recording" Icon="PhasicExe">
           <Extension Id="edf">
             <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
           </Extension>
+        </ProgId>
+        <ProgId Id="Phasic.XDF" Description="XDF Biosignal Session" Icon="PhasicExe">
           <Extension Id="xdf">
             <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
           </Extension>
+        </ProgId>
+        <ProgId Id="Phasic.BrainVision" Description="BrainVision Recording Header" Icon="PhasicExe">
           <Extension Id="vhdr">
             <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
           </Extension>
