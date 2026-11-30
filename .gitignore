@@ -12,3 +12,5 @@ models/
 
 # architect agent atlas (generated, not versioned)
 .arch/
+# MkDocs built site
+site/

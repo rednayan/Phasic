@@ -2,6 +2,8 @@
 
 A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace for multimodal biosignals (EEG, EOG, ECG, EMG, IMU, audio, and markers) built in Rust.
 
+**[Documentation](https://rednayan.github.io/Phasic/)** · **[Releases](https://github.com/rednayan/Phasic/releases)**
+
 ## Highlights
 
 - **Formats:** Native read & lossless write for **EDF/EDF+**, **BDF/BDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), plus **BIDS** dataset browsing.

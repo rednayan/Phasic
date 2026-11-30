@@ -1,0 +1,110 @@
+site_name: Phasic
+site_description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL acquisition workspace in Rust.
+site_url: https://rednayan.github.io/Phasic/
+repo_url: https://github.com/rednayan/Phasic
+repo_name: rednayan/Phasic
+edit_uri: edit/main/docs/manual/
+
+docs_dir: docs/manual
+site_dir: site
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Overview:
+      - index.md
+      - About: about.md
+      - Releases (GitHub): https://github.com/rednayan/Phasic/releases
+  - Installation:
+      - installation/index.md
+      - Building from Source: installation/building.md
+      - Feature Flags: installation/feature-flags.md
+      - ONNX Runtime: installation/onnx-runtime.md
+      - File Layout: installation/file-layout.md
+      - Sample Data: installation/sample-data.md
+  - Interface & Panes:
+      - interface/index.md
+      - Toolbar: interface/toolbar.md
+      - Inspector: interface/side-panel.md
+      - Tools Panel: interface/tools-panel.md
+      - Keyboard Shortcuts: interface/shortcuts.md
+      - Theming: interface/theming.md
+      - Panes Overview: panes/index.md
+      - Plot: panes/plot.md
+      - Topomap (2D & 3D): panes/topomap.md
+      - Spectrum (PSD): panes/spectrum.md
+      - Spectrogram: panes/spectrogram.md
+      - ERP: panes/erp.md
+      - ICA Pane: panes/ica.md
+      - Recipe Pane: panes/recipe.md
+      - Inference Pane: panes/inference.md
+  - Formats & Editing:
+      - formats/index.md
+      - BDF & EDF: formats/bdf-edf.md
+      - XDF 1.0: formats/xdf.md
+      - BIDS Datasets: formats/bids.md
+      - Export: formats/export.md
+      - Editing & Annotations: editing/index.md
+  - Processing & Models:
+      - processing/index.md
+      - Filters & Notch: processing/filters.md
+      - Montages: processing/montages.md
+      - Bad Channels: processing/bad-channels.md
+      - ASR Cleaning: processing/asr.md
+      - FastICA: processing/ica.md
+      - Resampling: processing/resampling.md
+      - Models & Inference: models/index.md
+      - Model Zoo: models/zoo.md
+      - Manifest Format: models/manifest.md
+      - Adding a Model: models/adding-a-model.md
+  - Live & Batch:
+      - Live LSL Streaming: live/index.md
+      - Batch & Recipes: batch/index.md
+      - Correctness & Parity: correctness/index.md
+  - Appendices:
+      - Troubleshooting: appendices/troubleshooting.md
+      - Environment Variables: appendices/environment.md
+      - Glossary: appendices/glossary.md
