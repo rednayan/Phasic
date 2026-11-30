@@ -95,13 +95,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.*
+          dotnet tool install --global wix --version 5.0.2
           $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
-          & $wix extension add -g WixToolset.UI.wixext
+          & $wix extension add -g WixToolset.UI.wixext/5.0.2
           $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           & $wix build wix/phasic.wxs `
             -arch x64 `
-            -ext WixToolset.UI.wixext `
+            -ext WixToolset.UI.wixext/5.0.2 `
             -d "Version=$ver" `
             -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
             -out phasic-windows-x86_64.msi
