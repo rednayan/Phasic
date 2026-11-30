@@ -1,6 +1,6 @@
 [package]
 name    = "phasic-core"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "Apache-2.0"
 # Lower than the app's 1.88 on purpose: `phasic-web` consumes this crate, and inheriting the

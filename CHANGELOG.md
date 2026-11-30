@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-30
+
+### Added
+
+- **Linux `.deb` & `.AppImage` packages:** Debian/Ubuntu `.deb` package (`phasic-linux-x86_64.deb`) and portable universal AppImage (`phasic-linux-x86_64.AppImage`) with XDG `.desktop` launcher entry, scalable SVG + 256px PNG app icons, and `.bdf`/`.edf`/`.xdf`/`.vhdr` MIME associations.
+
 ## [0.1.2] - 2026-11-30
 
 ### Added
@@ -48,7 +54,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/rednayan/Phasic/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rednayan/Phasic/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rednayan/Phasic/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rednayan/Phasic/releases/tag/v0.1.0
