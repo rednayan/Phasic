@@ -7,7 +7,7 @@ members = ["crates/phasic-core", "crates/phasic-core-wasm"]
 
 [package]
 name = "phasic"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/rednayan/Phasic"

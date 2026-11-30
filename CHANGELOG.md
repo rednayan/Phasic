@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-30
+
+### Added
+
+- **Windows `.msi` & macOS `.app`/`.dmg` installers:** Native WiX v5 `.msi` installer (Start Menu shortcut, `.bdf`/`.edf`/`.xdf`/`.vhdr` file associations, clean major upgrades) and macOS `Phasic.app` + compressed `.dmg` bundle built automatically in GitHub Releases alongside portable archives.
+- **BrainVision writer (`.vhdr`/`.eeg`/`.vmrk`):** Lossless `IEEE_FLOAT_32` multiplexed binary export with UTF-8 header, `.vmrk` marker & start-time preservation, and Save As dialog integration.
+- **Vector SVG plot export:** Publication-grade light-background `<svg>` export of the visible waveform window (channel labels, processed traces, dropout gaps, time axis, scale bar, annotations, and Phasic branding) right beside Export PNG.
+- **Welcome screen & branding:** Clickable `Open a .bdf, .edf, .xdf, or .vhdr file | LSL visualizer` empty screen, Phasic logo/wordmark branding on exported PNG & SVG figures, and branded workspace screenshots in the README and manual.
+
+### Fixed
+
+- **Maximized startup on Windows:** Disabled `eframe` `persist_window` override and explicitly sent `ViewportCommand::Maximized(true)` at startup so the app reliably opens maximized like a normal desktop app.
+
 ## [0.1.1] - 2026-11-30
 
 ### Added
@@ -35,6 +48,7 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/rednayan/Phasic/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rednayan/Phasic/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rednayan/Phasic/releases/tag/v0.1.0
