@@ -2,6 +2,7 @@
 name    = "phasic-core"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 # Lower than the app's 1.88 on purpose: `phasic-web` consumes this crate, and inheriting the
 # app's ONNX-driven floor would restrict that consumer over a dependency the core lacks.
 # 1.82 is what the *code* needs (`Option::is_none_or`, used in `montage/`); the dependency

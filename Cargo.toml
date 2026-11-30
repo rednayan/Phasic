@@ -9,6 +9,8 @@ members = ["crates/phasic-core", "crates/phasic-core-wasm"]
 name = "phasic"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/rednayan/Phasic"
 # The floor the dependency tree already demands (`ort`, `image` and `libloading` each declare
 # 1.88).  Stated explicitly so an older toolchain fails with "requires rustc 1.88" instead of
 # an inscrutable type error from deep inside a dependency.
@@ -55,9 +57,10 @@ audio = ["dep:cpal"]
 #   cargo test --features onnx
 onnx = ["dep:ort", "dep:sha2", "dep:ureq", "dep:flate2", "dep:tar"]
 
-# Off by default: models are an optional capability of a viewer/editor, and each one carries
-# its own licence (some non-commercial) that a default build should not be the first to raise.
-default = []
+# `lsl` is on by default (pure Rust, no C/CMake toolchain, and opens sockets only when the
+# user opens the LSL browser).  `audio` (system audio lib) and `onnx` (optional model
+# inference runtime) stay opt-in.
+default = ["lsl"]
 
 [dependencies]
 # The extraction target (web-plan Phase 1).  Wired up while still empty so 1.0 proves the app

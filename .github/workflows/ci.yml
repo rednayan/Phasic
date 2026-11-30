@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI/audio dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwayland-dev libxkbcommon-dev libgtk-3-dev
+
+      - name: Check default features (with LSL)
+        run: cargo check --bins
+
+      - name: Check --no-default-features (offline viewer)
+        run: cargo check --no-default-features --bins
+
+      - name: Check --features audio,onnx
+        run: cargo check --features audio,onnx --bins
+
+      - name: Test phasic-core
+        run: cargo test -p phasic-core
+
+      - name: Test phasic (lib + LSL smoke)
+        run: |
+          cargo test --lib
+          cargo test --test lsl_smoke
