@@ -61,11 +61,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libwayland-dev libxkbcommon-dev libgtk-3-dev
 
-      - name: Build release binary (default: LSL included)
+      - name: Build release binary (LSL included)
         run: cargo build --release --target ${{ matrix.target }} --bin phasic
 
       - name: Stage and verify bundle (Unix)
-        if: matrix.is_unix
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist/phasic
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/phasic/
@@ -75,7 +75,7 @@ jobs:
           tar -czf "${{ matrix.archive }}" -C dist phasic
 
       - name: Stage and verify bundle (Windows)
-        if: "!matrix.is_unix"
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p dist/phasic
