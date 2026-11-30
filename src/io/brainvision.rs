@@ -1,0 +1,549 @@
+//! BrainVision Core Data Format 1.0 reader (`.vhdr` + `.eeg` + optional `.vmrk`).
+//!
+//! Opens the `.vhdr` text header, resolves the companion binary `.eeg` data file and
+//! optional `.vmrk` marker file in the same directory, and memory-maps the `.eeg` payload
+//! so multi-gigabyte recordings open in milliseconds.
+//!
+//! Supports `BINARY` data in both `MULTIPLEXED` and `VECTORIZED` orientations and all
+//! three standard sample formats: `INT_16`, `UINT_16`, and `IEEE_FLOAT_32`.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use anyhow::{anyhow, bail, Context, Result};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use crate::data::PlotCache;
+use crate::io::{Annotation, ExportChannel, ExportData, FiniteSource, SignalSource};
+use crate::signal::ChannelMeta;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Orientation {
+    Multiplexed,
+    Vectorized,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryFormat {
+    Int16,
+    Uint16,
+    Float32,
+}
+
+impl BinaryFormat {
+    fn byte_width(self) -> usize {
+        match self {
+            BinaryFormat::Int16 | BinaryFormat::Uint16 => 2,
+            BinaryFormat::Float32 => 4,
+        }
+    }
+}
+
+/// Memory-mapped BrainVision recording (`.vhdr` / `.eeg` / `.vmrk`).
+pub struct BrainVisionReader {
+    mmap:        Mmap,
+    file_size:   u64,
+    sfreq:       f32,
+    n_samples:   usize,
+    orientation: Orientation,
+    bin_fmt:     BinaryFormat,
+    names:       Vec<String>,
+    /// Per-channel multiplier into display physical units (resolution × unit scale).
+    scales:      Vec<f32>,
+    meta:        Vec<ChannelMeta>,
+    annotations: Vec<Annotation>,
+    start_time:  Option<String>,
+    warnings:    Vec<String>,
+}
+
+impl BrainVisionReader {
+    /// Open a BrainVision recording from its `.vhdr` header path.
+    pub fn open(vhdr_path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(vhdr_path)
+            .with_context(|| format!("reading {}", vhdr_path.display()))?;
+        let dir = vhdr_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut section = String::new();
+        let mut data_file: Option<String> = None;
+        let mut marker_file: Option<String> = None;
+        let mut data_format = String::from("BINARY");
+        let mut orientation = Orientation::Multiplexed;
+        let mut n_channels: Option<usize> = None;
+        let mut sampling_interval_us: Option<f64> = None;
+        let mut bin_fmt = BinaryFormat::Int16;
+        let mut ch_entries: Vec<(usize, String, f64, String)> = Vec::new();
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_start_matches('\u{feff}').trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim();
+            let val = v.trim();
+            match section.as_str() {
+                "common infos" => match key.to_ascii_lowercase().as_str() {
+                    "datafile" => data_file = Some(val.to_string()),
+                    "markerfile" => if !val.is_empty() { marker_file = Some(val.to_string()); },
+                    "dataformat" => data_format = val.to_ascii_uppercase(),
+                    "dataorientation" => match val.to_ascii_uppercase().as_str() {
+                        "MULTIPLEXED" => orientation = Orientation::Multiplexed,
+                        "VECTORIZED"  => orientation = Orientation::Vectorized,
+                        other => bail!("unsupported BrainVision DataOrientation '{other}'"),
+                    },
+                    "numberofchannels" => {
+                        n_channels = Some(val.parse::<usize>()
+                            .with_context(|| format!("invalid NumberOfChannels '{val}'"))?);
+                    }
+                    "samplinginterval" => {
+                        sampling_interval_us = Some(val.parse::<f64>()
+                            .with_context(|| format!("invalid SamplingInterval '{val}'"))?);
+                    }
+                    _ => {}
+                },
+                "binary infos" => {
+                    if key.eq_ignore_ascii_case("binaryformat") {
+                        bin_fmt = match val.to_ascii_uppercase().as_str() {
+                            "INT_16"        => BinaryFormat::Int16,
+                            "UINT_16"       => BinaryFormat::Uint16,
+                            "IEEE_FLOAT_32" => BinaryFormat::Float32,
+                            other => bail!("unsupported BrainVision BinaryFormat '{other}'"),
+                        };
+                    }
+                }
+                "channel infos" => {
+                    if let Some(num_str) = key.strip_prefix("Ch").or_else(|| key.strip_prefix("ch")) {
+                        if let Ok(idx1) = num_str.parse::<usize>() {
+                            if idx1 >= 1 {
+                                let parts: Vec<&str> = val.split(',').collect();
+                                let name = unescape_bv(parts.first().copied().unwrap_or("")).trim().to_string();
+                                let res = parts.get(2)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .unwrap_or(1.0);
+                                let unit = parts.get(3).map(|s| s.trim()).unwrap_or("");
+                                ch_entries.push((idx1 - 1, name, res, unit.to_string()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if data_format != "BINARY" {
+            bail!("unsupported BrainVision DataFormat '{data_format}' (only BINARY is supported)");
+        }
+        let n_ch = n_channels.filter(|&n| n > 0)
+            .ok_or_else(|| anyhow!("BrainVision header missing valid NumberOfChannels"))?;
+        let dt_us = sampling_interval_us.filter(|&dt| dt.is_finite() && dt > 0.0)
+            .ok_or_else(|| anyhow!("BrainVision header missing valid SamplingInterval"))?;
+        let sfreq = (1_000_000.0 / dt_us) as f32;
+
+        // Resolve channel names, resolutions, and units in 0..n_ch order.
+        let mut names: Vec<String> = (0..n_ch).map(|i| format!("Ch{}", i + 1)).collect();
+        let mut resolutions = vec![1.0f64; n_ch];
+        let mut units = vec![String::from("µV"); n_ch];
+        for (idx, name, res, unit) in ch_entries {
+            if idx < n_ch {
+                if !name.is_empty() { names[idx] = name; }
+                if res.is_finite() && res != 0.0 { resolutions[idx] = res; }
+                if !unit.is_empty() { units[idx] = normalize_unit(&unit); }
+            }
+        }
+        let meta: Vec<ChannelMeta> = names.iter().zip(&units)
+            .map(|(n, u)| ChannelMeta::resolve(n, "EEG", "", u))
+            .collect();
+        // Match Phasic's display space: EEG/voltage channels scale into µV via `uv_factor`.
+        let scales: Vec<f32> = resolutions.iter().zip(&meta)
+            .map(|(&res, m)| (res * crate::signal::uv_factor(&m.unit)) as f32)
+            .collect();
+
+        // Locate the companion `.eeg` file (declared name, or `<stem>.eeg` fallback if renamed).
+        let eeg_path = resolve_companion(dir, vhdr_path, data_file.as_deref(), "eeg")
+            .ok_or_else(|| anyhow!(
+                "BrainVision data file not found (declared: {:?})",
+                data_file
+            ))?;
+        let file = File::open(&eeg_path)
+            .with_context(|| format!("opening {}", eeg_path.display()))?;
+        let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // SAFETY: read-only mapping of an immutable recording file; mirrors `BdfReader`.
+        let mmap = unsafe { Mmap::map(&file) }
+            .with_context(|| format!("mapping {}", eeg_path.display()))?;
+
+        let frame_bytes = n_ch * bin_fmt.byte_width();
+        let n_samples = if frame_bytes > 0 { mmap.len() / frame_bytes } else { 0 };
+        let mut warnings = Vec::new();
+        if frame_bytes > 0 && mmap.len() % frame_bytes != 0 {
+            warnings.push(format!(
+                "Data file has {} trailing bytes (truncated final frame ignored)",
+                mmap.len() % frame_bytes
+            ));
+        }
+
+        // Optional `.vmrk` marker file.
+        let (annotations, start_time) = match resolve_companion(dir, vhdr_path, marker_file.as_deref(), "vmrk") {
+            Some(vmrk_path) => match std::fs::read_to_string(&vmrk_path) {
+                Ok(vmrk_txt) => parse_vmrk(&vmrk_txt, sfreq as f64),
+                Err(e) => {
+                    warnings.push(format!("Could not read marker file {}: {e}", vmrk_path.display()));
+                    (Vec::new(), None)
+                }
+            },
+            None => (Vec::new(), None),
+        };
+
+        Ok(Self {
+            mmap,
+            file_size,
+            sfreq,
+            n_samples,
+            orientation,
+            bin_fmt,
+            names,
+            scales,
+            meta,
+            annotations,
+            start_time,
+            warnings,
+        })
+    }
+
+    #[inline]
+    fn sample_at(&self, ch: usize, i: usize) -> f32 {
+        let w = self.bin_fmt.byte_width();
+        let off = match self.orientation {
+            Orientation::Multiplexed => (i * self.names.len() + ch) * w,
+            Orientation::Vectorized  => (ch * self.n_samples + i) * w,
+        };
+        let b = &self.mmap[off..off + w];
+        let raw = match self.bin_fmt {
+            BinaryFormat::Int16   => i16::from_le_bytes([b[0], b[1]]) as f32,
+            BinaryFormat::Uint16  => u16::from_le_bytes([b[0], b[1]]) as f32,
+            BinaryFormat::Float32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        };
+        raw * self.scales[ch]
+    }
+}
+
+impl SignalSource for BrainVisionReader {
+    fn duration_s(&self) -> f64 { self.n_samples as f64 / self.sfreq as f64 }
+    fn sfreq(&self) -> f32 { self.sfreq }
+    fn channel_names(&self) -> &[String] { &self.names }
+    fn format(&self) -> &'static str { "BrainVision" }
+    fn start_time(&self) -> Option<String> { self.start_time.clone() }
+    fn warnings(&self) -> &[String] { &self.warnings }
+    fn annotations(&self) -> Vec<Annotation> { self.annotations.clone() }
+    fn n_samples(&self) -> usize { self.n_samples }
+    fn channel_meta(&self) -> Option<&[ChannelMeta]> { Some(&self.meta) }
+
+    fn window_bytes(&self, t_start: f64, t_end: f64) -> usize {
+        let (i0, i1) = crate::io::sample_range(self.sfreq, self.n_samples, t_start, t_end);
+        (i1 - i0) * self.names.len() * self.bin_fmt.byte_width()
+    }
+
+    fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+        let i0 = i0.min(self.n_samples);
+        let i1 = i1.min(self.n_samples).max(i0);
+        let n = i1 - i0;
+        let n_ch = self.names.len();
+        let mut out = vec![vec![0.0f32; n]; n_ch];
+        match self.orientation {
+            Orientation::Multiplexed => {
+                for (k, i) in (i0..i1).enumerate() {
+                    for ch in 0..n_ch {
+                        out[ch][k] = self.sample_at(ch, i);
+                    }
+                }
+            }
+            Orientation::Vectorized => {
+                for (ch, dst) in out.iter_mut().enumerate() {
+                    for (k, i) in (i0..i1).enumerate() {
+                        dst[k] = self.sample_at(ch, i);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn decode_view_fast(
+        &self,
+        t_start: f64,
+        t_end: f64,
+        target_points: usize,
+        fixed_row_height: Option<f64>,
+    ) -> PlotCache {
+        let dur = self.duration_s();
+        let (i0, i1) = crate::io::sample_range(self.sfreq, self.n_samples, t_start, t_end);
+        let n_raw = i1 - i0;
+        if n_raw == 0 {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&self.names, self.sfreq, dur, rh);
+        }
+
+        let bins        = (target_points / 2).max(1);
+        let raw_per_bin = n_raw.div_ceil(bins);
+        let envelope    = raw_per_bin >= 2;
+        let inv_sf      = 1.0 / self.sfreq as f64;
+        let n_ch        = self.names.len();
+
+        let traces: Vec<Vec<f32>> = (0..n_ch).into_par_iter().map(|ch| {
+            if envelope {
+                let mut out = Vec::with_capacity(n_raw.div_ceil(raw_per_bin) * 2);
+                let mut s = 0;
+                while s < n_raw {
+                    let e = (s + raw_per_bin).min(n_raw);
+                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut lo_at, mut hi_at) = (0usize, 0usize);
+                    for k in s..e {
+                        let v = self.sample_at(ch, i0 + k);
+                        if v < lo { lo = v; lo_at = k; }
+                        if v > hi { hi = v; hi_at = k; }
+                    }
+                    let (a, b) = crate::data::in_time_order(lo, lo_at, hi, hi_at);
+                    out.push(a);
+                    out.push(b);
+                    s = e;
+                }
+                out
+            } else {
+                (i0..i1).map(|i| self.sample_at(ch, i)).collect()
+            }
+        }).collect();
+
+        let t_base     = i0 as f64 * inv_sf;
+        let timestamps = crate::io::view_timestamps(t_base, inv_sf, n_raw, raw_per_bin, envelope);
+        let n_points   = crate::data::view_n_points(n_raw, raw_per_bin, envelope);
+        let mut samples = vec![0.0f32; n_ch * n_points];
+        for (ch, trace) in traces.iter().enumerate() {
+            let dst = &mut samples[ch * n_points..(ch + 1) * n_points];
+            let n = trace.len().min(n_points);
+            dst[..n].copy_from_slice(&trace[..n]);
+        }
+        crate::data::assemble_cache(
+            &self.names, timestamps, samples, n_points, self.sfreq, dur, fixed_row_height,
+        )
+    }
+}
+
+impl FiniteSource for BrainVisionReader {
+    fn file_size(&self) -> u64 { self.file_size }
+
+    fn export(&self) -> ExportData {
+        let raw = self.read_raw(0, self.n_samples);
+        let channels = raw.into_iter().enumerate().map(|(ch, mut samples)| {
+            let m = &self.meta[ch];
+            let k = crate::signal::uv_factor(&m.unit) as f32;
+            if k != 1.0 && k != 0.0 {
+                for v in &mut samples { *v /= k; }
+            }
+            ExportChannel {
+                name: m.name.clone(),
+                unit: m.unit.clone(),
+                kind: m.kind,
+                samples,
+                bdf: None,
+            }
+        }).collect();
+        ExportData {
+            channels,
+            sfreq: self.sfreq,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: None,
+            n_samples: self.n_samples,
+        }
+    }
+}
+
+/// Resolve a companion `.eeg` or `.vmrk` path next to `vhdr_path`: tries the filename
+/// declared in the header first, then falls back to `<vhdr_stem>.<fallback_ext>` (common
+/// when a BIDS/OpenNeuro file was renamed without editing the `.vhdr` text).
+fn resolve_companion(
+    dir: &Path,
+    vhdr_path: &Path,
+    declared: Option<&str>,
+    fallback_ext: &str,
+) -> Option<PathBuf> {
+    if let Some(name) = declared {
+        let p = dir.join(name);
+        if p.is_file() { return Some(p); }
+        // Strip Windows/Unix directory prefix if the header stored a path.
+        if let Some(base) = name.rsplit(['/', '\\']).next() {
+            let p2 = dir.join(base);
+            if p2.is_file() { return Some(p2); }
+        }
+    }
+    let fallback = vhdr_path.with_extension(fallback_ext);
+    fallback.is_file().then_some(fallback)
+}
+
+fn unescape_bv(s: &str) -> String {
+    s.replace("\\1", ",")
+}
+
+fn normalize_unit(u: &str) -> String {
+    match u.trim() {
+        "" | "µV" | "μV" | "uV" | "UV" => "µV".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Parse a BrainVision `.vmrk` marker file into `(annotations, start_time)`.
+fn parse_vmrk(text: &str, sfreq: f64) -> (Vec<Annotation>, Option<String>) {
+    let mut in_markers = false;
+    let mut anns = Vec::new();
+    let mut start_time = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with(';') { continue; }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_markers = line[1..line.len() - 1].trim().eq_ignore_ascii_case("marker infos");
+            continue;
+        }
+        if !in_markers { continue; }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if !k.trim().starts_with("Mk") && !k.trim().starts_with("mk") { continue; }
+        let parts: Vec<&str> = v.split(',').collect();
+        if parts.len() < 3 { continue; }
+        let ty   = unescape_bv(parts[0].trim());
+        let desc = unescape_bv(parts[1].trim());
+        let pos: usize = parts[2].trim().parse().unwrap_or(1);
+        let size: usize = parts.get(3).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        // `New Segment` carries the recording start timestamp in field 6 (`YYYYMMDDHHMMSSuuuuuu`).
+        if ty.eq_ignore_ascii_case("new segment") {
+            if let Some(date) = parts.get(5).map(|s| s.trim()).filter(|s| s.len() >= 14) {
+                start_time.get_or_insert_with(|| format!(
+                    "{}-{}-{} {}:{}:{}",
+                    &date[0..4], &date[4..6], &date[6..8],
+                    &date[8..10], &date[10..12], &date[12..14],
+                ));
+            }
+            if desc.is_empty() { continue; }
+        }
+        let onset_s = pos.saturating_sub(1) as f64 / sfreq.max(1e-6);
+        let duration_s = if size > 1 { size as f64 / sfreq.max(1e-6) } else { 0.0 };
+        let text = match (ty.is_empty(), desc.is_empty()) {
+            (false, false) => format!("{ty}: {desc}"),
+            (true,  false) => desc,
+            (false, true)  => ty,
+            (true,  true)  => continue,
+        };
+        anns.push(Annotation { onset_s, duration_s, text });
+    }
+    anns.sort_by(|a, b| a.onset_s.total_cmp(&b.onset_s));
+    (anns, start_time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("phasic_bv_{tag}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn reads_multiplexed_int16_and_vmrk() {
+        let dir = tmp_dir("mux_i16");
+        let vhdr = dir.join("rec.vhdr");
+        let eeg  = dir.join("rec.eeg");
+        let vmrk = dir.join("rec.vmrk");
+
+        std::fs::write(&vhdr, "\
+Brain Vision Data Exchange Header File Version 1.0
+[Common Infos]
+DataFile=rec.eeg
+MarkerFile=rec.vmrk
+DataFormat=BINARY
+DataOrientation=MULTIPLEXED
+NumberOfChannels=2
+SamplingInterval=4000
+
+[Binary Infos]
+BinaryFormat=INT_16
+
+[Channel Infos]
+Ch1=Fp1,,0.5,µV
+Ch2=Cz,,0.1,µV
+").unwrap();
+
+        std::fs::write(&vmrk, "\
+Brain Vision Data Exchange Marker File, Version 1.0
+[Marker Infos]
+Mk1=New Segment,,1,1,0,20261130120000000000
+Mk2=Stimulus,S  1,251,1,0
+").unwrap();
+
+        // 500 samples × 2 channels: ch0 = 20 (→ 10.0 µV), ch1 = -50 (→ -5.0 µV).
+        let mut bytes = Vec::with_capacity(500 * 4);
+        for _ in 0..500 {
+            bytes.extend_from_slice(&20i16.to_le_bytes());
+            bytes.extend_from_slice(&(-50i16).to_le_bytes());
+        }
+        std::fs::write(&eeg, &bytes).unwrap();
+
+        let r = BrainVisionReader::open(&vhdr).unwrap();
+        assert_eq!(r.format(), "BrainVision");
+        assert!((r.sfreq() - 250.0).abs() < 1e-3);
+        assert_eq!(r.n_samples(), 500);
+        assert_eq!(r.channel_names(), &["Fp1", "Cz"]);
+        assert_eq!(r.start_time().as_deref(), Some("2026-11-30 12:00:00"));
+        let raw = r.read_raw(0, 3);
+        assert_eq!(raw[0], vec![10.0, 10.0, 10.0]);
+        assert_eq!(raw[1], vec![-5.0, -5.0, -5.0]);
+        let anns = r.annotations();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].text, "Stimulus: S  1");
+        assert!((anns[0].onset_s - 1.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_vectorized_float32_and_decodes() {
+        let dir = tmp_dir("vec_f32");
+        let vhdr = dir.join("vec.vhdr");
+        let eeg  = dir.join("vec.eeg");
+
+        std::fs::write(&vhdr, "\
+[Common Infos]
+DataFile=vec.eeg
+DataFormat=BINARY
+DataOrientation=VECTORIZED
+NumberOfChannels=2
+SamplingInterval=10000
+
+[Binary Infos]
+BinaryFormat=IEEE_FLOAT_32
+
+[Channel Infos]
+Ch1=O1,,1.0,µV
+Ch2=O2,,2.0,µV
+").unwrap();
+
+        let mut bytes = Vec::new();
+        for i in 0..100 { bytes.extend_from_slice(&(i as f32).to_le_bytes()); }
+        for i in 0..100 { bytes.extend_from_slice(&(i as f32).to_le_bytes()); }
+        std::fs::write(&eeg, &bytes).unwrap();
+
+        let r = BrainVisionReader::open(&vhdr).unwrap();
+        assert!((r.sfreq() - 100.0).abs() < 1e-3);
+        assert_eq!(r.n_samples(), 100);
+        let raw = r.read_raw(10, 13);
+        assert_eq!(raw[0], vec![10.0, 11.0, 12.0]);
+        assert_eq!(raw[1], vec![20.0, 22.0, 24.0]);
+        let cache = r.decode_view_fast(0.0, 1.0, 200, None);
+        assert_eq!(cache.n_channels, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

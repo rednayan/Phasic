@@ -749,6 +749,8 @@ impl App {
         // Only offered once a session actually exists to join.
         let active = self.active_session.filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
         let mut new_session = self.lsl_new_session;
+        let mut enc_mode = self.lsl_enc_mode;
+        let mut enc_psk  = self.lsl_enc_psk.clone();
 
         egui::Window::new(format!("{}  Connect live stream", icon::BROADCAST))
             .collapsible(false)
@@ -804,6 +806,28 @@ impl App {
                                         On: it starts a separate session.");
                     ui.add_space(theme::space::XS);
                 }
+
+                // Opt-in transport encryption (`enc/1`, X25519 + ChaCha20-Poly1305).
+                ui.horizontal(|ui| {
+                    use crate::io::lsl::EncMode;
+                    ui.label(egui::RichText::new("Encryption (enc/1):").small().color(theme::text_muted()));
+                    ui.selectable_value(&mut enc_mode, EncMode::Off, egui::RichText::new("Off").small())
+                        .on_hover_text("Plain LSL transport (default)");
+                    ui.selectable_value(&mut enc_mode, EncMode::Opportunistic, egui::RichText::new("Prefer").small())
+                        .on_hover_text("Encrypt with labstream peers that enable enc/1; fall back to plain LSL otherwise");
+                    ui.selectable_value(&mut enc_mode, EncMode::Required, egui::RichText::new("Require").small())
+                        .on_hover_text("Require enc/1 encryption and refuse unencrypted peers");
+                });
+                if enc_mode != crate::io::lsl::EncMode::Off {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Pre-shared key:").small().color(theme::text_muted()));
+                        ui.add(egui::TextEdit::singleline(&mut enc_psk)
+                            .password(true)
+                            .hint_text("optional PSK")
+                            .desired_width(180.0));
+                    });
+                }
+                ui.add_space(theme::space::XS);
 
                 // ── Body: connecting / scanning / error / empty / list ────────────
                 // A connect in progress takes over the body with its own spinner — the
@@ -924,6 +948,11 @@ impl App {
             });
 
         self.lsl_new_session = new_session;
+        if enc_mode != self.lsl_enc_mode || enc_psk != self.lsl_enc_psk {
+            self.lsl_enc_mode = enc_mode;
+            self.lsl_enc_psk = enc_psk;
+            crate::io::lsl::set_encryption(self.lsl_enc_mode, &self.lsl_enc_psk);
+        }
         self.lsl_selected = selected;
         self.lsl_marker = marker_pick;
         self.lsl_select = stream_selects;

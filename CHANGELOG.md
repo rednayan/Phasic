@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-30
+
+### Added
+
+- **BrainVision reader (`.vhdr`/`.eeg`/`.vmrk`):** Memory-mapped `BINARY` reader supporting `MULTIPLEXED` and `VECTORIZED` orientations, `INT_16` / `UINT_16` / `IEEE_FLOAT_32`, `.vmrk` markers & recording start time, and full BIDS dataset support.
+- **PNG plot image export:** Clean export button on the plot overlay that hides floating chrome, captures the GPU-rendered plot (traces, axis, labels, annotations, and scale bar), and saves a compressed PNG off-thread.
+- **Opt-in LSL transport encryption (`enc/1`):** Off / Prefer / Require selector + optional pre-shared key (X25519 + ChaCha20-Poly1305) in the LSL Connect browser.
+- **Windows & desktop polish:** Release builds hide the Windows console window (`windows_subsystem = "windows"`), embed a multi-size Explorer `.ico` + Win32 file metadata (`build.rs`), and open maximized by default.
+
+### Fixed
+
+- **XDF clock sync:** Switched XDF clock-offset fitting to Huber IRLS robust regression so isolated bad clock probes cannot tilt a stream's clock fit.
+- **Export & ASR safety:** Refuses ragged-length channel exports instead of silently truncating, and returns an error on ASR channel/length mismatches instead of silently leaving raw samples uncleaned.
+
 ## [0.1.0] - 2026-11-30
 
 Initial public release of Phasic.
@@ -21,5 +35,6 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/rednayan/Phasic/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rednayan/Phasic/releases/tag/v0.1.0

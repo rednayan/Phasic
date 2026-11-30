@@ -15,9 +15,9 @@ pub mod sidecar;
 /// entries, so they are deliberately excluded here.
 const ENTRY_EXTS: &[&str] = &["edf", "bdf", "vhdr", "set"];
 
-/// The subset of [`ENTRY_EXTS`] with a working reader today (Phase 1).  Other
+/// The subset of [`ENTRY_EXTS`] with a working reader today.  Other
 /// recordings are still listed but flagged unsupported until their readers land.
-const SUPPORTED_EXTS: &[&str] = &["edf", "bdf"];
+const SUPPORTED_EXTS: &[&str] = &["edf", "bdf", "vhdr"];
 
 /// Top-level directories that are not part of the raw dataset; skipped when
 /// walking so we don't enumerate processed copies or stimuli as recordings.

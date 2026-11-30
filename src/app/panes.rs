@@ -223,6 +223,10 @@ pub(crate) struct PaneBehavior<'a> {
     pub session_multi: &'a HashSet<SessionId>,
     /// Elapsed recording time (s) for live sessions that are currently recording to XDF.
     pub session_rec_s: &'a std::collections::HashMap<SessionId, f64>,
+    /// Set when the user clicks the Export PNG button on a plot pane: `(plot_body_rect, stem)`.
+    pub export_png:    &'a mut Option<(egui::Rect, String)>,
+    /// `true` during the single clean screenshot frame so floating overlays are hidden.
+    pub hide_overlay:  bool,
     /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
     /// fits the model on the recent window after the tree renders.
     pub calibrate_asr: &'a mut Option<DocId>,
@@ -270,6 +274,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
                                 self.stop_live, self.stop_session, self.record_toggle,
                                 self.session_multi, self.session_rec_s,
+                                self.export_png, self.hide_overlay,
                                 self.calibrate_asr, self.wgpu, self.mains_hz)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
@@ -1278,6 +1283,8 @@ fn render_pane(
     record_toggle: &mut Option<SessionId>,
     session_multi: &HashSet<SessionId>,
     session_rec_s: &std::collections::HashMap<SessionId, f64>,
+    export_png:    &mut Option<(egui::Rect, String)>,
+    hide_overlay:  bool,
     calibrate_asr: &mut Option<DocId>,
     wgpu:          bool,
     mains_hz:      f64,
@@ -1757,7 +1764,7 @@ fn render_pane(
     // land next frame (the viewport is re-clamped at the top of render_pane),
     // exactly as the mouse gestures above.
     let mut nav_used = false;
-    if view.cache.is_some() {
+    if view.cache.is_some() && !hide_overlay {
         let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
         nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
             let mut hit = false;
@@ -1843,6 +1850,16 @@ fn render_pane(
                     view.ch_scroll_f = n as f64;
                     hit = true;
                 }
+            }
+            ui.separator();
+            if ui::paneoverlay::tool(ui, icon::EXPORT, "Export plot as PNG image").clicked() {
+                let stem = doc.file_name.as_deref()
+                    .and_then(|n| std::path::Path::new(n).file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("phasic")
+                    .to_string();
+                *export_png = Some((body, stem));
+                hit = true;
             }
             hit
         });

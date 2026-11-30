@@ -206,13 +206,64 @@ struct Fit {
     hi:        f64,
 }
 
+/// Robust (Huber IRLS) linear fit `y ≈ intercept + slope * x`, centered on `x` for
+/// numerical stability on large timestamps (e.g. `t ≈ 540_000 s`).  Down-weights isolated
+/// clock-offset outliers instead of letting a single bad probe tilt the whole stream's clock.
+pub fn robust_linear_fit(xs: &[f64], ys: &[f64]) -> Option<(f64, f64)> {
+    let (mut slope, mut intercept) = linear_fit(xs, ys)?;
+    let n = xs.len();
+    if n < 3 {
+        return Some((slope, intercept));
+    }
+    let x_ref = xs.iter().sum::<f64>() / n as f64;
+    let mut weights = vec![1.0f64; n];
+    let mut res = vec![0.0f64; n];
+
+    for _ in 0..15 {
+        for i in 0..n {
+            res[i] = (ys[i] - (intercept + slope * xs[i])).abs();
+        }
+        let mut sorted = res.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let med = if n % 2 == 1 { sorted[n / 2] } else { 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]) };
+        let scale = med * 1.4826;
+        if scale <= 1e-12 {
+            break;
+        }
+        let delta = 1.345 * scale;
+        for i in 0..n {
+            weights[i] = if res[i] <= delta { 1.0 } else { delta / res[i] };
+        }
+        let w_sum: f64 = weights.iter().sum();
+        if w_sum <= 0.0 { break; }
+        let mx = xs.iter().zip(&weights).map(|(&x, &w)| (x - x_ref) * w).sum::<f64>() / w_sum;
+        let my = ys.iter().zip(&weights).map(|(&y, &w)| y * w).sum::<f64>() / w_sum;
+        let (mut sxx, mut sxy) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let dx = (xs[i] - x_ref) - mx;
+            sxx += weights[i] * dx * dx;
+            sxy += weights[i] * dx * (ys[i] - my);
+        }
+        if sxx <= 1e-24 { break; }
+        let new_slope = sxy / sxx;
+        let new_intercept = my - new_slope * (x_ref + mx);
+        let diff = (new_slope - slope).abs() + (new_intercept - intercept).abs();
+        slope = new_slope;
+        intercept = new_intercept;
+        if diff < 1e-12 {
+            break;
+        }
+    }
+    Some((slope, intercept))
+}
+
 impl Fit {
     fn of(offsets: &[(f64, f64)]) -> Fit {
         let lo = offsets.first().map_or(0.0, |o| o.0);
         let hi = offsets.last().map_or(lo, |o| o.0);
         let xs: Vec<f64> = offsets.iter().map(|o| o.0).collect();
         let ys: Vec<f64> = offsets.iter().map(|o| o.1).collect();
-        match linear_fit(&xs, &ys) {
+        match robust_linear_fit(&xs, &ys) {
             Some((slope, intercept)) => Fit { slope, intercept, lo, hi },
             // One measurement, or several at the same instant: no slope is determined, but
             // their level is still the best estimate of the offset.
@@ -579,5 +630,21 @@ mod tests {
         for (x, y) in a.iter().zip(&b) {
             assert!((x - y).abs() < 1e-9, "{x} vs {y}");
         }
+    }
+
+    #[test]
+    fn robust_fit_ignores_clock_offset_outlier() {
+        // 9 clean measurements on offset = -2.0 + 1e-5 * t, plus one 400 ms spike.
+        let mut offsets: Vec<(f64, f64)> = (1..=10)
+            .map(|k| {
+                let t = 500_000.0 + k as f64 * 5.0;
+                (t, -2.0 + 1e-5 * (t - 500_000.0))
+            })
+            .collect();
+        offsets[4].1 += 0.4; // 400 ms outlier probe (below RESET_OFFSET_S)
+        let mut ts = vec![500_025.0];
+        apply_clock_offsets(&mut ts, &offsets);
+        let want = 500_025.0 + (-2.0 + 1e-5 * 25.0);
+        assert!((ts[0] - want).abs() < 5e-4, "outlier tilted fit: got {}, want {}", ts[0], want);
     }
 }

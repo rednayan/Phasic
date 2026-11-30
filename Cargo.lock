@@ -3066,7 +3066,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phasic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3081,6 +3081,7 @@ dependencies = [
  "memmap2",
  "ort",
  "phasic-core",
+ "png 0.17.16",
  "rayon",
  "resvg",
  "rfd",
@@ -3096,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "phasic-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -3109,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "phasic-core-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

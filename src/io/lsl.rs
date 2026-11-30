@@ -110,6 +110,35 @@ impl StreamSelect {
     }
 }
 
+/// Process-wide opt-in transport encryption mode (`enc/1`, X25519 + ChaCha20-Poly1305).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EncMode {
+    /// Disabled (plain LSL / labstream defaults).
+    #[default]
+    Off,
+    /// Encrypt with `labstream` peers that also enable `enc/1`; fall back to plain LSL otherwise.
+    Opportunistic,
+    /// Require `enc/1` and refuse unencrypted peers.
+    Required,
+}
+
+/// Apply the process-wide `enc/1` transport encryption policy for subsequent LSL connections.
+pub fn set_encryption(mode: EncMode, psk: &str) {
+    #[cfg(feature = "lsl")]
+    {
+        use labstream::enc::{self, EncryptionPolicy};
+        let key = (!psk.trim().is_empty()).then(|| psk.trim().to_string());
+        let policy = match mode {
+            EncMode::Off           => EncryptionPolicy::off(),
+            EncMode::Opportunistic => EncryptionPolicy::opportunistic(key),
+            EncMode::Required      => EncryptionPolicy::required(key),
+        };
+        enc::set_runtime_policy(Some(policy));
+    }
+    #[cfg(not(feature = "lsl"))]
+    { let _ = (mode, psk); }
+}
+
 /// An opened LSL signal inlet ready to hand to [`spawn_worker`].  Feature-independent
 /// wrapper so `App` can carry it across threads without `#[cfg(feature = "lsl")]`
 /// spreading into the UI layer.

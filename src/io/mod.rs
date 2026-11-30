@@ -10,6 +10,7 @@ pub use phasic_core::io::*;
 pub mod bake;
 pub mod audio;
 pub mod bids;
+pub mod brainvision;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
 pub mod lsl;

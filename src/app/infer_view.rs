@@ -2430,7 +2430,7 @@ fn run_blocking(
         asr_clean.as_ref().map(|c| c.channels.as_slice()),
         interp.as_deref(), montage.as_deref(),
         &filters, resample_hz, normalize, proj.as_deref(),
-    );
+    ).map_err(|e| format!("bake failed: {e}"))?;
 
     use crate::io::ChannelRefs;
     let refs = data.channel_refs();

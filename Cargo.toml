@@ -7,7 +7,7 @@ members = ["crates/phasic-core", "crates/phasic-core-wasm"]
 
 [package]
 name = "phasic"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/rednayan/Phasic"
@@ -93,6 +93,8 @@ roxmltree  = "0.20"
 # once at startup.  `default-features = false` drops text + raster-image support (the
 # brand marks are plain vector paths), which slims the dependency tree considerably.
 resvg      = { version = "0.44", default-features = false }
+# PNG encoder for clean plot-image export (already in the dependency tree).
+png        = "0.17"
 # Lab Streaming Layer, pure Rust — optional, behind the `lsl` feature (see [features]).
 # One dependency: `labstream` is the API (resolve, inlet, chunk reads, channel list) and
 # it pulls the protocol crates of `labstream-core` itself.

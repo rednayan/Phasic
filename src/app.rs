@@ -274,6 +274,12 @@ pub struct App {
     /// live plot keeps scrolling smoothly while the user picks a file or copies across drives.
     pub(crate) rec_saving:
         Vec<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
+    /// Pending clean PNG screenshot of a plot pane: `(plot_body_rect, file_stem, armed)`.
+    /// Frame 1 hides the floating overlay; frame 2 triggers `ViewportCommand::Screenshot`.
+    pub(crate) plot_screenshot: Option<(egui::Rect, String, bool)>,
+    /// In-flight background PNG encode + Save As jobs.
+    pub(crate) png_saving:
+        Vec<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
     /// Active live-acquisition sessions, keyed by their document id.  Present only
     /// while a stream is recording; removed when it stops (and the doc becomes an
     /// ordinary file).
@@ -329,6 +335,9 @@ pub struct App {
     pub(crate) lsl_expanded: Option<String>,
     /// Last connect error, shown inline inside the Connect browser so failures are never silent.
     pub(crate) lsl_connect_error: Option<String>,
+    /// Opt-in LSL transport encryption mode (`enc/1`) and optional pre-shared key.
+    pub(crate) lsl_enc_mode: crate::io::lsl::EncMode,
+    pub(crate) lsl_enc_psk: String,
     /// Last LSL network diagnostics report (`labstream doctor`), when requested from the
     /// Connect browser.
     pub(crate) lsl_doctor: Option<Result<crate::io::lsl::DoctorReport, String>>,
@@ -405,6 +414,8 @@ impl Default for App {
             pending_badchan_apply: None,
             batch: None,
             rec_saving: Vec::new(),
+            plot_screenshot: None,
+            png_saving: Vec::new(),
             live_sessions: Vec::new(),
             next_session_id: 0,
             active_session: None,
@@ -423,12 +434,26 @@ impl Default for App {
             lsl_describing: None,
             lsl_expanded: None,
             lsl_connect_error: None,
+            lsl_enc_mode: crate::io::lsl::EncMode::Off,
+            lsl_enc_psk: String::new(),
             lsl_doctor: None,
             lsl_diagnosing: None,
             #[cfg(feature = "dev-profiler")]
             profiler: crate::profiler::ProfilerHud::default(),
         }
     }
+}
+
+/// Write straight RGBA8 pixels to a PNG file.
+fn write_png_rgba(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let w = std::io::BufWriter::new(file);
+    let mut enc = png::Encoder::new(w, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(std::io::Error::other)?;
+    writer.write_image_data(rgba).map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 /// Toolbar summary derived from the focused pane.
@@ -1413,7 +1438,9 @@ impl App {
         let mut stop_req: Option<DocId> = None;
         let mut stop_session_req: Option<SessionId> = None;
         let mut record_toggle_req: Option<SessionId> = None;
+        let mut export_png_req: Option<(egui::Rect, String)> = None;
         let mut calibrate_asr_req: Option<DocId> = None;
+        let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
             .filter(|s| s.streams.len() > 1).map(|s| s.id).collect();
@@ -1449,6 +1476,8 @@ impl App {
                     record_toggle: &mut record_toggle_req,
                     session_multi: &session_multi,
                     session_rec_s: &session_rec_s,
+                    export_png: &mut export_png_req,
+                    hide_overlay,
                     calibrate_asr: &mut calibrate_asr_req,
                     wgpu,
                     mains_hz,
@@ -1463,6 +1492,11 @@ impl App {
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(doc_id, meta);
         }
+        if let Some((rect, stem)) = export_png_req {
+            self.plot_screenshot = Some((rect, stem, false));
+            ctx.request_repaint();
+        }
+        self.poll_plot_screenshot(ctx);
         if let Some(sid) = record_toggle_req {
             self.toggle_recording(sid);
         }
@@ -1484,6 +1518,86 @@ impl App {
             }
         }
         self.reconcile_focus();
+    }
+
+    /// Advance the two-frame clean plot PNG capture and poll background PNG Save As jobs.
+    /// Frame 1 hides the floating overlay; frame 2 sends `ViewportCommand::Screenshot`;
+    /// when `Event::Screenshot` arrives, crops to the plot rect and writes PNG off-thread.
+    fn poll_plot_screenshot(&mut self, ctx: &egui::Context) {
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(std::sync::Arc::clone(image)),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            if let Some((rect, stem, _)) = self.plot_screenshot.take() {
+                let ppp = ctx.pixels_per_point();
+                let (w_img, h_img) = (image.size[0], image.size[1]);
+                let x0 = ((rect.min.x * ppp).round().max(0.0) as usize).min(w_img);
+                let y0 = ((rect.min.y * ppp).round().max(0.0) as usize).min(h_img);
+                let x1 = ((rect.max.x * ppp).round().max(0.0) as usize).min(w_img);
+                let y1 = ((rect.max.y * ppp).round().max(0.0) as usize).min(h_img);
+                let cw = x1.saturating_sub(x0);
+                let ch = y1.saturating_sub(y0);
+                if cw > 0 && ch > 0 {
+                    let mut rgba = Vec::with_capacity(cw * ch * 4);
+                    for y in y0..y1 {
+                        let row = y * w_img;
+                        for x in x0..x1 {
+                            let c = image.pixels[row + x];
+                            rgba.extend_from_slice(&[c.r(), c.g(), c.b(), c.a()]);
+                        }
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let chosen = rfd::FileDialog::new()
+                            .set_title("Export plot as PNG")
+                            .add_filter("PNG image", &["png"])
+                            .set_file_name(format!("{stem}_plot.png"))
+                            .save_file();
+                        let res = match chosen {
+                            Some(mut dst) => {
+                                if dst.extension().is_none() { dst.set_extension("png"); }
+                                match write_png_rgba(&dst, cw as u32, ch as u32, &rgba) {
+                                    Ok(()) => Ok(Some(dst)),
+                                    Err(e) => Err(format!("PNG export failed: {e}")),
+                                }
+                            }
+                            None => Ok(None),
+                        };
+                        let _ = tx.send(res);
+                    });
+                    self.png_saving.push(rx);
+                }
+            }
+        } else if let Some((_, _, armed)) = self.plot_screenshot.as_mut() {
+            if !*armed {
+                *armed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+        }
+
+        let mut i = 0;
+        while i < self.png_saving.len() {
+            match self.png_saving[i].try_recv() {
+                Ok(Ok(Some(dst))) => {
+                    self.png_saving.remove(i);
+                    let label = dst.file_name().and_then(|n| n.to_str()).unwrap_or("plot.png");
+                    self.notice = Some((format!("Saved {label}"), std::time::Instant::now()));
+                    ctx.request_repaint();
+                }
+                Ok(Ok(None)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.png_saving.remove(i);
+                }
+                Ok(Err(msg)) => {
+                    self.png_saving.remove(i);
+                    self.notice = Some((msg, std::time::Instant::now()));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; }
+            }
+        }
     }
 
     /// Keep `focused` pointing at a currently-visible pane.

@@ -8,6 +8,22 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use super::{Annotation, ExportData};
 
+/// Verify every channel in `data` has the same sample count, refusing ragged exports
+/// instead of silently truncating the longer channels.
+fn check_uniform_len(data: &ExportData) -> Result<usize> {
+    let Some(first) = data.channels.first() else { bail!("nothing to write (no channels)"); };
+    let expected = first.samples.len();
+    for ch in &data.channels[1..] {
+        if ch.samples.len() != expected {
+            bail!(
+                "ragged channels on export: '{}' has {} samples, expected {} (from '{}')",
+                ch.name, ch.samples.len(), expected, first.name,
+            );
+        }
+    }
+    Ok(data.n_samples.min(expected))
+}
+
 /// Write `data` + `annotations` to `path`, choosing the format by extension.
 pub fn write(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
@@ -64,7 +80,7 @@ fn write_xdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     // was dejittered on load, or was a file to begin with), so `i / sfreq` is the honest
     // timeline rather than an invention.
     let inv_sf = if data.sfreq > 0.0 { 1.0 / data.sfreq as f64 } else { 0.0 };
-    let n = data.n_samples.min(data.channels.iter().map(|c| c.samples.len()).min().unwrap_or(0));
+    let n = check_uniform_len(data)?;
 
     // Chunked, so a long recording doesn't build one enormous buffer to hand the writer —
     // and so the file's chunking resembles a recorded one's.
@@ -149,7 +165,7 @@ pub fn write_session(path: &Path, streams: &[SessionStream], annotations: &[Anno
         let id = SIGNAL_ID + k as crate::io::xdf::header::StreamId;
         let data = &ss.data;
         let inv_sf = if data.sfreq > 0.0 { 1.0 / data.sfreq as f64 } else { 0.0 };
-        let n = data.n_samples.min(data.channels.iter().map(|c| c.samples.len()).min().unwrap_or(0));
+        let n = check_uniform_len(data)?;
         for start in (0..n).step_by(XDF_EXPORT_CHUNK) {
             let end = (start + XDF_EXPORT_CHUNK).min(n);
             // Absolute session time: the stream's origin plus its within-stream offset.
@@ -178,6 +194,7 @@ pub fn write_session(path: &Path, streams: &[SessionStream], annotations: &[Anno
 fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
     let n_sig = data.channels.len();
     if n_sig == 0 { bail!("nothing to write (no channels)"); }
+    let _ = check_uniform_len(data)?;
     let n_per = data.samples_per_record.max(1);
     let rec_dur = if data.record_duration_s > 0.0 {
         data.record_duration_s
@@ -556,5 +573,20 @@ mod tests {
         }];
         assert!(write_session(&p, &only_empty, &[]).is_err(), "all-empty channels must error");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ragged_channels_are_rejected_on_export() {
+        let mut data = ramp_stream("A", 10, 100.0, 0.0);
+        data.channels.push(ExportChannel {
+            name: "B".into(), unit: "µV".into(), kind: ChannelKind::Eeg,
+            samples: vec![0.0; 7], bdf: None,
+        });
+        let px = std::env::temp_dir().join(format!("phasic_ragged_{}.xdf", std::process::id()));
+        let pb = std::env::temp_dir().join(format!("phasic_ragged_{}.bdf", std::process::id()));
+        assert!(write(&px, &data, &[]).unwrap_err().to_string().contains("ragged channels"));
+        assert!(write(&pb, &data, &[]).unwrap_err().to_string().contains("ragged channels"));
+        let _ = std::fs::remove_file(&px);
+        let _ = std::fs::remove_file(&pb);
     }
 }

@@ -63,8 +63,8 @@ impl super::App {
     /// Open one or more files via the native dialog.
     pub(crate) fn open_file(&mut self) {
         let Some(paths) = rfd::FileDialog::new()
-            .set_title("Open EEG files")
-            .add_filter("EEG files", &["bdf", "edf", "xdf"])
+            .set_title("Open biosignal files")
+            .add_filter("Biosignal files", &["bdf", "edf", "xdf", "vhdr"])
             .add_filter("All files", &["*"])
             .pick_files()
         else {
@@ -105,7 +105,10 @@ impl super::App {
                     Some("bdf") | Some("edf") => crate::io::bdf::BdfReader::open(&path)
                         .map(|r| Box::new(r) as Src)
                         .map_err(|e| e.to_string()),
-                    _ => Err("Unsupported file type. Please choose a .bdf, .edf or .xdf file.".to_string()),
+                    Some("vhdr") => crate::io::brainvision::BrainVisionReader::open(&path)
+                        .map(|r| Box::new(r) as Src)
+                        .map_err(|e| format!("{e:#}")),
+                    _ => Err("Unsupported file type. Please choose a .bdf, .edf, .xdf or .vhdr file.".to_string()),
                 };
                 let _ = tx.send(result.map(LoadMsg::Loaded));
             });
@@ -135,7 +138,7 @@ impl super::App {
             }
             match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
                 // `.xdf` rides along: `open_paths` splits it off to the stream picker.
-                Some("bdf") | Some("edf") | Some("xdf") => files.push(p),
+                Some("bdf") | Some("edf") | Some("xdf") | Some("vhdr") => files.push(p),
                 // Any file inside a BIDS tree (notably a dropped description) → dataset.
                 _ if p.file_name().and_then(|n| n.to_str()) == Some("dataset_description.json") => {
                     self.open_dataset(&p);
@@ -502,7 +505,7 @@ impl super::App {
             // The whole-signal bake (ASR → interp → montage → filter → resample →
             // normalize → projection) is the shared core in `io::bake`, so the batch
             // runner produces byte-identical output.  The crop/mode tail stays here.
-            let data = crate::io::bake::bake(
+            let data = match crate::io::bake::bake(
                 &*source,
                 asr_clean.as_ref().map(|c| c.channels.as_slice()),
                 interp.as_deref(),
@@ -511,7 +514,10 @@ impl super::App {
                 preprocess.0,
                 preprocess.1,
                 proj.as_deref(),
-            );
+            ) {
+                Ok(d) => d,
+                Err(e) => { let _ = tx.send(Err(e.to_string())); return; }
+            };
 
             let res: Result<(), String> = match mode {
                 super::ExportMode::Single => {
@@ -645,7 +651,7 @@ impl super::App {
         std::thread::spawn(move || {
             // Bake each stream off-thread (same core as single export), then write them all into
             // one file on their session-clock timestamps.
-            let streams: Vec<crate::io::writer::SessionStream> = jobs.into_iter()
+            let streams: Result<Vec<crate::io::writer::SessionStream>, String> = jobs.into_iter()
                 .map(|(plan, origin_s, name)| {
                     let data = crate::io::bake::bake(
                         &*plan.source,
@@ -656,12 +662,14 @@ impl super::App {
                         plan.resample_hz,
                         plan.normalize,
                         plan.proj.as_deref(),
-                    );
-                    crate::io::writer::SessionStream { data, origin_s, name }
+                    ).map_err(|e| e.to_string())?;
+                    Ok(crate::io::writer::SessionStream { data, origin_s, name })
                 })
                 .collect();
-            let res = crate::io::writer::write_session(&path, &streams, &annotations)
-                .map_err(|e| e.to_string());
+            let res = streams.and_then(|streams| {
+                crate::io::writer::write_session(&path, &streams, &annotations)
+                    .map_err(|e| e.to_string())
+            });
             let _ = tx.send(res);
         });
         self.save_error = None;

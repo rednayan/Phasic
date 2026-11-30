@@ -174,7 +174,7 @@ fn process_inner(
         edits.preprocess.resample_hz,
         edits.preprocess.normalize,
         proj.as_deref(),
-    );
+    ).map_err(|e| e.to_string())?;
     let out = output_path(root, layout, rec, pipeline);
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
