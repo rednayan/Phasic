@@ -27,9 +27,10 @@ fn check_uniform_len(data: &ExportData) -> Result<usize> {
 /// Write `data` + `annotations` to `path`, choosing the format by extension.
 pub fn write(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-        Some("bdf") => write_bdf(path, data, annotations),
-        Some("xdf") => write_xdf(path, data, annotations),
-        _ => bail!("unsupported save extension (use .bdf or .xdf)"),
+        Some("bdf")  => write_bdf(path, data, annotations),
+        Some("xdf")  => write_xdf(path, data, annotations),
+        Some("vhdr") => crate::io::brainvision::write(path, data, annotations),
+        _ => bail!("unsupported save extension (use .bdf, .xdf, or .vhdr)"),
     }
 }
 

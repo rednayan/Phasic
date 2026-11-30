@@ -6,7 +6,7 @@ description: What saving produces, the order processing is applied in, and what 
 # Export
 
 ```
-Writes:     .bdf (BDF+C, 24-bit) and .xdf
+Writes:     .bdf (BDF+C, 24-bit), .xdf (float32), and .vhdr (BrainVision IEEE_FLOAT_32 + .eeg + .vmrk)
 Requires:   (no feature flag)
 Applies to: all channel kinds
 ```
@@ -39,13 +39,13 @@ cleaned channels.
 
 ## Choosing a format
 
-| | BDF | XDF |
-|---|---|---|
-| Numeric fidelity | quantised to a 24-bit grid | **stored verbatim as 32-bit float** |
-| Per-channel sample rates | flattened to one rate | **preserved per stream** |
-| Stream metadata | lost | preserved |
-| Annotations | written to the annotation channel | written as a marker stream |
-| Read by other tools | very widely | LSL ecosystem tools |
+| | BDF | XDF | BrainVision (`.vhdr`) |
+|---|---|---|---|
+| Numeric fidelity | quantised to a 24-bit grid | **stored verbatim as 32-bit float** | **stored verbatim as 32-bit float** |
+| Per-channel sample rates | flattened to one rate | **preserved per stream** | single recording rate |
+| Stream metadata | lost | preserved | channel names, units & start time |
+| Annotations | written to the annotation channel | written as a marker stream | written to companion `.vmrk` |
+| Read by other tools | very widely | LSL ecosystem tools | very widely (MNE, EEGLAB, FieldTrip, BIDS) |
 
 **For a recording that came from XDF or a live session, export to XDF.** BDF quantises onto a
 digital grid sized to an estimated physical range, and discards the stream metadata that came
@@ -93,9 +93,13 @@ One row per epoch at the grain shown on screen, with times to three decimal plac
 per-class probabilities to six. This is the only CSV Phasic writes, and it cannot be read
 back in.
 
-## Plot image export (PNG)
+## Plot figure export (PNG & SVG)
 
-Click the **Export PNG** button in a plot pane's overlay bar to save the current waveform view
-as a compressed PNG image. Phasic hides the floating overlay buttons for the capture frame,
-crops to the active plot area (including channel labels, scale bar, and time axis), and writes
-the PNG off-thread via a native Save As dialog.
+Use the plot pane's overlay bar to export the current waveform view as a figure:
+
+- **Export PNG** — hides the floating overlay buttons for the capture frame, crops to the
+  active plot area (including channel labels, scale bar, and time axis), and writes a
+  compressed PNG off-thread via Save As.
+- **Export SVG** — renders the visible channels, processed traces, time axis, physical scale
+  bar, and in-window annotations as a clean, light-background vector `<svg>` suitable for
+  publications, slides, and vector editors (Inkscape / Illustrator).

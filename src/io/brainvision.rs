@@ -441,6 +441,135 @@ fn parse_vmrk(text: &str, sfreq: f64) -> (Vec<Annotation>, Option<String>) {
     (anns, start_time)
 }
 
+// ── Writer (.vhdr + .eeg + .vmrk) ─────────────────────────────────────────────
+
+/// Escape commas as `\1` per the BrainVision Core Data Format specification.
+fn bv_escape(s: &str) -> String {
+    s.replace(',', "\\1").replace(['\r', '\n'], " ")
+}
+
+/// Format an ISO-like start timestamp (`"YYYY-MM-DD HH:MM:SS"`) into BrainVision's
+/// 20-digit `YYYYMMDDHHMMSSffffff` form, returning an empty string if unparseable.
+fn bv_start_date(start: Option<&str>) -> String {
+    let Some(s) = start else { return String::new() };
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 14 {
+        format!("{}000000", &digits[..14])
+    } else {
+        String::new()
+    }
+}
+
+/// Write `data` + `annotations` as a BrainVision Core Data Format 1.0 trio
+/// (`.vhdr` header, `.eeg` `IEEE_FLOAT_32` multiplexed binary payload, and `.vmrk`
+/// marker file) next to `vhdr_path`.
+pub fn write(vhdr_path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let n_ch = data.channels.len();
+    if n_ch == 0 {
+        bail!("nothing to write (no channels)");
+    }
+    if !(data.sfreq.is_finite() && data.sfreq > 0.0) {
+        bail!("invalid sample rate for BrainVision export: {}", data.sfreq);
+    }
+    let expected = data.channels[0].samples.len();
+    for ch in &data.channels[1..] {
+        if ch.samples.len() != expected {
+            bail!(
+                "ragged channels on export: '{}' has {} samples, expected {} (from '{}')",
+                ch.name, ch.samples.len(), expected, data.channels[0].name,
+            );
+        }
+    }
+    let n_samples = data.n_samples.min(expected);
+
+    let eeg_path = vhdr_path.with_extension("eeg");
+    let vmrk_path = vhdr_path.with_extension("vmrk");
+    let eeg_name = eeg_path.file_name().and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid BrainVision .eeg path"))?;
+    let vmrk_name = vmrk_path.file_name().and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid BrainVision .vmrk path"))?;
+
+    // 1. Binary `.eeg` — MULTIPLEXED IEEE_FLOAT_32 little-endian (lossless f32).
+    {
+        let f = File::create(&eeg_path)
+            .with_context(|| format!("creating {}", eeg_path.display()))?;
+        let mut w = BufWriter::new(f);
+        for i in 0..n_samples {
+            for ch in &data.channels {
+                w.write_all(&ch.samples[i].to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+    }
+
+    // 2. Header `.vhdr`.
+    {
+        let f = File::create(vhdr_path)
+            .with_context(|| format!("creating {}", vhdr_path.display()))?;
+        let mut w = BufWriter::new(f);
+        let interval_us = 1_000_000.0 / data.sfreq as f64;
+        writeln!(w, "Brain Vision Data Exchange Header File Version 1.0")?;
+        writeln!(w, "; Exported by Phasic")?;
+        writeln!(w)?;
+        writeln!(w, "[Common Infos]")?;
+        writeln!(w, "Codepage=UTF-8")?;
+        writeln!(w, "DataFile={eeg_name}")?;
+        writeln!(w, "MarkerFile={vmrk_name}")?;
+        writeln!(w, "DataFormat=BINARY")?;
+        writeln!(w, "DataOrientation=MULTIPLEXED")?;
+        writeln!(w, "NumberOfChannels={n_ch}")?;
+        writeln!(w, "SamplingInterval={interval_us:.6}")?;
+        writeln!(w)?;
+        writeln!(w, "[Binary Infos]")?;
+        writeln!(w, "BinaryFormat=IEEE_FLOAT_32")?;
+        writeln!(w)?;
+        writeln!(w, "[Channel Infos]")?;
+        writeln!(w, "; Each entry: Ch<Channel number>=<Name>,<Reference channel name>,<Resolution in \"Unit\">,<Unit>")?;
+        for (i, ch) in data.channels.iter().enumerate() {
+            let name = bv_escape(&ch.name);
+            let unit = if ch.unit.trim().is_empty() { "µV" } else { ch.unit.trim() };
+            writeln!(w, "Ch{}={},,1,{}", i + 1, name, bv_escape(unit))?;
+        }
+        w.flush()?;
+    }
+
+    // 3. Markers `.vmrk`.
+    {
+        let f = File::create(&vmrk_path)
+            .with_context(|| format!("creating {}", vmrk_path.display()))?;
+        let mut w = BufWriter::new(f);
+        writeln!(w, "Brain Vision Data Exchange Marker File, Version 1.0")?;
+        writeln!(w)?;
+        writeln!(w, "[Common Infos]")?;
+        writeln!(w, "Codepage=UTF-8")?;
+        writeln!(w, "DataFile={eeg_name}")?;
+        writeln!(w)?;
+        writeln!(w, "[Marker Infos]")?;
+        writeln!(w, "; Each entry: Mk<Marker number>=<Type>,<Description>,<Position in data points>,<Size in data points>,<Channel number (0 = marker is related to all channels)>")?;
+        let date = bv_start_date(data.start.as_deref());
+        if date.is_empty() {
+            writeln!(w, "Mk1=New Segment,,1,1,0")?;
+        } else {
+            writeln!(w, "Mk1=New Segment,,1,1,0,{date}")?;
+        }
+        let sf = data.sfreq as f64;
+        for (idx, a) in annotations.iter().enumerate() {
+            let pos = (a.onset_s.max(0.0) * sf).round() as usize + 1;
+            let size = (a.duration_s.max(0.0) * sf).round().max(1.0) as usize;
+            let (ty, desc) = match a.text.split_once(": ") {
+                Some((t, d)) if !t.is_empty() => (t, d),
+                _ => ("Comment", a.text.as_str()),
+            };
+            writeln!(w, "Mk{}={},{},{},{},0", idx + 2, bv_escape(ty), bv_escape(desc), pos, size)?;
+        }
+        w.flush()?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +672,58 @@ Ch2=O2,,2.0,µV
         assert_eq!(raw[1], vec![20.0, 22.0, 24.0]);
         let cache = r.decode_view_fast(0.0, 1.0, 200, None);
         assert_eq!(cache.n_channels, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_and_read_round_trip() {
+        let dir = tmp_dir("roundtrip");
+        let vhdr = dir.join("out.vhdr");
+
+        let data = ExportData {
+            channels: vec![
+                ExportChannel {
+                    name: "Fp1".into(),
+                    unit: "µV".into(),
+                    kind: crate::signal::ChannelKind::Eeg,
+                    samples: vec![1.5, -2.25, 3.75, 0.0],
+                    bdf: None,
+                },
+                ExportChannel {
+                    name: "Ch,2".into(),
+                    unit: "mV".into(),
+                    kind: crate::signal::ChannelKind::Ecg,
+                    samples: vec![0.1, 0.2, 0.3, 0.4],
+                    bdf: None,
+                },
+            ],
+            sfreq: 200.0,
+            n_samples: 4,
+            samples_per_record: 200,
+            record_duration_s: 1.0,
+            start: Some("2026-11-30 13:00:00".into()),
+        };
+        let anns = vec![
+            Annotation { onset_s: 0.01, duration_s: 0.0, text: "Stimulus: S 1".into() },
+            Annotation { onset_s: 0.015, duration_s: 0.01, text: "Blink, eye".into() },
+        ];
+
+        write(&vhdr, &data, &anns).unwrap();
+        let r = BrainVisionReader::open(&vhdr).unwrap();
+        assert!((r.sfreq() - 200.0).abs() < 1e-3);
+        assert_eq!(r.n_samples(), 4);
+        assert_eq!(r.channel_names(), &["Fp1", "Ch,2"]);
+        assert_eq!(r.start_time().as_deref(), Some("2026-11-30 13:00:00"));
+        let raw = r.read_raw(0, 4);
+        assert_eq!(raw[0], vec![1.5, -2.25, 3.75, 0.0]);
+        // `mV` in the header is converted to µV on read (×1000).
+        assert_eq!(raw[1], vec![100.0, 200.0, 300.0, 400.0]);
+        let back_anns = r.annotations();
+        assert_eq!(back_anns.len(), 2);
+        assert_eq!(back_anns[0].text, "Stimulus: S 1");
+        assert!((back_anns[0].onset_s - 0.01).abs() < 1e-6);
+        assert_eq!(back_anns[1].text, "Comment: Blink, eye");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1861,6 +1861,58 @@ fn render_pane(
                 *export_png = Some((body, stem));
                 hit = true;
             }
+            if ui::paneoverlay::tool(ui, "SVG", "Export visible plot as vector SVG").clicked() {
+                if let Some(cache) = view.cache.as_deref() {
+                    let stem = doc.file_name.as_deref()
+                        .and_then(|n| std::path::Path::new(n).file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("phasic")
+                        .to_string();
+                    let title = doc.file_name.clone().unwrap_or_else(|| "Phasic".into());
+                    let start = view.ch_scroll.min(cache.n_channels);
+                    let end = (start + N_VISIBLE).min(cache.n_channels);
+                    let base_row = (row_height_uv / view.amplitude.max(1e-6)).max(1e-6);
+                    let channels: Vec<crate::io::svg_export::SvgChannel> = (start..end)
+                        .filter_map(|ci| {
+                            let samples = cache.trace(ci)?.to_vec();
+                            let name = cache.channel_names.get(ci)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Ch{}", ci + 1));
+                            let unit = doc.ch_meta.get(ci)
+                                .map(|m| m.unit.clone())
+                                .unwrap_or_else(|| "µV".into());
+                            let gain = doc.ch_gain.get(ci).copied().unwrap_or(1.0).max(1e-6);
+                            Some(crate::io::svg_export::SvgChannel {
+                                name,
+                                unit,
+                                samples,
+                                row_height: base_row / gain,
+                            })
+                        })
+                        .collect();
+                    let spec = crate::io::svg_export::SvgPlotSpec {
+                        title,
+                        x0: view.view_x0,
+                        width_s: view.view_width,
+                        timestamps: cache.timestamps.clone(),
+                        valid: cache.valid.clone(),
+                        channels,
+                        annotations: doc.edits.annotations_io(),
+                    };
+                    std::thread::spawn(move || {
+                        let svg = crate::io::svg_export::render_svg(&spec);
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Export plot as SVG")
+                            .set_file_name(format!("{stem}.svg"))
+                            .add_filter("SVG vector image", &["svg"])
+                            .save_file()
+                        {
+                            let _ = std::fs::write(&path, svg);
+                        }
+                    });
+                }
+                hit = true;
+            }
             hit
         });
     }

@@ -14,7 +14,7 @@ workflow around them.
 | [EDF](bdf-edf.md) (16-bit) | yes | **no** | upsampled to a master grid | EDF+ annotations, read only |
 | [BDF](bdf-edf.md) (24-bit) | yes | yes | upsampled to a master grid | BDF+ annotations, read and write |
 | [XDF](xdf.md) 1.0 | yes | yes | **native — each stream keeps its own** | marker streams |
-| BrainVision (`.vhdr`/`.eeg`/`.vmrk`) | yes (binary `INT_16`, `UINT_16`, `IEEE_FLOAT_32`; multiplexed & vectorized) | **no** | single recording rate | `.vmrk` markers, read only |
+| BrainVision (`.vhdr`/`.eeg`/`.vmrk`) | yes (`INT_16`, `UINT_16`, `IEEE_FLOAT_32`; multiplexed & vectorized) | yes (`IEEE_FLOAT_32` multiplexed) | single recording rate | `.vmrk` markers, read and write |
 | [BIDS](bids.md) | metadata, plus EDF/BDF/BrainVision recordings | no | — | `events.tsv` |
 
 **There is no CSV import or export of signal data.** The only CSV Phasic writes is a
@@ -37,15 +37,15 @@ streams and cannot become a single document, so it opens a stream picker rather 
 
 ## Saving
 
-Saving dispatches on the extension you choose, and accepts only two:
+Saving dispatches on the extension you choose, and accepts three:
 
 ```
-unsupported save extension (use .bdf or .xdf)
+unsupported save extension (use .bdf, .xdf, or .vhdr)
 ```
 
 **EDF is read-only.** A recording opened from `.edf` cannot be saved back as `.edf`; save it
-as BDF or XDF instead. See [Export](export.md) for what each choice preserves and what it
-costs.
+as BDF, XDF, or BrainVision instead. See [Export](export.md) for what each choice preserves and
+what it costs.
 
 ## The rate difference between BDF/EDF and XDF
 

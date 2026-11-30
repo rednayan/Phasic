@@ -8,8 +8,8 @@ A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace f
 
 ## Highlights
 
-- **Formats:** Native read & lossless write for **EDF/EDF+**, **BDF/BDF+**, and **XDF 1.0** (multi-stream sessions on a shared clock), read support for **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing.
-- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace renderer with smooth pan/zoom, linked multi-stream panes, phosphor trail mode, spike-resistant log-space auto-scaling, and clean overlay-free **PNG plot export**.
+- **Formats:** Native read & lossless write for **BDF/BDF+**, **EDF/EDF+** (read), **XDF 1.0** (multi-stream sessions on a shared clock), and **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing.
+- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace renderer with smooth pan/zoom, linked multi-stream panes, phosphor trail mode, spike-resistant log-space auto-scaling, and **PNG & vector SVG** plot export.
 - **Signal processing & analysis:** Re-referencing & montages (CAR, bipolar, 10–20 presets), causal/zero-phase IIR filters & mains notch, Welch PSD spectrum, spectrogram, 2D & 3D scalp topomaps, ERP averaging, FastICA, bad-channel detection & spherical spline interpolation, offline & live ASR, and reusable batch recipes.
 - **Live LSL streaming (built-in):** Pure-Rust Lab Streaming Layer ingest via [`labstream`](https://crates.io/crates/labstream) (`SHM` / `UDP` / `TCP`, dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, optional `enc/1` transport encryption, and built-in `doctor` network diagnostics), with explicit **Record / Stop** XDF capture.
 - **Optional model inference (`--features onnx`):** Run pretrained ONNX biosignal models with a licence-clean on-device model installer ("Get models") — no restricted model weights are ever bundled.

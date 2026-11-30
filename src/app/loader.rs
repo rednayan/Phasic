@@ -463,9 +463,10 @@ impl super::App {
         // tool that demands it is still one dropdown away.
         let (fmt_label, ext) = match source.format() {
             "XDF" | "LIVE" => ("XDF", "xdf"),
+            "BrainVision"  => ("BrainVision", "vhdr"),
             _              => ("BDF", "bdf"),
         };
-        let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf")]
+        let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf"), ("BrainVision", "vhdr")]
             .into_iter().filter(|(_, e)| *e != ext).collect();
         // Propose the source's name but with the export extension (an EDF source
         // saves as `.bdf`, so its `.edf` name must not be offered verbatim — the

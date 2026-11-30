@@ -11,6 +11,7 @@ pub mod bake;
 pub mod audio;
 pub mod bids;
 pub mod brainvision;
+pub mod svg_export;
 #[cfg(feature = "dev-profiler")]
 pub mod corpus;
 pub mod lsl;
