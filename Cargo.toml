@@ -138,6 +138,10 @@ ort = { version = "=2.0.0-rc.12", optional = true }
 [dev-dependencies]
 criterion = "0.5"
 
+# Embeds the Explorer .ico and file metadata into `phasic.exe` on Windows builds.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 # Runs a model end to end outside the app, so it needs the inference feature to exist at all.
 [[example]]
 name = "sleepfm_run"

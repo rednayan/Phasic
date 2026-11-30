@@ -2,6 +2,10 @@
 //! benchable/testable); `main` only handles process entry: the dev `gen-corpus`
 //! subcommand and launching the GUI.
 
+// Hide the console window on Windows release builds (double-clicking `phasic.exe`
+// launches straight into the GUI); debug builds keep it for logs/panics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(feature = "dev-profiler")]
 #[global_allocator]
 static ALLOC: phasic::profiler::CountingAlloc = phasic::profiler::CountingAlloc;
