@@ -49,7 +49,7 @@
 
         <ProgId Id="Phasic.Biosignal.1"
                 Description="Phasic Biosignal Recording"
-                Icon="PhasicIcon">
+                Icon="PhasicExe">
           <Extension Id="bdf">
             <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
           </Extension>
