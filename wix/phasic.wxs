@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Phasic"
+           Manufacturer="Phasic Contributors"
+           Version="$(var.Version)"
+           UpgradeCode="138DEE48-2A4B-42A5-BCDB-E4E3790B1AE0"
+           Scope="perMachine"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PhasicIcon" SourceFile="assets/icons/phasic.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PhasicIcon" />
+    <Property Id="ARPHELPLINK" Value="https://rednayan.github.io/Phasic/" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/rednayan/Phasic" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="wix/LICENSE.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <Feature Id="MainFeature" Title="Phasic" Level="1">
+      <ComponentGroupRef Id="AppComponents" />
+    </Feature>
+
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Phasic" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="PhasicExe" Source="$(var.BinPath)" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="Phasic"
+                    Description="GPU-accelerated biosignal viewer, editor &amp; live LSL workspace"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="PhasicIcon"
+                    Advertise="yes" />
+        </File>
+
+        <ProgId Id="Phasic.Biosignal.1"
+                Description="Phasic Biosignal Recording"
+                Icon="PhasicIcon">
+          <Extension Id="bdf">
+            <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
+          </Extension>
+          <Extension Id="edf">
+            <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
+          </Extension>
+          <Extension Id="xdf">
+            <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
+          </Extension>
+          <Extension Id="vhdr">
+            <Verb Id="open" Command="Open with Phasic" TargetFile="PhasicExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+      </Component>
+
+      <Component Id="LicenseFile" Guid="*">
+        <File Id="LicenseTxt" Source="LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="NoticeFile" Guid="*">
+        <File Id="NoticeTxt" Source="NOTICE" KeyPath="yes" />
+      </Component>
+      <Component Id="FontLicenseFile" Guid="*">
+        <File Id="FontLicenseTxt" Source="assets/fonts/OFL.txt" Name="OFL-IBM-Plex.txt" KeyPath="yes" />
+      </Component>
+
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>

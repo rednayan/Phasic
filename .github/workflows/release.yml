@@ -74,6 +74,12 @@ jobs:
           bash scripts/check_release.sh dist/phasic
           tar -czf "${{ matrix.archive }}" -C dist phasic
 
+      - name: Build macOS .dmg installer
+        if: runner.os == 'macOS'
+        run: |
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          bash scripts/package_macos_dmg.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$VER" phasic-macos-aarch64.dmg
+
       - name: Stage and verify bundle (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -85,10 +91,39 @@ jobs:
           bash scripts/check_release.sh dist/phasic
           7z a "${{ matrix.archive }}" ./dist/phasic
 
+      - name: Build Windows .msi installer (WiX v5)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.*
+          $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wix extension add -g WixToolset.UI.wixext
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          & $wix build wix/phasic.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d "Version=$ver" `
+            -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            -out phasic-windows-x86_64.msi
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
+
+      - name: Upload macOS .dmg artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-macos-aarch64.dmg
+          path: phasic-macos-aarch64.dmg
+
+      - name: Upload Windows .msi artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-windows-x86_64.msi
+          path: phasic-windows-x86_64.msi
 
   publish:
     needs: build

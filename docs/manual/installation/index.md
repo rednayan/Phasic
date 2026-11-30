@@ -5,12 +5,26 @@ description: Platforms, requirements, and the shortest path to a running build.
 
 # Installation
 
-Phasic is built from source with Cargo. A default build needs **no system packages, no C++
+## Prebuilt releases
+
+Download the latest release from [GitHub Releases](https://github.com/rednayan/Phasic/releases/latest) (all builds include pure-Rust LSL live streaming by default):
+
+| Platform | Package | Notes |
+|---|---|---|
+| **Windows (x86_64)** | `phasic-windows-x86_64.msi` *(installer)* or `phasic-windows-x86_64.zip` *(portable)* | The `.msi` installs to `Program Files\Phasic`, adds a Start Menu shortcut, and registers `.bdf`, `.edf`, `.xdf`, and `.vhdr` file associations. |
+| **macOS (Apple Silicon)** | `phasic-macos-aarch64.dmg` *(app bundle)* or `phasic-macos-aarch64.tar.gz` *(CLI binary)* | Open the `.dmg` and drag **Phasic.app** to **Applications**. *(Unsigned build: on first launch, right-click → Open or allow in System Settings → Privacy & Security.)* |
+| **Linux (x86_64)** | `phasic-linux-x86_64.tar.gz` | Extract and run `./phasic`. |
+
+Verify downloads against the accompanying `SHA256SUMS.txt`.
+
+## Building from source
+
+Phasic can also be built from source with Cargo. A default build needs **no system packages, no C++
 toolchain, no CMake and no network access beyond crates.io** — `git clone` followed by
 `cargo build` is the whole procedure.
 
 ```sh
-git clone <repository-url> && cd phasic
+git clone https://github.com/rednayan/Phasic.git && cd Phasic
 cargo run --release
 ```
 
