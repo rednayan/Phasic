@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Phasic
+GenericName=Biosignal Viewer & LSL Workspace
+Comment=GPU-accelerated biosignal viewer, editor & live LSL acquisition workspace
+Exec=phasic %F
+Icon=phasic
+Terminal=false
+Categories=Science;Education;DataVisualization;
+Keywords=EEG;EDF;BDF;XDF;BrainVision;BIDS;LSL;Biosignal;Neuroscience;
+MimeType=application/x-phasic-bdf;application/x-phasic-edf;application/x-phasic-xdf;application/x-phasic-brainvision;
+StartupWMClass=phasic

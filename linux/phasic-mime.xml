@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-phasic-bdf">
+    <comment>BioSemi Data Format (BDF) Recording</comment>
+    <glob pattern="*.bdf"/>
+  </mime-type>
+  <mime-type type="application/x-phasic-edf">
+    <comment>European Data Format (EDF) Recording</comment>
+    <glob pattern="*.edf"/>
+  </mime-type>
+  <mime-type type="application/x-phasic-xdf">
+    <comment>Extensible Data Format (XDF) Session</comment>
+    <glob pattern="*.xdf"/>
+  </mime-type>
+  <mime-type type="application/x-phasic-brainvision">
+    <comment>BrainVision Recording Header</comment>
+    <glob pattern="*.vhdr"/>
+  </mime-type>
+</mime-info>

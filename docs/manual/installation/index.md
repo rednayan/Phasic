@@ -13,7 +13,7 @@ Download the latest release from [GitHub Releases](https://github.com/rednayan/P
 |---|---|---|
 | **Windows (x86_64)** | `phasic-windows-x86_64.msi` *(installer)* or `phasic-windows-x86_64.zip` *(portable)* | The `.msi` installs to `Program Files\Phasic`, adds a Start Menu shortcut, and registers `.bdf`, `.edf`, `.xdf`, and `.vhdr` file associations. |
 | **macOS (Apple Silicon)** | `phasic-macos-aarch64.dmg` *(app bundle)* or `phasic-macos-aarch64.tar.gz` *(CLI binary)* | Open the `.dmg` and drag **Phasic.app** to **Applications**. *(Unsigned build: on first launch, right-click → Open or allow in System Settings → Privacy & Security.)* |
-| **Linux (x86_64)** | `phasic-linux-x86_64.tar.gz` | Extract and run `./phasic`. |
+| **Linux (x86_64)** | `phasic-linux-x86_64.deb` *(Debian/Ubuntu)*, `phasic-linux-x86_64.AppImage` *(universal)*, or `phasic-linux-x86_64.tar.gz` *(tarball)* | Install the `.deb` with `sudo apt install ./phasic-linux-x86_64.deb` (adds app launcher entry, icon, and `.bdf`/`.edf`/`.xdf`/`.vhdr` MIME associations), or `chmod +x phasic-linux-x86_64.AppImage && ./phasic-linux-x86_64.AppImage`. |
 
 Verify downloads against the accompanying `SHA256SUMS.txt`.
 

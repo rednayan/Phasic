@@ -74,6 +74,15 @@ jobs:
           bash scripts/check_release.sh dist/phasic
           tar -czf "${{ matrix.archive }}" -C dist phasic
 
+      - name: Build Linux .deb and .AppImage packages
+        if: runner.os == 'Linux'
+        run: |
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          bash scripts/package_linux_deb.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$VER" phasic-linux-x86_64.deb amd64
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          bash scripts/package_linux_appimage.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" phasic-linux-x86_64.AppImage /tmp/appimagetool
+
       - name: Build macOS .dmg installer
         if: runner.os == 'macOS'
         run: |
@@ -110,6 +119,20 @@ jobs:
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
+
+      - name: Upload Linux .deb artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-linux-x86_64.deb
+          path: phasic-linux-x86_64.deb
+
+      - name: Upload Linux .AppImage artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-linux-x86_64.AppImage
+          path: phasic-linux-x86_64.AppImage
 
       - name: Upload macOS .dmg artifact
         if: runner.os == 'macOS'
