@@ -293,3 +293,117 @@ impl Spectrum {
     #[wasm_bindgen(getter)]
     pub fn psd(&self) -> Vec<f64> { self.psd.clone() }
 }
+
+/// Causal streaming IIR filter + spike-resistant log-space auto-scaler for live LSL panes.
+///
+/// Shares the exact `FilterChain`, `FilterState` (with steady-state DC priming),
+/// `spread_p2_p98`, `row_height_from_spreads`, and `step_auto_scale` that Phasic Desktop uses.
+#[wasm_bindgen]
+pub struct LiveProcessor {
+    sfreq:     f32,
+    channels:  usize,
+    chain:     FilterChain,
+    states:    Vec<phasic_core::dsp::FilterState>,
+    committed: Option<f64>,
+    ema:       Option<f64>,
+    scratch:   Vec<f32>,
+    ch_buf:    Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl LiveProcessor {
+    /// Create a live processor for `channels` channels at `sfreq` Hz with a JSON array of
+    /// `FilterSpec` (`[]` for raw / unfiltered).
+    #[wasm_bindgen(constructor)]
+    pub fn new(channels: usize, sfreq: f32, filters_json: &str) -> Result<LiveProcessor, JsError> {
+        let specs: Vec<FilterSpec> = serde_json::from_str(filters_json)
+            .map_err(|e| JsError::new(&format!("filters: {e}")))?;
+        let fs = if sfreq.is_finite() && sfreq > 0.0 { sfreq } else { 250.0 };
+        let chain = FilterChain::design(&specs, fs);
+        let states = (0..channels).map(|_| chain.stream_state()).collect();
+        Ok(LiveProcessor {
+            sfreq: fs,
+            channels,
+            chain,
+            states,
+            committed: None,
+            ema: None,
+            scratch: Vec::new(),
+            ch_buf: Vec::new(),
+        })
+    }
+
+    /// Replace the active filter chain (resets filter states and auto-scale memory).
+    pub fn set_filters(&mut self, filters_json: &str) -> Result<(), JsError> {
+        let specs: Vec<FilterSpec> = serde_json::from_str(filters_json)
+            .map_err(|e| JsError::new(&format!("filters: {e}")))?;
+        self.chain = FilterChain::design(&specs, self.sfreq);
+        self.states = (0..self.channels).map(|_| self.chain.stream_state()).collect();
+        self.committed = None;
+        self.ema = None;
+        Ok(())
+    }
+
+    /// Filter an interleaved block (`n_samples * channels`) in-order through the causal IIR
+    /// cascade, returning the filtered interleaved `f32` block.
+    pub fn process_interleaved(&mut self, samples: &[f32]) -> Vec<f32> {
+        if self.channels == 0 || samples.is_empty() || self.chain.is_empty() {
+            return samples.to_vec();
+        }
+        let n_samples = samples.len() / self.channels;
+        if n_samples == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; n_samples * self.channels];
+        self.ch_buf.resize(n_samples, 0.0);
+        for c in 0..self.channels {
+            for s in 0..n_samples {
+                let v = samples[s * self.channels + c];
+                self.ch_buf[s] = if v.is_finite() { v as f64 } else { 0.0 };
+            }
+            self.states[c].process(&self.chain, &mut self.ch_buf[..n_samples]);
+            for s in 0..n_samples {
+                out[s * self.channels + c] = self.ch_buf[s] as f32;
+            }
+        }
+        out
+    }
+
+    /// Update the spike-resistant log-space auto-scaler from a flat `[ch0..., ch1...]` buffer
+    /// of `n_vis` visible channels (each of length `len_per_ch`) and return the committed
+    /// round-ladder row height.
+    pub fn step_scale(&mut self, flat_vis: &[f32], n_vis: usize, dt: f64) -> f64 {
+        if n_vis == 0 || flat_vis.is_empty() {
+            return self.committed.unwrap_or(100.0);
+        }
+        let len = flat_vis.len() / n_vis;
+        if len < 4 {
+            return self.committed.unwrap_or(100.0);
+        }
+        let mut spreads = Vec::with_capacity(n_vis);
+        for c in 0..n_vis {
+            let slice = &flat_vis[c * len..(c + 1) * len];
+            spreads.push(phasic_core::data::stats::spread_p2_p98(slice, &mut self.scratch));
+        }
+        let Some(fresh) = phasic_core::data::row_height_from_spreads(&spreads) else {
+            return self.committed.unwrap_or(100.0);
+        };
+        let (committed, ema) = phasic_core::data::step_auto_scale(
+            self.committed,
+            self.ema,
+            fresh,
+            dt.clamp(0.01, 2.0),
+            2.5,
+            1.35,
+        );
+        self.committed = Some(committed);
+        self.ema = Some(ema);
+        committed
+    }
+
+    /// Clear auto-scale memory (e.g. when switching channels or pressing Auto).
+    pub fn reset_scale(&mut self) {
+        self.committed = None;
+        self.ema = None;
+    }
+}
