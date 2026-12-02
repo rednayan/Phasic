@@ -14,12 +14,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use phasic::asr::{calibrate_with_metric, process as asr_process, AsrMetric, AsrParams};
+use phasic::asr::{
+    calibrate_with_metric, clean_streaming, process as asr_process, AsrMetric, AsrParams,
+};
 use phasic::bci::{
-    binomial_p_value, cross_validate, BciAlignKind, BciDecoderKind, Echt, EchtConfig,
+    binomial_p_value, cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, Echt, EchtConfig,
+    EuclideanAligner, RiemannProcrustes,
 };
 use phasic::dsp::autoreject::{autoreject, AutorejectConfig};
 use phasic::dsp::multitaper::{multitaper_segmented, MultitaperWeighting};
+use phasic::dsp::normalize::{self, Normalize};
 use phasic::dsp::resample;
 use phasic::dsp::specparam::{self, AperiodicMode, SpecParamConfig};
 use phasic::dsp::spectrum::welch;
@@ -27,9 +31,13 @@ use phasic::dsp::superlet::{superlet_transform, SuperletConfig};
 use phasic::dsp::zapline::{zapline_clean, ZapLineConfig};
 use phasic::dsp::{epoch, FilterChain, FilterKind, FilterSpec};
 use phasic::ica::fastica::{fit as fastica_fit, IcaOpts};
+use phasic::interp::detect::{detect as detect_bad, suggested_bad, DetectInput};
 use phasic::interp::{positions_for, InterpSpec};
 use phasic::io::bdf::BdfReader;
-use phasic::io::SignalSource;
+use phasic::io::writer as io_writer;
+use phasic::io::xdf as io_xdf;
+use phasic::io::{Annotation, ExportChannel, ExportData, SignalSource};
+use phasic::linalg::cov_lwf;
 use phasic::montage::MontageSpec;
 use phasic::signal::{ChannelKind, ChannelMeta};
 
@@ -210,6 +218,9 @@ fn main() -> anyhow::Result<()> {
     let alpha_edf = root.join("test_files/validation/eegmmidb_S001R02_alpha.edf");
     let mi1_edf   = root.join("test_files/validation/eegmmidb_S001R04_mi.edf");
     let mi2_edf   = root.join("test_files/validation/eegmmidb_S001R08_mi2.edf");
+    let s2_mi1    = root.join("test_files/validation/eegmmidb_S002R04_mi.edf");
+    let s2_mi2    = root.join("test_files/validation/eegmmidb_S002R08_mi2.edf");
+    let xdf_path  = root.join("test_files/xdf-multistream.xdf");
 
     let mut report = serde_json::Map::new();
 
@@ -382,6 +393,91 @@ fn main() -> anyhow::Result<()> {
         }
         let echt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // [24] Causal chunked streaming filter (FilterState in ~20 ms / 3-sample chunks)
+        let mut causal_whole = data[oz].clone();
+        let mut st_whole = bp_chain.stream_state();
+        st_whole.process(&bp_chain, &mut causal_whole);
+        let mut causal_chunked = data[oz].clone();
+        let mut st_chunk = bp_chain.stream_state();
+        for chunk in causal_chunked.chunks_mut(3) {
+            st_chunk.process(&bp_chain, chunk);
+        }
+        let causal_chunk_diff = causal_whole.iter().zip(&causal_chunked)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+
+        // [26 & 27] Normalization: Z-score & Robust IQR on Oz (unclamped for exact SciPy/sklearn parity)
+        let mut z_oz: Vec<f32> = data[oz].iter().map(|&v| v as f32).collect();
+        normalize::apply(&mut z_oz, Normalize::ZScore, f32::INFINITY);
+        let mut iqr_oz: Vec<f32> = data[oz].iter().map(|&v| v as f32).collect();
+        normalize::apply(&mut iqr_oz, Normalize::Robust, f32::INFINITY);
+
+        // [28] 4-Criterion Bad-Channel Auto-Detection on real 64-ch EEG + 3 injected faults
+        let c3 = find_channel(&names, &["C3"]).unwrap_or(1);
+        let f4 = find_channel(&names, &["F4"]).unwrap_or(2);
+        let p3 = find_channel(&names, &["P3"]).unwrap_or(3);
+        let det_len = (20.0 * fs) as usize;
+        let mut det_data: Vec<Vec<f64>> = data.iter().map(|ch| {
+            let mut v = ch[..det_len].to_vec();
+            bp_chain.apply_zero_phase(&mut v);
+            v
+        }).collect();
+        // Inject 3 textbook hardware faults on C3 (flat), F4 (railed/popping), P3 (heavy 60 Hz hum)
+        for v in &mut det_data[c3] { *v = 0.0; }
+        for (t, v) in det_data[f4].iter_mut().enumerate() {
+            *v += 5000.0 * ((t as f64) * 0.17).sin();
+        }
+        for (t, v) in det_data[p3].iter_mut().enumerate() {
+            let ph = 2.0 * std::f64::consts::PI * 60.0 * (t as f64) / fs;
+            *v += 600.0 * ph.sin();
+        }
+        let det_metrics = detect_bad(&DetectInput {
+            names: &names,
+            data: &det_data,
+            fs,
+            positions: &positions,
+            line_hz: 60.0,
+        });
+        let bad_found = suggested_bad(&det_metrics);
+        let injected = [c3, f4, p3];
+        let tp_bad = injected.iter().filter(|&&i| bad_found.contains(&i)).count();
+
+        // [21 & 22] Export Round-Trip: write 8 real filtered channels + annotations to BDF & BrainVision (.vhdr)
+        let exp_ch_idx = pick_eeg_channels(&is_eeg, 8);
+        let exp_len = (10.0 * fs) as usize;
+        let exp_channels: Vec<ExportChannel> = exp_ch_idx.iter().map(|&ci| {
+            let mut ch_f = data[ci][..exp_len].to_vec();
+            bp_chain.apply_zero_phase(&mut ch_f);
+            ExportChannel {
+                name: names[ci].clone(),
+                unit: "uV".to_string(),
+                kind: ChannelKind::Eeg,
+                samples: ch_f.into_iter().map(|v| v as f32).collect(),
+                bdf: None,
+            }
+        }).collect();
+        let exp_data = ExportData {
+            channels: exp_channels,
+            sfreq: fs as f32,
+            samples_per_record: fs as usize,
+            record_duration_s: 1.0,
+            start: None,
+            n_samples: exp_len,
+        };
+        let exp_anns = vec![
+            Annotation { onset_s: 2.0, duration_s: 0.5, text: "StimA".into() },
+            Annotation { onset_s: 6.5, duration_s: 0.0, text: "StimB".into() },
+        ];
+        let rt_bdf = std::env::temp_dir().join("phasic_conformance_rt.bdf");
+        let rt_vhdr = std::env::temp_dir().join("phasic_conformance_rt.vhdr");
+        io_writer::write(&rt_bdf, &exp_data, &exp_anns)?;
+        io_writer::write(&rt_vhdr, &exp_data, &exp_anns)?;
+
+        println!("  [21] BDF Export RT     : wrote {} (8 ch × 10 s + 2 markers)", rt_bdf.display());
+        println!("  [22] BrainVision RT    : wrote {} (8 ch × 10 s + 2 markers)", rt_vhdr.display());
+        println!("  [24] Causal Chunked BP : max(chunked − whole) = {causal_chunk_diff:.2e}");
+        println!("  [28] Bad-Ch AutoDetect : caught {tp_bad}/3 injected faults (total flagged = {})", bad_found.len());
+
         println!("\n[Pillar 1–3 & 5a] Real Human Eyes-Closed Alpha — eegmmidb S001R02 ({} ch @ {:.0} Hz)", names.len(), fs);
         println!("  [1]  Band-pass 1–40 Hz : {bp_ms:.1} ms");
         println!("  [2]  Notch 60 Hz Q=30  : {notch_ms:.1} ms");
@@ -409,8 +505,12 @@ fn main() -> anyhow::Result<()> {
             "ch_names": names,
             "ch_pos3": positions,
             "sfreq": fs,
+            "n_samples": data[0].len(),
             "slice_len": slice_len,
+            "raw_oz_slice": &data[oz][..slice_len],
             "bp_oz_slice": &bp_oz[320..320 + slice_len],
+            "causal_bp_oz_slice": &causal_chunked[320..320 + slice_len],
+            "causal_chunk_diff": causal_chunk_diff,
             "notch_oz_slice": &notch_oz[320..320 + slice_len],
             "car_oz_slice": car_oz,
             "csd_oz_slice": csd_oz,
@@ -434,6 +534,13 @@ fn main() -> anyhow::Result<()> {
             "echt_end": echt_end,
             "echt_amp": echt_amp,
             "echt_phase": echt_phase,
+            "norm_zscore_slice": &z_oz[..slice_len],
+            "norm_iqr_slice": &iqr_oz[..slice_len],
+            "bad_detect_tp": tp_bad,
+            "bad_detect_total": bad_found.len(),
+            "rt_bdf_path": rt_bdf.to_string_lossy(),
+            "rt_vhdr_path": rt_vhdr.to_string_lossy(),
+            "rt_ch0_samples": &exp_data.channels[0].samples[..slice_len],
         }));
     }
 
@@ -533,6 +640,18 @@ fn main() -> anyhow::Result<()> {
         let rie_burst_drop = 1.0 - variance(&cl_rie[0][burst_a..burst_b]) / raw_burst_v.max(1e-12);
         let euc_clean_r = pearson_r(&cl_euc[0][256..cal_end - 256], &asr_corrupt[0][256..cal_end - 256]);
         let rie_clean_r = pearson_r(&cl_rie[0][256..cal_end - 256], &asr_corrupt[0][256..cal_end - 256]);
+
+        // [25] Streaming chunked ASR (`clean_streaming`) vs offline batch `asr::process` parity
+        let n_asr_ch = asr_corrupt.len();
+        let n_asr_t  = asr_corrupt[0].len();
+        let cl_stream = clean_streaming(
+            &st_rie, n_asr_ch, n_asr_t, fs_asr, AsrParams::default(),
+            |i0, i1| asr_corrupt.iter().map(|ch| ch[i0..i1].iter().map(|&v| v as f32).collect()).collect(),
+            None,
+        );
+        let cl_stream_0: Vec<f64> = cl_stream[0].iter().map(|&v| v as f64).collect();
+        let asr_stream_vs_batch_r = pearson_r(&cl_stream_0, &cl_rie[0]);
+        println!("  [25] Streaming rASR    : chunked vs batch r = {asr_stream_vs_batch_r:.6}");
 
         // [14] Multi-run P300 Epochs (rc02 + rc03 + rc04 → 60 Target / 300 Standard)
         let p300_specs = [FilterSpec {
@@ -642,6 +761,7 @@ fn main() -> anyhow::Result<()> {
             "asr_euc_clean_r": euc_clean_r,
             "asr_rie_burst_drop": rie_burst_drop,
             "asr_rie_clean_r": rie_clean_r,
+            "asr_stream_vs_batch_r": asr_stream_vs_batch_r,
             "erp_rc02_pz": erp_rc02.channels[pz_pos].mean,
             "erp_rc02_gfp": gfp_rc02,
             "autoreject_repaired": ar_res.repaired_epochs,
@@ -735,6 +855,112 @@ fn main() -> anyhow::Result<()> {
             }
         }
         report.insert("motor_imagery".into(), serde_json::Value::Object(mi_json));
+
+        // [29] Cross-Subject Transfer Learning (Train on S001 → Test on S002): None vs EA vs RPA!
+        if s2_mi1.exists() {
+            let mut s2_trials_act = Vec::new();
+            let mut s2_labels_act = Vec::new();
+            let mut s2_paths = vec![s2_mi1];
+            if s2_mi2.exists() { s2_paths.push(s2_mi2); }
+            for p in &s2_paths {
+                let src = BdfReader::open(p)?;
+                let anns = src.annotations();
+                let (_names, is_eeg_m, data, fs) = load_and_filter(&src, &mi_specs, true);
+                let picked = pick_eeg_channels(&is_eeg_m, 32);
+                let ev_act: Vec<(usize, f64)> = anns.iter().filter_map(|a| {
+                    match a.text.trim() {
+                        "T0" => Some((0, a.onset_s)),
+                        "T1" | "T2" => Some((1, a.onset_s)),
+                        _ => None,
+                    }
+                }).collect();
+                let (ta, la) = slice_epochs(&data, &picked, fs, &ev_act, 0.5, 3.5, 1);
+                s2_trials_act.extend(ta);
+                s2_labels_act.extend(la);
+            }
+            let src_covs: Vec<_> = all_trials_act.iter().filter_map(|tr| cov_lwf(tr)).collect();
+            let tgt_covs: Vec<_> = s2_trials_act.iter().filter_map(|tr| cov_lwf(tr)).collect();
+            let dim = src_covs[0].rows;
+
+            let eval_transfer = |tr_c: &[phasic::linalg::Matrix], te_c: &[phasic::linalg::Matrix], dec: BciDecoderKind| -> f64 {
+                let Some(m) = BciDecoder::fit(dec, tr_c, &all_labels_act) else { return 0.5; };
+                let mut ok0 = 0usize; let mut tot0 = 0usize;
+                let mut ok1 = 0usize; let mut tot1 = 0usize;
+                for (c, &y) in te_c.iter().zip(&s2_labels_act) {
+                    let pred = m.predict(c).unwrap_or(0);
+                    if y == 0 { tot0 += 1; if pred == 0 { ok0 += 1; } }
+                    else      { tot1 += 1; if pred == 1 { ok1 += 1; } }
+                }
+                0.5 * (ok0 as f64 / tot0.max(1) as f64 + ok1 as f64 / tot1.max(1) as f64)
+            };
+
+            // None (raw transfer)
+            let xfer_none_mdm = eval_transfer(&src_covs, &tgt_covs, BciDecoderKind::Mdm);
+            let xfer_none_tsm = eval_transfer(&src_covs, &tgt_covs, BciDecoderKind::TangentSpaceLda);
+
+            // EA (unsupervised per-subject whitening — zero target labels!)
+            let mut ea_s = EuclideanAligner::new(dim, None);
+            for c in &src_covs { let _ = ea_s.update_cov(c); }
+            let mut ea_t = EuclideanAligner::new(dim, None);
+            for c in &tgt_covs { let _ = ea_t.update_cov(c); }
+            let src_ea: Vec<_> = src_covs.iter().filter_map(|c| ea_s.align_cov(c)).collect();
+            let tgt_ea: Vec<_> = tgt_covs.iter().filter_map(|c| ea_t.align_cov(c)).collect();
+            let xfer_ea_mdm = eval_transfer(&src_ea, &tgt_ea, BciDecoderKind::Mdm);
+            let xfer_ea_tsm = eval_transfer(&src_ea, &tgt_ea, BciDecoderKind::TangentSpaceLda);
+
+            // RPA (unsupervised per-subject recentering + dispersion normalization)
+            let rpa_s = RiemannProcrustes::fit(&src_covs, true).expect("rpa src");
+            let rpa_t = RiemannProcrustes::fit(&tgt_covs, true).expect("rpa tgt");
+            let src_rpa: Vec<_> = src_covs.iter().filter_map(|c| rpa_s.transform(c)).collect();
+            let tgt_rpa: Vec<_> = tgt_covs.iter().filter_map(|c| rpa_t.transform(c)).collect();
+            let xfer_rpa_mdm = eval_transfer(&src_rpa, &tgt_rpa, BciDecoderKind::Mdm);
+            let xfer_rpa_tsm = eval_transfer(&src_rpa, &tgt_rpa, BciDecoderKind::TangentSpaceLda);
+
+            println!("\n[29] Cross-Subject Transfer (Train S001 → Test S002, n={})", s2_labels_act.len());
+            println!("    MDM  : None = {:5.1}%  |  EA = {:5.1}%  |  RPA = {:5.1}%",
+                xfer_none_mdm * 100.0, xfer_ea_mdm * 100.0, xfer_rpa_mdm * 100.0);
+            println!("    TSM  : None = {:5.1}%  |  EA = {:5.1}%  |  RPA = {:5.1}%",
+                xfer_none_tsm * 100.0, xfer_ea_tsm * 100.0, xfer_rpa_tsm * 100.0);
+
+            report.insert("cross_subject".into(), serde_json::json!({
+                "n_target": s2_labels_act.len(),
+                "none_mdm": xfer_none_mdm,
+                "none_tsm": xfer_none_tsm,
+                "ea_mdm": xfer_ea_mdm,
+                "ea_tsm": xfer_ea_tsm,
+                "rpa_mdm": xfer_rpa_mdm,
+                "rpa_tsm": xfer_rpa_tsm,
+            }));
+        }
+    }
+
+    // [23] XDF 1.0 Multi-Stream Read Parity (samples + marker timestamps vs pyxdf)
+    if xdf_path.exists() {
+        let infos = io_xdf::scan(&xdf_path)?;
+        let wanted: Vec<_> = infos.iter().map(|s| s.id).collect();
+        let xdf_file = io_xdf::read(&xdf_path, &wanted)?;
+        if let Some(eeg_st) = xdf_file.streams.iter().find(|s| s.stream_type().eq_ignore_ascii_case("EEG"))
+            .or_else(|| xdf_file.streams.first())
+        {
+            let n_take = 512.min(eeg_st.n_samples());
+            let ch_raw = eeg_st.read_raw(0, n_take);
+            let marker_times: Vec<f64> = xdf_file.markers.iter()
+                .map(|m| m.onset_s - eeg_st.time_origin_s())
+                .collect();
+            let marker_texts: Vec<String> = xdf_file.markers.iter().map(|m| m.text.clone()).collect();
+            println!(
+                "\n[23] XDF 1.0 Multi-Stream — {} ({} signal streams, {} markers, EEG ch0 n={})",
+                xdf_path.display(), xdf_file.streams.len(), xdf_file.markers.len(), eeg_st.n_samples()
+            );
+            report.insert("xdf".into(), serde_json::json!({
+                "n_signal_streams": xdf_file.streams.len(),
+                "eeg_sfreq": eeg_st.sfreq(),
+                "eeg_n_samples": eeg_st.n_samples(),
+                "eeg_ch0_slice": &ch_raw[0],
+                "marker_times": marker_times,
+                "marker_texts": marker_texts,
+            }));
+        }
     }
 
     println!("════════════════════════════════════════════════════════════════════════════════");

@@ -16,7 +16,7 @@ python3 scripts/fetch_validation_data.py   # downloads ~30 MB of SHA-256-verifie
 uv run scripts/validate_neuro_suite.py     # runs Rust bench_neuro + Python MNE/pyRiemann/specparam oracles
 ```
 
-## Scorecard (19/19 PASS)
+## Scorecard (30/30 PASS)
 
 | Pillar | Phasic Feature | Real Dataset | Reference Oracle | Phasic | Reference / Target | Notes | Status |
 |---|---|---|---|---|---|---|---|
@@ -39,8 +39,20 @@ uv run scripts/validate_neuro_suite.py     # runs Rust bench_neuro + Python MNE/
 | BCI MI | TSM + Shrinkage LDA (Rest/MI) | `eegmmidb R04+R08` | pyRiemann TS+LDA | `80.0%` | `86.7%` | Δ -6.7% | **PASS** |
 | BCI MI | TSM + Shrinkage LDA (Left/Right) | `eegmmidb R04+R08` | pyRiemann TS+LDA | `73.2%` | `72.8%` | Δ +0.4% | **PASS** |
 | BCI P300 | xDAWN + RG (3-run P300 Oddball) | `erpbci s03 rc02-04` | pyRiemann XdawnCov+TS+LDA | `58.3%` | `58.8%` | Δ -0.5% | **PASS** |
+| I/O | EDF Raw Read Parity (64ch µV) | `eegmmidb R02 Oz` | MNE read_raw_edf | `err 2.84e-14 µV` | `< 1e-3 µV` | n=9760 vs 9760 | **PASS** |
+| I/O | BDF Export → MNE Re-Read RT | `8ch × 10s + markers` | MNE read_raw_bdf | `r = 1.000000` | `r≥0.9999, 2 anns` | max Δ 0.000 µV | **PASS** |
+| I/O | BrainVision Export → MNE RT | `8ch × 10s + markers` | MNE read_raw_brainvision | `r = 1.000000` | `r≥0.9999, 2 anns` | max Δ 1.421e-14 µV | **PASS** |
+| I/O | XDF 1.0 Multi-Stream & Markers | `xdf-multistream.xdf` | pyxdf.load_xdf | `r = 1.000000` | `r≥0.9999, Δt<10ms` | Δx 0.0e+00, Δt 0.00ms | **PASS** |
+| Streaming | Causal Chunked Filter (20ms) | `eegmmidb R02 Oz` | scipy.signal.sosfilt | `r = 1.000000` | `r≥0.9999, Δ<1e-10` | chunk Δ 0.0e+00 | **PASS** |
+| Streaming | Streaming rASR vs Batch rASR | `erpbci s03 (16ch)` | Phasic batch rASR parity | `r = 1.000000` | `r ≥ 0.995` | chunked vs whole-file | **PASS** |
+| Preproc | Z-Score Normalization | `eegmmidb R02 Oz` | scipy.stats.zscore | `err 2.35e-07` | `< 1e-4 (f32)` | r = 1.000000 | **PASS** |
+| Preproc | Robust IQR Normalization | `eegmmidb R02 Oz` | sklearn RobustScaler | `err 1.07e-07` | `< 1e-3 (f32)` | r = 1.000000 | **PASS** |
+| Preproc | Bad-Channel Auto-Detection | `eegmmidb R02 +3 bad` | Flat/Rail/60Hz fault suite | `3/3 caught` | `3/3 caught, ≤6 tot` | total flagged = 3 | **PASS** |
+| Transfer | Cross-Subject EA (S001→S002) | `eegmmidb S001→S002` | pyRiemann EA + TS+LDA | `61.7%` | `63.3%` | raw 66.7%, Δ-1.7% | **PASS** |
+| Transfer | Cross-Subject RPA (S001→S002) | `eegmmidb S001→S002` | pyRiemann RPA + TS+LDA | `63.3%` | `65.0%` | raw 66.7%, Δ-1.7% | **PASS** |
 
 ## Datasets
 
-- **PhysioNet `eegmmidb` (`S001R02`, `S001R04`, `S001R08`):** 64-channel 160 Hz human EEG — eyes-closed resting alpha and motor imagery (Schalk et al., *IEEE TBME* 2004; DOI `10.13026/C28G6P`).
+- **PhysioNet `eegmmidb` (`S001R02`, `S001R04`, `S001R08`, `S002R04`, `S002R08`):** 64-channel 160 Hz human EEG — eyes-closed resting alpha, within-subject motor imagery, and cross-subject transfer (`S001 → S002`) (Schalk et al., *IEEE TBME* 2004; DOI `10.13026/C28G6P`).
 - **PhysioNet `erpbci` (`s03/rc02`, `rc03`, `rc04`):** 64-channel 2048 Hz human P300 speller EEG with native EDF+ stimulus markers and frontal eye blinks (Citi, Poli & Cinel, *IEEE TNSRE* 2010; DOI `10.13026/C2101S`).
+- **Multi-Stream XDF 1.0 (`xdf-multistream.xdf`):** deterministic multi-rate EEG + IMU + string-marker XDF 1.0 recording verified against `pyxdf`.

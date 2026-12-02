@@ -236,10 +236,30 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     let mut w = BufWriter::new(file);
 
     // Per-channel digital encoders (annotation channel uses the default grid).
+    // When `bdf` is `None` (e.g. XDF, BrainVision, or live LSL exported to BDF),
+    // derive a clean symmetric physical range covering the channel's actual samples
+    // so signals larger than ±1.0 are never clipped, and round it to match the
+    // 8-byte ASCII BDF header field exactly.
     let encoders: Vec<(f64, f64, i32, i32)> = (0..n_sig).map(|i| {
-        data.channels[i].bdf
-            .map(|b| (b.phys_min, b.phys_max, b.dig_min, b.dig_max))
-            .unwrap_or((-1.0, 1.0, ANNO_DMIN, ANNO_DMAX))
+        if let Some(b) = data.channels[i].bdf {
+            (b.phys_min, b.phys_max, b.dig_min, b.dig_max)
+        } else {
+            let max_abs = data.channels[i].samples.iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(|v| (v as f64).abs())
+                .fold(0.0f64, f64::max);
+            let bound = if max_abs <= 1e-6 {
+                1.0
+            } else if max_abs >= 0.5 {
+                (max_abs * 1.05).ceil()
+            } else {
+                // Keep small-amplitude channels (e.g. Volts) exact within 8 ASCII chars.
+                let s = format!("{:.5}", max_abs * 1.05);
+                s.parse::<f64>().unwrap_or(1.0).max(1e-5)
+            };
+            (-bound, bound, ANNO_DMIN, ANNO_DMAX)
+        }
     }).collect();
     let units: Vec<&str> = data.channels.iter().map(|c| c.unit.as_str()).collect();
     let names: Vec<&str> = data.channels.iter().map(|c| c.name.as_str()).collect();
@@ -588,6 +608,30 @@ mod tests {
         assert!(write(&px, &data, &[]).unwrap_err().to_string().contains("ragged channels"));
         assert!(write(&pb, &data, &[]).unwrap_err().to_string().contains("ragged channels"));
         let _ = std::fs::remove_file(&px);
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    #[test]
+    fn bdf_export_without_source_encoding_scales_large_signals_without_clipping() {
+        let samples: Vec<f32> = (0..100).map(|i| -95.0 + 1.9 * i as f32).collect();
+        let data = ExportData {
+            channels: vec![ExportChannel {
+                name: "Oz".into(), unit: "uV".into(), kind: ChannelKind::Eeg,
+                samples: samples.clone(), bdf: None,
+            }],
+            sfreq: 100.0,
+            samples_per_record: 100,
+            record_duration_s: 1.0,
+            start: None,
+            n_samples: 100,
+        };
+        let pb = std::env::temp_dir().join(format!("phasic_bdf_autoscale_{}.bdf", std::process::id()));
+        write(&pb, &data, &[]).expect("write bdf");
+        let reader = crate::io::bdf::BdfReader::open(&pb).expect("read back bdf");
+        let got = reader.read_raw(0, 100);
+        for (&a, &b) in samples.iter().zip(&got[0]) {
+            assert!((a - b).abs() < 1e-3, "clipped or mis-scaled: wrote {a}, read {b}");
+        }
         let _ = std::fs::remove_file(&pb);
     }
 }

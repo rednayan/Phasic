@@ -8,6 +8,7 @@
 #   "mne>=1.7",
 #   "pyriemann>=0.6",
 #   "specparam>=2.0.0rc2",
+#   "pyxdf>=1.16",
 # ]
 # ///
 """Phasic 16-Feature Scientific Conformance Validation Suite.
@@ -35,15 +36,22 @@ from pathlib import Path
 
 import mne
 import numpy as np
+import pyxdf
 from pyriemann.classification import MDM
 from pyriemann.estimation import Covariances, XdawnCovariances
 from pyriemann.tangentspace import TangentSpace
-from scipy.signal import butter, filtfilt, hilbert, iirnotch, resample_poly, sosfilt, sosfiltfilt, welch
+try:
+    from pyriemann.geometry.mean import mean_riemann
+except ImportError:
+    from pyriemann.utils.mean import mean_riemann
+from scipy.linalg import inv, sqrtm
+from scipy.signal import butter, filtfilt, hilbert, iirnotch, resample_poly, sosfilt, sosfiltfilt, sosfilt_zi, welch
 from sklearn.decomposition import FastICA
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.metrics import accuracy_score, balanced_accuracy_score
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import RobustScaler
 from specparam import SpectralModel
 
 mne.set_log_level("ERROR")
@@ -57,6 +65,9 @@ P300_RUNS = [
 ALPHA_EDF = ROOT / "test_files/validation/eegmmidb_S001R02_alpha.edf"
 MI1_EDF = ROOT / "test_files/validation/eegmmidb_S001R04_mi.edf"
 MI2_EDF = ROOT / "test_files/validation/eegmmidb_S001R08_mi2.edf"
+S2_MI1_EDF = ROOT / "test_files/validation/eegmmidb_S002R04_mi.edf"
+S2_MI2_EDF = ROOT / "test_files/validation/eegmmidb_S002R08_mi2.edf"
+XDF_PATH = ROOT / "test_files/xdf-multistream.xdf"
 
 
 def clean_name(s: str) -> str:
@@ -490,6 +501,180 @@ def run_all_checks(ph: dict) -> list[CheckResult]:
         f"Δ {(ph_p3_xd - ref_p3_xd)*100:+.1f}%", abs(ph_p3_xd - ref_p3_xd) <= 0.10
     ))
 
+    # ── Pillar 6: File I/O, Export Round-Trips & XDF 1.0 Parity ──────────────
+    # [20] Raw EDF Read Parity (exact µV scaling, sfreq, length vs MNE)
+    ph_raw_oz = np.asarray(da["raw_oz_slice"], dtype=np.float64)
+    ref_raw_oz = data_a[oz, :sl]
+    raw_err = float(np.max(np.abs(ph_raw_oz - ref_raw_oz)))
+    results.append(CheckResult(
+        "I/O", "EDF Raw Read Parity (64ch µV)", "eegmmidb R02 Oz",
+        "MNE read_raw_edf", f"err {raw_err:.2e} µV", "< 1e-3 µV",
+        f"n={da['n_samples']} vs {data_a.shape[1]}",
+        raw_err < 1e-3 and int(da["n_samples"]) == data_a.shape[1] and abs(float(da["sfreq"]) - fs_a) < 1e-6
+    ))
+
+    # [21] BDF Export → MNE Re-Read Round-Trip (samples + annotations)
+    rt_bdf = Path(da["rt_bdf_path"])
+    ref_rt_bdf = mne.io.read_raw_bdf(str(rt_bdf), preload=True, verbose=False)
+    rt_ch0_ph = np.asarray(da["rt_ch0_samples"], dtype=np.float64)
+    rt_ch0_mne = ref_rt_bdf.get_data(picks=[0])[0][:sl] * 1e6
+    r_bdf_rt = pearson_r(rt_ch0_ph, rt_ch0_mne)
+    bdf_ann_descs = list(ref_rt_bdf.annotations.description)
+    bdf_ann_ok = ("StimA" in bdf_ann_descs and "StimB" in bdf_ann_descs)
+    results.append(CheckResult(
+        "I/O", "BDF Export → MNE Re-Read RT", "8ch × 10s + markers",
+        "MNE read_raw_bdf", f"r = {r_bdf_rt:.6f}", "r≥0.9999, 2 anns",
+        f"max Δ {np.max(np.abs(rt_ch0_ph - rt_ch0_mne)):.3f} µV",
+        r_bdf_rt >= 0.9999 and bdf_ann_ok
+    ))
+
+    # [22] BrainVision (.vhdr) Export → MNE Re-Read Round-Trip (samples + annotations)
+    rt_vhdr = Path(da["rt_vhdr_path"])
+    ref_rt_bv = mne.io.read_raw_brainvision(str(rt_vhdr), preload=True, verbose=False)
+    rt_bv_mne = ref_rt_bv.get_data(picks=[0])[0][:sl] * 1e6
+    r_bv_rt = pearson_r(rt_ch0_ph, rt_bv_mne)
+    bv_ann_ok = any("StimA" in d for d in ref_rt_bv.annotations.description) and any("StimB" in d for d in ref_rt_bv.annotations.description)
+    results.append(CheckResult(
+        "I/O", "BrainVision Export → MNE RT", "8ch × 10s + markers",
+        "MNE read_raw_brainvision", f"r = {r_bv_rt:.6f}", "r≥0.9999, 2 anns",
+        f"max Δ {np.max(np.abs(rt_ch0_ph - rt_bv_mne)):.3e} µV",
+        r_bv_rt >= 0.9999 and bv_ann_ok
+    ))
+
+    # [23] XDF 1.0 Multi-Stream Read Parity vs official pyxdf
+    if "xdf" in ph and XDF_PATH.exists():
+        xd_ph = ph["xdf"]
+        streams, _ = pyxdf.load_xdf(str(XDF_PATH))
+        eeg_s = next(s for s in streams if s["info"]["type"][0].lower() == "eeg")
+        mrk_s = next((s for s in streams if s["info"]["type"][0].lower() == "markers"), None)
+        ph_x = np.asarray(xd_ph["eeg_ch0_slice"], dtype=np.float64)
+        ref_x = np.asarray(eeg_s["time_series"][:len(ph_x), 0], dtype=np.float64)
+        xdf_err = float(np.max(np.abs(ph_x - ref_x)))
+        r_xdf = pearson_r(ph_x, ref_x)
+        mrk_ok = True
+        mrk_dt = 0.0
+        if mrk_s is not None and len(mrk_s["time_stamps"]) == len(xd_ph["marker_times"]):
+            t0_eeg = float(eeg_s["time_stamps"][0])
+            ref_mt = np.asarray(mrk_s["time_stamps"], dtype=np.float64) - t0_eeg
+            ph_mt = np.asarray(xd_ph["marker_times"], dtype=np.float64)
+            mrk_dt = float(np.max(np.abs(ph_mt - ref_mt)))
+            mrk_ok = mrk_dt < 0.01
+        results.append(CheckResult(
+            "I/O", "XDF 1.0 Multi-Stream & Markers", "xdf-multistream.xdf",
+            "pyxdf.load_xdf", f"r = {r_xdf:.6f}", "r≥0.9999, Δt<10ms",
+            f"Δx {xdf_err:.1e}, Δt {mrk_dt*1e3:.2f}ms",
+            r_xdf >= 0.9999 and xdf_err < 1e-4 and mrk_ok
+        ))
+
+    # ── Pillar 7: Live / Streaming Causal Parity ─────────────────────────────
+    # [24] Causal Chunked Filter (FilterState 20 ms chunks) vs scipy.signal.sosfilt
+    zi_hp = sosfilt_zi(sos_hp) * data_a[oz, 0]
+    hp_c, _ = sosfilt(sos_hp, data_a[oz], zi=zi_hp)
+    zi_lp = sosfilt_zi(sos_lp) * hp_c[0]
+    ref_causal, _ = sosfilt(sos_lp, hp_c, zi=zi_lp)
+    ref_causal_sl = ref_causal[320:320 + sl]
+    ph_causal_sl = np.asarray(da["causal_bp_oz_slice"], dtype=np.float64)
+    r_causal = pearson_r(ph_causal_sl, ref_causal_sl)
+    c_chunk_err = float(da["causal_chunk_diff"])
+    results.append(CheckResult(
+        "Streaming", "Causal Chunked Filter (20ms)", "eegmmidb R02 Oz",
+        "scipy.signal.sosfilt", f"r = {r_causal:.6f}", "r≥0.9999, Δ<1e-10",
+        f"chunk Δ {c_chunk_err:.1e}", r_causal >= 0.9999 and c_chunk_err < 1e-10
+    ))
+
+    # [25] Streaming Chunked rASR vs Offline Batch rASR on real human EEG
+    asr_sb_r = float(eb["asr_stream_vs_batch_r"])
+    results.append(CheckResult(
+        "Streaming", "Streaming rASR vs Batch rASR", "erpbci s03 (16ch)",
+        "Phasic batch rASR parity", f"r = {asr_sb_r:.6f}", "r ≥ 0.995",
+        "chunked vs whole-file", asr_sb_r >= 0.995
+    ))
+
+    # ── Pillar 8: Normalization & Bad-Channel Auto-Detection ─────────────────
+    # [26] Z-score Normalization vs numpy/scipy
+    ref_z = (data_a[oz] - data_a[oz].mean()) / data_a[oz].std(ddof=0)
+    ph_z = np.asarray(da["norm_zscore_slice"], dtype=np.float64)
+    z_err = float(np.max(np.abs(ph_z - ref_z[:sl])))
+    results.append(CheckResult(
+        "Preproc", "Z-Score Normalization", "eegmmidb R02 Oz",
+        "scipy.stats.zscore", f"err {z_err:.2e}", "< 1e-4 (f32)",
+        f"r = {pearson_r(ph_z, ref_z[:sl]):.6f}", z_err < 1e-4
+    ))
+
+    # [27] Robust IQR Normalization vs sklearn.preprocessing.RobustScaler
+    ref_iqr = RobustScaler().fit_transform(data_a[oz].reshape(-1, 1)).ravel()
+    ph_iqr = np.asarray(da["norm_iqr_slice"], dtype=np.float64)
+    iqr_err = float(np.max(np.abs(ph_iqr - ref_iqr[:sl])))
+    results.append(CheckResult(
+        "Preproc", "Robust IQR Normalization", "eegmmidb R02 Oz",
+        "sklearn RobustScaler", f"err {iqr_err:.2e}", "< 1e-3 (f32)",
+        f"r = {pearson_r(ph_iqr, ref_iqr[:sl]):.6f}", iqr_err < 1e-3
+    ))
+
+    # [28] 4-Criterion Bad-Channel Auto-Detection on real 64-ch EEG + 3 injected faults
+    bd_tp = int(da["bad_detect_tp"])
+    bd_tot = int(da["bad_detect_total"])
+    results.append(CheckResult(
+        "Preproc", "Bad-Channel Auto-Detection", "eegmmidb R02 +3 bad",
+        "Flat/Rail/60Hz fault suite", f"{bd_tp}/3 caught", "3/3 caught, ≤6 tot",
+        f"total flagged = {bd_tot}", bd_tp == 3 and bd_tot <= 6
+    ))
+
+    # ── Pillar 9: Cross-Subject Transfer Learning (S001 → S002) ──────────────
+    if "cross_subject" in ph and S2_MI1_EDF.exists():
+        cs = ph["cross_subject"]
+        X_s2_l, y_s2_l = [], []
+        for p in [S2_MI1_EDF, S2_MI2_EDF]:
+            if not p.exists():
+                continue
+            r_s2 = mne.io.read_raw_edf(str(p), preload=True, verbose=False)
+            pk = pick_strided_eeg(r_s2, 32)
+            _, dat, fsm, an = load_uv_filtered(p, (8.0, 30.0), car=True)
+            ev_a = [(0 if d == "T0" else 1, float(o)) for o, d in zip(an.onset, an.description) if d in ("T0", "T1", "T2")]
+            xa, ya = slice_epochs(dat, pk, fsm, ev_a, 0.5, 3.5, 1)
+            X_s2_l.append(xa); y_s2_l.append(ya)
+        X_s2, y_s2 = np.concatenate(X_s2_l), np.concatenate(y_s2_l)
+
+        cov_est = Covariances(estimator="lwf")
+        C_s1 = cov_est.transform(X_act)
+        C_s2 = cov_est.transform(X_s2)
+
+        def ea_align(C):
+            R = C.mean(axis=0)
+            R_isq = np.real(inv(sqrtm(R)))
+            return np.einsum("ij,njk,kl->nil", R_isq, C, R_isq)
+
+        def rpa_recenter(C):
+            M = mean_riemann(C)
+            M_isq = np.real(inv(sqrtm(M)))
+            return np.einsum("ij,njk,kl->nil", M_isq, C, M_isq)
+
+        def fit_eval_tsm(Ctr, ytr, Cte, yte):
+            clf = make_pipeline(
+                TangentSpace(metric="riemann"),
+                LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto", priors=[0.5, 0.5]),
+            )
+            clf.fit(Ctr, ytr)
+            return float(balanced_accuracy_score(yte, clf.predict(Cte)))
+
+        ref_ea_tsm = fit_eval_tsm(ea_align(C_s1), y_act, ea_align(C_s2), y_s2)
+        ref_rpa_tsm = fit_eval_tsm(rpa_recenter(C_s1), y_act, rpa_recenter(C_s2), y_s2)
+        ph_ea_tsm = float(cs["ea_tsm"])
+        ph_rpa_tsm = float(cs["rpa_tsm"])
+        ph_none_tsm = float(cs["none_tsm"])
+        results.append(CheckResult(
+            "Transfer", "Cross-Subject EA (S001→S002)", "eegmmidb S001→S002",
+            "pyRiemann EA + TS+LDA", f"{ph_ea_tsm*100:.1f}%", f"{ref_ea_tsm*100:.1f}%",
+            f"raw {ph_none_tsm*100:.1f}%, Δ{(ph_ea_tsm-ref_ea_tsm)*100:+.1f}%",
+            abs(ph_ea_tsm - ref_ea_tsm) <= 0.08
+        ))
+        results.append(CheckResult(
+            "Transfer", "Cross-Subject RPA (S001→S002)", "eegmmidb S001→S002",
+            "pyRiemann RPA + TS+LDA", f"{ph_rpa_tsm*100:.1f}%", f"{ref_rpa_tsm*100:.1f}%",
+            f"raw {ph_none_tsm*100:.1f}%, Δ{(ph_rpa_tsm-ref_rpa_tsm)*100:+.1f}%",
+            abs(ph_rpa_tsm - ref_rpa_tsm) <= 0.08
+        ))
+
     return results
 
 
@@ -528,8 +713,9 @@ def format_markdown(results: list[CheckResult]) -> str:
         "",
         "## Datasets",
         "",
-        "- **PhysioNet `eegmmidb` (`S001R02`, `S001R04`, `S001R08`):** 64-channel 160 Hz human EEG — eyes-closed resting alpha and motor imagery (Schalk et al., *IEEE TBME* 2004; DOI `10.13026/C28G6P`).",
+        "- **PhysioNet `eegmmidb` (`S001R02`, `S001R04`, `S001R08`, `S002R04`, `S002R08`):** 64-channel 160 Hz human EEG — eyes-closed resting alpha, within-subject motor imagery, and cross-subject transfer (`S001 → S002`) (Schalk et al., *IEEE TBME* 2004; DOI `10.13026/C28G6P`).",
         "- **PhysioNet `erpbci` (`s03/rc02`, `rc03`, `rc04`):** 64-channel 2048 Hz human P300 speller EEG with native EDF+ stimulus markers and frontal eye blinks (Citi, Poli & Cinel, *IEEE TNSRE* 2010; DOI `10.13026/C2101S`).",
+        "- **Multi-Stream XDF 1.0 (`xdf-multistream.xdf`):** deterministic multi-rate EEG + IMU + string-marker XDF 1.0 recording verified against `pyxdf`.",
         "",
     ]
     return "\n".join(lines)

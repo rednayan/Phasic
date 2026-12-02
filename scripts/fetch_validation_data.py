@@ -60,6 +60,18 @@ FILES = [
         "url": "https://physionet.org/files/eegmmidb/1.0.0/S001/S001R08.edf",
         "sha256": None,
     },
+    {
+        "name": "eegmmidb_S002R04_mi.edf",
+        "dest": VAL_DIR / "eegmmidb_S002R04_mi.edf",
+        "url": "https://physionet.org/files/eegmmidb/1.0.0/S002/S002R04.edf",
+        "sha256": None,
+    },
+    {
+        "name": "eegmmidb_S002R08_mi2.edf",
+        "dest": VAL_DIR / "eegmmidb_S002R08_mi2.edf",
+        "url": "https://physionet.org/files/eegmmidb/1.0.0/S002/S002R08.edf",
+        "sha256": None,
+    },
 ]
 
 
