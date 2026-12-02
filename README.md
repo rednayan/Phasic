@@ -2,7 +2,7 @@
 
 A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace for multimodal biosignals (EEG, EOG, ECG, EMG, IMU, audio, and markers) built in Rust.
 
-**[Documentation](https://rednayan.github.io/Phasic/)** · **[Releases](https://github.com/rednayan/Phasic/releases)**
+**[Website & Web Viewer](https://phasicapp.com)** · **[Manual](https://phasicapp.com/manual/)** · **[Live LSL Viewer](https://phasicapp.com/labstream/live)** · **[Releases](https://github.com/rednayan/Phasic/releases)**
 
 ![Phasic workspace](docs/manual/assets/screenshots/hero-console.webp)
 
@@ -25,6 +25,10 @@ A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace f
 | ![Scalp topomap](docs/manual/assets/screenshots/topo-console.webp) | ![ICA review](docs/manual/assets/screenshots/ica-console.webp) |
 
 ## Quick start
+
+**Download a prebuilt release** for Linux, macOS, or Windows from [GitHub Releases](https://github.com/rednayan/Phasic/releases), or try the [in-browser viewer](https://phasicapp.com/viewer) with zero installation (nothing is uploaded).
+
+### Build from source
 
 Requires Rust **1.88+**.
 
