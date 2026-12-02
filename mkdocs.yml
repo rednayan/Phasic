@@ -79,6 +79,7 @@ nav:
       - Spectrogram: panes/spectrogram.md
       - ERP: panes/erp.md
       - ICA Pane: panes/ica.md
+      - BCI Pane: panes/bci.md
       - Recipe Pane: panes/recipe.md
       - Inference Pane: panes/inference.md
   - Formats & Editing:
@@ -90,7 +91,7 @@ nav:
       - Editing & Annotations: editing/index.md
   - Processing & Models:
       - processing/index.md
-      - Filters & Notch: processing/filters.md
+      - Filters & ZapLine-plus: processing/filters.md
       - Montages: processing/montages.md
       - Bad Channels: processing/bad-channels.md
       - ASR Cleaning: processing/asr.md
@@ -101,7 +102,7 @@ nav:
       - Manifest Format: models/manifest.md
       - Adding a Model: models/adding-a-model.md
   - Live & Batch:
-      - Live LSL Streaming: live/index.md
+      - Live LSL & Replay: live/index.md
       - Batch & Recipes: batch/index.md
       - Correctness & Parity: correctness/index.md
   - Appendices:

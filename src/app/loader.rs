@@ -1332,6 +1332,7 @@ impl Document {
         post_s:  f64,
         n_folds: usize,
     ) {
+        if self.is_live() { return; }
         let Some(src) = self.decode_source() else { return };
         if classes.len() < 2 || post_s <= pre_s + 0.05 { return; }
 

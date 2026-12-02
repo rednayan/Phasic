@@ -237,6 +237,219 @@ pub fn draw_prob_timeline(
         .response
 }
 
+/// Draw the always-visible live BCI timeline (`0–100%`): during calibration it
+/// shows captured & active calibration windows scrolling alongside the live head;
+/// once fitted, decoded class probability curves draw continuously on the same axes.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_live_prob_timeline(
+    ui:           &mut egui::Ui,
+    x_span:       (f64, f64),
+    head_t:       f64,
+    calib_spans:  &[(f64, f64, usize, bool)],
+    times:        &[f64],
+    class_names:  &[String],
+    probs:        &[Vec<f64>],
+    event_onsets: &[Vec<f64>],
+    nav:          Option<Nav>,
+) -> egui::Response {
+    Chart::new("bci_live_prob_timeline")
+        .legend_static()
+        .x_label("Stream time (s)")
+        .y_label("Class probability (%)")
+        .include_x(x_span.0, x_span.1.max(x_span.0 + 1.0))
+        .include_y(0.0, 100.0)
+        .nav(nav)
+        .tooltip(|name, p| {
+            if name.is_empty() {
+                format!("{:.2} s\n{:.1}%", p.x, p.y)
+            } else {
+                format!("{name}\n{:.2} s\n{:.1}%", p.x, p.y)
+            }
+        })
+        .show(ui, |pui| {
+            // Shaded calibration windows directly on the timeline.
+            for &(a, b, ci, active) in calib_spans {
+                if b <= x_span.0 || a >= x_span.1 { continue; }
+                let col = class_color(ci);
+                let [r, g, bl, _] = col.to_array();
+                let fill = Color32::from_rgba_unmultiplied(r, g, bl, if active { 46 } else { 22 });
+                let edge = Color32::from_rgba_unmultiplied(r, g, bl, if active { 190 } else { 110 });
+                pui.polygon(
+                    egui_plot::Polygon::new(vec![[a, 0.0], [b, 0.0], [b, 100.0], [a, 100.0]])
+                        .fill_color(fill)
+                        .stroke(Stroke::new(if active { 1.2 } else { 0.8 }, edge)),
+                );
+            }
+            // Chance reference line (50% while calibrating, or 100/K once fitted).
+            let chance = if class_names.len() >= 2 { 100.0 / class_names.len() as f64 } else { 50.0 };
+            pui.hline(egui_plot::HLine::new(chance).color(theme::border()).width(1.0));
+
+            // Current live stream head marker.
+            pui.vline(VLine::new(head_t).color(theme::sweep_head().gamma_multiply(0.75)).width(1.2));
+
+            // Post-calibration event onset ticks.
+            for (ci, onsets) in event_onsets.iter().enumerate() {
+                let col = class_color(ci).gamma_multiply(0.45);
+                for &t in onsets {
+                    pui.vline(VLine::new(t).color(col).width(1.0));
+                }
+            }
+            // Decoded probability curves once model is fitted.
+            for (ci, (name, pvec)) in class_names.iter().zip(probs).enumerate() {
+                let pts = times.iter().zip(pvec).map(|(&t, &p)| [t, p * 100.0]);
+                if let Some(line) = chart::finite_line(pts) {
+                    pui.line(line.color(class_color(ci)).width(1.8).name(name));
+                }
+            }
+        })
+        .response
+}
+
+/// Draw a compact, instrument-grade live class-probability readout strip:
+/// framed side-by-side numeric tiles with a 2.5 px class accent stripe,
+/// tabular monospace percentage, and hairline micro-gauge.
+pub fn draw_live_prob_readout(
+    ui:          &mut egui::Ui,
+    class_names: &[String],
+    probs:       &[f64],
+) {
+    if class_names.is_empty() { return; }
+    let best = probs.iter().enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i);
+
+    let gap = 6.0f32;
+    let avail = ui.available_width();
+    let cols = class_names.len().clamp(1, 4);
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).clamp(108.0, 220.0);
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail, 0.0),
+        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+            for (ci, (name, &p)) in class_names.iter().zip(probs).enumerate() {
+                let frac = p.clamp(0.0, 1.0) as f32;
+                let is_best = best == Some(ci);
+                let col = class_color(ci);
+                let [r, g, b, _] = col.to_array();
+
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 34.0), egui::Sense::hover());
+                let painter = ui.painter();
+                let bg = if is_best {
+                    Color32::from_rgba_unmultiplied(r, g, b, 16)
+                } else {
+                    theme::surface()
+                };
+                let border = if is_best {
+                    Color32::from_rgba_unmultiplied(r, g, b, 145)
+                } else {
+                    theme::border()
+                };
+                painter.rect_filled(rect, theme::RADIUS, bg);
+                painter.rect_stroke(rect, theme::RADIUS, Stroke::new(1.0, border));
+
+                // Crisp left accent stripe.
+                let stripe = egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
+                painter.rect_filled(
+                    stripe,
+                    egui::Rounding { nw: theme::RADIUS, sw: theme::RADIUS, ne: 0.0, se: 0.0 },
+                    if is_best { col } else { col.gamma_multiply(0.45) },
+                );
+
+                // Top row: class name (left) + tabular percentage (right).
+                let text_y = rect.top() + 12.0;
+                painter.text(
+                    Pos2::new(rect.left() + 10.0, text_y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(theme::text::SMALL),
+                    if is_best { theme::text_primary() } else { theme::text_muted() },
+                );
+                painter.text(
+                    Pos2::new(rect.right() - 8.0, text_y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:5.1}%", p * 100.0),
+                    egui::FontId::monospace(theme::text::BODY),
+                    if is_best { col } else { theme::text_muted() },
+                );
+
+                // Bottom hairline micro-gauge (2.5 px precision track + fill).
+                let track = egui::Rect::from_min_max(
+                    Pos2::new(rect.left() + 10.0, rect.bottom() - 7.5),
+                    Pos2::new(rect.right() - 8.0, rect.bottom() - 5.0),
+                );
+                painter.rect_filled(track, 1.0, theme::border().gamma_multiply(0.65));
+                if frac > 0.005 {
+                    let fill = egui::Rect::from_min_size(
+                        track.min,
+                        Vec2::new(track.width() * frac, track.height()),
+                    );
+                    painter.rect_filled(fill, 1.0, if is_best { col } else { col.gamma_multiply(0.5) });
+                }
+            }
+        },
+    );
+}
+
+/// Draw a sleek, fixed-height segmented calibration-slot meter spanning the full
+/// pane width (zero overflow at any width): one slot per target trial, filled in
+/// that captured window's class color, with a live filling progress bar inside the
+/// next slot while a window is actively capturing, and per-slot hover tooltips.
+pub fn draw_calib_slots(
+    ui:          &mut egui::Ui,
+    target:      usize,
+    captured:    &[(f64, f64, &str, usize)],
+    filling_pct: Option<(f32, usize, &str)>,
+) {
+    let n_slots = target.max(captured.len()).max(1);
+    let avail_w = ui.available_width().max(80.0);
+    let h = 12.0f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, h), egui::Sense::hover());
+    let painter = ui.painter();
+
+    let gap = if n_slots > 32 { 1.5 } else { 3.0 };
+    let slot_w = ((rect.width() - gap * (n_slots as f32 - 1.0)) / n_slots as f32).max(2.0);
+    let hover_pos = resp.hover_pos();
+    let mut hovered_tip: Option<String> = None;
+
+    for i in 0..n_slots {
+        let x0 = rect.left() + i as f32 * (slot_w + gap);
+        let slot = egui::Rect::from_min_size(Pos2::new(x0, rect.top()), Vec2::new(slot_w, h));
+        if let Some(&(s0, s1, lbl, ci)) = captured.get(i) {
+            let col = class_color(ci);
+            let [r, g, b, _] = col.to_array();
+            painter.rect_filled(slot, 2.0, Color32::from_rgba_unmultiplied(r, g, b, 195));
+            painter.rect_stroke(slot, 2.0, Stroke::new(0.8, col));
+            if hover_pos.is_some_and(|p| slot.contains(p)) {
+                hovered_tip = Some(format!("#{} · {lbl} · {s0:.1}–{s1:.1} s", i + 1));
+            }
+        } else if i == captured.len() {
+            painter.rect_filled(slot, 2.0, theme::surface());
+            if let Some((pct, ci, lbl)) = filling_pct {
+                let col = class_color(ci);
+                let [r, g, b, _] = col.to_array();
+                let fw = (slot.width() * pct.clamp(0.05, 1.0)).max(2.0);
+                let fill = egui::Rect::from_min_size(slot.min, Vec2::new(fw, h));
+                painter.rect_filled(fill, 2.0, Color32::from_rgba_unmultiplied(r, g, b, 140));
+                painter.rect_stroke(slot, 2.0, Stroke::new(1.0, col));
+                if hover_pos.is_some_and(|p| slot.contains(p)) {
+                    hovered_tip = Some(format!("Capturing {lbl} ({:.0}%)", pct * 100.0));
+                }
+            } else {
+                painter.rect_stroke(slot, 2.0, Stroke::new(0.8, theme::border()));
+            }
+        } else {
+            painter.rect_filled(slot, 2.0, theme::surface());
+            painter.rect_stroke(slot, 2.0, Stroke::new(0.8, theme::border().gamma_multiply(0.7)));
+        }
+    }
+
+    if let Some(tip) = hovered_tip {
+        resp.on_hover_text(tip);
+    }
+}
+
 fn class_color(i: usize) -> Color32 {
     super::spectrum::curve_color(i)
 }

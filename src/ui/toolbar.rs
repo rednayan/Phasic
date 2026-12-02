@@ -7,6 +7,8 @@ use super::AppCmd;
 pub struct ToolbarState<'a> {
     /// Whether a file is loaded — gates the info button & view tools.
     pub has_file:   bool,
+    /// Whether the focused document is a finite recording ready for Live Replay.
+    pub can_replay: bool,
     /// Whether the active file's annotation parse has finished — gates the
     /// annotations button (shown even when the file has zero markers, so they
     /// can be added).
@@ -97,13 +99,22 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     .on_hover_text("Recent files");
                 }
 
-                // Stream group: connect a live source.
+                // Stream group: connect a live LSL stream or live-replay the focused file.
                 ui.separator();
                 if ui.button(icon::BROADCAST)
                     .on_hover_text("Connect a live LSL stream")
                     .clicked()
                 {
                     cmd.open_lsl = true;
+                }
+                let replay_btn = ui.add_enabled(s.can_replay, egui::Button::new(icon::PLAY));
+                let replay_resp = if s.can_replay {
+                    replay_btn.on_hover_text("Live Replay focused recording (streams raw samples causally into BCI mode)")
+                } else {
+                    replay_btn.on_disabled_hover_text("Open a finite recording to start a Live Replay stream")
+                };
+                if replay_resp.clicked() {
+                    cmd.start_replay = true;
                 }
 
                 // View group: inspect the focused file.

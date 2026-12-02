@@ -246,6 +246,12 @@ pub(crate) struct Document {
     /// clicked "Calibrate" and is bracketing a clean stretch (`Stop calibration` ends it).
     /// `Some` ⇒ calibration is being recorded now; the plot shades `[start, head]`.
     pub(crate) asr_calib_start: Option<usize>,
+    /// Shared control block when this live document is backed by a **Live Replay**
+    /// feeder (rather than a real LSL inlet).  `None` for ordinary files and LSL.
+    pub(crate) replay:          Option<Arc<super::replay::ReplayControl>>,
+    /// Live BCI calibration windows & sliding decode bracket painted onto the main
+    /// EEG plot by `ui::plot`.  Updated by the BCI pane each frame when active.
+    pub(crate) bci_overlays:    Vec<crate::ui::plot::BciOverlaySpan>,
 }
 
 /// The compiled processing plan for baking a document's signal on export — everything but the
@@ -443,6 +449,8 @@ impl Document {
             asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
             asr_live:         None,
             asr_calib_start:  None,
+            replay:           None,
+            bci_overlays:     Vec::new(),
         }
     }
 

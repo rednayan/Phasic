@@ -43,6 +43,20 @@ pub struct PredCurve<'a> {
     pub class: usize,
 }
 
+/// One BCI calibration window or live-decoding sliding bracket shaded onto the
+/// EEG plot so the user can see *exactly* which signal slices feed the BCI model.
+#[derive(Clone)]
+pub struct BciOverlaySpan {
+    pub start_s:     f64,
+    pub end_s:       f64,
+    /// `Some(idx)` = class-colored calibration window; `None` = live sliding decode bracket.
+    pub class_color: Option<usize>,
+    /// Short pill label painted at the top of the window (e.g. `"CAL · target"`, `"DECODE"`).
+    pub label:       String,
+    /// `true` for an actively filling capture window or the live sliding bracket.
+    pub active:      bool,
+}
+
 /// Everything one plot needs for a frame.  Assembled in `App::update` before the
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
@@ -57,6 +71,8 @@ pub struct PlotState<'a> {
     /// Whether `calib_window` is a **live** calibration being recorded right now (draw it
     /// prominently, with a "CALIBRATING" label) vs. a settled reference window (subtle).
     pub calib_active: bool,
+    /// BCI calibration windows & live decoding sliding bracket (empty when BCI decoder inactive).
+    pub bci_overlays: &'a [BciOverlaySpan],
     pub y_hi: f64,
     pub y_lo: f64,
     pub view_x0: f64,
@@ -528,6 +544,79 @@ fn draw_plot(
                     egui::pos2(x_a + 4.0, plot_rect.top() + 3.0),
                     egui::Align2::LEFT_TOP, "CALIBRATING",
                     egui::FontId::proportional(theme::text::TICK), theme::calib_edge());
+            }
+        }
+    }
+
+    // BCI calibration windows & live sliding-window decode bracket — painted behind
+    // traces with crisp top accent bars + pills so it's unmistakable which exact
+    // signal slices are calibrating or feeding the live Riemannian decoder.
+    if !s.bci_overlays.is_empty() {
+        let (l, r) = (plot_rect.left(), plot_rect.right());
+        let (top, bot) = (plot_rect.top(), plot_rect.bottom());
+        let page = s.view_width;
+        let head = s.sweep.then(|| cache.timestamps.last().copied()).flatten();
+        for span in s.bci_overlays {
+            // Map span into screen x (handling sweep-mode page wrap for recent windows).
+            let mut segs: Vec<(f64, f64)> = Vec::with_capacity(2);
+            if let Some(h) = head {
+                // Only show windows within the last full sweep page behind `h`.
+                if span.end_s <= h - page || span.start_s > h {
+                    continue;
+                }
+                let a = span.start_s.max(h - page);
+                let b = span.end_s.min(h);
+                if b <= x0 {
+                    // Entirely on the previous (stale) half of the sweep page → shift +page.
+                    segs.push((a + page, b + page));
+                } else if a >= x0 {
+                    // Entirely on the fresh half of the sweep page.
+                    segs.push((a, b));
+                } else {
+                    // Straddles the page boundary x0: split into stale right + fresh left.
+                    segs.push((a + page, x0 + page));
+                    segs.push((x0, b));
+                }
+            } else {
+                if span.end_s < x0 || span.start_s > x1 {
+                    continue;
+                }
+                segs.push((span.start_s, span.end_s));
+            }
+
+            let base_col = match span.class_color {
+                Some(ci) => super::spectrum::curve_color(ci),
+                None     => theme::asr_clean(),
+            };
+            let [cr, cg, cb, _] = base_col.to_array();
+            let fill_alpha = if span.active { 46 } else { 26 };
+            let fill = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, fill_alpha);
+            let edge_col = egui::Color32::from_rgba_unmultiplied(cr, cg, cb, if span.active { 215 } else { 150 });
+
+            for (idx, &(sa, sb)) in segs.iter().enumerate() {
+                let x_a = to_px_x(sa).clamp(l, r);
+                let x_b = to_px_x(sb).clamp(l, r);
+                if x_b <= x_a + 0.5 { continue; }
+                let band = egui::Rect::from_min_max(egui::pos2(x_a, top), egui::pos2(x_b, bot));
+                painter.rect_filled(band, 0.0, fill);
+                // Top accent bar makes the window span pop cleanly against dark/light grounds.
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x_a, top), egui::pos2(x_b, top + 3.0)),
+                    0.0,
+                    edge_col,
+                );
+                let stroke = egui::Stroke::new(if span.active { 1.4 } else { 1.0 }, edge_col);
+                painter.line_segment([egui::pos2(x_a, top), egui::pos2(x_a, bot)], stroke);
+                painter.line_segment([egui::pos2(x_b, top), egui::pos2(x_b, bot)], stroke);
+                if idx == 0 && (x_b - x_a) >= 24.0 && !span.label.is_empty() {
+                    painter.text(
+                        egui::pos2(x_a + 4.0, top + 16.0),
+                        egui::Align2::LEFT_TOP,
+                        &span.label,
+                        egui::FontId::proportional(theme::text::TICK),
+                        edge_col,
+                    );
+                }
             }
         }
     }

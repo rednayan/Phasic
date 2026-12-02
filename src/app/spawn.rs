@@ -140,7 +140,7 @@ impl App {
     }
     /// Insert `pane` into the tree (as a new tab of the root container, creating
     /// the root if needed) and focus it.
-    fn insert_pane(&mut self, pane: Pane) {
+    pub(super) fn insert_pane(&mut self, pane: Pane) {
         let pane_id = self.tree.tiles.insert_pane(pane);
         match self.tree.root {
             Some(root) => {

@@ -1,6 +1,6 @@
 ---
 title: ERP pane
-description: Averaged response time-locked to an event.
+description: Averaged response time-locked to an event, with editable epoch/baseline windows and Autoreject cleaning.
 ---
 
 # ERP pane
@@ -23,6 +23,9 @@ The result is drawn as a butterfly plot — every channel's average overlaid.
 |---|---|
 | **Event** | Each distinct annotation label, with its count, most frequent first |
 | **Channel** | `All`, or one channel highlighted with the rest dimmed |
+| **Window** | Editable pre-stimulus (`pre`, default `−0.2 s`) and post-stimulus (`post`, default `+0.8 s`) bounds |
+| **Baseline** | Toggle baseline subtraction on/off and adjust the baseline interval (default `−0.2 s` to `0.0 s`) |
+| **Autoreject** | Automatically repair bad single-trial channels and reject corrupted epochs |
 | **GFP** | Overlay Global Field Power — the spatial spread across channels |
 
 The most frequent event label is selected automatically when the pane opens.
@@ -34,19 +37,48 @@ The legend is **deliberately not clickable** here, so it cannot compete with cli
 
 ## Epoch count
 
-A caption reads `n = N epochs`, or `n = N epochs · M dropped` when some occurrences fell too
-close to the start or end of the recording to yield a full epoch.
+A caption reads `n = N epochs`, with additional suffixes when epochs are excluded or repaired:
+
+- `M dropped` — occurrences that fell too close to the start or end of the recording to yield
+  a full epoch.
+- `R repaired · K rejected` (when **Autoreject** is enabled) — how many epochs had one or more
+  corrupted channels locally interpolated, and how many were dropped because too many channels
+  were corrupted simultaneously.
 
 **Check this number.** An average over very few epochs is noise, and the count is the only
 indication.
 
-## Epoch and baseline windows are fixed
+## Epoch and baseline windows
 
-The epoch runs from **−0.2 s to +0.8 s** around the event, with a baseline of **−0.2 s to
-0 s**.
+By default, each epoch runs from **−0.2 s to +0.8 s** around the event, with mean baseline
+subtraction over **−0.2 s to 0.0 s**. Both the epoch bounds (`pre` / `post`) and the baseline
+window (plus a toggle to disable baseline correction altogether) can be edited directly in the
+pane's control bar; changing them automatically recomputes the ERP.
 
-**These are not adjustable.** There is no control for them in the current version. A paradigm
-needing a longer window cannot be analysed here as-is.
+## Autoreject (automated epoch repair and rejection)
+
+A single noisy trial — an eye blink or electrode pop on one channel — can distort an entire
+ERP average, yet throwing away every trial with a single bad channel wastes most of a short
+recording.
+
+When **Autoreject** is enabled, Phasic runs the cross-validated data-driven algorithm of
+Jas et al. (2017) directly on the extracted epochs:
+
+1. **Per-channel thresholds (`τ_c`):** For each channel independently, `K`-fold
+   cross-validation searches candidate peak-to-peak amplitude thresholds and picks the `τ_c`
+   whose retained training-fold mean best matches the robust **median** of the held-out
+   validation epochs (measured by Frobenius norm).
+2. **Global `(ρ, κ)` grid search:** A second `K`-fold cross-validation chooses:
+   - `ρ` — the maximum number of bad channels on a single trial that will be repaired by
+     **Perrin spherical-spline interpolation** from the clean channels on that trial.
+   - `κ` — the consensus fraction of bad channels above which the entire trial is
+     rejected rather than interpolated.
+3. **Apply:** Trials with `≤ ρ` bad channels are repaired in place; trials with more than
+   `κ · C` bad channels are dropped; clean trials pass through unchanged.
+
+Because Autoreject relies on spatial interpolation across neighboring scalp sensors, channel
+repair requires positioned scalp-EEG channels; without positions it falls back to per-channel
+consensus rejection.
 
 ## What it needs
 
@@ -68,3 +100,8 @@ result is keyed on the event's onsets as well as its label.
 
 ERP works on any channel kind. Averaging time-locked responses is not specific to brain
 signal.
+
+## References
+
+- **Autoreject:** Jas, M., Engemann, D. A., Bekhti, Y., Raimondo, F., & Gramfort, A. (2017). Autoreject: Automated artifact rejection for MEG and EEG data. *NeuroImage*, 159, 417–429.
+- **Spherical-spline Interpolation:** Perrin, F., Pernier, J., Bertrand, O., & Echallier, J. F. (1989). Spherical splines for scalp potential and current density mapping. *Electroencephalography and Clinical Neurophysiology*, 72(2), 184–187.

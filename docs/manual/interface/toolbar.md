@@ -17,10 +17,11 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Open dataset** | Open a BIDS dataset folder |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
 | **Connect LSL** | Browse for and connect a live stream |
+| **Live Replay (`▶`)** | Stream the focused offline file through the live engine and open BCI Studio |
 | **File information** | Show the file's details in the tools panel |
 | **Channel types** | Label a stream's channels — accelerometer, gyroscope, EEG and so on |
 
-The last two appear only when a recording is loaded.
+The last three appear only when a recording is loaded (**Live Replay** is shown for offline files).
 
 ## Right group
 
@@ -45,9 +46,9 @@ The Export label is tinted in the accent colour when the document has unsaved ed
 ## + View
 
 Opens an analysis pane for the focused recording: **Topomap**, **Spectrum**,
-**Spectrogram**, **ERP**, **ICA** or **Recipe**.
+**Spectrogram**, **ERP**, **ICA**, **BCI** or **Recipe**.
 
-**Topomap, Spectrum and ICA are disabled unless the recording contains a scalp EEG channel**,
+**Topomap, Spectrum, ICA and BCI are disabled unless the recording contains a scalp EEG channel**,
 with the reason shown on hover:
 
 ```

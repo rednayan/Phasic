@@ -1,6 +1,6 @@
 ---
 title: Spectrogram pane
-description: Time against frequency for one channel, as a heat map.
+description: Time against frequency for one channel (Welch STFT, Multitaper DPSS, or Adaptive Superlets).
 ---
 
 # Spectrogram pane
@@ -22,6 +22,7 @@ other, power as colour. The view for spotting when something started, stopped or
 | Control | Options |
 |---|---|
 | **Channel** | Any displayed channel, in projection or montage order |
+| **Method** | `Welch` (STFT), `Multitaper` (DPSS), or `Superlet` (Adaptive Fractional Superlets) |
 | **Power** | dB or linear |
 | **Frequency range** | 0–30, 0–45, 0–60, 0–100 Hz |
 
@@ -33,15 +34,30 @@ Navigation: fit, zoom and pan in the overlay; drag, scroll and double-click on t
 
 ## How it is computed
 
-The grid is **500 time columns regardless of recording length**, each a short Welch window.
-A one-minute recording and a ten-hour recording both produce 500 columns — so the time
-resolution of the image depends on how long the recording is.
+The grid is **500 time columns regardless of recording length**. A one-minute recording and a
+ten-hour recording both produce 500 columns — so the time resolution of the image depends on
+how long the recording is.
+
+Three time–frequency estimators are available:
+
+- **Welch:** each column is a short Hann-windowed Welch PSD. Fast and well suited to long
+  recordings and broad spectral trends.
+- **Multitaper:** applies orthogonal DPSS (Slepian) tapers within each column window, reducing
+  spectral leakage and smoothing background variance — ideal for sleep spectrograms (spindles,
+  slow waves, alpha transitions).
+- **Superlet (Adaptive Fractional Superlets):** combines a bank of DC-corrected Morlet
+  wavelets with progressively increasing cycle counts (`c₁, 2c₁, …, o·c₁`) by
+  taking their **geometric mean**, with the superlet order `o(f)` adapting across frequency.
+  Short wavelets keep sharp temporal localization while long wavelets keep sharp frequency
+  localization; multiplying their responses suppresses side-lobes in both axes simultaneously,
+  resolving brief oscillations (sleep spindles, beta bursts, ripples, gamma packets) far more
+  crisply than a single wavelet or STFT window.
 
 For fine temporal detail in a long recording, narrow the plot's range rather than expecting
 the spectrogram to resolve it.
 
-Computation runs in the background and is keyed on the channel, so **switching channel
-recomputes** and briefly returns to the busy state.
+Computation runs in the background and is keyed on the channel and method, so **switching
+channel or method recomputes** and briefly returns to the busy state.
 
 ## Not gated on EEG
 
@@ -56,3 +72,8 @@ recording to contain scalp EEG despite computing the same quantity.
 | *Computing spectrogram…* | In progress, or the channel changed |
 | *Recording too short for a spectrogram* | Not enough data for a usable grid |
 | *Preparing spectrogram…* | The image is being built, briefly |
+
+## References
+
+- **Multitaper Spectrograms:** Prerau, M. J., Brown, R. E., Bianchi, M. T., Ellenbogen, J. M., & Purdon, P. L. (2017). Sleep neurophysiological dynamics through the lens of multitaper spectral analysis. *Physiology*, 32(1), 60–92.
+- **Adaptive Fractional Superlets:** Moca, V. V., Bârzan, H., Nagy-Dăbâcan, A., & Mureșan, R. C. (2021). Time-frequency super-resolution with superlets. *Nature Communications*, 12, 337.

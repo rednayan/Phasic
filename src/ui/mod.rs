@@ -113,6 +113,8 @@ pub struct AppCmd {
     pub open_dataset: bool,
     /// Open the LSL live-stream connect browser.
     pub open_lsl:     bool,
+    /// Start a Live Replay stream from the focused finite recording.
+    pub start_replay: bool,
     pub amp_multiply: Option<f64>,
     /// Absolute new value for view_x0 (from drag or h-scrollbar).
     pub new_view_x0:  Option<f64>,

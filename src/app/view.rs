@@ -121,6 +121,13 @@ impl PlotView {
                link_group: Some(link_group), linked: true, ..Self::new(doc) }
     }
 
+    /// A live following viewport for a **Live Replay** session (unlinked to any
+    /// multi-stream LSL session).
+    pub(crate) fn new_replay(doc: super::DocId) -> Self {
+        Self { follow: true, initialized: true, view_width: LIVE_WINDOW_S, amplitude: LIVE_AMPLITUDE,
+               ..Self::new(doc) }
+    }
+
     /// A viewport for a *file* that belongs to a session — the streams of one XDF, which
     /// share a clock exactly as connected LSL streams do.
     ///

@@ -1,13 +1,13 @@
 ---
 title: Live and streaming
-description: Ingesting Lab Streaming Layer sources, what a session is, and how it is recorded.
+description: Ingesting Lab Streaming Layer sources, Live Replay of offline files, sessions, and XDF recording.
 ---
 
 # Live and streaming
 
 ```
-Opened by:  Connect LSL in the toolbar, or "LSL visualizer" on the welcome screen
-Requires:   `lsl` feature (enabled by default); audio monitoring also needs `audio`
+Opened by:  Connect LSL or Live Replay (▶) in the toolbar, or "LSL visualizer" on the welcome screen
+Requires:   `lsl` feature for LSL ingest (enabled by default); Live Replay needs no feature flag
 Applies to: all channel kinds
 ```
 
@@ -94,7 +94,12 @@ because the backward pass of zero-phase filtering needs samples that have not ar
 [Filters](../processing/filters.md#zero-phase-on-a-file-causal-on-a-live-stream).
 
 **ASR must be calibrated first.** It learns a covariance model from a clean stretch before it
-can clean anything. Calibrate on an artifact-free period, then enable it.
+can clean anything. Calibrate on an artifact-free period, then enable it. You can hot-swap
+between Euclidean ASR and Riemannian **`rASR`** directly from the live control bar.
+
+**Live BCI mode.** Any live LSL stream or Live Replay carrying scalp EEG can open the
+[BCI pane](../panes/bci.md) directly from the **`BCI`** button in the live bar for real-time
+`ecHT` phase tracking and online Riemannian calibration and decoding.
 
 ## Monitoring what you are receiving
 
@@ -120,6 +125,42 @@ absent.
 
 Playback stays a fixed latency behind the write head and resamples to the sound card's rate.
 It is best-effort throughout: any problem produces silence rather than a stall.
+
+## Live Replay
+
+You do not need live hardware or an external LSL sender to test a real-time processing or BCI
+pipeline. With any offline recording open, click the **`▶` (Live Replay)** button beside
+**Connect LSL** in the toolbar to stream that file back through Phasic's real-time engine.
+
+### How it works
+
+- **Separate live document:** Live Replay opens a new live document backed by the same
+  streaming `LiveRing` / `LiveSource` pipeline as an LSL stream. Your original offline file,
+  its undo stack, and its edits remain completely untouched.
+- **Raw samples + causal edit carryover:** The replay worker streams the original file's raw
+  samples in ~20 ms chunks. Compatible causal edits currently active on the offline document —
+  **filters**, **montage / CSD**, **bad-channel interpolation**, **channel types**, **channel
+  selection**, and **ASR / rASR** — are carried over automatically, with filters running
+  causally (single forward pass). Offline-only acausal stages (**ZapLine-plus**, **ICA**, and
+  **crops**) are intentionally omitted so replay reflects an authentic real-time pipeline.
+- **Timed event markers:** Annotations from the offline file are emitted on the live clock as
+  playback reaches each marker's onset (and re-emitted on subsequent loops), automatically
+  feeding live BCI calibration windows.
+- **Automatic BCI split:** When the replayed file contains scalp EEG, Phasic automatically
+  opens a split [BCI pane](../panes/bci.md) beside the live plot so you can immediately watch
+  `ecHT` phase tracking or live Riemannian calibration and decoding.
+
+### Replay transport bar
+
+| Control | Function |
+|---|---|
+| **Play / Pause** | Pause or resume sample streaming without losing state |
+| **Speed** | Stream at `0.25×`, `0.5×`, `1×`, `2×`, or `4×` real-time |
+| **Loop** | Wrap back to the start of the recording at EOF (re-emitting markers) |
+| **Seek** | Scrub directly to any timestamp (`cur / total s`) |
+| **`rASR`** | Hot-swap Euclidean ASR and Riemannian `rASR` live |
+| **`BCI`** | Open or focus the split BCI Studio pane |
+| **Stop replay** | End the replay worker and freeze the live buffer |
 
 ## Testing without hardware
 

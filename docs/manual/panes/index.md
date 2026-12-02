@@ -1,6 +1,6 @@
 ---
 title: Panes
-description: The eight pane types, how they are opened and arranged, and what each one needs before it can show anything.
+description: The nine pane types, how they are opened and arranged, and what each one needs before it can show anything.
 ---
 
 # Panes
@@ -19,11 +19,12 @@ independently — and panes for different recordings can sit side by side.
 | [Spectrogram](spectrogram.md) | Time × frequency power for one channel | no |
 | [ERP](erp.md) | Averaged response time-locked to an event | no |
 | [ICA](ica.md) | Independent components and artifact rejection | **yes** |
+| [BCI](bci.md) | Causal phase tracking (ecHT) & Riemannian BCI decoding | **yes** |
 | [Recipe](recipe.md) | The processing pipeline as a node graph | no |
 | [Inference](inference.md) | Model predictions — only in a build with the `onnx` feature | no |
 
 Pane tabs are prefixed by type — `◐` topomap, `∿` spectrum, `▦` spectrogram, `⎍` ERP,
-`⧉` ICA, `⚗` recipe, `◈` inference — so a recording's analysis tabs stay distinguishable
+`⧉` ICA, `◎` BCI, `⚗` recipe, `◈` inference — so a recording's analysis tabs stay distinguishable
 from its plot tab. A plot tab shows the bare filename, with a leading `●` when the document
 has unsaved edits.
 

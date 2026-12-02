@@ -16,6 +16,7 @@ mod live;
 mod loader;
 mod panes;
 mod recipe_view;
+mod replay;
 mod spectrogram_view;
 #[cfg(feature = "onnx")]
 mod infer_view;
@@ -286,6 +287,8 @@ pub struct App {
     /// while a stream is recording; removed when it stops (and the doc becomes an
     /// ordinary file).
     pub(crate) live_sessions: Vec<LiveSession>,
+    /// Active Live Replay sessions streaming finite recordings into `LiveSource`s.
+    pub(crate) replays: Vec<replay::ReplaySession>,
     /// Next session id to hand out.
     pub(crate) next_session_id: SessionId,
     /// The session a new connect joins (additive join), unless `lsl_new_session` is set
@@ -419,6 +422,7 @@ impl Default for App {
             plot_screenshot: None,
             png_saving: Vec::new(),
             live_sessions: Vec::new(),
+            replays: Vec::new(),
             next_session_id: 0,
             active_session: None,
             lsl_new_session: false,
@@ -503,7 +507,7 @@ impl eframe::App for App {
         self.poll_background(ctx);
 
         let toolbar_cmd = self.show_toolbar(ctx);
-        self.apply_toolbar_cmd(toolbar_cmd);
+        self.apply_toolbar_cmd(toolbar_cmd, ctx);
 
         // Show the inspector only when there is something to inspect (open files
         // or a loaded dataset); it stays hidden on a fresh launch and reveals
@@ -543,6 +547,7 @@ impl App {
         self.poll_datasets(ctx);
         self.poll_xdf(ctx);
         self.poll_live(ctx);
+        self.poll_replays(ctx);
         self.poll_rec_save(ctx);
         self.poll_audio();
         self.poll_lsl_resolve(ctx);
@@ -931,10 +936,13 @@ impl App {
             scoreable && self.tree.tiles.iter().any(|(_, t)|
                 matches!(t, Tile::Pane(Pane::Infer(v)) if v.doc == id && v.model.is_some()))
         });
+        let can_replay = self.focused_doc()
+            .is_some_and(|d| d.source.is_some() && !d.is_live());
         crate::ui::toolbar::show(
             ctx,
             &crate::ui::toolbar::ToolbarState {
                 has_file: fi.has_file,
+                can_replay,
                 annotations_ready: fi.annotations_ready,
                 annotations_loading: fi.annotations_loading,
                 can_undo: fi.can_undo,
@@ -954,7 +962,7 @@ impl App {
         )
     }
 
-    fn apply_toolbar_cmd(&mut self, cmd: AppCmd) {
+    fn apply_toolbar_cmd(&mut self, cmd: AppCmd, ctx: &egui::Context) {
         if cmd.open_file {
             self.open_file();
         }
@@ -964,6 +972,11 @@ impl App {
         if cmd.open_lsl {
             self.show_lsl = true;
             self.resolve_lsl();     // populate the browser on open
+        }
+        if cmd.start_replay {
+            if let Some(id) = self.focused_doc_id() {
+                self.start_replay(id, ctx);
+            }
         }
         if let Some(idx) = cmd.open_recent {
             if let Some(path) = self.recent.get(idx).cloned() {
@@ -1539,6 +1552,7 @@ impl App {
         let mut record_toggle_req: Option<SessionId> = None;
         let mut export_png_req: Option<(egui::Rect, String)> = None;
         let mut calibrate_asr_req: Option<DocId> = None;
+        let mut open_bci_req: Option<DocId> = None;
         let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
@@ -1578,6 +1592,7 @@ impl App {
                     export_png: &mut export_png_req,
                     hide_overlay,
                     calibrate_asr: &mut calibrate_asr_req,
+                    open_bci: &mut open_bci_req,
                     wgpu,
                     mains_hz,
                     new_focus: None,
@@ -1603,7 +1618,12 @@ impl App {
             self.stop_session(sid);
         }
         if let Some(doc_id) = stop_req {
-            self.stop_live(doc_id);
+            if !self.stop_replay(doc_id) {
+                self.stop_live(doc_id);
+            }
+        }
+        if let Some(doc_id) = open_bci_req {
+            self.add_bci_pane(doc_id);
         }
         if let Some(doc_id) = calibrate_asr_req {
             // One button toggles the calibration bracket: start recording the clean
@@ -1941,7 +1961,7 @@ impl App {
         let mac = ctx.os() == egui::os::OperatingSystem::Mac;
         let history = ctx.input(|i| i.events.iter().find_map(|e| history_from_event(e, mac)));
         if let Some(h) = history {
-            self.apply_toolbar_cmd(AppCmd { undo: h == History::Undo, redo: h == History::Redo, ..Default::default() });
+            self.apply_toolbar_cmd(AppCmd { undo: h == History::Undo, redo: h == History::Redo, ..Default::default() }, ctx);
             ctx.request_repaint();
         }
         let (amp_up, amp_down, delete, save) = ctx.input(|i| {

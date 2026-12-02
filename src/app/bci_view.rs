@@ -9,8 +9,12 @@
 //!   stratified K-fold cross-validation (`phasic_core::bci::cross_validate`),
 //!   and scores a sliding-window class-probability timeline across the file.
 
-use crate::bci::{BciAlignKind, BciDecoderKind, CvReport};
+use std::collections::{HashMap, HashSet, VecDeque};
+use crate::bci::{
+    BciAlignKind, BciDecoder, BciDecoderKind, CvReport, EuclideanAligner, RiemannProcrustes,
+};
 use crate::dsp::FilterSpec;
+use crate::linalg::Matrix;
 use crate::montage::MontageSpec;
 
 /// Which BCI sub-view is shown inside `Pane::Bci`.
@@ -60,6 +64,235 @@ pub(crate) struct BciKey {
     pub(crate) proj:     Option<Vec<(usize, String)>>,
 }
 
+/// One calibration epoch window captured from the live stream for visual display
+/// both in the BCI trial strip and shaded directly onto the main EEG plot.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedWindow {
+    pub(crate) start_s: f64,
+    pub(crate) end_s:   f64,
+    pub(crate) label:   String,
+}
+
+/// Online streaming BCI decoder state (used when `doc.is_live()` — works
+/// identically on **Live Replay** and **LSL** streams).
+pub(crate) struct LiveBciState {
+    /// Whether incoming markers are currently being captured for calibration.
+    pub(crate) collecting:       bool,
+    /// Auto-fit the model once `target_trials` have been captured.
+    pub(crate) auto_fit:         bool,
+    /// Target number of calibration trials to collect before auto-fitting.
+    pub(crate) target_trials:    usize,
+    /// Stream timestamp (s) at which the current calibration session began; markers
+    /// with `onset_s < calib_start_s` are ignored so `Recalibrate` / `Clear` collects
+    /// genuinely fresh windows instead of re-ingesting old history.
+    pub(crate) calib_start_s:    f64,
+    /// Editable labels for the two quick manual cue buttons (for marker-free files / LSL).
+    pub(crate) cue_a:            String,
+    pub(crate) cue_b:            String,
+    /// Stable color index assignment per seen label so plot bands & chips always match.
+    pub(crate) label_colors:     HashMap<String, usize>,
+    /// Exact `[start_s, end_s]` of every captured calibration window (in capture order).
+    pub(crate) captured_windows: Vec<CapturedWindow>,
+    /// Annotation ids already ingested for calibration or online scoring.
+    pub(crate) seen_ann_ids:     HashSet<u64>,
+    /// Collected calibration trial covariances and their class labels.
+    pub(crate) calib_covs:       Vec<Matrix>,
+    pub(crate) calib_labels:     Vec<String>,
+    /// Per-class calibration counts (for live progress UI).
+    pub(crate) calib_counts:     HashMap<String, usize>,
+    /// Selected scalp-EEG display-channel indices fixed at calibration time.
+    pub(crate) picked_ch:        Vec<usize>,
+    /// Fitted live model once calibrated (`None` while still collecting).
+    pub(crate) model:            Option<BciDecoder>,
+    /// Mean pairwise AIRM Riemannian distance `δ_R(M_i, M_j)` between class Karcher means.
+    pub(crate) class_separation: Option<f64>,
+    /// Sorted class names corresponding to `model` class indices `0..K`.
+    pub(crate) classes:          Vec<String>,
+    /// Optional causal online Euclidean Aligner (updates online while decoding!).
+    pub(crate) ea:               Option<EuclideanAligner>,
+    /// Optional fitted Riemannian Procrustes aligner.
+    pub(crate) rpa:              Option<RiemannProcrustes>,
+    /// Latest decoded probability distribution `[p_0, ..., p_{K-1}]`.
+    pub(crate) latest_probs:     Vec<f64>,
+    /// Rolling 20-second probability history `(live_time_s, probs)` for the live ribbon.
+    pub(crate) history:          VecDeque<(f64, Vec<f64>)>,
+    /// Last live stream timestamp (s) at which a sliding decode step ran.
+    pub(crate) last_eval_t:      f64,
+    /// Online evaluation accuracy against post-calibration incoming markers.
+    pub(crate) online_correct:   usize,
+    pub(crate) online_total:     usize,
+    /// Most recent marker evaluation `(true_label, pred_label, was_correct)`.
+    pub(crate) last_verdict:     Option<(String, String, bool)>,
+    /// Incoming post-calibration event timestamps per class (for live ribbon ticks).
+    pub(crate) recent_events:    Vec<Vec<f64>>,
+}
+
+impl Default for LiveBciState {
+    fn default() -> Self {
+        Self {
+            collecting:       true,
+            auto_fit:         true,
+            target_trials:    12,
+            calib_start_s:    0.0,
+            cue_a:            "Rest".into(),
+            cue_b:            "Task".into(),
+            label_colors:     HashMap::new(),
+            captured_windows: Vec::new(),
+            seen_ann_ids:     HashSet::new(),
+            calib_covs:       Vec::new(),
+            calib_labels:     Vec::new(),
+            calib_counts:     HashMap::new(),
+            picked_ch:        Vec::new(),
+            model:            None,
+            class_separation: None,
+            classes:          Vec::new(),
+            ea:               None,
+            rpa:              None,
+            latest_probs:     Vec::new(),
+            history:          VecDeque::new(),
+            last_eval_t:      -1.0,
+            online_correct:   0,
+            online_total:     0,
+            last_verdict:     None,
+            recent_events:    Vec::new(),
+        }
+    }
+}
+
+impl LiveBciState {
+    /// Assign (or look up) a stable palette color index for event `label`.
+    pub(crate) fn color_for(&mut self, label: &str) -> usize {
+        if let Some(&idx) = self.label_colors.get(label) {
+            return idx;
+        }
+        let next = self.label_colors.len();
+        self.label_colors.insert(label.to_string(), next);
+        next
+    }
+
+    /// Read-only palette color lookup for a previously registered label.
+    pub(crate) fn color_of(&self, label: &str) -> usize {
+        self.label_colors.get(label).copied().unwrap_or(0)
+    }
+
+    /// Reset back to fresh calibration collection starting at `now_s` (preserving
+    /// user preferences).  Anchoring `calib_start_s = now_s` ensures already-past
+    /// annotations on the live stream are skipped so recalibration collects fresh data.
+    pub(crate) fn reset(&mut self, now_s: f64) {
+        let tgt      = self.target_trials;
+        let auto_fit = self.auto_fit;
+        let cue_a    = self.cue_a.clone();
+        let cue_b    = self.cue_b.clone();
+        *self = Self {
+            collecting: true,
+            auto_fit,
+            target_trials: tgt,
+            calib_start_s: now_s.max(0.0),
+            cue_a,
+            cue_b,
+            ..Self::default()
+        };
+    }
+
+    /// Whether enough calibration data has been collected (≥ 2 classes with ≥ 2 trials each).
+    pub(crate) fn can_fit(&self) -> bool {
+        self.calib_counts.values().filter(|&&c| c >= 2).count() >= 2
+    }
+
+    /// Fit the chosen Riemannian decoder + alignment on all collected calibration
+    /// trials and transition into live decoding mode.
+    pub(crate) fn fit_now(&mut self, decoder: BciDecoderKind, align: BciAlignKind) -> bool {
+        let mut classes: Vec<String> = self.calib_counts.iter()
+            .filter(|&(_, &c)| c >= 2)
+            .map(|(k, _)| k.clone())
+            .collect();
+        classes.sort();
+        if classes.len() < 2 {
+            return false;
+        }
+        let mut covs = Vec::new();
+        let mut labels = Vec::new();
+        for (c, lbl) in self.calib_covs.iter().zip(&self.calib_labels) {
+            if let Ok(ci) = classes.binary_search(lbl) {
+                covs.push(c.clone());
+                labels.push(ci);
+            }
+        }
+        if covs.len() < 4 {
+            return false;
+        }
+        let (fit_covs, ea_opt, rpa_opt) = match align {
+            BciAlignKind::None => (covs, None, None),
+            BciAlignKind::Euclidean => {
+                let n_ch = covs[0].rows;
+                let mut ea = EuclideanAligner::new(n_ch, None);
+                for c in &covs {
+                    if ea.update_cov(c).is_none() { return false; }
+                }
+                let Some(aligned) = covs.iter().map(|c| ea.align_cov(c)).collect::<Option<Vec<_>>>() else {
+                    return false;
+                };
+                (aligned, Some(ea), None)
+            }
+            BciAlignKind::RiemannProcrustes => {
+                let Some(rpa) = RiemannProcrustes::fit(&covs, true) else { return false; };
+                let Some(aligned) = covs.iter().map(|c| rpa.transform(c)).collect::<Option<Vec<_>>>() else {
+                    return false;
+                };
+                (aligned, None, Some(rpa))
+            }
+        };
+        let Some(model) = BciDecoder::fit(decoder, &fit_covs, &labels) else {
+            return false;
+        };
+
+        // Compute mean pairwise AIRM geodesic distance δ_R(M_i, M_j) between
+        // class Karcher means as an immediate diagnostic of calibration quality.
+        let class_means: Vec<Matrix> = (0..classes.len()).filter_map(|ci| {
+            let group: Vec<Matrix> = fit_covs.iter().zip(&labels)
+                .filter(|(_, &y)| y == ci)
+                .map(|(c, _)| c.clone())
+                .collect();
+            crate::linalg::karcher_mean(&group, None, 1e-8, 40)
+        }).collect();
+        let separation = if class_means.len() >= 2 {
+            let mut sum = 0.0;
+            let mut pairs = 0usize;
+            for i in 0..class_means.len() {
+                for j in (i + 1)..class_means.len() {
+                    if let Some(d) = crate::linalg::riemann_distance(&class_means[i], &class_means[j]) {
+                        sum += d;
+                        pairs += 1;
+                    }
+                }
+            }
+            (pairs > 0).then(|| sum / pairs as f64)
+        } else {
+            None
+        };
+
+        // Sync palette indices to sorted class order so bars, chips & plot bands match.
+        for (ci, name) in classes.iter().enumerate() {
+            self.label_colors.insert(name.clone(), ci);
+        }
+
+        self.latest_probs     = vec![1.0 / classes.len() as f64; classes.len()];
+        self.recent_events    = vec![Vec::new(); classes.len()];
+        self.classes          = classes;
+        self.model            = Some(model);
+        self.class_separation = separation;
+        self.ea               = ea_opt;
+        self.rpa              = rpa_opt;
+        self.collecting       = false;
+        self.history.clear();
+        self.last_eval_t      = -1.0;
+        self.online_correct   = 0;
+        self.online_total     = 0;
+        self.last_verdict     = None;
+        true
+    }
+}
+
 /// Viewport-less BCI pane targeting `doc`.
 pub(crate) struct BciView {
     pub(crate) doc:              super::DocId,
@@ -84,8 +317,10 @@ pub(crate) struct BciView {
     /// Epoch window relative to event onset (s).
     pub(crate) pre_s:            f64,
     pub(crate) post_s:           f64,
-    /// Number of stratified CV folds.
+    /// Number of stratified CV folds (offline mode).
     pub(crate) n_folds:          usize,
+    /// Streaming calibration + live decoding state (active on live / replay docs).
+    pub(crate) live:             LiveBciState,
     /// Optional one-shot plot navigation.
     pub(crate) pending_nav:      Option<crate::ui::plotnav::Nav>,
 }
@@ -107,6 +342,7 @@ impl BciView {
             pre_s:            0.0,
             post_s:           0.8,
             n_folds:          5,
+            live:             LiveBciState::default(),
             pending_nav:      None,
         }
     }

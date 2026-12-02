@@ -1,6 +1,6 @@
 ---
-title: Filters
-description: The filter chain — kinds, parameters, and the difference between offline and live filtering.
+title: Filters & ZapLine-plus
+description: The filter chain, zero-phase vs. causal filtering, and ZapLine-plus spatial-spectral line-noise removal.
 ---
 
 # Filters
@@ -55,3 +55,40 @@ They run **before** resampling and normalization, both of which happen at export
 Filters apply to every channel kind. A low-pass over a recording containing SpO2 filters the
 SpO2 channel too — which is usually what you want, but is worth knowing when a chain was
 designed with EEG in mind.
+
+## ZapLine-plus (spatial-spectral line-noise removal)
+
+A conventional **Notch** filter removes 50 or 60 Hz mains interference by carving a hole out
+of the power spectrum on each channel independently. That removes genuine neural gamma
+activity at the line frequency and can introduce ringing around sharp transients.
+
+**ZapLine-plus** (`Tools ▸ Filters ▸ ZapLine-plus`) removes power-line artifacts without a
+spectral notch by exploiting both **frequency** and **spatial** structure across scalp EEG
+channels:
+
+1. **Spectral split:** A two-pass fractional-period comb filter separates the multichannel
+   recording into a smooth spectral component `X_s` (free of the line frequency and its
+   harmonics) and a line-frequency residual `X_n = X − X_s`.
+2. **Spatial separation (DSS):** Generalized eigenvalue decomposition (Denoising Source
+   Separation) finds spatial components that carry disproportionately high energy in `X_n`
+   relative to `X`. Only the narrow spatial subspace carrying line interference is projected
+   out of `X_n`, and the cleaned residual is added back to `X_s`. Brain activity at 50/60 Hz
+   whose scalp topography differs from the line noise is preserved.
+3. **Adaptive chunking:** Mains coupling often drifts over long recordings as posture or
+   electrode impedance changes. ZapLine-plus automatically partitions the recording into
+   quasi-stationary chunks (crossfaded smoothly with cosine tapers), detects exact line peaks
+   and harmonics, and chooses how many spatial components to remove per chunk.
+
+### Scope and offline-only note
+
+- **Scoped to scalp EEG** and requires at least **3 scalp-EEG channels** (spatial separation
+  is meaningless on a single channel). Non-EEG channels pass through untouched.
+- **Offline only:** ZapLine-plus runs in offline plots, analysis panes, exports, batch jobs,
+  and recipes. Because its two-pass comb split and adaptive chunking require future samples,
+  it is omitted on live LSL streams and [Live Replay](../live/index.md#live-replay) — add a
+  causal **Notch** filter stage when cleaning live data.
+
+## References
+
+- **ZapLine:** de Cheveigné, A. (2020). ZapLine: A simple and effective method to remove power line artifacts. *NeuroImage*, 207, 116356.
+- **ZapLine-plus:** Klug, M., & Kloosterman, N. A. (2022). Zapline-plus: A Zapline extension for automatic and adaptive removal of frequency-specific noise artifacts in M/EEG. *Human Brain Mapping*, 43(9), 2743–2758.

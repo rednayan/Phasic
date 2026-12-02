@@ -237,6 +237,8 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
     /// fits the model on the recent window after the tree renders.
     pub calibrate_asr: &'a mut Option<DocId>,
+    /// Set when the user clicks "BCI" inside a live/replay bar to open BCI Studio.
+    pub open_bci:      &'a mut Option<DocId>,
     /// Whether the wgpu render state came up (`App::wgpu`).  `false` sends the traces to
     /// the CPU polyline painter in `ui::plot` instead of the GPU paint-callback.
     pub wgpu:          bool,
@@ -282,7 +284,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                                 self.stop_live, self.stop_session, self.record_toggle,
                                 self.session_multi, self.session_rec_s,
                                 self.export_png, self.hide_overlay,
-                                self.calibrate_asr, self.wgpu, self.mains_hz)),
+                                self.calibrate_asr, self.open_bci, self.wgpu, self.mains_hz)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
                 if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
@@ -319,11 +321,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 .is_some_and(|doc| render_ica(ui, view, doc)),
             Pane::Bci(view) => {
                 let input = self.analysis.get(&view.doc);
-                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
-                    render_bci(ui, view, doc, input)
-                } else {
-                    false
-                }
+                self.documents.iter_mut().find(|d| d.id == view.doc)
+                    .is_some_and(|doc| render_bci(ui, view, doc, input))
             }
             // The recipe is document-independent; the pane only needs its bound
             // file's Nyquist to bound the filter fields.  Step edits mutate the
@@ -1115,7 +1114,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
 fn render_bci(
     ui:    &mut egui::Ui,
     view:  &mut BciView,
-    doc:   &Document,
+    doc:   &mut Document,
     input: Option<&AnalysisInput>,
 ) -> bool {
     // ── Mode bar ──────────────────────────────────────────────────────────────
@@ -1128,8 +1127,11 @@ fn render_bci(
     ui.separator();
 
     match view.tab {
-        BciTab::PhaseTracker => render_bci_phase_tracker(ui, view, doc, input),
-        BciTab::Decoder      => render_bci_decoder(ui, view, doc),
+        BciTab::PhaseTracker => {
+            doc.bci_overlays.clear();
+            render_bci_phase_tracker(ui, view, doc, input)
+        }
+        BciTab::Decoder => render_bci_decoder(ui, view, doc),
     }
 }
 
@@ -1332,8 +1334,17 @@ fn render_bci_phase_tracker(
     interacted
 }
 
-/// Riemannian Decoder tab: MDM / TSM+Shrinkage LDA + EA / RPA cross-validation & timeline.
-fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &Document) -> bool {
+/// Riemannian Decoder tab:
+/// - On a **live / replay** document: online 3-state machine
+///   (`Collecting calibration trials → Decoding Live`) with animated probability
+///   bars, causal EA updates, rolling probability ribbon, and online hit-rate.
+/// - On an **offline** recording: leakage-free stratified K-fold CV + confusion
+///   matrix + whole-recording probability timeline.
+fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document) -> bool {
+    if doc.is_live() {
+        return render_bci_decoder_live(ui, view, doc);
+    }
+    doc.bci_overlays.clear();
     use crate::bci::{BciAlignKind, BciDecoderKind};
 
     // Collect distinct event labels with ≥ 2 occurrences (needed for CV).
@@ -1444,6 +1455,439 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &Document) -> 
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("bcinav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
+}
+
+/// Live / Replay online Riemannian BCI Decoder (`Collecting → Decoding Live`),
+/// painting exact calibration windows and the live sliding decode bracket directly
+/// onto the main EEG plot (`doc.bci_overlays`) so every step is unmistakable.
+fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document) -> bool {
+    use crate::bci::{BciAlignKind, BciDecoderKind};
+    use crate::linalg::cov_lwf;
+
+    let Some(src) = doc.decode_source() else {
+        doc.bci_overlays.clear();
+        let r = ui.available_rect_before_wrap();
+        return note_focus(ui, r, "Waiting for live stream…");
+    };
+    let fs  = src.sfreq() as f64;
+    let dur = src.duration_s();
+    let m_slice = doc.montage.as_deref().map(Vec::as_slice);
+
+    // ── Control bar: Decoder · Alignment · Epoch · Target trials · Controls ───
+    let mut need_refit = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
+        let prev_dec = view.decoder;
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::Mdm, "MDM");
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA");
+        if view.decoder != prev_dec { need_refit = true; }
+
+        ui.separator();
+        ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
+        let prev_aln = view.align;
+        ui.selectable_value(&mut view.align, BciAlignKind::None, "None");
+        ui.selectable_value(&mut view.align, BciAlignKind::Euclidean, "EA")
+            .on_hover_text("Causal online Euclidean Alignment: adapts R̄^(−1/2) on each new window");
+        ui.selectable_value(&mut view.align, BciAlignKind::RiemannProcrustes, "RPA");
+        if view.align != prev_aln { need_refit = true; }
+
+        ui.separator();
+        ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
+        ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+        ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+        if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
+
+        ui.separator();
+        ui.checkbox(&mut view.live.auto_fit, "Auto-fit at")
+            .on_hover_text("Automatically fit and start decoding once this many calibration windows have been captured");
+        ui.add_enabled(
+            view.live.auto_fit,
+            egui::DragValue::new(&mut view.live.target_trials).speed(0.2).range(4..=100).suffix(" tr"),
+        );
+
+        if view.live.model.is_some() {
+            if ui.button(format!("{}  Recalibrate", icon::ARROW_COUNTER_CLOCKWISE))
+                .on_hover_text("Discard the current model and collect fresh calibration windows from now onward")
+                .clicked()
+            {
+                view.live.reset(dur);
+            }
+        } else {
+            let (btn_ic, btn_lbl) = if view.live.collecting {
+                (icon::PAUSE, "Pause calib")
+            } else {
+                (icon::RECORD, "Start calib")
+            };
+            if ui.selectable_label(view.live.collecting, format!("{btn_ic}  {btn_lbl}"))
+                .on_hover_text("Capture incoming event windows [onset + pre .. onset + post] into the calibration set")
+                .clicked()
+            {
+                view.live.collecting = !view.live.collecting;
+            }
+            if ui.add_enabled(view.live.can_fit(), egui::Button::new(format!("{}  Fit model", icon::PLAY)))
+                .on_hover_text("Fit immediately on the captured windows and begin live decoding")
+                .clicked()
+            {
+                view.live.fit_now(view.decoder, view.align);
+            }
+            if !view.live.calib_covs.is_empty()
+                && ui.button(icon::TRASH).on_hover_text("Clear captured calibration windows and start fresh from now").clicked()
+            {
+                view.live.reset(dur);
+            }
+        }
+    });
+    if need_refit && view.live.model.is_some() {
+        view.live.fit_now(view.decoder, view.align);
+    }
+
+    // ── Manual live cue bar (lets you calibrate marker-free files or raw LSL!) ─
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Manual cue:").small().color(theme::text_muted()))
+            .on_hover_text("Drop a live marker right at the current stream head to capture a calibration window or test live decoding");
+        ui.add(egui::TextEdit::singleline(&mut view.live.cue_a).desired_width(64.0));
+        let col_a = ui::spectrum::curve_color(view.live.color_for(&view.live.cue_a.clone()));
+        if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_a)).color(col_a))
+            .on_hover_text("Insert this class marker at the live head right now")
+            .clicked()
+            && !view.live.cue_a.trim().is_empty()
+        {
+            doc.edits.add_annotation(dur, view.live.cue_a.trim().to_string());
+        }
+        ui.add(egui::TextEdit::singleline(&mut view.live.cue_b).desired_width(64.0));
+        let col_b = ui::spectrum::curve_color(view.live.color_for(&view.live.cue_b.clone()));
+        if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_b)).color(col_b))
+            .on_hover_text("Insert this class marker at the live head right now")
+            .clicked()
+            && !view.live.cue_b.trim().is_empty()
+        {
+            doc.edits.add_annotation(dur, view.live.cue_b.trim().to_string());
+        }
+    });
+
+    // Helper: pick scalp-EEG channels once (capped to 32 for fast <2 ms live eigen).
+    let ensure_picked = |picked: &mut Vec<usize>, cache: &PlotCache| {
+        if !picked.is_empty() { return; }
+        let proj = doc.edits.channel_projection(&cache.channel_names);
+        let eeg: Vec<usize> = proj.iter()
+            .filter(|(_, n)| {
+                crate::signal::ChannelMeta::resolve(n, "", "", "").kind
+                    == crate::signal::ChannelKind::Eeg
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        let pool = if eeg.len() >= 2 { eeg } else { proj.iter().map(|(i, _)| *i).collect() };
+        const MAX_CH: usize = 32;
+        *picked = if pool.len() <= MAX_CH {
+            pool
+        } else {
+            (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
+        };
+    };
+
+    // Helper: extract SPD covariance over [t0, t1] from the live stream.
+    let extract_cov = |t0: f64, t1: f64, picked: &mut Vec<usize>| -> Option<crate::linalg::Matrix> {
+        if t0 < 0.0 || t1 > dur || t1 <= t0 + 0.05 || fs <= 0.0 { return None; }
+        let wsamp  = ((t1 - t0) * fs).ceil() as usize;
+        let target = wsamp * 2 + 16;
+        let cache  = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
+        ensure_picked(picked, &cache);
+        if picked.len() < 2 { return None; }
+        let seg: Vec<Vec<f64>> = picked.iter()
+            .map(|&ci| cache.trace(ci).map(crate::data::stats::to_f64).unwrap_or_default())
+            .collect();
+        if seg.iter().any(|s| s.len() < 4) { return None; }
+        cov_lwf(&seg)
+    };
+
+    // ── Ingest any newly completed event markers from the live stream ─────────
+    let pre_s = view.pre_s;
+    let post_s = view.post_s;
+    let win_len = (post_s - pre_s).max(0.25);
+
+    // Find in-progress windows currently filling (marker arrived after calib_start_s,
+    // waiting for onset + post_s).
+    let calib_floor = view.live.calib_start_s;
+    let mut filling_now: Vec<(f64, f64, String, f32)> = Vec::new();
+    if view.live.model.is_none() && view.live.collecting {
+        for a in &doc.edits.annotations {
+            if a.onset_s < calib_floor || view.live.seen_ann_ids.contains(&a.id) { continue; }
+            let w0 = (a.onset_s + pre_s).max(0.0);
+            let w1 = a.onset_s + post_s;
+            if dur >= w0 && dur < w1 {
+                let pct = ((dur - w0) / (w1 - w0).max(1e-3)).clamp(0.0, 1.0) as f32;
+                filling_now.push((w0, dur, a.text.clone(), pct));
+            }
+        }
+    }
+
+    let completed_anns: Vec<(u64, f64, String)> = doc.edits.annotations.iter()
+        .filter(|a| {
+            a.onset_s >= calib_floor
+                && !view.live.seen_ann_ids.contains(&a.id)
+                && dur >= a.onset_s + post_s
+        })
+        .map(|a| (a.id, a.onset_s, a.text.clone()))
+        .collect();
+
+    for (ann_id, onset_s, label) in completed_anns {
+        view.live.seen_ann_ids.insert(ann_id);
+        let w0 = onset_s + pre_s;
+        let w1 = onset_s + post_s;
+        if view.live.model.is_none() {
+            if !view.live.collecting { continue; }
+            let Some(raw_cov) = extract_cov(w0, w1, &mut view.live.picked_ch) else {
+                continue;
+            };
+            view.live.color_for(&label);
+            view.live.captured_windows.push(super::bci_view::CapturedWindow {
+                start_s: w0,
+                end_s:   w1,
+                label:   label.clone(),
+            });
+            view.live.calib_covs.push(raw_cov);
+            view.live.calib_labels.push(label.clone());
+            *view.live.calib_counts.entry(label).or_default() += 1;
+            if view.live.auto_fit
+                && view.live.calib_covs.len() >= view.live.target_trials
+                && view.live.can_fit()
+            {
+                view.live.fit_now(view.decoder, view.align);
+            }
+        } else if let Ok(true_ci) = view.live.classes.binary_search(&label) {
+            let Some(raw_cov) = extract_cov(w0, w1, &mut view.live.picked_ch) else {
+                continue;
+            };
+            let aligned_cov = if let Some(ea) = &mut view.live.ea {
+                let _ = ea.update_cov(&raw_cov);
+                ea.align_cov(&raw_cov).unwrap_or(raw_cov)
+            } else if let Some(rpa) = &view.live.rpa {
+                rpa.transform(&raw_cov).unwrap_or(raw_cov)
+            } else {
+                raw_cov
+            };
+            if let Some(pred_ci) = view.live.model.as_ref().and_then(|m| m.predict(&aligned_cov)) {
+                let ok = pred_ci == true_ci;
+                view.live.online_total += 1;
+                if ok { view.live.online_correct += 1; }
+                let pred_lbl = view.live.classes.get(pred_ci).cloned().unwrap_or_default();
+                view.live.last_verdict = Some((label, pred_lbl, ok));
+                if let Some(ev_vec) = view.live.recent_events.get_mut(true_ci) {
+                    ev_vec.push(onset_s);
+                    let cutoff = dur - 25.0;
+                    ev_vec.retain(|&t| t >= cutoff);
+                }
+            }
+        }
+    }
+
+    // ── Publish exact shaded bands & live bracket onto the main EEG plot ──────
+    let mut overlays = Vec::new();
+    // 1. Captured calibration windows (keep those within the last 60 s for plot clarity).
+    for cw in &view.live.captured_windows {
+        if cw.end_s >= dur - 60.0 {
+            let ci = view.live.color_of(&cw.label);
+            overlays.push(ui::plot::BciOverlaySpan {
+                start_s:     cw.start_s,
+                end_s:       cw.end_s,
+                class_color: Some(ci),
+                label:       format!("CAL · {}", cw.label),
+                active:      false,
+            });
+        }
+    }
+    // 2. Currently filling calibration windows (bright active band!).
+    for &(w0, w_cur, ref lbl, pct) in &filling_now {
+        let ci = view.live.color_for(lbl);
+        overlays.push(ui::plot::BciOverlaySpan {
+            start_s:     w0,
+            end_s:       w_cur,
+            class_color: Some(ci),
+            label:       format!("CAPTURING · {lbl} {:.0}%", pct * 100.0),
+            active:      true,
+        });
+    }
+
+    // Build rolling calibration spans for the always-visible live timeline plot.
+    let x_hi = dur.max(20.0);
+    let x_lo = (x_hi - 20.0).max(0.0);
+    let mut plot_calib_spans: Vec<(f64, f64, usize, bool)> = Vec::new();
+    for cw in &view.live.captured_windows {
+        if cw.end_s >= x_lo {
+            plot_calib_spans.push((cw.start_s, cw.end_s, view.live.color_of(&cw.label), false));
+        }
+    }
+    for &(w0, w_cur, ref lbl, _) in &filling_now {
+        if w_cur >= x_lo {
+            plot_calib_spans.push((w0, w_cur, view.live.color_for(lbl), true));
+        }
+    }
+
+    // ── Phase 1: Collecting calibration windows ───────────────────────────────
+    if view.live.model.is_none() {
+        doc.bci_overlays = overlays;
+        let collected = view.live.calib_covs.len();
+        let target = view.live.target_trials.max(4);
+        ui.add_space(theme::space::XS);
+        ui.horizontal_wrapped(|ui| {
+            let (badge, col) = if view.live.collecting {
+                (format!("{}  CALIBRATING", icon::TARGET), theme::warn())
+            } else {
+                (format!("{}  CALIBRATION PAUSED", icon::PAUSE_CIRCLE), theme::text_muted())
+            };
+            ui.label(egui::RichText::new(badge).strong().color(col));
+            let since = if view.live.calib_start_s > 0.0 {
+                format!("  ·  since {:.1}s", view.live.calib_start_s)
+            } else {
+                String::new()
+            };
+            ui.label(egui::RichText::new(format!(
+                "{collected} / {target} windows  ·  [{:+.2}..{:+.2} s]{since}",
+                pre_s, post_s
+            )).small().monospace().color(theme::text_muted()));
+        });
+        ui.add_space(3.0);
+
+        // Compact segmented calibration-slot meter (1 slot per target trial, hoverable).
+        let slot_captured: Vec<(f64, f64, &str, usize)> = view.live.captured_windows.iter()
+            .map(|cw| (cw.start_s, cw.end_s, cw.label.as_str(), view.live.color_of(&cw.label)))
+            .collect();
+        let slot_filling = filling_now.first()
+            .map(|&(_, _, ref lbl, pct)| (pct, view.live.color_of(lbl), lbl.as_str()));
+        ui::bci::draw_calib_slots(ui, target, &slot_captured, slot_filling);
+        ui.add_space(3.0);
+
+        // Single clean summary row: per-class counts + live capture status.
+        ui.horizontal_wrapped(|ui| {
+            if view.live.calib_counts.is_empty() && filling_now.is_empty() {
+                ui.label(egui::RichText::new(
+                    "Waiting for markers — windows shade onto the EEG trace & timeline below, \
+                     or click '+ Rest' / '+ Task' to mark manually.",
+                ).small().color(theme::text_muted()));
+            } else {
+                let mut sorted: Vec<(&String, &usize)> = view.live.calib_counts.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(b.0));
+                for (k, v) in &sorted {
+                    let col = ui::spectrum::curve_color(view.live.color_of(k));
+                    ui.label(egui::RichText::new(format!("● {k} {v}"))
+                        .small().monospace().strong().color(col));
+                }
+                if let Some(&(w0, w_cur, ref lbl, pct)) = filling_now.first() {
+                    let col = ui::spectrum::curve_color(view.live.color_of(lbl));
+                    ui.label(egui::RichText::new(format!(
+                        "·  ▸ {lbl} [{w0:.1}–{w_cur:.1}s · {:.0}%]",
+                        pct * 100.0
+                    )).small().monospace().color(col));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        // Always-visible live timeline graph even during calibration!
+        let nav = view.pending_nav.take();
+        let resp = ui::bci::draw_live_prob_timeline(
+            ui, (x_lo, x_hi), dur, &plot_calib_spans, &[], &[], &[], &[], nav,
+        );
+        return resp.clicked() || resp.dragged();
+    }
+
+    // ── Phase 2: Decoding Live (sliding window every 100 ms) ──────────────────
+    if dur >= win_len && (dur - view.live.last_eval_t >= 0.10 || view.live.last_eval_t > dur) {
+        view.live.last_eval_t = dur;
+        if let Some(raw_cov) = extract_cov(dur - win_len, dur, &mut view.live.picked_ch) {
+            let aligned = if let Some(ea) = &view.live.ea {
+                ea.align_cov(&raw_cov).unwrap_or(raw_cov)
+            } else if let Some(rpa) = &view.live.rpa {
+                rpa.transform(&raw_cov).unwrap_or(raw_cov)
+            } else {
+                raw_cov
+            };
+            if let Some(probs) = view.live.model.as_ref().and_then(|m| m.predict_proba(&aligned)) {
+                let pvec: Vec<f64> = (0..view.live.classes.len())
+                    .map(|ci| probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p))
+                    .collect();
+                view.live.latest_probs = pvec.clone();
+                view.live.history.push_back((dur, pvec));
+                let cutoff = dur - 20.0;
+                while view.live.history.front().is_some_and(|&(t, _)| t < cutoff) {
+                    view.live.history.pop_front();
+                }
+            }
+        }
+    }
+
+    // Paint the live sliding-window decode bracket [dur - win_len .. dur] onto the EEG plot!
+    if dur >= win_len {
+        let best_lbl = view.live.latest_probs.iter().enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .and_then(|(ci, &p)| view.live.classes.get(ci).map(|n| format!("DECODE · {n} {:.0}%", p * 100.0)))
+            .unwrap_or_else(|| format!("DECODE ({win_len:.1} s)"));
+        overlays.push(ui::plot::BciOverlaySpan {
+            start_s:     (dur - win_len).max(0.0),
+            end_s:       dur,
+            class_color: None,
+            label:       best_lbl,
+            active:      true,
+        });
+    }
+    doc.bci_overlays = overlays;
+
+    // ── Status, model quality (δ_R separation) & online hit-rate strip ────────
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(format!("{}  DECODING LIVE", icon::CIRCLE))
+            .strong().color(theme::asr_clean()));
+        ui.label(egui::RichText::new(format!(
+            "·  trained on {} win · {} EEG ch",
+            view.live.captured_windows.len(), view.live.picked_ch.len()
+        )).small().monospace().color(theme::text_faint()));
+        if let Some(sep) = view.live.class_separation {
+            let (qual, qcol) = if sep >= 0.8 {
+                ("strong", theme::asr_clean())
+            } else if sep >= 0.3 {
+                ("moderate", theme::accent())
+            } else {
+                ("low", theme::warn())
+            };
+            ui.label(egui::RichText::new(format!("·  δ_R = {sep:.2} ({qual})"))
+                .small().monospace().color(qcol))
+                .on_hover_text("Mean pairwise AIRM Riemannian geodesic distance between calibrated class Karcher means (higher = better class separation)");
+        }
+        if let Some(ea) = &view.live.ea {
+            ui.label(egui::RichText::new(format!("·  EA ({} tr)", ea.count()))
+                .small().monospace().color(theme::text_muted()));
+        }
+        if view.live.online_total > 0 {
+            let acc = 100.0 * view.live.online_correct as f64 / view.live.online_total as f64;
+            ui.label(egui::RichText::new(format!(
+                "·  Online: {acc:.0}% ({}/{})",
+                view.live.online_correct, view.live.online_total
+            )).small().strong().color(theme::accent()));
+        }
+        if let Some((ref t_lbl, ref p_lbl, ok)) = view.live.last_verdict {
+            let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
+            ui.label(egui::RichText::new(format!("·  {mark} {p_lbl} (true: {t_lbl})"))
+                .small().color(col));
+        }
+    });
+
+    ui.add_space(6.0);
+    // Clean instrument-grade live class-probability readout cards.
+    ui::bci::draw_live_prob_readout(ui, &view.live.classes, &view.live.latest_probs);
+    ui.add_space(6.0);
+
+    // Rolling 20-second class probability timeline with incoming event ticks.
+    let times: Vec<f64> = view.live.history.iter().map(|(t, _)| *t).collect();
+    let k = view.live.classes.len();
+    let probs_per_cls: Vec<Vec<f64>> = (0..k).map(|ci| {
+        view.live.history.iter().map(|(_, p)| p.get(ci).copied().unwrap_or(0.0)).collect()
+    }).collect();
+    let nav = view.pending_nav.take();
+    let resp = ui::bci::draw_live_prob_timeline(
+        ui, (x_lo, x_hi), dur, &plot_calib_spans,
+        &times, &view.live.classes, &probs_per_cls, &view.live.recent_events, nav,
+    );
+    resp.clicked() || resp.dragged()
 }
 
 /// Render an ICA review pane: a grid of component scalp maps (click to select),
@@ -1832,6 +2276,7 @@ fn render_pane(
     export_png:    &mut Option<(egui::Rect, String)>,
     hide_overlay:  bool,
     calibrate_asr: &mut Option<DocId>,
+    open_bci:      &mut Option<DocId>,
     wgpu:          bool,
     mains_hz:      f64,
 ) -> bool {
@@ -1840,7 +2285,7 @@ fn render_pane(
     if doc.is_live() {
         live_bar = render_live_bar(
             ui, view, doc, stop_live, stop_session, record_toggle,
-            session_multi, session_rec_s, calibrate_asr, mains_hz,
+            session_multi, session_rec_s, calibrate_asr, open_bci, mains_hz,
         );
     } else if view.link_group.is_some() {
         // A finished session's pane (an XDF file's streams): no live controls, but it
@@ -2157,6 +2602,7 @@ fn render_pane(
                 },
                 // A live bracket being recorded right now → draw the band prominently.
                 calib_active:  doc.asr_calib_start.is_some(),
+                bci_overlays:  &doc.bci_overlays,
                 y_hi:          l.y_hi,
                 y_lo:          l.y_lo,
                 view_x0:       view.view_x0,
@@ -2631,11 +3077,13 @@ fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) ->
     hit
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, stop_live: &mut Option<DocId>,
                    stop_session: &mut Option<SessionId>, record_toggle: &mut Option<SessionId>,
                    session_multi: &HashSet<SessionId>,
                    session_rec_s: &std::collections::HashMap<SessionId, f64>,
-                   calibrate_asr: &mut Option<DocId>, mains_hz: f64) -> bool {
+                   calibrate_asr: &mut Option<DocId>, open_bci: &mut Option<DocId>,
+                   mains_hz: f64) -> bool {
     let (n, sfreq, lost) = doc.source.as_ref()
         .map(|s| (s.n_samples(), s.sfreq(), s.lost_samples()))
         .unwrap_or((0, 1.0, 0));
@@ -2661,102 +3109,148 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         doc.live_rate_prev = Some((n, now));
     }
 
+    let is_replay = doc.replay.is_some();
     let mut hit = false;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::error()).strong());
-        ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
-            .small().num().color(theme::text_muted()));
+    ui.horizontal_wrapped(|ui| {
+        if let Some(ctrl) = doc.replay.clone() {
+            // ── Replay transport controls ─────────────────────────────────────
+            let paused = ctrl.is_paused();
+            ui.label(egui::RichText::new(format!("{} REPLAY", icon::PLAY_CIRCLE))
+                .color(theme::accent()).strong());
+            let (p_icon, p_tip) = if paused {
+                (icon::PLAY, "Resume live replay")
+            } else {
+                (icon::PAUSE, "Pause live replay")
+            };
+            if ui.button(p_icon).on_hover_text(p_tip).clicked() {
+                ctrl.toggle_pause();
+                hit = true;
+            }
+            // Playback speed picker (0.25× .. 4×).
+            let spd = ctrl.speed();
+            let spd_lbl = if spd >= 1.0 && (spd - spd.round()).abs() < 0.01 {
+                format!("{spd:.0}×")
+            } else {
+                format!("{spd}×")
+            };
+            ui.menu_button(spd_lbl, |ui| {
+                for &s in &super::replay::REPLAY_SPEEDS {
+                    let lbl = if s >= 1.0 { format!("{s:.0}×") } else { format!("{s}×") };
+                    if ui.selectable_label((spd - s).abs() < 0.01, lbl).clicked() {
+                        ctrl.set_speed(s);
+                        hit = true;
+                        ui.close_menu();
+                    }
+                }
+            }).response.on_hover_text("Live replay playback speed");
+            if ui.selectable_label(ctrl.is_looping(), icon::REPEAT)
+                .on_hover_text("Loop recording seamlessly when replay reaches the end")
+                .clicked()
+            {
+                ctrl.toggle_loop();
+                hit = true;
+            }
+            let (cur_s, tot_s) = ctrl.progress_s();
+            let mut seek_s = cur_s;
+            let slider = ui.add(
+                egui::Slider::new(&mut seek_s, 0.0..=tot_s.max(0.01))
+                    .show_value(false)
+                    .trailing_fill(true),
+            ).on_hover_text("Seek replay position in source recording");
+            if slider.changed() {
+                let target_samp = (seek_s * ctrl.sfreq as f64).round() as usize;
+                ctrl.request_seek(target_samp);
+                hit = true;
+            }
+            ui.label(egui::RichText::new(format!("{cur_s:.1} / {tot_s:.1} s"))
+                .small().num().color(theme::text_muted()));
+        } else {
+            ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::error()).strong());
+            ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
+                .small().num().color(theme::text_muted()));
 
-        // Two separate verdicts, deliberately kept apart so neither reads as the other:
-        //  • **Stream** — is the LSL link delivering?  (rate vs nominal, lost samples, stalls)
-        //  • **Electrodes** — is what it delivers good signal?  (flat / saturated / mains hum)
-        // A perfect connection can carry a hum-ridden channel, and a flaky one can carry clean
-        // EEG with gaps; one "poor" badge next to the rate used to read as "weak connection".
-
-        // ── Stream (connection / delivery) ───────────────────────────────────────
-        match doc.live_seen {
-            Some((sn, _)) if sn == n => {}
-            _ => doc.live_seen = Some((n, now)),
-        }
-        let stalled_s = doc.live_seen.map_or(0.0, |(_, t)| now - t);
-        let stalled   = stalled_s > 1.0;
-        // The delivered-rate EMA needs a few seconds after connect to settle, so don't call
-        // the link slow before then (it read ~460 of 512 Hz at 4 s on a perfect stream).
-        let rate_off  = secs > 5.0 && doc.live_rate
-            .is_some_and(|r| sfreq > 0.0 && (r - sfreq as f64).abs() > sfreq as f64 * 0.1);
-        let health = doc.live_health;
-        let reconnecting = health.is_some_and(|h| !h.connected);
-        let resent = health.and_then(|h| h.resent).unwrap_or(0);
-        let (mark, col) = if stalled { (icon::WARNING, theme::error()) }
-                          else if reconnecting || rate_off || lost > 0 { (icon::WARNING, theme::warn()) }
-                          else { (icon::CHECK, theme::text_muted()) };
-        let mut stream_txt = format!("{}  Stream {mark}", icon::PLUGS_CONNECTED);
-        if reconnecting {
-            stream_txt.push_str(" reconnecting…");
-        } else if stalled {
-            stream_txt.push_str(&format!(" no data {stalled_s:.0} s"));
-        } else if let Some(rate) = doc.live_rate {
-            stream_txt.push_str(&format!(" {rate:.0} Hz"));
-        }
-        if let Some(h) = health {
-            stream_txt.push_str(&format!(" · {}", h.transport.short()));
-            if h.encrypted { stream_txt.push_str(" · ENC"); }
-        }
-        if lost > 0 { stream_txt.push_str(&format!(" · {lost} lost")); }
-        if resent > 0 { stream_txt.push_str(&format!(" · {resent} recovered")); }
-        let mut hover = format!(
-            "Stream — the LSL connection: are samples arriving from the device over the \
-             network?\n\n\
-             Arriving at: {}\nNominal rate: {sfreq:.0} Hz\nLost samples: {lost}",
-            doc.live_rate.map_or("—".to_string(), |r| format!("{r:.0} Hz")),
-        );
-        if let Some(h) = health {
-            hover.push_str(&format!("\nTransport: {}", h.transport.long()));
-            if let Some(lat) = h.latency_s {
-                hover.push_str(&format!("\nArrival latency: {:.1} ms", lat * 1e3));
+            // ── Stream (LSL connection / delivery) ────────────────────────────
+            match doc.live_seen {
+                Some((sn, _)) if sn == n => {}
+                _ => doc.live_seen = Some((n, now)),
             }
-            if let Some(w) = h.lost_wire {
-                hover.push_str(&format!("\nWire lost (seq/1): {w}"));
+            let stalled_s = doc.live_seen.map_or(0.0, |(_, t)| now - t);
+            let stalled   = stalled_s > 1.0;
+            let rate_off  = secs > 5.0 && doc.live_rate
+                .is_some_and(|r| sfreq > 0.0 && (r - sfreq as f64).abs() > sfreq as f64 * 0.1);
+            let health = doc.live_health;
+            let reconnecting = health.is_some_and(|h| !h.connected);
+            let resent = health.and_then(|h| h.resent).unwrap_or(0);
+            let (mark, col) = if stalled { (icon::WARNING, theme::error()) }
+                              else if reconnecting || rate_off || lost > 0 { (icon::WARNING, theme::warn()) }
+                              else { (icon::CHECK, theme::text_muted()) };
+            let mut stream_txt = format!("{}  Stream {mark}", icon::PLUGS_CONNECTED);
+            if reconnecting {
+                stream_txt.push_str(" reconnecting…");
+            } else if stalled {
+                stream_txt.push_str(&format!(" no data {stalled_s:.0} s"));
+            } else if let Some(rate) = doc.live_rate {
+                stream_txt.push_str(&format!(" {rate:.0} Hz"));
             }
-            if h.dropped_buf > 0 {
-                hover.push_str(&format!("\nInlet buffer dropped: {}", h.dropped_buf));
+            if let Some(h) = health {
+                stream_txt.push_str(&format!(" · {}", h.transport.short()));
+                if h.encrypted { stream_txt.push_str(" · ENC"); }
             }
-            if let Some(r) = h.resent {
-                hover.push_str(&format!("\nRecovered (resume/1): {r}"));
-            }
-            if h.recoveries > 0 {
-                hover.push_str(&format!("\nReconnects: {}", h.recoveries));
-            }
-            if h.compressed {
-                match h.compression_ratio {
-                    Some(ratio) => hover.push_str(&format!("\nCompression (comp/1): {:.0}% of raw", ratio * 100.0)),
-                    None        => hover.push_str("\nCompression (comp/1): active"),
+            if lost > 0 { stream_txt.push_str(&format!(" · {lost} lost")); }
+            if resent > 0 { stream_txt.push_str(&format!(" · {resent} recovered")); }
+            let mut hover = format!(
+                "Stream — the LSL connection: are samples arriving from the device over the \
+                 network?\n\n\
+                 Arriving at: {}\nNominal rate: {sfreq:.0} Hz\nLost samples: {lost}",
+                doc.live_rate.map_or("—".to_string(), |r| format!("{r:.0} Hz")),
+            );
+            if let Some(h) = health {
+                hover.push_str(&format!("\nTransport: {}", h.transport.long()));
+                if let Some(lat) = h.latency_s {
+                    hover.push_str(&format!("\nArrival latency: {:.1} ms", lat * 1e3));
+                }
+                if let Some(w) = h.lost_wire {
+                    hover.push_str(&format!("\nWire lost (seq/1): {w}"));
+                }
+                if h.dropped_buf > 0 {
+                    hover.push_str(&format!("\nInlet buffer dropped: {}", h.dropped_buf));
+                }
+                if let Some(r) = h.resent {
+                    hover.push_str(&format!("\nRecovered (resume/1): {r}"));
+                }
+                if h.recoveries > 0 {
+                    hover.push_str(&format!("\nReconnects: {}", h.recoveries));
+                }
+                if h.compressed {
+                    match h.compression_ratio {
+                        Some(ratio) => hover.push_str(&format!("\nCompression (comp/1): {:.0}% of raw", ratio * 100.0)),
+                        None        => hover.push_str("\nCompression (comp/1): active"),
+                    }
+                }
+                if h.encrypted {
+                    hover.push_str("\nEncryption (enc/1): active");
+                }
+                if let Some(drift) = h.clock_drift {
+                    hover.push_str(&format!("\nClock drift: {:+.1} ppm", drift * 1e6));
+                }
+                if let Some(rtt) = h.clock_uncertainty {
+                    hover.push_str(&format!("\nClock RTT: {:.2} ms", rtt * 1e3));
+                }
+                if h.buffer_capacity > 0 {
+                    hover.push_str(&format!("\nInlet queue: {} / {} samples", h.buffered, h.buffer_capacity));
+                }
+                if h.live_metadata {
+                    hover.push_str("\nLive metadata (meta/1): active");
                 }
             }
-            if h.encrypted {
-                hover.push_str("\nEncryption (enc/1): active");
-            }
-            if let Some(drift) = h.clock_drift {
-                hover.push_str(&format!("\nClock drift: {:+.1} ppm", drift * 1e6));
-            }
-            if let Some(rtt) = h.clock_uncertainty {
-                hover.push_str(&format!("\nClock RTT: {:.2} ms", rtt * 1e3));
-            }
-            if h.buffer_capacity > 0 {
-                hover.push_str(&format!("\nInlet queue: {} / {} samples", h.buffered, h.buffer_capacity));
-            }
-            if h.live_metadata {
-                hover.push_str("\nLive metadata (meta/1): active");
-            }
+            hover.push_str(
+                "\n\nSays nothing about signal quality — see Electrodes for that.\n\
+                 ⚠ = slower than the nominal rate, dropped samples, reconnecting, or no data for \
+                 over a second (device off, out of range, network trouble).",
+            );
+            ui.label(egui::RichText::new(stream_txt).small().color(col))
+                .on_hover_text(hover);
         }
-        hover.push_str(
-            "\n\nSays nothing about signal quality — see Electrodes for that.\n\
-             ⚠ = slower than the nominal rate, dropped samples, reconnecting, or no data for \
-             over a second (device off, out of range, network trouble).",
-        );
-        // Not `.num()`: the numeric font has no icon glyphs (the marks rendered as "?").
-        ui.label(egui::RichText::new(stream_txt).small().color(col))
-            .on_hover_text(hover);
 
         // ── Electrodes (electrophysiology signal quality + optional meta/1 impedance) ──
         let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
@@ -2973,6 +3467,22 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 doc.commit(|e| e.set_asr(s));
                 hit = true;
             }
+            // Hot-swap Euclidean ASR ↔ Riemannian rASR live on the same reference window.
+            let is_rasr = doc.edits.asr.is_some_and(|s| s.metric == crate::asr::AsrMetric::Riemannian);
+            if ui.selectable_label(is_rasr, "rASR")
+                .on_hover_text("Toggle Riemannian ASR (Blum et al. 2019) vs standard Euclidean ASR")
+                .clicked()
+            {
+                let mut s = doc.edits.asr.unwrap_or_default();
+                s.enabled = true;
+                s.metric = if is_rasr {
+                    crate::asr::AsrMetric::Euclidean
+                } else {
+                    crate::asr::AsrMetric::Riemannian
+                };
+                doc.commit(|e| e.set_asr(s));
+                hit = true;
+            }
             // One button brackets the clean reference: Calibrate (start) → Stop calibration
             // (fit + clean) → Recalibrate (start a fresh bracket).  The window is shaded on
             // the plot the whole time (see `Document::asr_calib_band`).
@@ -3068,9 +3578,26 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             }
         }
 
+        // One-click BCI Studio launcher on any live or replay stream.
+        if doc.ch_meta.iter().any(|m| m.kind == crate::signal::ChannelKind::Eeg) {
+            ui.separator();
+            if ui.button(egui::RichText::new(format!("{}  BCI", icon::BRAIN)).color(theme::accent()))
+                .on_hover_text("Open Live BCI Studio (ecHT Phase Tracker & Online Riemannian Decoder)")
+                .clicked()
+            {
+                *open_bci = Some(doc.id);
+                hit = true;
+            }
+        }
+
         ui.separator();
-        if ui.button(egui::RichText::new(format!("{}  Disconnect", icon::PLUGS_CONNECTED)).color(theme::text_muted()))
-            .on_hover_text("Disconnect from this live stream (saves any active recording first)")
+        let (stop_icon, stop_lbl, stop_tip) = if is_replay {
+            (icon::STOP, "Stop replay", "Stop live replay and close this replay tab")
+        } else {
+            (icon::PLUGS_CONNECTED, "Disconnect", "Disconnect from this live stream (saves any active recording first)")
+        };
+        if ui.button(egui::RichText::new(format!("{stop_icon}  {stop_lbl}")).color(theme::text_muted()))
+            .on_hover_text(stop_tip)
             .clicked()
         {
             *stop_live = Some(doc.id);
