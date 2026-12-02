@@ -187,11 +187,14 @@ impl TangentSpaceLda {
             solve_lda_woodbury(&residuals, &means, lambda, scale)?
         };
 
-        // 5. Intercepts b_k = -0.5 μ_kᵀ w_k + ln(π_k).
+        // 5. Intercepts b_k = -0.5 μ_kᵀ w_k (uniform balanced class priors π_k = 1/K).
+        //    In BCI paradigms such as P300 oddball (1:5 Target/Standard), empirical
+        //    priors collapse Target recall by biasing toward the majority class;
+        //    uniform priors directly optimize Balanced Accuracy and leave balanced
+        //    paradigms (e.g. Motor Imagery) mathematically unchanged.
         let biases: Vec<f64> = (0..k_cls).map(|ci| {
             let dot: f64 = means[ci].iter().zip(&weights[ci]).map(|(a, b)| a * b).sum();
-            let prior = (counts[ci] as f64 / n as f64).max(1e-12);
-            -0.5 * dot + prior.ln()
+            -0.5 * dot
         }).collect();
 
         Some(Self { classes, ref_mean, weights, biases })
@@ -566,6 +569,30 @@ fn softmax(logits: &[f64]) -> Vec<f64> {
     let exps: Vec<f64> = logits.iter().map(|&x| (x - max_v).exp()).collect();
     let sum: f64 = exps.iter().sum::<f64>().max(1e-300);
     exps.into_iter().map(|e| e / sum).collect()
+}
+
+/// Exact upper-tail binomial p-value `P(X >= k | n, p0)` for testing whether
+/// `k` correct BCI predictions out of `n` trials significantly exceed chance `p0`.
+pub fn binomial_p_value(k: usize, n: usize, p0: f64) -> f64 {
+    if n == 0 || k == 0 {
+        return 1.0;
+    }
+    if k > n {
+        return 0.0;
+    }
+    let p0 = p0.clamp(1e-12, 1.0 - 1e-12);
+    let mut ln_fact = vec![0.0f64; n + 1];
+    for i in 1..=n {
+        ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
+    }
+    let ln_p = p0.ln();
+    let ln_q = (1.0 - p0).ln();
+    let mut sum = 0.0;
+    for j in k..=n {
+        let ln_c = ln_fact[n] - ln_fact[j] - ln_fact[n - j];
+        sum += (ln_c + (j as f64) * ln_p + ((n - j) as f64) * ln_q).exp();
+    }
+    sum.clamp(0.0, 1.0)
 }
 
 /// Deterministic stratified K-fold split preserving class balance across folds.

@@ -105,6 +105,7 @@ nav:
       - Live LSL & Replay: live/index.md
       - Batch & Recipes: batch/index.md
       - Correctness & Parity: correctness/index.md
+      - Scientific Conformance: correctness/conformance.md
   - Appendices:
       - Troubleshooting: appendices/troubleshooting.md
       - Environment Variables: appendices/environment.md

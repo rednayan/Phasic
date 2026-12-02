@@ -125,6 +125,10 @@ pub(crate) struct LiveBciState {
     /// Online evaluation accuracy against post-calibration incoming markers.
     pub(crate) online_correct:   usize,
     pub(crate) online_total:     usize,
+    /// Per-class `(correct, total)` counts for balanced online accuracy.
+    pub(crate) online_per_cls:   Vec<(usize, usize)>,
+    /// Minimum calibration trial count across fitted classes (for low-N warning).
+    pub(crate) min_calib_class:  usize,
     /// Most recent marker evaluation `(true_label, pred_label, was_correct)`.
     pub(crate) last_verdict:     Option<(String, String, bool)>,
     /// Incoming post-calibration event timestamps per class (for live ribbon ticks).
@@ -159,6 +163,8 @@ impl Default for LiveBciState {
             last_eval_t:      -1.0,
             online_correct:   0,
             online_total:     0,
+            online_per_cls:   Vec::new(),
+            min_calib_class:  0,
             last_verdict:     None,
             recent_events:    Vec::new(),
         }
@@ -331,8 +337,14 @@ impl LiveBciState {
             self.label_colors.insert(name.clone(), ci);
         }
 
+        let min_cls = classes.iter()
+            .filter_map(|c| self.calib_counts.get(c).copied())
+            .min()
+            .unwrap_or(0);
         self.latest_probs     = vec![1.0 / classes.len() as f64; classes.len()];
         self.recent_events    = vec![Vec::new(); classes.len()];
+        self.online_per_cls   = vec![(0, 0); classes.len()];
+        self.min_calib_class  = min_cls;
         self.classes          = classes;
         self.model            = Some(model);
         self.xdawn            = xdawn_opt;

@@ -158,6 +158,40 @@ pub struct Sidecars {
     pub eeg:        sidecar::EegJson,
 }
 
+/// Look beside a standalone recording file (e.g. `sub-03_task-P300_eeg.edf`) for
+/// matching sibling BIDS sidecars (`_events.tsv`, `_channels.tsv`, `_electrodes.tsv`,
+/// `_eeg.json`) so opening a BIDS recording via *Open File…* still loads its clean
+/// event/channel metadata automatically.
+pub fn discover_sibling_sidecars(path: &Path) -> Option<Sidecars> {
+    let dir  = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let prefix = stem
+        .strip_suffix("_eeg")
+        .or_else(|| stem.strip_suffix("_ieeg"))
+        .or_else(|| stem.strip_suffix("_meg"))
+        .unwrap_or(stem);
+
+    let events_p     = dir.join(format!("{prefix}_events.tsv"));
+    let channels_p   = dir.join(format!("{prefix}_channels.tsv"));
+    let electrodes_p = dir.join(format!("{prefix}_electrodes.tsv"));
+    let eeg_json_p   = dir.join(format!("{prefix}_eeg.json"));
+
+    let has_any = events_p.is_file()
+        || channels_p.is_file()
+        || electrodes_p.is_file()
+        || eeg_json_p.is_file();
+    if !has_any {
+        return None;
+    }
+    let json_list: Vec<PathBuf> = if eeg_json_p.is_file() { vec![eeg_json_p] } else { Vec::new() };
+    Some(Sidecars {
+        channels:   if channels_p.is_file() { sidecar::parse_channels(&channels_p) } else { Vec::new() },
+        events:     if events_p.is_file() { Some(sidecar::parse_events(&events_p)) } else { None },
+        electrodes: if electrodes_p.is_file() { sidecar::parse_electrodes(&electrodes_p) } else { Vec::new() },
+        eeg:        sidecar::parse_eeg_json(&json_list),
+    })
+}
+
 /// A detected BIDS dataset and its recordings.
 #[derive(Clone, Debug)]
 pub struct Dataset {

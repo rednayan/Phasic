@@ -1426,21 +1426,69 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
         return ui::loading::Busy::new("Cross-validating Riemannian BCI").centered_focus(ui, rect);
     };
 
-    // ── Metrics summary strip + Confusion Matrix ──────────────────────────────
+    // ── Metrics summary strip + significance badge + pre-flight diagnostics ───
     let r = &data.report;
-    let chance = 100.0 / data.class_names.len().max(1) as f64;
+    let k_cls = data.class_names.len().max(1);
+    let chance = 100.0 / k_cls as f64;
+    let row_sums: Vec<usize> = r.confusion.iter().map(|row| row.iter().sum()).collect();
+    let min_cls_n = row_sums.iter().copied().min().unwrap_or(0);
+    let max_cls_n = row_sums.iter().copied().max().unwrap_or(0);
+    let imbalanced = min_cls_n > 0 && max_cls_n as f64 / min_cls_n as f64 >= 1.5;
+    let total_n = r.n_trials.max(1);
+    let k_ok = (r.accuracy * r.n_trials as f64).round() as usize;
+    let p_null = (max_cls_n as f64 / total_n as f64).max(1.0 / k_cls as f64);
+    let p_val = crate::bci::binomial_p_value(k_ok, r.n_trials, p_null);
+    let (sig_txt, sig_col) = if p_val < 0.001 {
+        ("p < 0.001 · above chance".to_string(), theme::asr_clean())
+    } else if p_val < 0.05 {
+        (format!("p = {p_val:.3} · above chance"), theme::asr_clean())
+    } else {
+        (format!("p = {p_val:.2} · not above chance"), theme::warn())
+    };
+
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
-            .strong().color(theme::accent()));
-        ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
-            .small().color(theme::text_primary()));
+        if imbalanced {
+            ui.label(egui::RichText::new(format!("Balanced: {:.1}%", r.balanced_accuracy * 100.0))
+                .strong().color(theme::accent()))
+                .on_hover_text("Macro-averaged per-class recall — primary metric when classes are imbalanced");
+            ui.label(egui::RichText::new(format!("·  Raw acc: {:.1}%", r.accuracy * 100.0))
+                .small().color(theme::text_primary()));
+        } else {
+            ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
+                .strong().color(theme::accent()));
+            ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
+                .small().color(theme::text_primary()));
+        }
         ui.label(egui::RichText::new(format!("·  Chance: {chance:.1}%"))
             .small().color(theme::text_muted()));
+        ui.label(egui::RichText::new(format!("·  {sig_txt}"))
+            .small().strong().color(sig_col))
+            .on_hover_text("Exact one-sided binomial test against max(1/K, majority-class rate)");
         ui.label(egui::RichText::new(format!(
             "·  {} trials · {} EEG ch · {}-fold CV",
             data.n_epochs, data.n_channels, r.fold_accuracies.len()
         )).small().color(theme::text_faint()));
     });
+
+    // Inline self-diagnosing hints so misconfigurations are never silent.
+    let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
+    if no_filter || (imbalanced && view.decoder != BciDecoderKind::XdawnRiemann) || min_cls_n < 5 {
+        ui.horizontal_wrapped(|ui| {
+            if no_filter {
+                ui.label(egui::RichText::new(
+                    "Tip: No filter active — add 8–30 Hz (Motor Imagery) or 0.5–15 Hz (P300) in Tools ▸ Filters."
+                ).small().color(theme::warn()));
+            } else if imbalanced && view.decoder != BciDecoderKind::XdawnRiemann {
+                ui.label(egui::RichText::new(format!(
+                    "Note: Skewed classes ({min_cls_n}–{max_cls_n} tr) — watch Balanced Accuracy; try xDAWN + RG for P300/ERP."
+                )).small().color(theme::text_muted()));
+            } else if min_cls_n < 5 {
+                ui.label(egui::RichText::new(format!(
+                    "Note: Only {min_cls_n} trials in smallest class — CV estimates have high variance."
+                )).small().color(theme::warn()));
+            }
+        });
+    }
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
@@ -1576,7 +1624,7 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let proj = doc.edits.channel_projection(&cache.channel_names);
         let eeg: Vec<usize> = proj.iter()
             .filter(|(_, n)| {
-                crate::signal::ChannelMeta::resolve(n, "", "", "").kind
+                crate::signal::ChannelMeta::resolve_file(n, "uV").kind
                     == crate::signal::ChannelKind::Eeg
             })
             .map(|(i, _)| *i)
@@ -1683,6 +1731,10 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 let ok = pred_ci == true_ci;
                 view.live.online_total += 1;
                 if ok { view.live.online_correct += 1; }
+                if let Some(slot) = view.live.online_per_cls.get_mut(true_ci) {
+                    slot.1 += 1;
+                    if ok { slot.0 += 1; }
+                }
                 let pred_lbl = view.live.classes.get(pred_ci).cloned().unwrap_or_default();
                 view.live.last_verdict = Some((label, pred_lbl, ok));
                 if let Some(ev_vec) = view.live.recent_events.get_mut(true_ci) {
@@ -1794,6 +1846,21 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 }
             }
         });
+        let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
+        if no_filter || view.live.calib_counts.len() > 4 {
+            ui.horizontal_wrapped(|ui| {
+                if view.live.calib_counts.len() > 4 {
+                    ui.label(egui::RichText::new(format!(
+                        "Note: Saw {} distinct event labels — BCI works best with 2–4 clean class labels.",
+                        view.live.calib_counts.len()
+                    )).small().color(theme::warn()));
+                } else if no_filter {
+                    ui.label(egui::RichText::new(
+                        "Tip: No filter active — add 8–30 Hz (MI) or 0.5–15 Hz (P300) in Tools ▸ Filters."
+                    ).small().color(theme::warn()));
+                }
+            });
+        }
         ui.add_space(4.0);
         // Always-visible live timeline graph even during calibration!
         let nav = view.pending_nav.take();
@@ -1873,10 +1940,41 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         }
         if view.live.online_total > 0 {
             let acc = 100.0 * view.live.online_correct as f64 / view.live.online_total as f64;
-            ui.label(egui::RichText::new(format!(
-                "·  Online: {acc:.0}% ({}/{})",
-                view.live.online_correct, view.live.online_total
-            )).small().strong().color(theme::accent()));
+            let seen_cls: Vec<(usize, usize)> = view.live.online_per_cls.iter()
+                .copied().filter(|&(_, tot)| tot > 0).collect();
+            let bal_opt = if seen_cls.len() >= 2 {
+                let b = seen_cls.iter().map(|&(ok, tot)| ok as f64 / tot as f64).sum::<f64>()
+                    / seen_cls.len() as f64;
+                Some(b * 100.0)
+            } else {
+                None
+            };
+            let label_str = match bal_opt {
+                Some(bal) => format!(
+                    "·  Online: {acc:.0}% (bal {bal:.0}%, {}/{})",
+                    view.live.online_correct, view.live.online_total
+                ),
+                None => format!(
+                    "·  Online: {acc:.0}% ({}/{})",
+                    view.live.online_correct, view.live.online_total
+                ),
+            };
+            ui.label(egui::RichText::new(label_str).small().strong().color(theme::accent()));
+            if view.live.online_total >= 4 {
+                let k_cls = view.live.classes.len().max(2);
+                let maj = view.live.online_per_cls.iter().map(|&(_, t)| t).max().unwrap_or(0) as f64
+                    / view.live.online_total as f64;
+                let p0 = maj.max(1.0 / k_cls as f64);
+                let pval = crate::bci::binomial_p_value(
+                    view.live.online_correct, view.live.online_total, p0,
+                );
+                let (st, sc) = if pval < 0.05 {
+                    (format!("above chance (p={pval:.3})"), theme::asr_clean())
+                } else {
+                    (format!("not above chance (p={pval:.2})"), theme::warn())
+                };
+                ui.label(egui::RichText::new(format!("·  {st}")).small().color(sc));
+            }
         }
         if let Some((ref t_lbl, ref p_lbl, ok)) = view.live.last_verdict {
             let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
@@ -1884,6 +1982,12 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 .small().color(col));
         }
     });
+    if view.live.min_calib_class > 0 && view.live.min_calib_class < 5 {
+        ui.label(egui::RichText::new(format!(
+            "Note: Only {} calibration trial(s) in smallest class — collect ≥ 5–10/class for stable live decoding.",
+            view.live.min_calib_class
+        )).small().color(theme::warn()));
+    }
 
     ui.add_space(6.0);
     // Clean instrument-grade live class-probability readout cards.

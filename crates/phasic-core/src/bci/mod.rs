@@ -19,7 +19,7 @@ pub mod xdawn;
 pub use align::{EuclideanAligner, RiemannProcrustes};
 pub use echt::{Echt, EchtConfig, EchtSample, EchtStream, PhaseTrigger};
 pub use riemann::{
-    cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport, RiemannMdm,
-    TangentSpaceLda,
+    binomial_p_value, cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport,
+    RiemannMdm, TangentSpaceLda,
 };
 pub use xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};

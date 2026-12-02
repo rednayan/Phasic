@@ -114,7 +114,11 @@ impl super::App {
             });
             let id = self.next_doc_id;
             self.next_doc_id += 1;
-            self.documents.push(Document::loading(id, file_name, Some(doc_path), rx));
+            let mut doc = Document::loading(id, file_name, Some(doc_path.clone()), rx);
+            // Automatically discover sibling BIDS sidecars (`_events.tsv`, `_channels.tsv`, …)
+            // even when opened directly via "Open File…" rather than "Open dataset".
+            doc.pending_sidecars = crate::io::bids::discover_sibling_sidecars(&doc_path);
+            self.documents.push(doc);
             self.add_pane(id); // creates + focuses a pane
             first_focus.get_or_insert(self.focused);
         }
@@ -1397,10 +1401,11 @@ impl Document {
                         None => cache.channel_names.iter().enumerate()
                             .map(|(i, n)| (i, n.clone())).collect(),
                     };
-                    // Prefer scalp-EEG channels; fall back to all display channels if montage-derived.
+                    // Prefer scalp-EEG channels (resolve_file with µV so bare 10-20 names
+                    // like Oz/Cz stay Eeg while EOG/EMG/ECG/Status are excluded!).
                     let eeg_disp: Vec<usize> = display.iter()
                         .filter(|(_, n)| {
-                            crate::signal::ChannelMeta::resolve(n, "", "", "").kind
+                            crate::signal::ChannelMeta::resolve_file(n, "uV").kind
                                 == crate::signal::ChannelKind::Eeg
                         })
                         .map(|(i, _)| *i)
