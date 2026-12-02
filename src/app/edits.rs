@@ -64,6 +64,10 @@ pub(crate) struct AsrSpec {
     /// Start (seconds) of the calibration segment; `None` = auto (20% into the
     /// recording), which usually lands past the settling transient on clean data.
     pub calib_start_s: Option<f64>,
+    /// Covariance geometry: standard Euclidean ASR or Riemannian rASR (Blum et al. 2019).
+    /// `#[serde(default)]` keeps v1 recipes backward-compatible (defaults to `Euclidean`).
+    #[serde(default)]
+    pub metric: crate::asr::AsrMetric,
 }
 
 impl AsrSpec {
@@ -84,7 +88,38 @@ impl Default for AsrSpec {
     fn default() -> Self {
         // Cutoff 5 = the reference's "standard" preset (visibly effective); 20 is
         // conservative, 3 aggressive.  Calibrate on 30 s starting 20% into the file.
-        AsrSpec { enabled: false, cutoff: 5.0, calib_len_s: 30.0, calib_start_s: None }
+        AsrSpec {
+            enabled:       false,
+            cutoff:        5.0,
+            calib_len_s:   30.0,
+            calib_start_s: None,
+            metric:        crate::asr::AsrMetric::Euclidean,
+        }
+    }
+}
+
+/// ZapLine / ZapLine-plus spatial-spectral line-noise cleaning parameters — an
+/// undoable edit.  Removes mains fundamental + harmonics via DSS across scalp-EEG
+/// channels without creating a notch hole in the spectrum (de Cheveigné 2020;
+/// Klug & Kloosterman 2022).  Materialized alongside ASR on the working signal.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ZapLineSpec {
+    pub enabled:  bool,
+    /// Mains fundamental frequency in Hz (50.0 or 60.0).
+    pub line_hz:  f64,
+    /// When `true`, use adaptive ZapLine-plus chunking with cosine crossfades to
+    /// handle non-stationary noise topography; when `false`, use single-chunk ZapLine.
+    pub adaptive: bool,
+}
+
+impl ZapLineSpec {
+    /// Disabled ⇒ no line-noise cleaning pass.
+    pub fn is_empty(&self) -> bool { !self.enabled }
+}
+
+impl Default for ZapLineSpec {
+    fn default() -> Self {
+        ZapLineSpec { enabled: false, line_hz: 50.0, adaptive: true }
     }
 }
 
@@ -121,10 +156,14 @@ pub(crate) struct Edits {
     /// channels).  Channel-preserving — cleaning changes samples, not the set.
     pub ica:         Option<IcaSpec>,
     /// ASR artifact cleaning; `None` (or a disabled spec) = no cleaning.  Applied
-    /// *below* everything else (raw → ASR → interp → montage → filter → ICA) by
-    /// materializing a cleaned source, so it does not participate in the channel
+    /// *below* everything else (raw → ASR → ZapLine → interp → montage → filter → ICA)
+    /// by materializing a cleaned source, so it does not participate in the channel
     /// plan and is transparent to the channel set (same count/order/names).
     pub asr:         Option<AsrSpec>,
+    /// ZapLine / ZapLine-plus spatial-spectral mains-noise removal; `None` (or a
+    /// disabled spec) = no cleaning.  Scoped to scalp-EEG channels (≥ 3) and
+    /// materialized into the same cleaned source right after ASR.
+    pub zapline:     Option<ZapLineSpec>,
     /// Signal-level preprocessing (resample / normalize) applied to the full
     /// recording at export time, after montage + filter.  Default = no-op.
     pub preprocess:  Preprocess,
@@ -446,6 +485,12 @@ impl Edits {
     /// chosen cutoff persists across toggles; the background job gates on `enabled`.
     pub(crate) fn set_asr(&mut self, spec: AsrSpec) {
         self.asr = Some(spec);
+    }
+
+    /// Set the ZapLine-plus spec (enable/disable + mains frequency + adaptive mode).
+    /// Stored even when disabled so settings persist across toggles.
+    pub(crate) fn set_zapline(&mut self, spec: ZapLineSpec) {
+        self.zapline = Some(spec);
     }
 
     // ── Preprocessing ─────────────────────────────────────────────────────────

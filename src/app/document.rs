@@ -214,6 +214,9 @@ pub(crate) struct Document {
     /// previews, and spectra), built in the background for an ICA review pane.  Keyed
     /// on processing + fit parameters — *not* the rejected set (rejection needs no refit).
     pub(crate) ica:         super::bg_cache::BgCache<super::IcaKey, super::IcaData>,
+    /// Cached Riemannian BCI cross-validation + decoded class probability timeline,
+    /// built in the background for a BCI pane in Decoder mode.
+    pub(crate) bci:         super::bg_cache::BgCache<super::BciKey, super::BciData>,
     /// Materialized ASR-cleaned signal (whole recording), built in the background
     /// when `edits.asr` is enabled.  `None` until built, while rebuilding, or when
     /// ASR is off.
@@ -225,8 +228,14 @@ pub(crate) struct Document {
     /// triggers a rebuild.  Handled by `ensure_asr`, kept out of `sync_processing`
     /// so a montage/filter tweak doesn't re-run whole-file ASR.
     pub(crate) asr_for:    Option<super::edits::AsrSpec>,
-    /// In-flight background ASR pass.
-    pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<Arc<crate::asr::AsrClean>>>,
+    /// The ZapLine-plus spec `asr_clean` was built for (materialized right after ASR).
+    pub(crate) zapline_for: Option<super::edits::ZapLineSpec>,
+    /// Channel-kind signature when the materialized clean pass ran (re-runs if EEG set changes).
+    pub(crate) clean_kinds_for: u64,
+    /// Diagnostic report from the most recent ZapLine-plus pass (components removed, chunks).
+    pub(crate) zapline_report: Option<crate::dsp::ZapLineReport>,
+    /// In-flight background ASR + ZapLine pass.
+    pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<(Arc<crate::asr::AsrClean>, Option<crate::dsp::ZapLineReport>)>>,
     /// Progress (0–100) of the in-flight ASR pass, updated from the worker thread.
     pub(crate) asr_progress: Arc<std::sync::atomic::AtomicU32>,
     /// Online ASR state for a **live** stream (whole-recording ASR can't apply to an
@@ -346,8 +355,8 @@ pub(crate) struct LiveAsr {
 /// model in via [`crate::asr::AsrLive::refit`], keeping its exact cursor.  Stopping is
 /// signalled by dropping the [`LiveAsr::cmd`] sender, which the worker sees as a disconnect.
 pub(crate) enum AsrCmd {
-    /// Re-fit on the same reference window at a new cutoff (standard deviations).
-    Refit(f64),
+    /// Re-fit on the same reference window at a new cutoff + covariance metric.
+    Refit(f64, crate::asr::AsrMetric),
 }
 
 impl Document {
@@ -423,9 +432,13 @@ impl Document {
             badchan:          Default::default(),
             erp:              Default::default(),
             ica:              Default::default(),
+            bci:              Default::default(),
             asr_clean:        None,
             asr_source:       None,
             asr_for:          None,
+            zapline_for:      None,
+            clean_kinds_for:  0,
+            zapline_report:   None,
             asr_rx:           None,
             asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
             asr_live:         None,
@@ -589,14 +602,29 @@ impl Document {
 
         let raw     = method == crate::dsp::SpectrumMethod::Raw;
         let nperseg = crate::dsp::default_nperseg(cache.n_points());
-        if !raw && nperseg == 0 { return; }            // window shorter than a Welch segment
+        if !raw && nperseg == 0 { return; }            // window shorter than a Welch/MT segment
+        let mt_tapers = (method == crate::dsp::SpectrumMethod::Multitaper && nperseg >= 8)
+            .then(|| crate::dsp::DpssTapers::new(
+                nperseg,
+                crate::dsp::DEFAULT_NW.min(nperseg as f64 * 0.45),
+                None,
+            ))
+            .flatten();
         // Displayed (visible / renamed) channels, mirroring the plot; one spectrum each.
         let proj = self.edits.channel_projection(&cache.channel_names);
         self.live_spectrum = proj.par_iter().map(|(ci, name)| {
             let psd = cache.trace(*ci).map(|t| {
                 let sig = crate::data::stats::to_f64(t);
-                if raw { crate::dsp::magnitude_spectrum(&sig, fs) }
-                else   { crate::dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+                match method {
+                    crate::dsp::SpectrumMethod::Raw =>
+                        crate::dsp::magnitude_spectrum(&sig, fs),
+                    crate::dsp::SpectrumMethod::Welch =>
+                        crate::dsp::welch(&sig, fs, nperseg, nperseg / 2),
+                    crate::dsp::SpectrumMethod::Multitaper =>
+                        mt_tapers.as_ref().map(|tp| tp.psd_segmented(
+                            &sig, fs, nperseg / 2, crate::dsp::MultitaperWeighting::Adaptive,
+                        )).unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() }),
+                }
             }).unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
             (name.clone(), psd)
         }).collect();
@@ -642,9 +670,9 @@ impl Document {
             (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
         } else {
             // Montage: when active it owns the channel set, so the hide/reorder/rename
-            // projection is skipped.  Scalp-only CAR (Phase 3) matches the decode path.
+            // projection is skipped.  Scalp-only CAR / CSD (Phase 3) matches the decode path.
             let montage = self.edits.montage.as_ref()
-                .map(|spec| spec.compile_refs(source.channel_names(), Some(&self.car_ref_mask(source.channel_names()))));
+                .map(|spec| self.compile_montage_spec(spec, source.channel_names()));
             // Bad-channel interpolation, a full N-channel plan applied before the montage
             // (raw → interpolate → montage); channel-preserving.
             let interp = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
@@ -777,12 +805,24 @@ impl Document {
             || self.interp_for != self.edits.interp
             || self.ica_for != self.edits.ica
         {
+            let csd_toggled = self.montage_for.as_ref().is_some_and(|m| m.is_csd())
+                != self.edits.montage.as_ref().is_some_and(|m| m.is_csd());
             self.montage_for = self.edits.montage.clone();
             self.interp_for  = self.edits.interp.clone();
             self.ica_for     = self.edits.ica.clone();
             let (plan, fast) = self.compile_channel_plan(names);
             self.montage = plan.map(Arc::new);
             self.montage_fast = fast;
+            // Toggling CSD changes both physical units (µV ↔ µV/m²) and amplitude
+            // by ~100×, so drop cached display gains/scale immediately rather than
+            // holding the stale µV scale during the 350 ms debounce.
+            if csd_toggled {
+                self.row_height = None;
+                self.ch_gain.clear();
+                self.group_scales.clear();
+                self.group_ema.clear();
+                self.ch_meta.clear();
+            }
             changed = true;
         }
         changed
@@ -812,6 +852,34 @@ impl Document {
         self.source_meta(names).iter()
             .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
             .collect()
+    }
+
+    /// True when the active montage is Current Source Density (Surface Laplacian).
+    pub(crate) fn is_csd_active(&self) -> bool {
+        self.edits.montage.as_ref().is_some_and(|m| m.is_csd())
+    }
+
+    /// Number of scalp EEG channels with resolved 3D coordinates (CSD needs ≥ 4).
+    pub(crate) fn csd_positioned_count(&self) -> usize {
+        let Some(src) = self.source.as_ref() else { return 0 };
+        let names = src.channel_names();
+        let eeg = self.car_ref_mask(names);
+        let pos = crate::interp::positions_for(names, self.electrodes.as_deref());
+        eeg.into_iter().zip(pos).filter(|(ok, p)| *ok && p.is_some()).count()
+    }
+
+    /// Compile a [`MontageSpec`] with both scalp-EEG eligibility and 3D electrode
+    /// positions so CAR and CSD stay modality-scoped and consistent across decode,
+    /// ICA base, and export.
+    fn compile_montage_spec(
+        &self,
+        spec:  &crate::montage::MontageSpec,
+        names: &[String],
+    ) -> Vec<crate::montage::MontageChannel> {
+        let car = self.car_ref_mask(names);
+        let positions = spec.is_csd()
+            .then(|| crate::interp::positions_for(names, self.electrodes.as_deref()));
+        spec.compile_full(names, Some(&car), positions.as_deref())
     }
 
     /// Whether the recording contains a **scalp EEG** channel — the gate for offering
@@ -867,7 +935,7 @@ impl Document {
         });
         let interp_active = interp_plan.is_some();
         let car = self.car_ref_mask(names);
-        let montage_plan = self.edits.montage.as_ref().map(|spec| spec.compile_refs(names, Some(&car)));
+        let montage_plan = self.edits.montage.as_ref().map(|spec| self.compile_montage_spec(spec, names));
 
         let plan = match (montage_plan, interp_plan.as_ref()) {
             (Some(m), Some(i)) => Some(crate::interp::compose(&m, i)),
@@ -909,7 +977,7 @@ impl Document {
         });
         match &self.edits.montage {
             Some(spec) => {
-                let m = spec.compile_refs(names, Some(&self.car_ref_mask(names)));
+                let m = self.compile_montage_spec(spec, names);
                 match &interp_plan {
                     Some(i) => crate::interp::compose(&m, i),
                     None    => m,

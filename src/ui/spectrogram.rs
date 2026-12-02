@@ -76,6 +76,7 @@ pub fn draw(
     vmax:     f32,
     log:      bool,
     nav:      Option<Nav>,
+    csd:      bool,
 ) -> egui::Response {
     let dur = duration.max(1e-6);
     let fmax = fmax.max(1.0);
@@ -97,12 +98,12 @@ pub fn draw(
             pui.image(img);
         });
 
-    draw_colorbar(ui, resp.response.rect, vmin, vmax, log);
+    draw_colorbar(ui, resp.response.rect, vmin, vmax, log, csd);
     resp.response
 }
 
 /// A compact vertical colour bar in the plot's top-right corner.
-fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log: bool) {
+fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log: bool, csd: bool) {
     use super::theme;
     if plot_rect.height() < 60.0 || plot_rect.width() < 80.0 {
         return;
@@ -127,7 +128,7 @@ fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log
 
     let num  = theme::num_font(theme::text::MICRO);
     let font = egui::FontId::proportional(theme::text::MICRO);
-    let unit = if log { "dB" } else { "µV²/Hz" };
+    let unit = if log { "dB" } else if csd { "(µV/m²)²/Hz" } else { "µV²/Hz" };
     painter.text(egui::pos2(bar.right() + 3.0, bar.top()), egui::Align2::LEFT_CENTER,
         format!("{vmax:.0}"), num.clone(), theme::text_muted());
     painter.text(egui::pos2(bar.right() + 3.0, bar.bottom()), egui::Align2::LEFT_CENTER,

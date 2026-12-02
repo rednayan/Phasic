@@ -47,6 +47,7 @@ pub struct PanelInput<'a> {
     pub filter_rows:      &'a [filters::FilterRow],
     pub filter_selected:  Option<usize>,
     pub filter_nyquist:   f64,
+    pub zapline:          filters::ZapLineView,
 
     pub show_montage:     bool,
     pub montage:          montage::MontageView<'a>,
@@ -165,11 +166,13 @@ pub fn show(
                 if toggled { secs.crops = !secs.crops; }
             }
             if input.show_filters {
-                let st = if input.filter_rows.iter().any(|r| r.enabled) { StageStatus::On } else { StageStatus::Off };
+                let st = if input.zapline.enabled && input.zapline.computing { StageStatus::Busy }
+                         else if input.filter_rows.iter().any(|r| r.enabled) || input.zapline.enabled { StageStatus::On }
+                         else { StageStatus::Off };
                 let toggled = section(ui, "ts_filters", icon::WAVE_SINE, "FILTERS", secs.filters, last_filt, Some(st), |ui| {
                     res.filter = filters::body(
                         ui, input.filter_rows, input.filter_selected,
-                        input.filter_nyquist, bufs.filter,
+                        input.filter_nyquist, input.zapline, bufs.filter,
                     );
                 });
                 if toggled { secs.filters = !secs.filters; }

@@ -32,22 +32,48 @@ pub struct FilterBuffers<'a> {
     pub mains:  &'a mut f64,
 }
 
+/// ZapLine / ZapLine-plus spatial-spectral mains removal state handed to the filters section.
+#[derive(Clone, Copy, Default)]
+pub struct ZapLineView {
+    pub enabled:   bool,
+    pub line_hz:   f64,
+    pub adaptive:  bool,
+    /// Number of scalp-EEG channels available (ZapLine requires ≥ 3).
+    pub eeg_count: usize,
+    /// Background cleaning pass is currently running.
+    pub computing: bool,
+    /// Diagnostic summary `(max_removed_components, n_chunks)` when active.
+    pub summary:   Option<(usize, usize)>,
+    /// True for a live unbounded stream (whole-recording ZapLine only applies to finite files).
+    pub is_live:   bool,
+}
+
+/// Chosen ZapLine-plus settings emitted when the user toggles or edits ZapLine.
+#[derive(Clone, Copy)]
+pub struct ZapLineSettings {
+    pub enabled:  bool,
+    pub line_hz:  f64,
+    pub adaptive: bool,
+}
+
 /// User actions emitted by the filters section this frame.
 #[derive(Default)]
 pub struct FiltersResult {
     /// Add a new filter of this kind (parameters are the picker's defaults).
-    pub add:      Option<FilterKind>,
+    pub add:         Option<FilterKind>,
     /// Select this filter (by index) for editing.
-    pub select:   Option<usize>,
+    pub select:      Option<usize>,
     /// Toggle this filter's enabled flag.
-    pub toggle:   Option<usize>,
+    pub toggle:      Option<usize>,
     /// Delete this filter.
-    pub delete:   Option<usize>,
+    pub delete:      Option<usize>,
     /// Commit new parameters for the selected filter.
-    pub set_kind: Option<(usize, FilterKind)>,
+    pub set_kind:    Option<(usize, FilterKind)>,
     /// EEG preset: `Some(Some(mains))` = replace the chain with the preset at that mains
     /// frequency; `Some(None)` = switch it off (clear the chain).
-    pub preset:   Option<Option<f64>>,
+    pub preset:      Option<Option<f64>>,
+    /// ZapLine-plus spatial-spectral line-noise cleaning update.
+    pub set_zapline: Option<ZapLineSettings>,
 }
 
 /// Selectable Butterworth orders offered in the editor.
@@ -60,6 +86,7 @@ pub fn body(
     rows:     &[FilterRow],
     selected: Option<usize>,
     nyquist:  f64,
+    zapline:  ZapLineView,
     bufs:     FilterBuffers<'_>,
 ) -> FiltersResult {
     let mut res = FiltersResult::default();
@@ -87,14 +114,74 @@ pub fn body(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             for m in [60.0, 50.0] {
                 if ui.selectable_label(*bufs.mains == m, format!("{m:.0} Hz"))
-                    .on_hover_text("Mains frequency to notch (50 Hz: Europe, Asia, Africa, Australia; 60 Hz: the Americas)")
+                    .on_hover_text("Mains frequency (50 Hz: Europe, Asia, Africa, Australia; 60 Hz: the Americas)")
                     .clicked() && *bufs.mains != m
                 {
                     *bufs.mains = m;
                     if preset_on.is_some() { res.preset = Some(Some(m)); }
+                    if zapline.enabled {
+                        res.set_zapline = Some(ZapLineSettings {
+                            enabled: true, line_hz: m, adaptive: zapline.adaptive,
+                        });
+                    }
                 }
             }
         });
+    });
+
+    // ── ZapLine-plus spatial-spectral mains removal ───────────────────────────
+    let zap_line = if zapline.enabled { zapline.line_hz } else { *bufs.mains };
+    let zap_can = !zapline.is_live && zapline.eeg_count >= 3 && nyquist > zap_line;
+    ui.horizontal(|ui| {
+        let label = format!("{}  ZapLine-plus", if zapline.enabled { icon::CHECK_CIRCLE } else { icon::LIGHTNING });
+        let text = if zapline.enabled {
+            egui::RichText::new(label).color(theme::accent()).strong()
+        } else {
+            egui::RichText::new(label)
+        };
+        let hint = if zapline.is_live {
+            "ZapLine-plus runs on recorded files (not unbounded live streams).".to_string()
+        } else if zapline.eeg_count < 3 {
+            format!("ZapLine-plus requires at least 3 scalp-EEG channels ({} available).", zapline.eeg_count)
+        } else if nyquist <= zap_line {
+            format!("Sample rate too low for {zap_line:.0} Hz mains removal (Nyquist {nyquist:.1} Hz).")
+        } else {
+            format!("Spatial-spectral DSS line-noise removal (de Cheveigné 2020; Klug & Kloosterman 2022) at {zap_line:.0} Hz + harmonics. \
+                     Removes mains noise across scalp EEG without a spectral notch hole.")
+        };
+        if ui.add_enabled(zap_can || zapline.enabled, egui::Button::new(text).selected(zapline.enabled))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            res.set_zapline = Some(ZapLineSettings {
+                enabled:  !zapline.enabled,
+                line_hz:  *bufs.mains,
+                adaptive: zapline.adaptive,
+            });
+        }
+        if zapline.enabled {
+            let mut adaptive = zapline.adaptive;
+            if ui.checkbox(&mut adaptive, "Adaptive")
+                .on_hover_text("ZapLine-plus adaptive chunking with cosine crossfades (handles drifting noise topography)")
+                .changed()
+            {
+                res.set_zapline = Some(ZapLineSettings {
+                    enabled: true, line_hz: zapline.line_hz, adaptive,
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if zapline.computing {
+                    ui.faint_label("cleaning…");
+                } else if let Some((max_comp, n_chunks)) = zapline.summary {
+                    let msg = if n_chunks > 1 {
+                        format!("{max_comp} comp · {n_chunks} chunks")
+                    } else {
+                        format!("{max_comp} comp")
+                    };
+                    ui.faint_label(msg);
+                }
+            });
+        }
     });
     ui.add_space(theme::space::SM);
 

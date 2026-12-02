@@ -16,6 +16,8 @@ pub struct AsrSettings {
     pub calib_len_s:   f64,
     /// `None` = auto (20% into the recording); `Some` = a manual start (seconds).
     pub calib_start_s: Option<f64>,
+    /// Covariance geometry (`Euclidean` ASR vs `Riemannian` rASR).
+    pub metric:        crate::asr::AsrMetric,
 }
 
 /// Current ASR state handed to the section for display.
@@ -24,6 +26,7 @@ pub struct AsrView {
     pub cutoff:        f64,
     pub calib_len_s:   f64,
     pub calib_start_s: Option<f64>,
+    pub metric:        crate::asr::AsrMetric,
     /// Recording length (seconds), to bound the calibration controls + show the
     /// resolved window.
     pub duration_s:    f64,
@@ -70,20 +73,48 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         if let Some(s) = view.calib_start_s { *bufs.calib_start = s; }
     }
 
-    let settings = |bufs: &AsrBuffers, enabled: bool| AsrSettings {
+    let settings = |bufs: &AsrBuffers, enabled: bool, metric: crate::asr::AsrMetric| AsrSettings {
         enabled,
         cutoff:        bufs.cutoff.clamp(3.0, 50.0),
         calib_len_s:   bufs.calib_len.clamp(calib_min, dur),
         calib_start_s: if *bufs.calib_auto { None } else { Some(bufs.calib_start.clamp(0.0, dur)) },
+        metric,
     };
 
     // Scrolls when the section is dragged shorter than its content, so the
     // resizable panel honours the dragged height instead of growing to fit.
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mut enabled = view.enabled;
+        let metric = view.metric;
         if ui.checkbox(&mut enabled, "Enable ASR cleaning").changed() {
-            res.set = Some(settings(&bufs, enabled));
+            res.set = Some(settings(&bufs, enabled, metric));
         }
+        ui.add_space(theme::space::SM);
+
+        // ── Metric (Euclidean ASR vs Riemannian rASR) ───────────────────────────
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [theme::CAP_W, theme::CONTROL_H],
+                    egui::Label::new(egui::RichText::new("Metric").color(theme::text_muted()).size(theme::text::BODY)).truncate(),
+                );
+                let cur = match metric {
+                    crate::asr::AsrMetric::Euclidean  => 0,
+                    crate::asr::AsrMetric::Riemannian => 1,
+                };
+                if let Some(i) = theme::segmented(ui, &["Euclidean", "rASR"], cur) {
+                    let next = if i == 0 {
+                        crate::asr::AsrMetric::Euclidean
+                    } else {
+                        crate::asr::AsrMetric::Riemannian
+                    };
+                    if next != metric {
+                        res.set = Some(settings(&bufs, enabled, next));
+                    }
+                }
+            });
+        });
+        ui.faint_label("rASR uses the SPD Riemannian geometric median (Blum et al. 2019)");
         ui.add_space(theme::space::SM);
 
         // ── Cutoff ──────────────────────────────────────────────────────────────
@@ -91,7 +122,7 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
             theme::tick_slider(ui, "Cutoff σ", &mut *bufs.cutoff, 3.0..=50.0, 0.2, " σ")
         }).inner;
         if enabled && commit {
-            res.set = Some(settings(&bufs, enabled));
+            res.set = Some(settings(&bufs, enabled, metric));
         }
         ui.faint_label("Burst-rejection threshold — lower = more aggressive cleaning");
         ui.add_space(theme::space::MD);
@@ -121,7 +152,7 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
                         );
                         if let Some(i) = theme::segmented(ui, &["Auto", "Manual"], if auto { 0 } else { 1 }) {
                             *bufs.calib_auto = i == 0;
-                            res.set = Some(settings(&bufs, enabled));
+                            res.set = Some(settings(&bufs, enabled, metric));
                         }
                     });
 
@@ -130,11 +161,11 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
                         theme::tick_slider(ui, "Start", &mut *bufs.calib_start, 0.0..=(dur - 1.0).max(0.0), 1.0, " s")
                     }).inner;
                     if enabled && !*bufs.calib_auto && commit {
-                        res.set = Some(settings(&bufs, enabled));
+                        res.set = Some(settings(&bufs, enabled, metric));
                     }
                     let commit = theme::tick_slider(ui, "Length", &mut *bufs.calib_len, calib_min..=dur, 1.0, " s");
                     if enabled && commit {
-                        res.set = Some(settings(&bufs, enabled));
+                        res.set = Some(settings(&bufs, enabled, metric));
                     }
 
                     // Resolved window (mirrors AsrSpec::calib_range) so the user sees

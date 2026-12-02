@@ -11,10 +11,12 @@
 //!
 //! See `docs/roadmap/web-plan.md` — Phase 1.
 
+pub mod bci;
 pub mod data;
 pub mod dsp;
 pub mod format;
 pub mod io;
+pub mod linalg;
 pub mod montage;
 pub mod profiler;
 pub mod signal;

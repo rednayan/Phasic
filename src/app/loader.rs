@@ -886,8 +886,8 @@ impl Document {
             /// for a fine (sharp) frequency grid but bounded so the lone FFT stays cheap.
             const RAW_WINDOW_S: f64 = 30.0;
 
-            // Welch averages many spread windows on a shared (capped) grid; Raw takes a
-            // single centred window and FFTs the whole thing, no averaging.
+            // Welch and Multitaper average many spread windows on a shared (capped) grid;
+            // Raw takes a single centred window and FFTs the whole thing, no averaging.
             let raw = method == crate::dsp::SpectrumMethod::Raw;
             let (windows, nperseg) = if raw {
                 let wlen = dur.min(RAW_WINDOW_S);
@@ -900,6 +900,15 @@ impl Document {
                 let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
                 (windows, crate::dsp::default_nperseg((nominal_s * sfreq as f64) as usize))
             };
+            // Precompute DPSS tapers once for the fixed segment length so every
+            // channel and window shares them without redundant eigensolves.
+            let mt_tapers = (method == crate::dsp::SpectrumMethod::Multitaper && nperseg >= 8)
+                .then(|| crate::dsp::DpssTapers::new(
+                    nperseg,
+                    crate::dsp::DEFAULT_NW.min(nperseg as f64 * 0.45),
+                    None,
+                ))
+                .flatten();
             let chain     = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice   = montage.as_deref();
 
@@ -909,7 +918,7 @@ impl Document {
             let mut freqs: Vec<f64>        = Vec::new();
             let mut n_win = 0usize;
 
-            // Welch needs a valid segment length; Raw only needs ≥ 2 samples per window.
+            // Welch/Multitaper need a valid segment length; Raw only needs ≥ 2 samples per window.
             if raw || nperseg > 0 {
                 for (t0, t1) in windows {
                     let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
@@ -931,8 +940,16 @@ impl Document {
                         let empty = crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() };
                         let psd = cache.trace(*ci).map(|t| {
                             let sig = crate::data::stats::to_f64(t);
-                            if raw { crate::dsp::magnitude_spectrum(&sig, fs) }
-                            else   { crate::dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+                            match method {
+                                crate::dsp::SpectrumMethod::Raw =>
+                                    crate::dsp::magnitude_spectrum(&sig, fs),
+                                crate::dsp::SpectrumMethod::Welch =>
+                                    crate::dsp::welch(&sig, fs, nperseg, nperseg / 2),
+                                crate::dsp::SpectrumMethod::Multitaper =>
+                                    mt_tapers.as_ref().map(|tp| tp.psd_segmented(
+                                        &sig, fs, nperseg / 2, crate::dsp::MultitaperWeighting::Adaptive,
+                                    )).unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() }),
+                            }
                         }).unwrap_or(empty);
                         (name.clone(), psd)
                     }).collect();
@@ -1033,17 +1050,17 @@ impl Document {
     /// Welch-estimates each into one column, and stacks them — bounded cost
     /// regardless of file length, and uniform in time so it renders as an image.
     /// `channel` indexes the *displayed* channels (projection / montage order).
-    pub(crate) fn ensure_spectrogram(&mut self, channel: usize) {
+    pub(crate) fn ensure_spectrogram(&mut self, channel: usize, method: super::SpectrogramMethod) {
         let Some(src) = self.decode_source() else { return };
-        // The spectrogram is always Welch-based, so the key's method is irrelevant here.
+        // The spectrogram tracks its own estimator (`method`), separate from the spectrum pane's.
         let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
-        let key = super::SpectrogramKey { channel, filters, montage, interp, ica, proj };
+        let key = super::SpectrogramKey { channel, method, filters, montage, interp, ica, proj };
         if self.spectrogram.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
-        let super::SpectrogramKey { channel, filters, proj, .. } = key.clone();
+        let super::SpectrogramKey { channel, method, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
@@ -1055,10 +1072,25 @@ impl Document {
             /// Nominal per-column window length (s) → sets the frequency resolution.
             const WIN_S: f64 = 2.0;
 
+            let fs      = sfreq as f64;
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = montage_c.as_deref();
-            let nperseg = crate::dsp::default_nperseg((WIN_S * sfreq as f64) as usize);
-            let half    = WIN_S * 0.5;
+            let win_s   = WIN_S.min(dur);
+            let nperseg = crate::dsp::default_nperseg((win_s * fs) as usize);
+
+            // Precompute DPSS tapers + FFT plan once for the fixed column window when
+            // running Multitaper (Prerau et al. 2017: NW = 3.0 → 5 Slepian tapers).
+            let mt_win_len = ((win_s * fs).floor() as usize).min(2048);
+            let mt_plan = (method == super::SpectrogramMethod::Multitaper && mt_win_len >= 16)
+                .then(|| {
+                    let nw = crate::dsp::DEFAULT_SPECTRO_NW.min(mt_win_len as f64 * 0.45);
+                    let tapers = crate::dsp::DpssTapers::new(mt_win_len, nw, None)?;
+                    let mut planner = rustfft::FftPlanner::<f64>::new();
+                    let fft = planner.plan_fft_forward(mt_win_len);
+                    let scratch = crate::dsp::MultitaperScratch::new(mt_win_len, tapers.n_tapers());
+                    Some((tapers, fft, scratch))
+                })
+                .flatten();
 
             // Resolve the display channel to the decoded-trace index.  With a
             // montage (proj is None) or no projection, the display index is the
@@ -1072,26 +1104,91 @@ impl Document {
             let mut cols:  Vec<Vec<f64>> = Vec::with_capacity(SPECTRO_COLS);
             let mut freqs: Vec<f64> = Vec::new();
 
-            if nperseg > 0 && dur > 0.0 {
+            let ready = match method {
+                super::SpectrogramMethod::Welch      => nperseg > 0 && dur > 0.0,
+                super::SpectrogramMethod::Multitaper => mt_plan.is_some() && dur > 0.0,
+                super::SpectrogramMethod::Superlet   => fs > 4.0 && dur > 0.25,
+            };
+
+            // Superlet frequency grid: 1.0 Hz up to min(100 Hz, 0.45*fs) in 0.5 Hz steps
+            // (matches the spectrogram fmax presets while staying fast per column).
+            let slt_freqs: Vec<f64> = if method == super::SpectrogramMethod::Superlet && ready {
+                let f_hi = (fs * 0.45).min(100.0);
+                let n_f = ((f_hi - 1.0) / 0.5).floor().max(1.0) as usize + 1;
+                (0..n_f).map(|k| 1.0 + k as f64 * 0.5).collect()
+            } else {
+                Vec::new()
+            };
+            let slt_cfg = crate::dsp::SuperletConfig::default();
+
+            if ready {
+                let mut mt_plan = mt_plan;
+                if let Some((ref tapers, _, _)) = mt_plan {
+                    freqs = tapers.freqs(fs);
+                } else if method == super::SpectrogramMethod::Superlet {
+                    freqs = slt_freqs.clone();
+                }
                 for i in 0..SPECTRO_COLS {
                     // Uniform column centre; clamp the window inside the recording.
+                    let col_win = if method == super::SpectrogramMethod::Superlet {
+                        4.0f64.min(dur)
+                    } else {
+                        win_s
+                    };
+                    let col_half = col_win * 0.5;
                     let c  = dur * (i as f64 + 0.5) / SPECTRO_COLS as f64;
-                    let t0 = (c - half).clamp(0.0, (dur - WIN_S).max(0.0));
-                    let t1 = (t0 + WIN_S).min(dur);
+                    let t0 = (c - col_half).clamp(0.0, (dur - col_win).max(0.0));
+                    let t1 = (t0 + col_win + 2.0 / fs.max(1.0)).min(dur);
                     // Raw (non-enveloped) decode of this short window.
-                    let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                    let wsamp = ((t1 - t0) * fs).ceil() as usize;
                     let target = wsamp * 2 + 16;
                     let cache = src.decode_view(
                         t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let psd = trace_idx.and_then(|ti| cache.trace(ti))
-                        .filter(|t| t.len() >= nperseg)
-                        .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
-                                                   sfreq as f64, nperseg, nperseg / 2))
-                        .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
-                    if freqs.is_empty() && !psd.freqs.is_empty() {
-                        freqs = psd.freqs.clone();
-                    }
-                    cols.push(psd.psd);
+                    let col = match method {
+                        super::SpectrogramMethod::Welch => {
+                            let psd = trace_idx.and_then(|ti| cache.trace(ti))
+                                .filter(|t| t.len() >= nperseg)
+                                .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
+                                                           fs, nperseg, nperseg / 2))
+                                .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
+                            if freqs.is_empty() && !psd.freqs.is_empty() {
+                                freqs = psd.freqs;
+                            }
+                            psd.psd
+                        }
+                        super::SpectrogramMethod::Multitaper => {
+                            if let Some((ref tapers, ref fft, ref mut scratch)) = mt_plan {
+                                trace_idx.and_then(|ti| cache.trace(ti))
+                                    .filter(|t| t.len() >= tapers.len)
+                                    .map(|t| {
+                                        let sig = crate::data::stats::to_f64(t);
+                                        tapers.psd_segment(
+                                            &sig[..tapers.len],
+                                            fs,
+                                            crate::dsp::MultitaperWeighting::Adaptive,
+                                            &**fft,
+                                            scratch,
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        super::SpectrogramMethod::Superlet => {
+                            trace_idx.and_then(|ti| cache.trace(ti))
+                                .filter(|t| t.len() >= 16)
+                                .map(|t| {
+                                    let sig = crate::data::stats::to_f64(t);
+                                    let rel = ((c - t0) / (t1 - t0).max(1e-9)).clamp(0.0, 1.0);
+                                    let center = ((rel * (sig.len() - 1) as f64).round() as usize)
+                                        .min(sig.len() - 1);
+                                    crate::dsp::superlet_column(&sig, center, fs, &slt_freqs, &slt_cfg)
+                                })
+                                .unwrap_or_default()
+                        }
+                    };
+                    cols.push(col);
                 }
             }
 
@@ -1106,7 +1203,7 @@ impl Document {
                 }
             }
             let _ = tx.send(super::SpectrogramData {
-                freqs, power, n_time, n_freq, channel, duration_s: dur,
+                freqs, power, n_time, n_freq, channel, method, duration_s: dur,
             });
         });
     }
@@ -1126,10 +1223,11 @@ impl Document {
     /// an annotation rebuilds it.
     pub(crate) fn ensure_erp(
         &mut self,
-        event:    &str,
-        pre_s:    f64,
-        post_s:   f64,
-        baseline: Option<(f64, f64)>,
+        event:      &str,
+        pre_s:      f64,
+        post_s:     f64,
+        baseline:   Option<(f64, f64)>,
+        autoreject: bool,
     ) {
         let Some(src) = self.decode_source() else { return };
         // The spectrogram is always Welch-based, so the key's method is irrelevant here.
@@ -1142,21 +1240,22 @@ impl Document {
             .map(|a| a.onset_s)
             .collect();
         let key = super::ErpKey {
-            event: event.to_string(), onsets, pre_s, post_s, baseline,
+            event: event.to_string(), onsets, pre_s, post_s, baseline, autoreject,
             filters, montage, interp, ica, proj,
         };
         if self.erp.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
-        let super::ErpKey { event, onsets, pre_s, post_s, baseline, filters, proj, .. } = key.clone();
+        let electrodes = self.electrodes.clone();
+        let super::ErpKey { event, onsets, pre_s, post_s, baseline, autoreject, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.erp.begin(key, rx);
         std::thread::spawn(move || {
-            use crate::dsp::epoch;
+            use crate::dsp::{autoreject as ar, epoch};
 
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = montage_c.as_deref();
@@ -1196,14 +1295,209 @@ impl Document {
                 epochs.push(epoch_ch);
             }
 
+            // Optional Autoreject (Jas et al. 2017): cross-validated per-channel
+            // thresholds + local spherical-spline repair + consensus epoch drop.
+            let (n_repaired, n_ar_dropped) = if autoreject && epochs.len() >= 4 && !disp_names.is_empty() {
+                let positions = crate::interp::positions_for(&disp_names, electrodes.as_deref());
+                let res = ar::autoreject(&epochs, &positions, &ar::AutorejectConfig::default());
+                let rep = res.repaired_epochs;
+                let drp = res.dropped_indices.len();
+                epochs = res.epochs;
+                (rep, drp)
+            } else {
+                (0, 0)
+            };
+
             let erp = epoch::average(times, &disp_names, &epochs, bl_idx);
-            let _ = tx.send(super::ErpData { erp, event, n_dropped });
+            let _ = tx.send(super::ErpData {
+                erp, event, n_dropped, n_repaired, n_ar_dropped, autoreject,
+            });
         });
     }
 
     /// Receive a finished ERP build.
     pub(crate) fn poll_erp(&mut self, ctx: &egui::Context) {
         if self.erp.poll() { ctx.request_repaint(); }
+    }
+
+    /// Ensure a fresh Riemannian BCI cross-validation + probability timeline is
+    /// built (or building) for the chosen event classes and decoder settings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_bci(
+        &mut self,
+        classes: &[String],
+        decoder: crate::bci::BciDecoderKind,
+        align:   crate::bci::BciAlignKind,
+        pre_s:   f64,
+        post_s:  f64,
+        n_folds: usize,
+    ) {
+        let Some(src) = self.decode_source() else { return };
+        if classes.len() < 2 || post_s <= pre_s + 0.05 { return; }
+
+        let mut sorted_classes = classes.to_vec();
+        sorted_classes.sort();
+        sorted_classes.dedup();
+        if sorted_classes.len() < 2 { return; }
+
+        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+            self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
+        let events: Vec<(usize, f64)> = self.edits.annotations.iter()
+            .filter_map(|a| {
+                sorted_classes.binary_search(&a.text).ok().map(|ci| (ci, a.onset_s))
+            })
+            .collect();
+        if events.len() < 4 { return; }
+
+        let key = super::BciKey {
+            classes: sorted_classes, events, decoder, align, pre_s, post_s, n_folds,
+            filters, montage, interp, ica, proj,
+        };
+        if self.bci.is_current(&key) { return; }
+
+        let names = src.channel_names().to_vec();
+        let (montage_c, fast) = self.compile_channel_plan(&names);
+        let super::BciKey { classes, events, decoder, align, pre_s, post_s, n_folds, filters, proj, .. } = key.clone();
+        let sfreq = src.sfreq();
+        let dur   = src.duration_s();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bci.begin(key, rx);
+        std::thread::spawn(move || {
+            use crate::bci::{
+                cross_validate, BciAlignKind, BciDecoder, EuclideanAligner, RiemannProcrustes,
+            };
+            use crate::dsp::epoch;
+            use crate::linalg::cov_lwf;
+
+            let fs      = sfreq as f64;
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let m_slice = montage_c.as_deref();
+            let times   = epoch::grid(pre_s, post_s, fs);
+            if times.len() < 8 { return; }
+
+            let mut trials: Vec<Vec<Vec<f64>>> = Vec::new();
+            let mut labels: Vec<usize>         = Vec::new();
+            let mut event_onsets = vec![Vec::<f64>::new(); classes.len()];
+            let mut picked_idx: Vec<usize> = Vec::new();
+
+            for &(ci, onset) in &events {
+                let (t0, t1) = (onset + pre_s, onset + post_s);
+                if t0 < 0.0 || t1 > dur { continue; }
+                let wsamp  = ((t1 - t0) * fs).ceil() as usize;
+                let target = wsamp * 2 + 16;
+                let cache  = src.decode_view(
+                    t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+
+                if picked_idx.is_empty() {
+                    let display: Vec<(usize, String)> = match &proj {
+                        Some(p) => p.clone(),
+                        None => cache.channel_names.iter().enumerate()
+                            .map(|(i, n)| (i, n.clone())).collect(),
+                    };
+                    // Prefer scalp-EEG channels; fall back to all display channels if montage-derived.
+                    let eeg_disp: Vec<usize> = display.iter()
+                        .filter(|(_, n)| {
+                            crate::signal::ChannelMeta::resolve(n, "", "", "").kind
+                                == crate::signal::ChannelKind::Eeg
+                        })
+                        .map(|(i, _)| *i)
+                        .collect();
+                    let pool = if eeg_disp.len() >= 2 { eeg_disp } else {
+                        display.iter().map(|(i, _)| *i).collect()
+                    };
+                    // Cap to 32 channels (strided evenly) for fast interactive SPD eigen.
+                    const MAX_CH: usize = 32;
+                    picked_idx = if pool.len() <= MAX_CH {
+                        pool
+                    } else {
+                        (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
+                    };
+                }
+                if picked_idx.len() < 2 { return; }
+
+                let ep: Vec<Vec<f64>> = picked_idx.iter().map(|&ch_i| {
+                    times.iter().map(|&tr| cache.value_at(ch_i, onset + tr).unwrap_or(0.0)).collect()
+                }).collect();
+                trials.push(ep);
+                labels.push(ci);
+                event_onsets[ci].push(onset);
+            }
+
+            let Some(report) = cross_validate(&trials, &labels, decoder, align, n_folds) else {
+                return;
+            };
+
+            // Fit final decoder + alignment on all trials to score a sliding-window
+            // posterior probability timeline over the recording.
+            let raw_covs: Option<Vec<_>> = trials.iter().map(|tr| cov_lwf(tr)).collect();
+            let Some(raw_covs) = raw_covs else { return };
+            let (fit_covs, ea_opt, rpa_opt) = match align {
+                BciAlignKind::None => (raw_covs, None, None),
+                BciAlignKind::Euclidean => {
+                    let mut ea = EuclideanAligner::new(picked_idx.len(), None);
+                    for c in &raw_covs { if ea.update_cov(c).is_none() { return; } }
+                    let aligned: Option<Vec<_>> = raw_covs.iter().map(|c| ea.align_cov(c)).collect();
+                    let Some(aligned) = aligned else { return };
+                    (aligned, Some(ea), None)
+                }
+                BciAlignKind::RiemannProcrustes => {
+                    let Some(rpa) = RiemannProcrustes::fit(&raw_covs, true) else { return };
+                    let aligned: Option<Vec<_>> = raw_covs.iter().map(|c| rpa.transform(c)).collect();
+                    let Some(aligned) = aligned else { return };
+                    (aligned, None, Some(rpa))
+                }
+            };
+            let Some(model) = BciDecoder::fit(decoder, &fit_covs, &labels) else { return };
+
+            const TIMELINE_STEPS: usize = 160;
+            let win_len_s = (post_s - pre_s).max(0.2);
+            let mut timeline_t = Vec::with_capacity(TIMELINE_STEPS);
+            let mut timeline_probs = vec![Vec::<f64>::with_capacity(TIMELINE_STEPS); classes.len()];
+            if dur > win_len_s {
+                for step in 0..TIMELINE_STEPS {
+                    let t0 = (dur - win_len_s) * (step as f64) / ((TIMELINE_STEPS - 1) as f64);
+                    let t1 = t0 + win_len_s;
+                    let wsamp  = (win_len_s * fs).ceil() as usize;
+                    let target = wsamp * 2 + 16;
+                    let cache  = src.decode_view(
+                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                    let seg: Vec<Vec<f64>> = picked_idx.iter().map(|&ch_i| {
+                        cache.trace(ch_i).map(crate::data::stats::to_f64).unwrap_or_default()
+                    }).collect();
+                    let Some(mut cov) = cov_lwf(&seg) else { continue };
+                    if let Some(ea) = &ea_opt {
+                        let Some(c2) = ea.align_cov(&cov) else { continue };
+                        cov = c2;
+                    } else if let Some(rpa) = &rpa_opt {
+                        let Some(c2) = rpa.transform(&cov) else { continue };
+                        cov = c2;
+                    }
+                    if let Some(probs) = model.predict_proba(&cov) {
+                        timeline_t.push(t0 + 0.5 * win_len_s);
+                        for (ci, p_vec) in timeline_probs.iter_mut().enumerate() {
+                            let p = probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p);
+                            p_vec.push(p);
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(super::BciData {
+                class_names: classes,
+                report,
+                timeline_t,
+                timeline_probs,
+                event_onsets,
+                n_channels: picked_idx.len(),
+                n_epochs: trials.len(),
+            });
+        });
+    }
+
+    /// Receive a finished BCI cross-validation + timeline build.
+    pub(crate) fn poll_bci(&mut self, ctx: &egui::Context) {
+        if self.bci.poll() { ctx.request_repaint(); }
     }
 
     /// The processing + fit signature that determines the ICA decomposition.
@@ -1346,40 +1640,46 @@ impl Document {
         if self.ica.poll() { ctx.request_repaint(); }
     }
 
-    /// Ensure the ASR-cleaned signal is built (or building) whenever `edits.asr`
-    /// is enabled, mirroring `ensure_ica` but *not* pane-gated — ASR is the working
-    /// signal, so every view/export decodes through it.  ASR cleans the **original**
-    /// source's kept channels (it sits below montage/interp/filter), materializing a
-    /// cleaned buffer served as `asr_source`.  Returns `true` when the active source
-    /// changed (spec toggled/edited) so the caller can refresh plot views.
+    /// Ensure the materialized cleaned signal (ASR and/or ZapLine-plus) is built
+    /// (or building) whenever either is enabled.  Both sit below montage/interp/filter
+    /// and clean the original source's scalp-EEG channels, materializing a cleaned
+    /// buffer served as `asr_source` so every view/analysis/export sees cleaned data.
+    /// Returns `true` when the active source changed so the caller refreshes plot views.
     pub(crate) fn ensure_asr(&mut self) -> bool {
         // A live stream is unbounded, so it can't be materialized whole — it runs the
-        // online finalizer instead (calibrated manually via start/stop_live_calibration).
+        // online ASR finalizer instead (ZapLine-plus applies to finite recordings).
         if self.is_live() { return self.ensure_live_asr(); }
         let Some(src) = self.source.clone() else { return false };
-        let want = self.edits.asr.filter(|s| !s.is_empty());
+        let want_asr = self.edits.asr.filter(|s| !s.is_empty());
+        let want_zap = self.edits.zapline.filter(|s| !s.is_empty());
+        let want_any = want_asr.is_some() || want_zap.is_some();
+        let kinds_sig = self.edits.ch_kinds_sig();
         let building = self.asr_rx.is_some();
-        // Nothing to do: the current buffer/job already matches, or ASR is off.
-        if self.asr_for == want && (self.asr_clean.is_some() || building || want.is_none()) {
+        // Nothing to do: the current buffer/job already matches, or both are off.
+        if self.asr_for == want_asr
+            && self.zapline_for == want_zap
+            && (!want_any || self.clean_kinds_for == kinds_sig)
+            && (self.asr_clean.is_some() || building || !want_any)
+        {
             return false;
         }
 
         // Spec changed: revert to the original source and, if enabled, (re)build.
         // Dropping `asr_rx` supersedes any in-flight job (result-discard, like ICA).
-        self.asr_for    = want;
-        self.asr_clean  = None;
-        self.asr_source = None;
-        self.asr_rx     = None;
+        self.asr_for         = want_asr;
+        self.zapline_for     = want_zap;
+        self.clean_kinds_for = kinds_sig;
+        self.asr_clean       = None;
+        self.asr_source      = None;
+        self.zapline_report  = None;
+        self.asr_rx          = None;
         self.invalidate_asr_dependents();
 
-        if let Some(spec) = want {
-            let sfreq  = src.sfreq();
-            let dur    = src.duration_s();
-            let cutoff = spec.cutoff;
-            let (cal_start, cal_end) = spec.calib_range(dur);
-            // Scope ASR to scalp EEG (Phase 3): a mixed PSG file's ECG/SpO2/resp channels
-            // must not enter the burst covariance, nor be "cleaned".  Computed on the main
-            // thread from the original source's typed meta, then moved into the worker.
+        if want_any {
+            let sfreq = src.sfreq();
+            let dur   = src.duration_s();
+            // Scope both ASR and ZapLine-plus to scalp EEG: a mixed PSG file's
+            // ECG/SpO2/resp channels must not enter the spatial covariance nor be altered.
             let eeg = self.eeg_channel_indices(src.channel_names());
             self.asr_progress.store(0, std::sync::atomic::Ordering::Relaxed);
             let progress = self.asr_progress.clone();
@@ -1389,18 +1689,33 @@ impl Document {
                 let fs = sfreq as f64;
                 let names = src.channel_names().to_vec();
                 let total = src.n_samples();
-                // Calibrate on the clean reference window only — calibrating on the whole
-                // recording would let its artifacts inflate the thresholds.  ASR is scoped
-                // to the scalp-EEG rows; the rest pass through (shared with the batch path).
-                let a = ((cal_start * fs) as usize).min(total);
-                let b = ((cal_end * fs) as usize).clamp(a, total);
-                let channels = crate::app::batch::asr_clean_scoped(
-                    &src, &eeg, (a, b), fs, cutoff,
-                    crate::asr::AsrParams::default(), Some(&progress),
-                );
-                let _ = tx.send(std::sync::Arc::new(crate::asr::AsrClean {
-                    channels, names, sfreq, duration_s: dur,
-                }));
+                let mut channels = if let Some(spec) = want_asr {
+                    let (cal_start, cal_end) = spec.calib_range(dur);
+                    let a = ((cal_start * fs) as usize).min(total);
+                    let b = ((cal_end   * fs) as usize).clamp(a, total);
+                    crate::app::batch::asr_clean_scoped(
+                        &src, &eeg, (a, b), fs, spec.cutoff, spec.metric,
+                        crate::asr::AsrParams::default(), Some(&progress),
+                    )
+                } else {
+                    progress.store(20, std::sync::atomic::Ordering::Relaxed);
+                    src.read_raw(0, total)
+                };
+                let report = if let Some(z) = want_zap {
+                    progress.store(if want_asr.is_some() { 90 } else { 50 },
+                                   std::sync::atomic::Ordering::Relaxed);
+                    let rep = crate::app::batch::zapline_clean_scoped(&mut channels, &eeg, fs, z);
+                    progress.store(100, std::sync::atomic::Ordering::Relaxed);
+                    rep
+                } else {
+                    None
+                };
+                let _ = tx.send((
+                    std::sync::Arc::new(crate::asr::AsrClean {
+                        channels, names, sfreq, duration_s: dur,
+                    }),
+                    report,
+                ));
             });
         }
         true
@@ -1471,7 +1786,7 @@ impl Document {
         // calibrates off-thread, reports the outcome on `out_tx`, then finalizes forward.
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = std::sync::mpsc::channel();
-        spawn_live_asr(src, clean.clone(), (start, total), fs, spec.cutoff, eeg, cmd_rx, out_tx, ctx.clone());
+        spawn_live_asr(src, clean.clone(), (start, total), fs, spec.cutoff, spec.metric, eeg, cmd_rx, out_tx, ctx.clone());
 
         // Held pending (not installed as `asr_source`) until the worker's first cleaned push,
         // so the live view keeps decoding raw — and moving — through the off-thread fit
@@ -1519,10 +1834,9 @@ impl Document {
             self.invalidate_asr_dependents();
             return true;
         }
-        // Cutoff changed while cleaning → re-fit the model on the *same* reference window
-        // (cheap) so the cleaning strength updates without re-bracketing.  If that window
-        // has aged out of the ring, fall back to raw (the user must recalibrate).
-        if self.asr_live.as_ref().is_some_and(|la| la.for_spec.cutoff != spec.cutoff) {
+        // Cutoff or covariance metric changed while cleaning → re-fit on the *same*
+        // reference window (cheap) so the cleaning updates without re-bracketing.
+        if self.asr_live.as_ref().is_some_and(|la| la.for_spec.cutoff != spec.cutoff || la.for_spec.metric != spec.metric) {
             if !self.refit_live_asr(spec) {
                 self.asr_live   = None;
                 self.asr_source = None;
@@ -1544,7 +1858,7 @@ impl Document {
     /// Returns `false` only if the worker is already gone (→ the caller falls back to raw).
     fn refit_live_asr(&mut self, spec: super::edits::AsrSpec) -> bool {
         let Some(la) = self.asr_live.as_mut() else { return false };
-        if la.cmd.send(super::document::AsrCmd::Refit(spec.cutoff)).is_err() {
+        if la.cmd.send(super::document::AsrCmd::Refit(spec.cutoff, spec.metric)).is_err() {
             return false;   // worker gone
         }
         la.for_spec = spec;
@@ -1608,16 +1922,17 @@ impl Document {
         }
     }
 
-    /// Receive a finished ASR pass: wrap it as the in-memory decode source and drop
-    /// every cache decoded through `decode_source` so they rebuild on cleaned data.
-    /// Returns `true` on a landed buffer so the caller can refresh plot views.
+    /// Receive a finished ASR / ZapLine pass: wrap it as the in-memory decode source
+    /// and drop every cache decoded through `decode_source` so they rebuild on cleaned
+    /// data.  Returns `true` on a landed buffer so the caller can refresh plot views.
     pub(crate) fn poll_asr(&mut self, ctx: &egui::Context) -> bool {
         let Some(rx) = self.asr_rx.as_ref() else { return false };
         match rx.try_recv() {
-            Ok(clean) => {
-                self.asr_source = Some(Arc::new(crate::io::mem::MemSource::new(clean.clone())));
-                self.asr_clean  = Some(clean);
-                self.asr_rx     = None;
+            Ok((clean, report)) => {
+                self.asr_source     = Some(Arc::new(crate::io::mem::MemSource::new(clean.clone())));
+                self.asr_clean      = Some(clean);
+                self.zapline_report = report;
+                self.asr_rx         = None;
                 self.invalidate_asr_dependents();
                 ctx.request_repaint();
                 true
@@ -1647,6 +1962,7 @@ impl Document {
         self.spectrogram.invalidate();
         self.erp.invalidate();
         self.ica.invalidate();
+        self.bci.invalidate();
     }
 
     /// Parse the file's annotations once, off-thread (BDF scans the whole
@@ -1795,6 +2111,7 @@ fn spawn_live_asr(
     calib:   (usize, usize),
     fs:      f64,
     cutoff:  f64,
+    metric:  crate::asr::AsrMetric,
     eeg:     Vec<usize>,
     cmd:     std::sync::mpsc::Receiver<super::document::AsrCmd>,
     outcome: std::sync::mpsc::Sender<Result<(), String>>,
@@ -1820,15 +2137,15 @@ fn spawn_live_asr(
         // Fit on the reference window `[a, b)` — the O(n³)+ work, off the render thread.
         // Only the `eeg` rows reach `calibrate`, so the burst covariance is a model of brain
         // artifact rather than of whichever channel happens to have the largest swing.
-        let fit = |cutoff: f64| -> Option<crate::asr::AsrState> {
+        let fit = |cutoff: f64, metric: crate::asr::AsrMetric| -> Option<crate::asr::AsrState> {
             let (a, b) = calib;
             let all = src.read_raw(a, b);
             let cal: Vec<Vec<f64>> = eeg.iter()
                 .map(|&c| all[c].iter().map(|&v| v as f64).collect())
                 .collect();
-            crate::asr::calibrate(&cal, fs, cutoff)
+            crate::asr::calibrate_with_metric(&cal, fs, cutoff, metric)
         };
-        let mut proc = match fit(cutoff) {
+        let mut proc = match fit(cutoff, metric) {
             Some(state) => {
                 let _ = outcome.send(Ok(()));
                 ctx.request_repaint();
@@ -1845,7 +2162,7 @@ fn spawn_live_asr(
             // Steering first: a re-fit recalibrates (off-thread) and swaps the model in at
             // this thread's exact cursor; a disconnect means the handle is gone → exit.
             match cmd.try_recv() {
-                Ok(super::document::AsrCmd::Refit(c)) => match fit(c) {
+                Ok(super::document::AsrCmd::Refit(c, m)) => match fit(c, m) {
                     Some(state) => { proc.refit(state); let _ = outcome.send(Ok(())); ctx.request_repaint(); }
                     None => {
                         let _ = outcome.send(Err(

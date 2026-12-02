@@ -186,92 +186,17 @@ fn identity(n: usize) -> Mat {
     (0..n).map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect()).collect()
 }
 
-/// Eigendecomposition of a small symmetric matrix by the cyclic Jacobi method.
-/// Returns `(eigenvalues, V)` where column `j` of `V` (i.e. `V[·][j]`) is the
-/// eigenvector for `eigenvalues[j]`, so `A = V·diag(eigenvalues)·Vᵀ`.  Robust and
-/// dependency-free; `n` is the channel count, so the O(n³·sweeps) cost is fine
-/// off-thread.
+/// Eigendecomposition of a small symmetric matrix by the cyclic Jacobi method,
+/// delegated to [`crate::linalg::jacobi_eigen`] (flat storage + relative-scale
+/// stopping).
 fn jacobi_eigen(a_in: &[Vec<f64>]) -> (Vec<f64>, Mat) {
-    let n = a_in.len();
-    let mut a: Mat = a_in.to_vec();
-    let mut v = identity(n);
-    if n == 1 { return (vec![a[0][0]], v); }
-
-    for _ in 0..100 {
-        // Largest remaining off-diagonal magnitude — stop once negligible.
-        let off: f64 = (0..n).flat_map(|p| (p + 1..n).map(move |q| (p, q)))
-            .map(|(p, q)| a[p][q] * a[p][q]).sum::<f64>().sqrt();
-        if off < 1e-14 { break; }
-
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p][q];
-                if apq.abs() < 1e-300 { continue; }
-                // Rotation angle that zeroes a[p][q].
-                let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-                let t = if theta == 0.0 { 1.0 } else { t };
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-
-                // Update the affected rows/columns (matrix stays symmetric).
-                let (app, aqq) = (a[p][p], a[q][q]);
-                a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-                a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-                a[p][q] = 0.0;
-                a[q][p] = 0.0;
-                for i in 0..n {
-                    if i != p && i != q {
-                        let aip = a[i][p];
-                        let aiq = a[i][q];
-                        a[i][p] = c * aip - s * aiq;
-                        a[p][i] = a[i][p];
-                        a[i][q] = s * aip + c * aiq;
-                        a[q][i] = a[i][q];
-                    }
-                    // Accumulate the rotation into the eigenvector matrix.
-                    let vip = v[i][p];
-                    let viq = v[i][q];
-                    v[i][p] = c * vip - s * viq;
-                    v[i][q] = s * vip + c * viq;
-                }
-            }
-        }
-    }
-    let d: Vec<f64> = (0..n).map(|i| a[i][i]).collect();
-    (d, v)
+    let (d, v) = crate::linalg::jacobi_eigen(&crate::linalg::Matrix::from_rows(a_in));
+    (d, v.to_rows())
 }
 
-/// Inverse of a small `n×n` matrix by Gauss-Jordan elimination with partial
-/// pivoting.  `None` if singular.  Used once per fit for the mixing matrix.
+/// Inverse of a small `n×n` matrix via partial-pivoting LU in [`crate::linalg`].
 fn mat_inverse(m: &[Vec<f64>]) -> Option<Mat> {
-    let n = m.len();
-    // Augmented [M | I].
-    let mut a: Mat = m.iter().enumerate().map(|(i, row)| {
-        let mut r = row.clone();
-        r.extend((0..n).map(|j| if i == j { 1.0 } else { 0.0 }));
-        r
-    }).collect();
-
-    for col in 0..n {
-        // Partial pivot.
-        let mut pivot = col;
-        let mut best = a[col][col].abs();
-        for r in (col + 1)..n {
-            if a[r][col].abs() > best { best = a[r][col].abs(); pivot = r; }
-        }
-        if best < 1e-18 { return None; }
-        a.swap(col, pivot);
-        let diag = a[col][col];
-        for c in 0..2 * n { a[col][c] /= diag; }
-        for r in 0..n {
-            if r == col { continue; }
-            let factor = a[r][col];
-            if factor == 0.0 { continue; }
-            for c in 0..2 * n { a[r][c] -= factor * a[col][c]; }
-        }
-    }
-    Some(a.into_iter().map(|row| row[n..].to_vec()).collect())
+    crate::linalg::Matrix::from_rows(m).inverse().map(|inv| inv.to_rows())
 }
 
 /// Matrix inverse exposed for the parent module's `IcaSpec` tests (so a test

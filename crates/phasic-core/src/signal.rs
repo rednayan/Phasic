@@ -535,6 +535,19 @@ pub fn format_scale(value: f64, unit: &str) -> String {
             format!("{} µV/div", fmt_small(value))
         };
     }
+    if unit == "µV/m²" {
+        if value >= 1_000_000.0 {
+            let v = value / 1_000_000.0;
+            return if v >= 10.0 { format!("{v:.0} V/m²/div") } else { format!("{v:.2} V/m²/div") };
+        }
+        return if value >= 10.0 || value.fract() == 0.0 {
+            format!("{value:.0} µV/m²/div")
+        } else if value >= 1.0 {
+            format!("{value:.1} µV/m²/div")
+        } else {
+            format!("{} µV/m²/div", fmt_small(value))
+        };
+    }
     // Audio is pinned to full scale, so `value` is the ± linear amount one lane edge sits
     // at.  Report that edge in dBFS (0 = the rails at clipping) — the audio-native scale
     // reference, not a "/div" amount.
@@ -978,6 +991,8 @@ mod tests {
         assert_eq!(format_scale(50.0, "µV"),        "50 µV/div");
         assert_eq!(format_scale(2_000_000.0, "µV"), "2 V/div");
         assert_eq!(format_scale(0.5, "µV"),         "0.50 µV/div");
+        assert_eq!(format_scale(500.0, "µV/m²"),       "500 µV/m²/div");
+        assert_eq!(format_scale(2_500_000.0, "µV/m²"), "2.50 V/m²/div");
         assert_eq!(format_scale(2.0, "g"),          "2.0 g/div");
         assert_eq!(format_scale(0.25, "g"),         "0.25 g/div");
         assert_eq!(format_scale(500.0, "°/s"),      "500 °/s/div");

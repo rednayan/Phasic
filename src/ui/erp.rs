@@ -43,6 +43,7 @@ pub struct DrawResult {
 /// toolbar navigation.  Clicking a trace selects it (returned in
 /// `DrawResult::clicked`); the legend is a non-interactive colour key (its
 /// click-to-hide is neutralised so it can't fight the dropdown/click selection).
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui:       &mut egui::Ui,
     traces:   &[Trace],
@@ -50,6 +51,7 @@ pub fn draw(
     baseline: Option<(f64, f64)>,
     gfp:      Option<(&[f64], &[f64])>, // (times, gfp)
     nav:      Option<Nav>,
+    unit:     &str,
 ) -> DrawResult {
     // Stable per-channel line ids so `hovered_plot_item` maps back to a channel.
     let line_base = ui.id().with("erp_line");
@@ -72,17 +74,19 @@ pub fn draw(
 
     // A colour-key legend (non-interactive): its click-to-hide is neutralised so it
     // can't fight the dropdown/click channel selection.
+    let unit_owned = unit.to_string();
+    let y_lbl = format!("Amplitude ({unit})");
     let plot_response = Chart::new("erp_plot")
         .legend_static()
         .x_label("Time from event (s)")
-        .y_label("Amplitude (µV)")
+        .y_label(&y_lbl)
         .include_y(-y_pad, y_pad)
         .nav(nav)
-        .tooltip(|name, p| {
+        .tooltip(move |name, p| {
             if name.is_empty() {
-                format!("{:.3} s\n{:.2} µV", p.x, p.y)
+                format!("{:.3} s\n{:.2} {}", p.x, p.y, unit_owned)
             } else {
-                format!("{name}\n{:.3} s\n{:.2} µV", p.x, p.y)
+                format!("{name}\n{:.3} s\n{:.2} {}", p.x, p.y, unit_owned)
             }
         })
         .show(ui, |pui| {

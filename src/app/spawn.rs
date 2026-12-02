@@ -17,7 +17,7 @@
 //! The `App` methods live in an `impl` block here rather than in `app.rs`; `App`'s fields
 //! are private to the parent module, which a child module can still see.
 
-use super::{App, DocId, ErpView, IcaView, Pane, PlotView, RecipeView};
+use super::{App, BciView, DocId, ErpView, IcaView, Pane, PlotView, RecipeView};
 #[cfg(feature = "onnx")]
 use super::InferView;
 use super::{SpectrogramView, SpectrumScope, SpectrumView, TopoView};
@@ -100,6 +100,13 @@ impl App {
     pub(crate) fn add_ica_pane(&mut self, doc_id: DocId) {
         self.open_or_focus_pane(|p| matches!(p, Pane::Ica(v) if v.doc == doc_id),
                                 || Pane::Ica(IcaView::new(doc_id)));
+    }
+
+    /// Open a BCI pane (ecHT Phase Tracker + Riemannian Decoder) for `doc_id` as a
+    /// right-split, focusing an existing one instead of duplicating.
+    pub(crate) fn add_bci_pane(&mut self, doc_id: DocId) {
+        self.open_or_focus_pane(|p| matches!(p, Pane::Bci(v) if v.doc == doc_id),
+                                || Pane::Bci(BciView::new(doc_id)));
     }
 
     /// Open a Recipe pane for `doc_id` as a right-split, focusing an existing one

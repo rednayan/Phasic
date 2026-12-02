@@ -22,6 +22,9 @@ pub enum SpectrumMethod {
     /// power-spectral-density (µV²/Hz).  The default.
     #[default]
     Welch,
+    /// Multitaper (DPSS / Slepian): Thomson adaptive multitaper power-spectral-density
+    /// (µV²/Hz) with optimal bias-variance trade-off and strong leakage suppression.
+    Multitaper,
     /// Raw: a single Hann-windowed FFT over the whole analysed window → a sharp,
     /// higher-variance magnitude spectrum (µV).  Good for spotting line noise and
     /// exact tones that averaging would smear.
@@ -31,8 +34,9 @@ pub enum SpectrumMethod {
 impl SpectrumMethod {
     pub fn label(self) -> &'static str {
         match self {
-            SpectrumMethod::Welch => "Welch PSD",
-            SpectrumMethod::Raw   => "Raw FFT",
+            SpectrumMethod::Welch      => "Welch PSD",
+            SpectrumMethod::Multitaper => "Multitaper",
+            SpectrumMethod::Raw        => "Raw FFT",
         }
     }
 }

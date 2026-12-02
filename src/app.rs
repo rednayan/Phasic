@@ -6,6 +6,7 @@ use egui_tiles::Tile;
 mod badchan;
 mod batch;
 mod batch_ui;
+mod bci_view;
 pub(crate) mod bg_cache;
 mod document;
 pub(crate) mod edits;
@@ -30,6 +31,7 @@ mod view;
 
 pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
+pub(crate) use bci_view::{BciData, BciKey, BciTab, BciView};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
@@ -38,7 +40,7 @@ pub(crate) use live::{LiveSession, XdfPick, XdfScan};
 pub(crate) use infer_view::{DocPredictions, InferView, PendingInfer};
 pub(crate) use panes::Pane;
 pub(crate) use recipe_view::RecipeView;
-pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramView};
+pub(crate) use spectrogram_view::{SpectrogramData, SpectrogramKey, SpectrogramMethod, SpectrogramView};
 pub(crate) use spectrum_view::{SpectrumData, SpectrumKey, SpectrumScope, SpectrumView};
 pub(crate) use topo_view::{Band, Dim, ScalarMode, TopoView};
 pub(crate) use view::PlotView;
@@ -554,9 +556,14 @@ impl App {
         use crate::app::panes::DataNeed;
         let mut want_spectrum:    std::collections::HashMap<DocId, crate::dsp::SpectrumMethod> = std::collections::HashMap::new();
         let mut want_ica:         std::collections::HashSet<DocId> = std::collections::HashSet::new();
-        let mut want_spectrogram: std::collections::HashMap<DocId, usize> = std::collections::HashMap::new();
-        let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>)> =
+        let mut want_spectrogram: std::collections::HashMap<DocId, (usize, crate::app::SpectrogramMethod)> =
             std::collections::HashMap::new();
+        let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>, bool)> =
+            std::collections::HashMap::new();
+        let mut want_bci: std::collections::HashMap<
+            DocId,
+            (Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
+        > = std::collections::HashMap::new();
         // Live docs with a Band-mode topomap on screen — their recent-window PSD is refreshed
         // in place (a live band map, distinct from the frozen whole-recording aggregate).
         let mut want_live_band: std::collections::HashSet<DocId> = std::collections::HashSet::new();
@@ -571,8 +578,11 @@ impl App {
             match p.data_need() {
                 Some(DataNeed::Spectrum(d, method))  => { want_spectrum.insert(d, method); }
                 Some(DataNeed::Ica(d))               => { want_ica.insert(d); }
-                Some(DataNeed::Spectrogram(d, ch))   => { want_spectrogram.insert(d, ch); }
-                Some(DataNeed::Erp(d, e, pre, post, bl)) => { want_erp.insert(d, (e, pre, post, bl)); }
+                Some(DataNeed::Spectrogram(d, ch, m)) => { want_spectrogram.insert(d, (ch, m)); }
+                Some(DataNeed::Erp(d, e, pre, post, bl, ar)) => { want_erp.insert(d, (e, pre, post, bl, ar)); }
+                Some(DataNeed::Bci(d, cls, dec, aln, pre, post, nf)) => {
+                    want_bci.insert(d, (cls, dec, aln, pre, post, nf));
+                }
                 None => {}
             }
         }
@@ -597,6 +607,7 @@ impl App {
             doc.poll_badchan(ctx);
             doc.poll_erp(ctx);
             doc.poll_ica(ctx);
+            doc.poll_bci(ctx);
             // ASR is the working signal (not pane-gated): keep the cleaned buffer in
             // sync every frame, and invalidate on landing / rebuild / toggle-off.
             let mut asr_changed = doc.poll_asr(ctx);
@@ -612,8 +623,8 @@ impl App {
             if let Some(&method) = want_spectrum.get(&doc.id) {
                 doc.ensure_spectrum(method);
             }
-            if let Some(&ch) = want_spectrogram.get(&doc.id) {
-                doc.ensure_spectrogram(ch);
+            if let Some(&(ch, method)) = want_spectrogram.get(&doc.id) {
+                doc.ensure_spectrogram(ch, method);
             }
             if want_badchan == Some(doc.id) || pending_bc == Some(doc.id) {
                 doc.ensure_badchan();
@@ -630,11 +641,14 @@ impl App {
                     clear_pending_bc = true;
                 }
             }
-            if let Some((event, pre, post, bl)) = want_erp.get(&doc.id) {
-                doc.ensure_erp(event, *pre, *post, *bl);
+            if let Some((event, pre, post, bl, ar)) = want_erp.get(&doc.id) {
+                doc.ensure_erp(event, *pre, *post, *bl, *ar);
             }
             if want_ica.contains(&doc.id) {
                 doc.ensure_ica();
+            }
+            if let Some((cls, dec, aln, pre, post, nf)) = want_bci.get(&doc.id) {
+                doc.ensure_bci(cls, *dec, *aln, *pre, *post, *nf);
             }
         }
         if clear_pending_bc { self.pending_badchan_apply = None; }
@@ -1031,6 +1045,11 @@ impl App {
                 self.add_ica_pane(id);
             }
         }
+        if cmd.open_bci && eeg {
+            if let Some(id) = self.focused_doc_id() {
+                self.add_bci_pane(id);
+            }
+        }
         if cmd.open_recipe {
             if let Some(id) = self.focused_doc_id() {
                 self.add_recipe_pane(id);
@@ -1104,9 +1123,12 @@ impl App {
         };
         let e = &doc.edits;
 
-        // Filters — the enabled filters' short labels, joined.
-        let filt: Vec<String> = e.filters.iter().filter(|f| f.enabled)
+        // Filters — the enabled filters' short labels, joined (plus ZapLine-plus if enabled).
+        let mut filt: Vec<String> = e.filters.iter().filter(|f| f.enabled)
             .map(|f| filter_label(f.kind)).collect();
+        if let Some(z) = e.zapline.filter(|z| z.enabled) {
+            filt.push(format!("ZapLine {:.0} Hz", z.line_hz));
+        }
         let filters = ProcessingRow {
             tool: ProcessingTool::Filters, icon: icon::WAVE_SINE, name: "Filters",
             active: !filt.is_empty(),
@@ -1121,6 +1143,8 @@ impl App {
                 (true, format!("Re-ref ({})", refs.len())),
             Some(crate::montage::MontageSpec::Bipolar { pairs }) =>
                 (true, format!("Bipolar ({})", pairs.len())),
+            Some(crate::montage::MontageSpec::Csd { .. }) =>
+                (true, "CSD".into()),
         };
         let montage = ProcessingRow {
             tool: ProcessingTool::Montage, icon: icon::ARROWS_MERGE, name: "Montage",
@@ -1137,7 +1161,13 @@ impl App {
 
         // ASR (artifact subspace reconstruction) — the working-signal cleaner.
         let (asr_on, asr_sum) = match &e.asr {
-            Some(s) if s.enabled => (true, format!("cutoff {:.0}", s.cutoff)),
+            Some(s) if s.enabled => {
+                let tag = match s.metric {
+                    crate::asr::AsrMetric::Euclidean  => "cutoff",
+                    crate::asr::AsrMetric::Riemannian => "rASR",
+                };
+                (true, format!("{tag} {:.0}", s.cutoff))
+            }
             _ => (false, "Off".to_string()),
         };
         let asr = ProcessingRow {

@@ -9,8 +9,8 @@
 //! EEG bands.
 
 use eframe::egui::{self, Color32};
-use egui_plot::{PlotPoint, Polygon, Text};
-use crate::dsp::Psd;
+use egui_plot::{LineStyle, PlotPoint, Points, Polygon, Text};
+use crate::dsp::{Psd, SpecParamResult};
 use super::chart::{self, Chart};
 use super::plotnav::Nav;
 
@@ -60,23 +60,32 @@ const DYN_DB: f64 = 70.0;
 /// `nav`, when set, applies a one-shot button navigation to the view this frame.
 /// Mouse interaction (zoom / pan / legend / hover) is handled by `egui_plot`;
 /// returns the plot's `Response` so the caller can focus the pane on interaction.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
-    ui:     &mut egui::Ui,
-    curves: &[Curve],
-    bands:  &[BandSpan],
-    method: crate::dsp::SpectrumMethod,
-    log_y:  bool,
-    fmax:   f64,
-    nav:    Option<Nav>,
+    ui:        &mut egui::Ui,
+    curves:    &[Curve],
+    bands:     &[BandSpan],
+    method:    crate::dsp::SpectrumMethod,
+    log_y:     bool,
+    fmax:      f64,
+    nav:       Option<Nav>,
+    csd:       bool,
+    specparam: Option<&SpecParamResult>,
 ) -> egui::Response {
     let fmax = fmax.max(1.0);
 
     // Welch curves are power density (µV²/Hz, 10·log₁₀ for dB); raw curves are
-    // magnitude (µV, 20·log₁₀ — a field quantity).  Everything below is written in
-    // these terms so the two estimators share one drawing path.
-    let (db, kind, unit) = match method {
-        crate::dsp::SpectrumMethod::Welch => (10.0, "Power",     "µV²/Hz"),
-        crate::dsp::SpectrumMethod::Raw   => (20.0, "Magnitude", "µV"),
+    // magnitude (µV, 20·log₁₀ — a field quantity).  When CSD is active the field
+    // unit is µV/m² instead of µV.
+    let (db, kind, unit) = match (method, csd) {
+        (crate::dsp::SpectrumMethod::Welch | crate::dsp::SpectrumMethod::Multitaper, false) =>
+            (10.0, "Power",     "µV²/Hz"),
+        (crate::dsp::SpectrumMethod::Raw, false) =>
+            (20.0, "Magnitude", "µV"),
+        (crate::dsp::SpectrumMethod::Welch | crate::dsp::SpectrumMethod::Multitaper, true) =>
+            (10.0, "Power",     "(µV/m²)²/Hz"),
+        (crate::dsp::SpectrumMethod::Raw, true) =>
+            (20.0, "Magnitude", "µV/m²"),
     };
 
     // Peak value over the shown range → sets the display y domain and, in log mode,
@@ -149,6 +158,56 @@ pub fn draw(
                     .map(|(f, v)| [*f, to_disp(*v)]);
                 if let Some(line) = chart::finite_line(pts) {
                     pui.line(line.color(c.color).width(1.2).name(c.label));
+                }
+            }
+
+            // ── FOOOF / specparam 1/f aperiodic + full model + peak markers ──
+            if let Some(sp) = specparam {
+                let ap_pts = sp.freqs.iter().zip(&sp.aperiodic_fit_log10)
+                    .filter(|(f, _)| **f <= fmax)
+                    .map(|(&f, &y)| [f, to_disp(10f64.powf(y))]);
+                if let Some(line) = chart::finite_line(ap_pts) {
+                    pui.line(
+                        line.color(super::theme::warn())
+                            .width(2.0)
+                            .style(LineStyle::dashed_loose())
+                            .name("1/f aperiodic"),
+                    );
+                }
+
+                let mod_pts = sp.freqs.iter().zip(&sp.modeled_log10)
+                    .filter(|(f, _)| **f <= fmax)
+                    .map(|(&f, &y)| [f, to_disp(10f64.powf(y))]);
+                if let Some(line) = chart::finite_line(mod_pts) {
+                    pui.line(
+                        line.color(super::theme::text_primary())
+                            .width(1.6)
+                            .name("1/f + peaks"),
+                    );
+                }
+
+                // Mark each detected oscillatory peak at its apex with its CF label.
+                let mut apexes = Vec::with_capacity(sp.peaks.len());
+                for pk in &sp.peaks {
+                    if pk.cf_hz > fmax { continue; }
+                    let y_log10 = sp.aperiodic.eval_log10(pk.cf_hz) + pk.pw_log10;
+                    let y_disp = to_disp(10f64.powf(y_log10));
+                    apexes.push([pk.cf_hz, y_disp]);
+                    pui.text(Text::new(
+                        PlotPoint::new(pk.cf_hz, y_disp),
+                        egui::RichText::new(format!("{:.1} Hz", pk.cf_hz))
+                            .color(super::theme::warn())
+                            .small()
+                            .strong(),
+                    ).anchor(egui::Align2::CENTER_BOTTOM));
+                }
+                if !apexes.is_empty() {
+                    pui.points(
+                        Points::new(apexes)
+                            .radius(4.0)
+                            .color(super::theme::warn())
+                            .name("Oscillatory peaks"),
+                    );
                 }
             }
         });

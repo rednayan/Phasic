@@ -235,6 +235,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 ui.close_menu();
                             }
                             if ui
+                                .add_enabled(eeg, egui::Button::new(format!("{}  BCI", icon::BRAIN)))
+                                .on_hover_text(if eeg { "BCI toolkit: ecHT live phase tracker & Riemannian MDM / TSM+LDA decoder" } else { NO_EEG })
+                                .clicked()
+                            {
+                                cmd.open_bci = true;
+                                ui.close_menu();
+                            }
+                            if ui
                                 .button(format!("{}  Recipe", icon::FLASK))
                                 .on_hover_text("Edit a reusable processing recipe and apply it to files")
                                 .clicked()

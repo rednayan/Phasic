@@ -189,6 +189,34 @@ impl FilterChain {
     pub fn stream_state(&self) -> FilterState {
         FilterState { sections: vec![BiquadState::default(); self.sections.len()], primed: false }
     }
+
+    /// Evaluate the exact complex causal frequency response `H(e^{j 2π f / fs})`
+    /// of this biquad cascade at frequency `freq_hz` (may be positive or negative).
+    /// Returns `(re, im)`.
+    pub fn frequency_response(&self, freq_hz: f64, fs: f64) -> (f64, f64) {
+        if self.sections.is_empty() || fs <= 0.0 {
+            return (1.0, 0.0);
+        }
+        let w = 2.0 * std::f64::consts::PI * freq_hz / fs;
+        // z^{-1} = cos(w) - j sin(w), z^{-2} = cos(2w) - j sin(2w).
+        let (s1, c1) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        let (mut hr, mut hi) = (1.0f64, 0.0f64);
+        for c in &self.sections {
+            let nr = c.b0 + c.b1 * c1 + c.b2 * c2;
+            let ni = -c.b1 * s1 - c.b2 * s2;
+            let dr = 1.0 + c.a1 * c1 + c.a2 * c2;
+            let di = -c.a1 * s1 - c.a2 * s2;
+            let d2 = (dr * dr + di * di).max(1e-30);
+            let sr = (nr * dr + ni * di) / d2;
+            let si = (ni * dr - nr * di) / d2;
+            let next_r = hr * sr - hi * si;
+            let next_i = hr * si + hi * sr;
+            hr = next_r;
+            hi = next_i;
+        }
+        (hr, hi)
+    }
 }
 
 /// Persistent per-section state for **streaming (causal, forward-only)** filtering — the

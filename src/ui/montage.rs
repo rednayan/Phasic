@@ -12,9 +12,11 @@ use super::theme::{self, UiExt};
 /// Inputs for the montage section, derived from the focused document.
 pub struct MontageView<'a> {
     /// The active montage, if any.
-    pub spec:          Option<&'a MontageSpec>,
+    pub spec:           Option<&'a MontageSpec>,
     /// Source channel names (the basis a reference / bipolar selection indexes into).
-    pub channel_names: &'a [String],
+    pub channel_names:  &'a [String],
+    /// Count of scalp EEG channels with resolved 3D positions (CSD requires ≥ 4).
+    pub csd_positioned: usize,
 }
 
 /// Persistent buffers for the bipolar "add pair" combos, owned by the app.
@@ -36,32 +38,40 @@ pub fn body(ui: &mut egui::Ui, view: MontageView<'_>, bufs: MontageBuffers<'_>) 
 
     let is_ref = matches!(view.spec, Some(MontageSpec::Reference { .. }));
     let is_bip = matches!(view.spec, Some(MontageSpec::Bipolar { .. }));
+    let is_csd = matches!(view.spec, Some(MontageSpec::Csd { .. }));
 
-    // Reference mode as a segmented switch (None · CAR · Ref · Bipolar).
+    // Reference mode as a segmented switch (None · CAR · Ref · Bipolar · CSD).
     let sel = match view.spec {
         None                                 => 0,
         Some(MontageSpec::Average)           => 1,
         Some(MontageSpec::Reference { .. })  => 2,
         Some(MontageSpec::Bipolar { .. })    => 3,
+        Some(MontageSpec::Csd { .. })        => 4,
     };
-    if let Some(i) = theme::segmented(ui, &["None", "CAR", "Ref", "Bipolar"], sel) {
+    if let Some(i) = theme::segmented(ui, &["None", "CAR", "Ref", "Bipolar", "CSD"], sel) {
         if i != sel {
             // New refs/pairs start empty (identity until channels/pairs are picked).
             res.set = Some(match i {
                 0 => None,
                 1 => Some(MontageSpec::Average),
                 2 => Some(MontageSpec::Reference { refs: Vec::new() }),
-                _ => Some(MontageSpec::Bipolar { pairs: Vec::new() }),
+                3 => Some(MontageSpec::Bipolar { pairs: Vec::new() }),
+                _ => Some(MontageSpec::csd_default()),
             });
         }
     }
     ui.add_space(theme::space::XS);
     ui.faint_label(match sel {
         0 => "Raw recorded channels — no re-referencing.",
-        1 => "Common average reference across all channels.",
+        1 => "Common average reference across scalp EEG channels.",
         2 => "Subtract the mean of chosen reference channels.",
-        _ => "Custom bipolar A−B channel pairs.",
+        3 => "Custom bipolar A−B channel pairs.",
+        _ => "Surface Laplacian (Perrin 1989) — reference-free radial current density (µV/m²).",
     });
+
+    if is_csd {
+        csd_editor(ui, &view, &mut res);
+    }
 
     if is_bip {
         bipolar_editor(ui, &view, bufs, &mut res);
@@ -93,6 +103,106 @@ pub fn body(ui: &mut egui::Ui, view: MontageView<'_>, bufs: MontageBuffers<'_>) 
     }
 
     res
+}
+
+/// CSD (Surface Laplacian) parameter editor: Tikhonov smoothing λ², spline
+/// stiffness m, and spherical head radius R.
+fn csd_editor(ui: &mut egui::Ui, view: &MontageView<'_>, res: &mut MontageResult) {
+    let Some(MontageSpec::Csd { lambda, stiffness, n_legendre, head_radius }) = view.spec else {
+        return;
+    };
+    let (mut lambda, mut stiffness, n_legendre, mut radius_cm) =
+        (*lambda, *stiffness, *n_legendre, (*head_radius * 100.0).clamp(5.0, 15.0));
+    let mut changed = false;
+
+    ui.add_space(theme::space::XS);
+    if view.csd_positioned < 4 {
+        ui.colored_label(
+            theme::warn(),
+            format!("Needs ≥ 4 positioned EEG channels (found {}) — passing through raw.", view.csd_positioned),
+        );
+    } else {
+        ui.muted_label(format!("{} positioned EEG channels → µV/m²", view.csd_positioned));
+    }
+
+    ui.add_space(theme::space::XS);
+    egui::Grid::new("csd_params_grid")
+        .num_columns(2)
+        .spacing([theme::space::SM, theme::space::XS])
+        .show(ui, |ui| {
+            // Smoothing λ² (log-spaced presets matching MNE / Kayser & Tenke).
+            ui.muted_label("Smoothing λ²");
+            const LAMBDAS: &[(f64, &str)] = &[
+                (1e-6, "1e-6 (sharp)"),
+                (1e-5, "1e-5 (default)"),
+                (1e-4, "1e-4 (moderate)"),
+                (1e-3, "1e-3 (smooth)"),
+                (1e-2, "1e-2 (very smooth)"),
+            ];
+            let lam_text = LAMBDAS.iter()
+                .find(|&&(v, _)| (v - lambda).abs() / v.max(1e-12) < 1e-3)
+                .map(|&(_, s)| s.to_string())
+                .unwrap_or_else(|| format!("{lambda:.1e}"));
+            egui::ComboBox::from_id_salt("csd_lambda")
+                .selected_text(lam_text)
+                .show_ui(ui, |ui| {
+                    for &(val, label) in LAMBDAS {
+                        let active = (val - lambda).abs() / val.max(1e-12) < 1e-3;
+                        if ui.selectable_label(active, label).clicked() && !active {
+                            lambda = val;
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            // Spline order / stiffness m.
+            ui.muted_label("Stiffness m");
+            const STIFFNESSES: &[(u32, &str)] = &[
+                (2, "2 (flexible)"),
+                (3, "3 (medium)"),
+                (4, "4 (default)"),
+                (5, "5 (stiff)"),
+            ];
+            let m_text = STIFFNESSES.iter()
+                .find(|&&(v, _)| v == stiffness)
+                .map(|&(_, s)| s.to_string())
+                .unwrap_or_else(|| stiffness.to_string());
+            egui::ComboBox::from_id_salt("csd_stiffness")
+                .selected_text(m_text)
+                .show_ui(ui, |ui| {
+                    for &(val, label) in STIFFNESSES {
+                        if ui.selectable_label(stiffness == val, label).clicked() && stiffness != val {
+                            stiffness = val;
+                            changed = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            // Head radius R in cm (stored in meters).
+            ui.muted_label("Head radius");
+            let r = ui.add(
+                egui::DragValue::new(&mut radius_cm)
+                    .speed(0.05)
+                    .range(5.0..=15.0)
+                    .fixed_decimals(1)
+                    .suffix(" cm"),
+            );
+            if r.drag_stopped() || r.lost_focus() {
+                changed = true;
+            }
+            ui.end_row();
+        });
+
+    if changed {
+        res.set = Some(Some(MontageSpec::Csd {
+            lambda,
+            stiffness,
+            n_legendre,
+            head_radius: radius_cm / 100.0,
+        }));
+    }
 }
 
 /// Custom bipolar editor: list existing A−B pairs (deletable), add a new pair via

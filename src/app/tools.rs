@@ -135,6 +135,10 @@ impl App {
             .focused_doc()
             .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
             .unwrap_or_default();
+        let montage_csd_positioned: usize = self
+            .focused_doc()
+            .map(|d| d.csd_positioned_count())
+            .unwrap_or(0);
 
         // Bad-channel snapshot: the cached detection metrics (Arc-cloned so it
         // outlives the render borrow) + the source indices currently flagged bad.
@@ -145,12 +149,22 @@ impl App {
             .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))
             .unwrap_or_default();
 
-        // ASR snapshot: committed spec + whether a clean buffer is ready / building.
+        // ASR + ZapLine snapshot: committed specs + whether a clean buffer is ready / building.
         let asr_spec = self.focused_doc().map(|d| d.edits.asr.unwrap_or_default()).unwrap_or_default();
-        let (asr_computing, asr_active) = self
+        let zap_spec = self.focused_doc().map(|d| d.edits.zapline.unwrap_or_default()).unwrap_or_default();
+        let (asr_computing, asr_active, zap_eeg_count, zap_summary, zap_is_live) = self
             .focused_doc()
-            .map(|d| (d.asr_rx.is_some(), d.asr_source.is_some()))
-            .unwrap_or((false, false));
+            .map(|d| {
+                let eeg_n = d.source.as_ref()
+                    .map(|s| d.eeg_channel_indices(s.channel_names()).len())
+                    .unwrap_or(0);
+                let summary = d.zapline_report.as_ref().map(|r| {
+                    let max_comp = r.removed_components.iter().copied().max().unwrap_or(0);
+                    (max_comp, r.n_chunks)
+                });
+                (d.asr_rx.is_some(), d.asr_source.is_some(), eeg_n, summary, d.is_live())
+            })
+            .unwrap_or((false, false, 0, None, false));
 
         // Preprocess snapshot: the source rate + the committed resample/normalize.
         let (pp_source_hz, pp_resample, pp_normalize) = self
@@ -226,10 +240,20 @@ impl App {
                     filter_rows: &filter_rows,
                     filter_selected,
                     filter_nyquist,
+                    zapline: crate::ui::filters::ZapLineView {
+                        enabled:   zap_spec.enabled,
+                        line_hz:   zap_spec.line_hz,
+                        adaptive:  zap_spec.adaptive,
+                        eeg_count: zap_eeg_count,
+                        computing: asr_computing,
+                        summary:   zap_summary,
+                        is_live:   zap_is_live,
+                    },
                     show_montage,
                     montage: crate::ui::montage::MontageView {
                         spec: montage_spec.as_ref(),
                         channel_names: &montage_names,
+                        csd_positioned: montage_csd_positioned,
                     },
                     show_badchannels,
                     badchannels: crate::ui::badchannels::BadChannelsView {
@@ -243,6 +267,7 @@ impl App {
                         cutoff:        asr_spec.cutoff,
                         calib_len_s:   asr_spec.calib_len_s,
                         calib_start_s: asr_spec.calib_start_s,
+                        metric:        asr_spec.metric,
                         duration_s:    duration,
                         computing:     asr_computing,
                         active:        asr_active,
@@ -364,6 +389,7 @@ impl App {
             cutoff:        s.cutoff,
             calib_len_s:   s.calib_len_s,
             calib_start_s: s.calib_start_s,
+            metric:        s.metric,
         };
         if let Some(doc) = self.focused_doc_mut() {
             if doc.edits.asr != Some(next) {
@@ -510,6 +536,16 @@ impl App {
         if let Some(i) = res.delete {
             doc.commit(|e| e.delete_filter(i));
             new_sel = Some(None);
+        }
+        if let Some(z) = res.set_zapline {
+            let next = crate::app::edits::ZapLineSpec {
+                enabled:  z.enabled,
+                line_hz:  z.line_hz,
+                adaptive: z.adaptive,
+            };
+            if doc.edits.zapline != Some(next) {
+                doc.commit(|e| e.set_zapline(next));
+            }
         }
         if let Some(ns) = new_sel {
             self.filter_selected = ns;

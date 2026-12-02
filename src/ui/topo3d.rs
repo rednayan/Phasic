@@ -106,6 +106,7 @@ pub fn show(
     signed:   bool,
     selected: Option<usize>,
     cam:      &mut Camera,
+    unit:     &str,
 ) -> Option<usize> {
     // ── Interaction: drag to orbit, scroll to zoom.
     if resp.dragged() {
@@ -205,7 +206,7 @@ pub fn show(
     // Read-out for the selected electrode.
     if let Some(m) = selected.and_then(|s| markers.iter().find(|m| m.ch == s)) {
         painter.text(egui::pos2(rect.left() + 4.0, rect.top() + 2.0), egui::Align2::LEFT_TOP,
-            format!("{}  {:+.1} µV", m.label, m.value),
+            format!("{}  {:+.1} {unit}", m.label, m.value),
             egui::FontId::proportional(theme::text::BODY), theme::text_primary());
     }
     // Hint.

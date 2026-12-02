@@ -7,6 +7,7 @@
 
 pub use phasic_core::dsp::*;
 
+pub mod autoreject;
 pub mod epoch;
 pub mod quality;
 

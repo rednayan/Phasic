@@ -17,7 +17,7 @@ pub mod interp;
 pub mod io;
 // Moved wholesale to `phasic-core`; re-exported under their old names so every
 // `crate::{format,montage,signal}::…` path in the shell keeps resolving.
-pub use phasic_core::{format, montage, signal};
+pub use phasic_core::{bci, format, linalg, montage, signal};
 pub mod paths;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;

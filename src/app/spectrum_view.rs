@@ -13,7 +13,7 @@
 //!   the plot pane's decoded cache).  Useful for deliberately inspecting one
 //!   segment, at the cost of a noisier, view-dependent curve.
 
-use crate::dsp::{FilterSpec, Psd, SpectrumMethod};
+use crate::dsp::{AperiodicMode, FilterSpec, Psd, SpecParamResult, SpectrumMethod};
 use crate::montage::MontageSpec;
 
 /// Which slice of the recording the spectrum is estimated over.
@@ -80,6 +80,15 @@ pub(crate) struct SpectrumView {
     pub(crate) log_y:      bool,
     /// Shade the canonical EEG bands (δ/θ/α/β/γ) behind the curves.
     pub(crate) show_bands: bool,
+    /// Overlay FOOOF / `specparam` 1/f aperiodic fit + detected oscillatory peaks.
+    pub(crate) show_specparam: bool,
+    /// Aperiodic background model (`Fixed` 1/f vs `Knee`).
+    pub(crate) ap_mode: AperiodicMode,
+    /// Channel index to parameterize (`None` = mean across all displayed channels).
+    pub(crate) fit_channel: Option<usize>,
+    /// Cached `specparam` fit keyed by `(content_hash, result)` so pan/zoom/hover
+    /// never refits on unchanged spectra.
+    pub(crate) specparam_cache: Option<(u64, Option<SpecParamResult>)>,
     /// Initial upper frequency shown (Hz); the axis starts at 0..fmax and the
     /// user can zoom/pan past it.
     pub(crate) fmax:       f64,
@@ -93,12 +102,16 @@ impl SpectrumView {
     pub(crate) fn new(doc: super::DocId) -> Self {
         Self {
             doc,
-            scope:      SpectrumScope::WholeRecording,
-            method:     SpectrumMethod::Welch,
-            log_y:      true,
-            show_bands: true,
-            fmax:       45.0,
-            pending_nav: None,
+            scope:           SpectrumScope::WholeRecording,
+            method:          SpectrumMethod::Welch,
+            log_y:           true,
+            show_bands:      true,
+            show_specparam:  false,
+            ap_mode:         AperiodicMode::Fixed,
+            fit_channel:     None,
+            specparam_cache: None,
+            fmax:            45.0,
+            pending_nav:     None,
         }
     }
 

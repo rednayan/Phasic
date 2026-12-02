@@ -85,6 +85,7 @@ pub(crate) struct RecipeResult {
     pub set_name: Option<String>,
     // ── Stage edits ───────────────────────────────────────────────────────────
     pub set_asr:      Option<AsrSpec>,
+    pub set_zapline:  Option<crate::app::edits::ZapLineSpec>,
     pub set_badchan:  Option<bool>,
     /// `Some(None)` clears the montage; `Some(Some(spec))` sets it.
     pub set_montage:  Option<Option<MontageSpec>>,
@@ -445,6 +446,15 @@ fn node_content(
         Node::Asr => {
             if recipe.asr.enabled {
                 ui.horizontal(|ui| {
+                    ui.muted_label("Metric");
+                    let cur = recipe.asr.metric;
+                    for (m, lbl) in [(crate::asr::AsrMetric::Euclidean, "Eucl"), (crate::asr::AsrMetric::Riemannian, "rASR")] {
+                        if ui.selectable_label(cur == m, lbl).clicked() && cur != m {
+                            res.set_asr = Some(AsrSpec { metric: m, ..recipe.asr });
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.muted_label("Cutoff (SD)");
                     let r = ui.add(egui::DragValue::new(bufs.asr_cutoff).speed(0.1).range(1.0..=100.0));
                     if r.drag_stopped() || r.lost_focus() { commit_asr(recipe, bufs, res); }
@@ -473,6 +483,7 @@ fn node_content(
             let label = match cur {
                 None                                  => "Off".to_string(),
                 Some(MontageSpec::Average)            => "Common average (CAR)".to_string(),
+                Some(MontageSpec::Csd { .. })         => "Surface Laplacian (CSD)".to_string(),
                 Some(MontageSpec::Reference { refs }) => format!("Reference · {} ch", refs.len()),
                 Some(MontageSpec::Bipolar { pairs })  => format!("Bipolar · {} pairs", pairs.len()),
             };
@@ -484,6 +495,9 @@ fn node_content(
                     }
                     if ui.selectable_label(matches!(cur, Some(MontageSpec::Average)), "Common average (CAR)").clicked() {
                         res.set_montage = Some(Some(MontageSpec::Average));
+                    }
+                    if ui.selectable_label(matches!(cur, Some(MontageSpec::Csd { .. })), "Surface Laplacian (CSD)").clicked() {
+                        res.set_montage = Some(Some(MontageSpec::csd_default()));
                     }
                 });
             if matches!(cur, Some(MontageSpec::Reference { .. }) | Some(MontageSpec::Bipolar { .. })) {
@@ -522,6 +536,7 @@ fn commit_asr(recipe: &Recipe, bufs: &RecipeBuffers<'_>, res: &mut RecipeResult)
         cutoff:  *bufs.asr_cutoff,
         calib_len_s:   *bufs.asr_calib_len,
         calib_start_s: recipe.asr.calib_start_s,
+        metric:        recipe.asr.metric,
     });
 }
 
@@ -549,6 +564,29 @@ fn filters_body(
     edit:      FilterEdit<'_>,
     res:       &mut RecipeResult,
 ) {
+    // Compact ZapLine-plus toggle inside the Filters stage.
+    ui.horizontal(|ui| {
+        let mut on = recipe.zapline.enabled;
+        if ui.checkbox(&mut on, "ZapLine-plus")
+            .on_hover_text("Spatial-spectral DSS mains removal (de Cheveigné 2020; Klug & Kloosterman 2022)")
+            .changed()
+        {
+            let mut next = recipe.zapline;
+            next.enabled = on;
+            res.set_zapline = Some(next);
+        }
+        if recipe.zapline.enabled {
+            for m in [50.0, 60.0] {
+                if ui.selectable_label((recipe.zapline.line_hz - m).abs() < 0.5, format!("{m:.0} Hz")).clicked() {
+                    let mut next = recipe.zapline;
+                    next.line_hz = m;
+                    res.set_zapline = Some(next);
+                }
+            }
+        }
+    });
+    ui.add_space(theme::space::XS);
+
     if recipe.filters.is_empty() {
         ui.muted_label("No filters. Add one — drag rows to reorder.");
         return;

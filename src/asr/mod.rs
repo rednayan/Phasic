@@ -37,6 +37,19 @@ const HP_HZ: f64 = 0.5;
 /// aggressively a single window can be rewritten.
 const MAXDIMS_FRAC: f64 = 0.66;
 
+/// Covariance geometry used for ASR calibration:
+/// - [`Euclidean`](Self::Euclidean): standard ASR (Mullen et al. 2015) using the
+///   Euclidean Weiszfeld geometric median of block covariances.
+/// - [`Riemannian`](Self::Riemannian): **rASR** (Blum et al., *Frontiers in Human
+///   Neuroscience* 2019) using the Affine-Invariant Riemannian geometric median on
+///   `SPD(C)` over Ledoit–Wolf regularized block covariances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AsrMetric {
+    #[default]
+    Euclidean,
+    Riemannian,
+}
+
 /// Sliding-window parameters for [`process`].
 #[derive(Clone, Copy)]
 pub struct AsrParams {
@@ -195,11 +208,95 @@ fn geometric_median_cov(hp: &[Vec<f64>], win: usize) -> Mat {
     (0..n).map(|i| (0..n).map(|j| med[i * n + j]).collect()).collect()
 }
 
-/// Calibrate on clean reference `cal` (row per channel, column per sample).
-/// Returns `None` for degenerate input (fewer than two channels, ragged rows, or
-/// fewer samples than channels).  `cutoff` is the burst-rejection threshold in
-/// standard deviations (reference default 20; lower = more aggressive).
+/// Robust covariance on the SPD manifold via the **Riemannian geometric median**
+/// (Fletcher et al. 2009; Blum et al. 2019 rASR): Ledoit–Wolf block covariances
+/// aggregated by Weiszfeld inverse-geodesic-distance weighting on `SPD(C)`.
+/// Falls back to [`geometric_median_cov`] if any matrix operation degenerates.
+fn riemannian_median_cov(hp: &[Vec<f64>], win: usize) -> Mat {
+    use phasic_core::linalg::{
+        cov_lwf, karcher_mean, mat_exp_sym, mat_inv_sqrt_sym, mat_log_sym, mat_sqrt_sym, Matrix,
+    };
+    let n = hp.len();
+    let t = hp[0].len();
+    let block = win.clamp(2, t.max(2));
+    let step = (block / 2).max(1);
+
+    let mut blocks: Vec<Matrix> = Vec::new();
+    let mut s = 0;
+    while s + block <= t {
+        let slice: Vec<Vec<f64>> = hp.iter().map(|ch| ch[s..s + block].to_vec()).collect();
+        if let Some(cov) = cov_lwf(&slice) {
+            blocks.push(cov);
+        }
+        s += step;
+    }
+    if blocks.is_empty() {
+        return cov_lwf(hp)
+            .map(|m| m.to_rows())
+            .unwrap_or_else(|| geometric_median_cov(hp, win));
+    }
+    if blocks.len() == 1 {
+        return blocks[0].to_rows();
+    }
+
+    // Initialize with a quick Karcher mean, then refine with Riemannian Weiszfeld weights
+    // w_b = 1 / max(δ_R(M, C_b), ε) so burst blocks inside the calibration window are
+    // geometrically downweighted on SPD(C).
+    let Some(mut mean) = karcher_mean(&blocks, None, 1e-5, 10) else {
+        return geometric_median_cov(hp, win);
+    };
+    for _ in 0..15 {
+        let m_sq = mat_sqrt_sym(&mean);
+        let Some(m_isq) = mat_inv_sqrt_sym(&mean, 1e-15) else { break };
+
+        let mut logs = Vec::with_capacity(blocks.len());
+        let mut weights = Vec::with_capacity(blocks.len());
+        let mut wsum = 0.0;
+        for b in &blocks {
+            let mut whitened = m_isq.matmul(b).matmul(&m_isq);
+            whitened.symmetrize();
+            let Some(l) = mat_log_sym(&whitened) else { continue };
+            let dist = l.frobenius_norm().max(1e-6);
+            let w = 1.0 / dist;
+            wsum += w;
+            logs.push(l);
+            weights.push(w);
+        }
+        if logs.is_empty() || wsum <= 0.0 { break; }
+
+        let mut j = Matrix::zeros(n, n);
+        for (l, w) in logs.iter().zip(&weights) {
+            let wn = w / wsum;
+            for (dst, &src) in j.data.iter_mut().zip(&l.data) {
+                *dst += wn * src;
+            }
+        }
+        j.symmetrize();
+        let crit = j.frobenius_norm();
+        let exp_j = mat_exp_sym(&j);
+        mean = m_sq.matmul(&exp_j).matmul(&m_sq);
+        mean.symmetrize();
+        if crit < 1e-6 { break; }
+    }
+    mean.to_rows()
+}
+
+/// Calibrate on clean reference `cal` (row per channel, column per sample) using
+/// the Euclidean geometric median (standard ASR).  Returns `None` for degenerate
+/// input (fewer than two channels, ragged rows, or fewer samples than channels).
+/// `cutoff` is the burst-rejection threshold in standard deviations.
 pub fn calibrate(cal: &[Vec<f64>], fs: f64, cutoff: f64) -> Option<AsrState> {
+    calibrate_with_metric(cal, fs, cutoff, AsrMetric::Euclidean)
+}
+
+/// Calibrate ASR on clean reference `cal` using the chosen covariance geometry
+/// (`AsrMetric::Euclidean` for standard ASR, or `AsrMetric::Riemannian` for rASR).
+pub fn calibrate_with_metric(
+    cal:    &[Vec<f64>],
+    fs:     f64,
+    cutoff: f64,
+    metric: AsrMetric,
+) -> Option<AsrState> {
     let n = cal.len();
     if n < 2 { return None; }
     let t = cal[0].len();
@@ -209,7 +306,10 @@ pub fn calibrate(cal: &[Vec<f64>], fs: f64, cutoff: f64) -> Option<AsrState> {
     let hp = highpass_rows(cal, fs);
 
     // Baseline: M = sqrtm(robust covariance); eigenbasis of M for thresholding.
-    let cov = geometric_median_cov(&hp, win);
+    let cov = match metric {
+        AsrMetric::Euclidean  => geometric_median_cov(&hp, win),
+        AsrMetric::Riemannian => riemannian_median_cov(&hp, win),
+    };
     let mixing = linalg::sqrtm_sym(&cov);
     let (_dm, vm) = linalg::jacobi_eigen(&mixing);
     let vmt = linalg::transpose(&vm); // row j = eigenvector j
@@ -963,6 +1063,35 @@ mod tests {
         }
         assert!(clean_diff < 5e-2, "hop-batched clean-region drift: {clean_diff}");
         assert!(burst_diff < 1.2,  "hop-batched burst divergence: {burst_diff}");
+    }
+
+    #[test]
+    fn riemannian_rasr_attenuates_burst_and_passes_clean_data() {
+        let (n, fs) = (4, 200.0);
+        let t = 4000; // 20 s @ 200 Hz
+        let clean = clean_data(n, t, fs);
+        let state = calibrate_with_metric(&clean, fs, 8.0, AsrMetric::Riemannian).unwrap();
+
+        // 1. Clean data passes through essentially untouched.
+        let out_clean = process(&state, &clean, fs, AsrParams::default());
+        let mut max_clean_err = 0.0f64;
+        for c in 0..n {
+            for i in 200..t - 200 {
+                max_clean_err = max_clean_err.max((out_clean[c][i] - clean[c][i]).abs());
+            }
+        }
+        assert!(max_clean_err < 1e-6, "rASR altered clean data by {max_clean_err}");
+
+        // 2. Large injected burst on channel 0 is strongly attenuated.
+        let mut x = clean.clone();
+        for i in 2000..2100 { x[0][i] += 25.0 * ((i - 2000) as f64 * 0.5).sin(); }
+        let out_burst = process(&state, &x, fs, AsrParams::default());
+        let raw_peak: f64 = (2000..2100).map(|i| (x[0][i] - clean[0][i]).abs()).fold(0.0, f64::max);
+        let res_peak: f64 = (2000..2100).map(|i| (out_burst[0][i] - clean[0][i]).abs()).fold(0.0, f64::max);
+        assert!(
+            res_peak < raw_peak * 0.35,
+            "rASR did not attenuate burst enough: raw={raw_peak:.2}, residual={res_peak:.2}"
+        );
     }
 }
 

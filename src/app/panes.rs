@@ -12,7 +12,7 @@ use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use crate::ui::theme::RichTextExt;
-use super::{Band, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, BciTab, BciView, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 #[cfg(feature = "onnx")]
 use super::InferView;
 use crate::recipe::Recipe;
@@ -101,6 +101,7 @@ pub(crate) enum Pane {
     Spectrogram(SpectrogramView),
     Erp(ErpView),
     Ica(IcaView),
+    Bci(BciView),
     Recipe(RecipeView),
     /// Model inference. The variant does not exist in a build without the `onnx` feature, so
     /// no code path can construct, route to or title one.
@@ -118,6 +119,7 @@ impl Pane {
             Pane::Spectrogram(v) => v.doc,
             Pane::Erp(v) => v.doc,
             Pane::Ica(v) => v.doc,
+            Pane::Bci(v) => v.doc,
             Pane::Recipe(v) => v.doc,
             #[cfg(feature = "onnx")]
             Pane::Infer(v) => v.doc,
@@ -154,10 +156,14 @@ impl Pane {
             Pane::Topo(v) if v.scope == SpectrumScope::WholeRecording
                 && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) =>
                 Some(DataNeed::Spectrum(v.doc, crate::dsp::SpectrumMethod::Welch)),
-            Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel)),
+            Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel, v.method)),
             Pane::Erp(v) => v.event.clone().map(|e|
-                DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline)),
+                DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline, v.autoreject)),
             Pane::Ica(v) => Some(DataNeed::Ica(v.doc)),
+            Pane::Bci(v) if v.tab == BciTab::Decoder && v.selected_classes.len() >= 2 =>
+                Some(DataNeed::Bci(
+                    v.doc, v.selected_classes.clone(), v.decoder, v.align, v.pre_s, v.post_s, v.n_folds,
+                )),
             _ => None,
         }
     }
@@ -191,9 +197,10 @@ impl Pane {
 /// scheduler in `app.rs` and dispatched to the owning document's `ensure_*`.
 pub(crate) enum DataNeed {
     Spectrum(DocId, crate::dsp::SpectrumMethod),
-    Spectrogram(DocId, usize),
-    Erp(DocId, String, f64, f64, Option<(f64, f64)>),
+    Spectrogram(DocId, usize, super::SpectrogramMethod),
+    Erp(DocId, String, f64, f64, Option<(f64, f64)>, bool),
     Ica(DocId),
+    Bci(DocId, Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
 }
 
 pub(crate) struct PaneBehavior<'a> {
@@ -310,6 +317,14 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // access to its document (like the plot).
             Pane::Ica(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc| render_ica(ui, view, doc)),
+            Pane::Bci(view) => {
+                let input = self.analysis.get(&view.doc);
+                if let Some(doc) = self.documents.iter().find(|d| d.id == view.doc) {
+                    render_bci(ui, view, doc, input)
+                } else {
+                    false
+                }
+            }
             // The recipe is document-independent; the pane only needs its bound
             // file's Nyquist to bound the filter fields.  Step edits mutate the
             // shared recipe here; meta actions bubble up via `recipe_meta`.
@@ -348,6 +363,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Erp(_) => format!("⎍ {name}").into(),
             // Distinguish an ICA review tab likewise.
             Pane::Ica(_) => format!("⧉ {name}").into(),
+            // Distinguish a BCI tab likewise.
+            Pane::Bci(_) => format!("◎ {name}").into(),
             // Distinguish a recipe tab likewise.
             Pane::Recipe(_) => format!("⚗ {name}").into(),
             // Distinguish an inference tab likewise.
@@ -515,13 +532,14 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     };
 
     let signed = view.scalar.signed();
+    let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
     let hit = match view.dim {
         Dim::D2 => {
             let markers: Vec<ui::topomap::Marker> = placed.iter()
                 .map(|(ch, e, v, l)| ui::topomap::Marker { ch: *ch, pos: e.pos2, value: *v, label: l.clone() })
                 .collect();
             let click_pos = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
-            ui::topomap::draw(ui, &markers, unplaced, signed, view.selected, click_pos)
+            ui::topomap::draw(ui, &markers, unplaced, signed, view.selected, click_pos, unit)
         }
         Dim::D3 => {
             // Auto-rotate: advance the azimuth and keep repainting.
@@ -532,7 +550,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             let markers: Vec<ui::topo3d::Marker3> = placed.iter()
                 .map(|(ch, e, v, l)| ui::topo3d::Marker3 { ch: *ch, pos3: e.pos3, value: *v, label: l.clone() })
                 .collect();
-            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam)
+            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam, unit)
         }
     };
     // Click an electrode to select it (readout); click empty space clears it.
@@ -597,8 +615,9 @@ fn render_spectrum(
             .selected_text(view.method.label())
             .show_ui(ui, |ui| {
                 use crate::dsp::SpectrumMethod;
-                ui.selectable_value(&mut view.method, SpectrumMethod::Welch, SpectrumMethod::Welch.label());
-                ui.selectable_value(&mut view.method, SpectrumMethod::Raw,   SpectrumMethod::Raw.label());
+                ui.selectable_value(&mut view.method, SpectrumMethod::Welch,      SpectrumMethod::Welch.label());
+                ui.selectable_value(&mut view.method, SpectrumMethod::Multitaper, SpectrumMethod::Multitaper.label());
+                ui.selectable_value(&mut view.method, SpectrumMethod::Raw,        SpectrumMethod::Raw.label());
             });
         ui.separator();
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
@@ -606,6 +625,8 @@ fn render_spectrum(
         ui.selectable_value(&mut view.log_y, false, "Linear");
         ui.separator();
         ui.checkbox(&mut view.show_bands, "Bands");
+        ui.checkbox(&mut view.show_specparam, "1/f Fit")
+            .on_hover_text("FOOOF / specparam: separate 1/f aperiodic background from oscillatory peaks");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
                 .selected_text(format!("0–{:.0} Hz", view.fmax))
@@ -635,7 +656,7 @@ fn render_spectrum(
                     ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav)
+            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
         }
         // ── Current view: PSD of just the visible window (needs true samples) ──
         SpectrumScope::CurrentView => {
@@ -654,13 +675,28 @@ fn render_spectrum(
                 return note_focus(ui, rect, "Window too short for a spectrum — zoom in a little");
             }
             // Projected (visible / renamed) channels, mirroring the plot's channel map;
-            // one spectrum each (Welch PSD or raw magnitude), computed in parallel.
+            // one spectrum each (Welch, Multitaper, or raw magnitude), computed in parallel.
+            let mt_tapers = (view.method == dsp::SpectrumMethod::Multitaper && nperseg >= 8)
+                .then(|| dsp::DpssTapers::new(
+                    nperseg,
+                    dsp::DEFAULT_NW.min(nperseg as f64 * 0.45),
+                    None,
+                ))
+                .flatten();
             let proj = doc.edits.channel_projection(&cache.channel_names);
             let psds: Vec<(usize, String, Psd)> = proj.par_iter().map(|(src, name)| {
                 let psd = cache.trace(*src).map(|t| {
                     let sig = crate::data::stats::to_f64(t);
-                    if raw { dsp::magnitude_spectrum(&sig, fs) }
-                    else   { dsp::welch(&sig, fs, nperseg, nperseg / 2) }
+                    match view.method {
+                        dsp::SpectrumMethod::Raw =>
+                            dsp::magnitude_spectrum(&sig, fs),
+                        dsp::SpectrumMethod::Welch =>
+                            dsp::welch(&sig, fs, nperseg, nperseg / 2),
+                        dsp::SpectrumMethod::Multitaper =>
+                            mt_tapers.as_ref().map(|tp| tp.psd_segmented(
+                                &sig, fs, nperseg / 2, dsp::MultitaperWeighting::Adaptive,
+                            )).unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() }),
+                    }
                 }).unwrap_or(Psd { freqs: Vec::new(), psd: Vec::new() });
                 (*src, name.clone(), psd)
             }).collect();
@@ -669,7 +705,7 @@ fn render_spectrum(
                     ch: *src, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav)
+            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
         }
         // ── Live rolling: the recent-window spectrum refreshed on the document ──
         SpectrumScope::LiveRolling => {
@@ -684,7 +720,7 @@ fn render_spectrum(
                     ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav)
+            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
         }
     }
 }
@@ -699,6 +735,7 @@ fn finish_spectrum(
     rect:   egui::Rect,
     curves: &[ui::spectrum::Curve],
     nav:    Option<ui::plotnav::Nav>,
+    csd:    bool,
 ) -> bool {
     let bands: Vec<ui::spectrum::BandSpan> = if view.show_bands {
         Band::ALL.iter().enumerate().map(|(i, b)| {
@@ -708,7 +745,107 @@ fn finish_spectrum(
     } else {
         Vec::new()
     };
-    let resp = ui::spectrum::draw(ui, curves, &bands, view.method, view.log_y, view.fmax, nav);
+
+    // ── Optional FOOOF / specparam 1/f parameterization strip + overlay ──────
+    let sp_result: Option<dsp::SpecParamResult> = if view.show_specparam {
+        if view.fit_channel.is_some_and(|i| i >= curves.len()) {
+            view.fit_channel = None;
+        }
+        let fit_res = if view.method == dsp::SpectrumMethod::Raw {
+            None
+        } else {
+            // Compute a lightweight content hash so hover/pan/zoom reuses the cache.
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (view.ap_mode as u8).hash(&mut h);
+            view.fit_channel.hash(&mut h);
+            view.fmax.to_bits().hash(&mut h);
+            (view.method as u8).hash(&mut h);
+            curves.len().hash(&mut h);
+            let target_psd_opt = match view.fit_channel {
+                Some(i) => curves.get(i).map(|c| {
+                    c.psd.freqs.len().hash(&mut h);
+                    for v in c.psd.psd.iter().step_by(4) { v.to_bits().hash(&mut h); }
+                    Psd { freqs: c.psd.freqs.clone(), psd: c.psd.psd.clone() }
+                }),
+                None => {
+                    let refs: Vec<&Psd> = curves.iter().map(|c| c.psd).collect();
+                    let mean = dsp::specparam::mean_psd(&refs);
+                    if let Some(ref m) = mean {
+                        m.freqs.len().hash(&mut h);
+                        for v in m.psd.iter().step_by(4) { v.to_bits().hash(&mut h); }
+                    }
+                    mean
+                }
+            };
+            let sig = h.finish();
+            if view.specparam_cache.as_ref().is_none_or(|(s, _)| *s != sig) {
+                let cfg = dsp::SpecParamConfig {
+                    freq_range:     (1.0, view.fmax.max(5.0)),
+                    aperiodic_mode: view.ap_mode,
+                    ..dsp::SpecParamConfig::default()
+                };
+                let fitted = target_psd_opt.as_ref().and_then(|p| dsp::specparam::fit(p, &cfg));
+                view.specparam_cache = Some((sig, fitted));
+            }
+            view.specparam_cache.as_ref().and_then(|(_, r)| r.clone())
+        };
+
+        // Compact readout & controls strip directly above the plot.
+        ui.horizontal_wrapped(|ui| {
+            let target_lbl = match view.fit_channel.and_then(|i| curves.get(i)) {
+                Some(c) => c.label.to_string(),
+                None    => "Mean".to_string(),
+            };
+            egui::ComboBox::from_id_salt(ui.id().with("sp_target"))
+                .selected_text(format!("Fit: {target_lbl}"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.fit_channel, None, "Mean (all channels)");
+                    for (i, c) in curves.iter().enumerate() {
+                        ui.selectable_value(&mut view.fit_channel, Some(i), c.label);
+                    }
+                });
+            ui.selectable_value(&mut view.ap_mode, dsp::AperiodicMode::Fixed, "Fixed");
+            ui.selectable_value(&mut view.ap_mode, dsp::AperiodicMode::Knee,  "Knee");
+            ui.separator();
+            if view.method == dsp::SpectrumMethod::Raw {
+                ui.label(egui::RichText::new("Switch to Welch or Multitaper PSD for 1/f fit")
+                    .small().color(theme::text_faint()));
+            } else if let Some(ref sp) = fit_res {
+                let ap = &sp.aperiodic;
+                let knee_txt = ap.knee_freq_hz()
+                    .map(|fk| format!(" · Knee {fk:.1} Hz"))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "χ = {:.2} · Offset = {:.2}{} · R² = {:.3}",
+                    ap.exponent, ap.offset, knee_txt, sp.r_squared
+                );
+                ui.label(egui::RichText::new(summary).small().color(theme::warn()));
+                if !sp.peaks.is_empty() {
+                    let pk_txt: Vec<String> = sp.peaks.iter()
+                        .map(|p| format!("{:.1} Hz (+{:.1} dB, BW {:.1})", p.cf_hz, p.pw_db(), p.bw_hz))
+                        .collect();
+                    ui.separator();
+                    ui.label(egui::RichText::new(format!("Peaks: {}", pk_txt.join(" · ")))
+                        .small().color(theme::text_muted()));
+                } else {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Peaks: none")
+                        .small().color(theme::text_faint()));
+                }
+            } else {
+                ui.label(egui::RichText::new("Too few bins in 1–fmax Hz")
+                    .small().color(theme::text_faint()));
+            }
+        });
+        fit_res
+    } else {
+        None
+    };
+
+    let resp = ui::spectrum::draw(
+        ui, curves, &bands, view.method, view.log_y, view.fmax, nav, csd, sp_result.as_ref(),
+    );
     // Floating zoom/pan/fit overlay (frequency axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("specnav"), &mut view.pending_nav, false);
@@ -735,6 +872,15 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
                 }
             });
         ui.separator();
+        egui::ComboBox::from_id_salt(ui.id().with("spectro_method"))
+            .selected_text(view.method.label())
+            .show_ui(ui, |ui| {
+                use super::SpectrogramMethod;
+                ui.selectable_value(&mut view.method, SpectrogramMethod::Multitaper, SpectrogramMethod::Multitaper.label());
+                ui.selectable_value(&mut view.method, SpectrogramMethod::Superlet,   SpectrogramMethod::Superlet.label());
+                ui.selectable_value(&mut view.method, SpectrogramMethod::Welch,      SpectrogramMethod::Welch.label());
+            });
+        ui.separator();
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
         ui.selectable_value(&mut view.log, true,  "dB");
         ui.selectable_value(&mut view.log, false, "Linear");
@@ -752,9 +898,11 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     let nav = view.pending_nav.take();
     let rect = ui.available_rect_before_wrap();
 
-    // Data must exist and match the selected channel (a just-switched channel
-    // triggers a background rebuild; show progress until it lands).
-    let Some(data) = doc.spectrogram.value.as_ref().filter(|d| d.channel == view.channel) else {
+    // Data must exist and match the selected channel + method (a switch triggers
+    // a background rebuild; show progress until it lands).
+    let Some(data) = doc.spectrogram.value.as_ref()
+        .filter(|d| d.channel == view.channel && d.method == view.method)
+    else {
         return ui::loading::Busy::new("Computing spectrogram").centered_focus(ui, rect);
     };
     if data.n_time == 0 || data.n_freq == 0 {
@@ -782,7 +930,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     };
     let (vmin, vmax) = view.tex_range;
     let resp = ui::spectrogram::draw(
-        ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav);
+        ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav, doc.is_csd_active());
     // Floating zoom/pan/fit overlay (time axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("spectronav"), &mut view.pending_nav, true);
@@ -842,17 +990,71 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut view.show_gfp, "GFP")
                 .on_hover_text("Global Field Power: spatial spread across channels");
+            ui.checkbox(&mut view.autoreject, "Autoreject")
+                .on_hover_text("Cross-validated epoch rejection & local Perrin spherical-spline sensor repair (Jas et al. 2017)");
         });
+    });
+
+    // ── Epoch window & baseline controls (editable peri-event range) ──────────
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Window").small().color(theme::text_muted()));
+        let mut pre  = view.pre_s;
+        let mut post = view.post_s;
+        ui.add(egui::DragValue::new(&mut pre)
+            .speed(0.02).range(-2.0..=0.0).fixed_decimals(2).suffix(" s"))
+            .on_hover_text("Epoch start relative to event onset (s)");
+        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+        ui.add(egui::DragValue::new(&mut post)
+            .speed(0.02).range(0.05..=5.0).fixed_decimals(2).suffix(" s"))
+            .on_hover_text("Epoch end relative to event onset (s)");
+        if post < pre + 0.05 { post = pre + 0.05; }
+        view.pre_s  = (pre  * 100.0).round() / 100.0;
+        view.post_s = (post * 100.0).round() / 100.0;
+
+        ui.separator();
+        let mut bl_on = view.baseline.is_some();
+        if ui.checkbox(&mut bl_on, "Baseline")
+            .on_hover_text("Subtract each epoch's mean over this baseline span before averaging")
+            .changed()
+        {
+            if bl_on {
+                let (lo, hi) = view.last_baseline;
+                let lo = lo.clamp(view.pre_s, view.post_s);
+                let hi = hi.clamp(lo, view.post_s);
+                view.baseline = Some((lo, hi));
+            } else {
+                if let Some(b) = view.baseline { view.last_baseline = b; }
+                view.baseline = None;
+            }
+        }
+        if let Some((mut lo, mut hi)) = view.baseline {
+            lo = lo.clamp(view.pre_s, view.post_s);
+            hi = hi.clamp(lo, view.post_s);
+            ui.add(egui::DragValue::new(&mut lo)
+                .speed(0.02).range(view.pre_s..=view.post_s).fixed_decimals(2).suffix(" s"))
+                .on_hover_text("Baseline start (s)");
+            ui.label(egui::RichText::new("..").small().color(theme::text_faint()));
+            ui.add(egui::DragValue::new(&mut hi)
+                .speed(0.02).range(lo..=view.post_s).fixed_decimals(2).suffix(" s"))
+                .on_hover_text("Baseline end (s)");
+            lo = (lo * 100.0).round() / 100.0;
+            hi = ((hi.max(lo)) * 100.0).round() / 100.0;
+            view.baseline      = Some((lo, hi));
+            view.last_baseline = (lo, hi);
+        }
     });
 
     let nav = view.pending_nav.take();
     let rect = ui.available_rect_before_wrap();
 
-    // Data must exist and match the selected event (a just-switched event triggers
-    // a background rebuild; show progress until it lands).
+    // Data must exist and match the selected event + autoreject mode (a just-switched
+    // event or autoreject toggle triggers a background rebuild; show progress until it lands).
     let selected = view.event.clone().unwrap_or_default();
-    let Some(data) = doc.erp.value.as_ref().filter(|d| d.event == selected) else {
-        return ui::loading::Busy::new("Computing ERP").centered_focus(ui, rect);
+    let Some(data) = doc.erp.value.as_ref()
+        .filter(|d| d.event == selected && d.autoreject == view.autoreject)
+    else {
+        let busy_lbl = if view.autoreject { "Running Autoreject + ERP" } else { "Computing ERP" };
+        return ui::loading::Busy::new(busy_lbl).centered_focus(ui, rect);
     };
     if data.erp.n_epochs == 0 || data.erp.channels.is_empty() {
         return note_focus(ui, rect,
@@ -872,7 +1074,8 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
         None
     };
 
-    let result = ui::erp::draw(ui, &traces, view.channel, view.baseline, gfp, nav);
+    let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
+    let result = ui::erp::draw(ui, &traces, view.channel, view.baseline, gfp, nav, unit);
     // Clicking a trace is the in-plot twin of the channel dropdown — both drive
     // the same `view.channel`.  Clicking the selected trace again clears it;
     // clicking empty space clears it too.
@@ -885,11 +1088,17 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     let resp = result.response;
 
     // Epoch-count caption, top-left over the plot.
-    let cap = if data.n_dropped > 0 {
-        format!("n = {} epochs  ·  {} dropped", erp.n_epochs, data.n_dropped)
-    } else {
-        format!("n = {} epochs", erp.n_epochs)
-    };
+    let mut parts = vec![format!("n = {} epochs", erp.n_epochs)];
+    if data.n_repaired > 0 {
+        parts.push(format!("{} repaired", data.n_repaired));
+    }
+    if data.n_ar_dropped > 0 {
+        parts.push(format!("{} rejected", data.n_ar_dropped));
+    }
+    if data.n_dropped > 0 {
+        parts.push(format!("{} out-of-bounds", data.n_dropped));
+    }
+    let cap = parts.join("  ·  ");
     ui.painter().text(
         rect.left_top() + egui::vec2(48.0, 8.0),
         egui::Align2::LEFT_TOP, cap,
@@ -898,6 +1107,342 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     // Floating zoom/pan/fit overlay (time axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
+    resp.clicked() || resp.dragged() || nav_used
+}
+
+/// Draw the BCI pane: switches between **Phase Tracker (ecHT)** (BCI-7) and
+/// **Riemannian Decoder (MDM / TSM+LDA + EA / RPA)** (BCI-1 / BCI-6).
+fn render_bci(
+    ui:    &mut egui::Ui,
+    view:  &mut BciView,
+    doc:   &Document,
+    input: Option<&AnalysisInput>,
+) -> bool {
+    // ── Mode bar ──────────────────────────────────────────────────────────────
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut view.tab, BciTab::PhaseTracker, format!("{}  Phase Tracker (ecHT)", icon::COMPASS))
+            .on_hover_text("Causal Endpoint-Corrected Hilbert Transform (Schreglmann 2021): real-time phase dial, envelope & triggers");
+        ui.selectable_value(&mut view.tab, BciTab::Decoder, format!("{}  Riemannian Decoder", icon::BRAIN))
+            .on_hover_text("SPD Riemannian MDM & Tangent Space Shrinkage LDA with Euclidean Alignment / RPA");
+    });
+    ui.separator();
+
+    match view.tab {
+        BciTab::PhaseTracker => render_bci_phase_tracker(ui, view, doc, input),
+        BciTab::Decoder      => render_bci_decoder(ui, view, doc),
+    }
+}
+
+/// Phase Tracker tab: causal ecHT polar phase dial + band-limited trace & triggers.
+fn render_bci_phase_tracker(
+    ui:    &mut egui::Ui,
+    view:  &mut BciView,
+    doc:   &Document,
+    input: Option<&AnalysisInput>,
+) -> bool {
+    let names = doc.display_channel_names();
+    let Some(src) = doc.decode_source() else {
+        let r = ui.available_rect_before_wrap();
+        return note_focus(ui, r, "No signal loaded");
+    };
+    let fs  = src.sfreq() as f64;
+    let nyq = (fs * 0.48).max(2.0);
+    let dur = src.duration_s();
+
+    // Auto-pick a sensible default scalp channel (Oz/O1/Pz/Cz) once.
+    if view.phase_ch.is_none() && !names.is_empty() {
+        let pick = names.iter().position(|n| {
+            let l = n.trim().to_ascii_lowercase();
+            matches!(l.as_str(), "oz" | "o1" | "o2" | "pz" | "cz")
+        }).unwrap_or(0);
+        view.phase_ch = Some(pick);
+    }
+    let ch_idx = view.phase_ch.unwrap_or(0).min(names.len().saturating_sub(1));
+
+    // ── Control bar: channel + frequency band ─────────────────────────────────
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Ch").small().color(theme::text_muted()));
+        let cur_ch = names.get(ch_idx).cloned().unwrap_or_else(|| "—".into());
+        egui::ComboBox::from_id_salt(ui.id().with("bci_ph_ch"))
+            .selected_text(cur_ch)
+            .width(76.0)
+            .show_ui(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    if ui.selectable_label(ch_idx == i, n).clicked() {
+                        view.phase_ch = Some(i);
+                    }
+                }
+            });
+
+        ui.separator();
+        for (lbl, lo, hi) in [
+            ("θ 4–8", 4.0, 8.0),
+            ("α 8–12.5", 8.0, 12.5),
+            ("β 13–30", 13.0, 30.0),
+            ("γ 30–45", 30.0, 45.0),
+        ] {
+            if hi < nyq {
+                let active = (view.band_lo_hz - lo).abs() < 0.1 && (view.band_hi_hz - hi).abs() < 0.1;
+                if ui.selectable_label(active, lbl).clicked() {
+                    view.band_lo_hz = lo;
+                    view.band_hi_hz = hi;
+                }
+            }
+        }
+        ui.add(egui::DragValue::new(&mut view.band_lo_hz)
+            .speed(0.2).range(0.5..=(nyq - 1.0).max(1.0)).fixed_decimals(1).suffix(" Hz"));
+        ui.label(egui::RichText::new("–").small().color(theme::text_faint()));
+        let lo_min = (view.band_lo_hz + 0.5).min(nyq);
+        ui.add(egui::DragValue::new(&mut view.band_hi_hz)
+            .speed(0.2).range(lo_min..=nyq).fixed_decimals(1).suffix(" Hz"));
+        if view.band_hi_hz <= view.band_lo_hz + 0.4 {
+            view.band_hi_hz = (view.band_lo_hz + 0.5).min(nyq);
+        }
+    });
+
+    // ── Control bar 2: target phase + amplitude gate + refractory ─────────────
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Target").small().color(theme::text_muted()));
+        ui.add(egui::DragValue::new(&mut view.target_deg)
+            .speed(2.0).range(-180.0..=180.0).fixed_decimals(0).suffix("°"));
+        for (lbl, deg) in [("Peak 0°", 0.0), ("90°", 90.0), ("Trough 180°", 180.0), ("-90°", -90.0)] {
+            if ui.selectable_label((view.target_deg - deg).abs() < 1.0, lbl).clicked() {
+                view.target_deg = deg;
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Gate").small().color(theme::text_muted()));
+        ui.add(egui::DragValue::new(&mut view.min_amp)
+            .speed(0.2).range(0.0..=500.0).fixed_decimals(1).suffix(" µV"))
+            .on_hover_text("Minimum instantaneous envelope amplitude required to fire a phase trigger");
+        ui.label(egui::RichText::new("Refract").small().color(theme::text_muted()));
+        let mut ref_ms = view.refractory_s * 1000.0;
+        ui.add(egui::DragValue::new(&mut ref_ms)
+            .speed(5.0).range(10.0..=2000.0).fixed_decimals(0).suffix(" ms"))
+            .on_hover_text("Minimum refractory interval between consecutive triggers");
+        view.refractory_s = ref_ms / 1000.0;
+    });
+
+    let rect = ui.available_rect_before_wrap();
+    if dur <= 0.5 || fs <= 4.0 || names.is_empty() {
+        return note_focus(ui, rect, "Waiting for signal data…");
+    }
+
+    // Read a crisp native-rate 4-second window ending near the plot cursor (or live edge).
+    let win_span = 4.0f64.min(dur);
+    let cursor_t = if doc.is_live() {
+        dur
+    } else {
+        input.map(|inp| inp.time).unwrap_or(dur * 0.5).clamp(0.0, dur)
+    };
+    let t1 = if doc.is_live() {
+        dur
+    } else {
+        (cursor_t + 1.0).clamp(win_span, dur)
+    };
+    let t0 = (t1 - win_span).max(0.0);
+
+    let wsamp = ((t1 - t0) * fs).ceil() as usize;
+    let target = wsamp * 2 + 16;
+    let m_slice = doc.montage.as_deref().map(Vec::as_slice);
+    let cache = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
+    let proj = doc.edits.channel_projection(&cache.channel_names);
+    let Some((src_ci, _)) = proj.get(ch_idx) else {
+        return note_focus(ui, rect, "Selected channel unavailable");
+    };
+    let Some(raw_f32) = cache.trace(*src_ci) else {
+        return note_focus(ui, rect, "Channel trace empty");
+    };
+    let sig = crate::data::stats::to_f64(raw_f32);
+    let cfg = crate::bci::EchtConfig::band(view.band_lo_hz, view.band_hi_hz, fs);
+    let Some(mut echt) = crate::bci::Echt::new(fs, cfg) else {
+        return note_focus(ui, rect, "Invalid ecHT frequency band for sample rate");
+    };
+    if sig.len() < echt.win_len() {
+        return note_focus(ui, rect, "Window shorter than ecHT FFT buffer — zoom or wait for more data");
+    }
+
+    // Step every 1–2 samples so the causal trace + triggers are crisp and sub-ms fast.
+    let hop = ((sig.len() / 600).max(1)).min(4);
+    let tracked = echt.track_signal(&sig, hop);
+    if tracked.is_empty() {
+        return note_focus(ui, rect, "Insufficient samples for ecHT");
+    }
+
+    let mut times = Vec::with_capacity(tracked.len());
+    let mut real  = Vec::with_capacity(tracked.len());
+    let mut amp   = Vec::with_capacity(tracked.len());
+    let mut triggers = Vec::new();
+    let mut trig_det = crate::bci::PhaseTrigger::new(view.target_deg, view.min_amp, view.refractory_s);
+    let mut max_amp = 1e-6f64;
+
+    for &(idx, s) in &tracked {
+        let ts = cache.timestamps.get(idx).copied().unwrap_or(t0 + idx as f64 / fs);
+        times.push(ts);
+        real.push(s.real);
+        amp.push(s.amplitude);
+        if s.amplitude > max_amp { max_amp = s.amplitude; }
+        if trig_det.update(ts, s) {
+            triggers.push(ts);
+        }
+    }
+
+    // Sample the dial at the plot's cursor time (or live right edge).
+    let dial_idx = if doc.is_live() {
+        tracked.len() - 1
+    } else {
+        times.partition_point(|&t| t < cursor_t).min(tracked.len() - 1)
+    };
+    let cur_sample = tracked[dial_idx].1;
+    let cur_t = times[dial_idx];
+    let phase_err = crate::bci::echt::wrap_pi(cur_sample.phase_rad - view.target_deg.to_radians()).abs();
+    let near_trig = phase_err < 18.0_f64.to_radians() && cur_sample.amplitude >= view.min_amp;
+    let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
+
+    let nav = view.pending_nav.take();
+    let mut interacted = false;
+
+    ui.horizontal(|ui| {
+        // Left column: polar phase dial + telemetry readout.
+        ui.vertical(|ui| {
+            ui.set_width(168.0);
+            ui::bci::draw_polar_dial(
+                ui, 152.0, cur_sample, max_amp, view.target_deg, view.min_amp, near_trig, unit,
+            );
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(format!("φ  {:+.1}°", cur_sample.phase_deg()))
+                .monospace().strong().color(if near_trig { theme::asr_clean() } else { theme::text_primary() }));
+            ui.label(egui::RichText::new(format!("A  {:.2} {unit}", cur_sample.amplitude))
+                .small().monospace().color(theme::text_muted()));
+            let tracked_dur = (times.last().copied().unwrap_or(0.0) - times.first().copied().unwrap_or(0.0)).max(1e-3);
+            let rate = triggers.len() as f64 / tracked_dur;
+            ui.label(egui::RichText::new(format!("{} trig ({rate:.1} Hz)", triggers.len()))
+                .small().monospace().color(theme::warn()));
+            ui.label(egui::RichText::new(format!("t = {cur_t:.2} s · N = {}", echt.win_len()))
+                .small().monospace().color(theme::text_faint()));
+        });
+
+        // Right column: causal ecHT waveform + amplitude envelope + trigger ticks.
+        let resp = ui::bci::draw_echt_trace(
+            ui, &times, &real, &amp, &triggers, Some(cur_t), nav, unit,
+        );
+        interacted = resp.clicked() || resp.dragged();
+    });
+
+    interacted
+}
+
+/// Riemannian Decoder tab: MDM / TSM+Shrinkage LDA + EA / RPA cross-validation & timeline.
+fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &Document) -> bool {
+    use crate::bci::{BciAlignKind, BciDecoderKind};
+
+    // Collect distinct event labels with ≥ 2 occurrences (needed for CV).
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for a in &doc.edits.annotations {
+        *counts.entry(a.text.as_str()).or_default() += 1;
+    }
+    let mut eligible: Vec<(String, usize)> = counts.into_iter()
+        .filter(|&(_, c)| c >= 2)
+        .map(|(k, c)| (k.to_string(), c))
+        .collect();
+    eligible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let rect0 = ui.available_rect_before_wrap();
+    if eligible.len() < 2 {
+        return note_focus(
+            ui, rect0,
+            "Need at least 2 event types (≥ 2 trials each) to train & cross-validate a Riemannian BCI decoder",
+        );
+    }
+
+    // Auto-seed top 2–4 classes on first open (or prune labels that were deleted).
+    view.selected_classes.retain(|c| eligible.iter().any(|(l, _)| l == c));
+    if view.selected_classes.len() < 2 {
+        view.selected_classes = eligible.iter().take(4).map(|(l, _)| l.clone()).collect();
+    }
+
+    // ── Control bar 1: Decoder, Alignment, Epoch Window, Folds ────────────────
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::Mdm, "MDM")
+            .on_hover_text("Minimum Distance to Mean on SPD(C) (Barachant et al. 2012) — zero hyperparameters");
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA")
+            .on_hover_text("Tangent Space Mapping + analytical Ledoit–Wolf Shrinkage LDA (Barachant et al. 2013)");
+
+        ui.separator();
+        ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
+        ui.selectable_value(&mut view.align, BciAlignKind::None, "None");
+        ui.selectable_value(&mut view.align, BciAlignKind::Euclidean, "EA")
+            .on_hover_text("Euclidean Alignment: whiten trial covariances by R̄^(−1/2) (He & Wu 2020)");
+        ui.selectable_value(&mut view.align, BciAlignKind::RiemannProcrustes, "RPA")
+            .on_hover_text("Riemannian Procrustes Analysis: recenter Karcher mean + normalize dispersion (Rodrigues 2019)");
+
+        ui.separator();
+        ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
+        ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+        ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+        if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
+        view.pre_s  = (view.pre_s  * 100.0).round() / 100.0;
+        view.post_s = (view.post_s * 100.0).round() / 100.0;
+
+        ui.separator();
+        ui.label(egui::RichText::new("Folds").small().color(theme::text_muted()));
+        ui.add(egui::DragValue::new(&mut view.n_folds).speed(0.1).range(2..=10));
+    });
+
+    // ── Control bar 2: Class selector checkboxes ──────────────────────────────
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Classes").small().color(theme::text_muted()));
+        for (lbl, cnt) in &eligible {
+            let mut on = view.selected_classes.contains(lbl);
+            if ui.checkbox(&mut on, format!("{lbl} ({cnt})")).changed() {
+                if on {
+                    view.selected_classes.push(lbl.clone());
+                } else if view.selected_classes.len() > 2 {
+                    view.selected_classes.retain(|x| x != lbl);
+                }
+            }
+        }
+    });
+
+    let nav = view.pending_nav.take();
+    let rect = ui.available_rect_before_wrap();
+
+    let Some(data) = doc.bci.value.as_ref() else {
+        return ui::loading::Busy::new("Cross-validating Riemannian BCI").centered_focus(ui, rect);
+    };
+
+    // ── Metrics summary strip + Confusion Matrix ──────────────────────────────
+    let r = &data.report;
+    let chance = 100.0 / data.class_names.len().max(1) as f64;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
+            .strong().color(theme::accent()));
+        ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
+            .small().color(theme::text_primary()));
+        ui.label(egui::RichText::new(format!("·  Chance: {chance:.1}%"))
+            .small().color(theme::text_muted()));
+        ui.label(egui::RichText::new(format!(
+            "·  {} trials · {} EEG ch · {}-fold CV",
+            data.n_epochs, data.n_channels, r.fold_accuracies.len()
+        )).small().color(theme::text_faint()));
+    });
+
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+        });
+    ui.add_space(4.0);
+
+    // ── Sliding-window decoded class probability timeline ─────────────────────
+    let resp = ui::bci::draw_prob_timeline(
+        ui, &data.timeline_t, &data.class_names, &data.timeline_probs, &data.event_onsets, nav,
+    );
+    let nav_used = analysis_nav_overlay(
+        ui, rect, ui.id().with("bcinav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
 }
 
@@ -1185,6 +1730,7 @@ fn render_recipe(
     // ── Step edits mutate the shared recipe directly ──────────────────────────
     if let Some(name) = res.set_name       { recipe.name = name; interacted = true; }
     if let Some(s)    = res.set_asr         { recipe.asr = s; interacted = true; }
+    if let Some(z)    = res.set_zapline     { recipe.zapline = z; interacted = true; }
     if let Some(b)    = res.set_badchan     { recipe.bad_channels.enabled = b; interacted = true; }
     if let Some(m)    = res.set_montage     { recipe.montage = m; interacted = true; }
     if let Some(kind) = res.filter_add {
@@ -1326,8 +1872,9 @@ fn render_pane(
     // group's scale co-located in the gutter beside its own rows (`vis_scale` below)
     // instead — one stacked corner list overflowed the x-axis once a PSG file had 6+
     // groups, and a scale reads clearest next to the signal it measures.
+    let eeg_unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
     let scale_label = match doc.group_scales.as_slice() {
-        [] => crate::signal::format_scale(uv_per_div, "µV"),
+        [] => crate::signal::format_scale(uv_per_div, eeg_unit),
         // `per_row` is in display space (µV for electrophys); divide back to the group's
         // own unit so a mV / % / °C channel reads a realistic number, not the µV magnitude.
         // A single *unbounded* group (unity gains) simply is the reference scale, so read the
@@ -1369,7 +1916,14 @@ fn render_pane(
                     .unwrap_or_else(|| c.channel_names.iter()
                         .map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
                 // Layer any manual per-channel overrides on top of what the stream told us.
-                let meta = doc.edits.effective_meta(&base);
+                let mut meta = doc.edits.effective_meta(&base);
+                if doc.is_csd_active() {
+                    for m in &mut meta {
+                        if m.kind == crate::signal::ChannelKind::Eeg {
+                            m.unit = "µV/m²".to_string();
+                        }
+                    }
+                }
                 let (gains, scales) =
                     crate::signal::group_gains(&meta, ranges, c.row_height_uv);
                 doc.ch_gain      = gains;
@@ -1655,18 +2209,23 @@ fn render_pane(
         ui::plot::show_in(ui, content)
     };
 
-    // ── Computing-ASR indicator ───────────────────────────────────────────────
-    // ASR runs off-thread; surface a spinner so a long compute on a big file reads
-    // as "working", not frozen.  The current (pre-ASR) signal stays interactive.
+    // ── Computing ASR / ZapLine-plus indicator ────────────────────────────────
+    // Whole-recording cleaning runs off-thread; surface a spinner so a long pass
+    // on a big file reads as "working", not frozen.  The pre-clean signal stays interactive.
     if doc.asr_rx.is_some() {
         let pct = doc.asr_progress.load(std::sync::atomic::Ordering::Relaxed).min(100);
+        let label = match (doc.asr_for.is_some(), doc.zapline_for.is_some()) {
+            (true,  true)  => "Computing ASR + ZapLine",
+            (false, true)  => "Computing ZapLine-plus",
+            _              => "Computing ASR",
+        };
         egui::Area::new(egui::Id::new(("asr_computing", doc.id)))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(body.center().x - 80.0, body.top() + 12.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui::loading::Busy::new("Computing ASR").with_progress(Some(pct)).inline(ui, 16.0, true);
+                        ui::loading::Busy::new(label).with_progress(Some(pct)).inline(ui, 16.0, true);
                     });
                 });
             });
@@ -2555,6 +3114,7 @@ mod tests {
             ("Spectrogram", Pane::Spectrogram(SpectrogramView::new(d)), true),
             ("Erp", Pane::Erp(ErpView::new(d)), true),
             ("Ica", Pane::Ica(IcaView::new(d)), true),
+            ("Bci", Pane::Bci(BciView::new(d)), true),
         ];
         #[cfg(feature = "onnx")]
         cases.push(("Infer", Pane::Infer(InferView::new(d)), true));

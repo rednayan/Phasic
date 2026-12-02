@@ -27,13 +27,15 @@ const CONTOURS: usize = 5;
 /// (from 0) colour map; `selected` highlights an electrode and shows a read-out;
 /// `click_pos`, when set, hit-tests the electrodes.  Returns the clicked
 /// electrode's channel index (or `None` for a click on empty space).
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
-    ui:        &mut egui::Ui,
-    markers:   &[Marker],
+    ui:         &mut egui::Ui,
+    markers:    &[Marker],
     n_unplaced: usize,
-    signed:    bool,
-    selected:  Option<usize>,
-    click_pos: Option<egui::Pos2>,
+    signed:     bool,
+    selected:   Option<usize>,
+    click_pos:  Option<egui::Pos2>,
+    unit:       &str,
 ) -> Option<usize> {
     let rect = ui.available_rect_before_wrap();
     let painter = ui.painter_at(rect);
@@ -93,7 +95,7 @@ pub fn draw(
     // ── Selected-electrode read-out (top-left).
     if let Some(m) = selected.and_then(|s| markers.iter().find(|m| m.ch == s)) {
         painter.text(egui::pos2(avail.left(), avail.top()), egui::Align2::LEFT_TOP,
-            format!("{}  {:+.1} µV", m.label, m.value),
+            format!("{}  {:+.1} {unit}", m.label, m.value),
             egui::FontId::proportional(theme::text::BODY), theme::text_primary());
     }
 
@@ -117,7 +119,7 @@ pub fn draw(
     painter.text(egui::pos2(bar.left() - 3.0, bar.top()), egui::Align2::RIGHT_TOP,
         format!("{dom_hi:.0}"), num.clone(), theme::text_muted());
     painter.text(egui::pos2(bar.left() - 3.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,
-        format!("{dom_lo:.0}µV"), num, theme::text_muted());
+        format!("{dom_lo:.0}{unit}"), num, theme::text_muted());
 
     if n_unplaced > 0 {
         painter.text(egui::pos2(avail.left(), avail.bottom()), egui::Align2::LEFT_BOTTOM,

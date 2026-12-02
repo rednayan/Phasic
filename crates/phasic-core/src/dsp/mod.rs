@@ -6,11 +6,22 @@
 mod filter;
 mod resample;
 pub mod dejitter;
+pub mod multitaper;
 pub mod normalize;
+pub mod specparam;
 pub mod spectrum;
+pub mod superlet;
+pub mod zapline;
 
 pub use filter::{eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterSpec, FilterState, EEG_PRESET_BAND};
+pub use multitaper::{
+    multitaper, multitaper_segmented, DpssTapers, MultitaperScratch, MultitaperWeighting,
+    DEFAULT_NW, DEFAULT_SPECTRO_NW,
+};
 pub use normalize::Normalize;
 pub use resample::{resample, resample_poly, resample_with, resampled_len, resampled_len_with,
                    ResampleMethod};
+pub use specparam::{AperiodicMode, AperiodicParams, PeakParams, SpecParamConfig, SpecParamResult};
 pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
+pub use superlet::{superlet_column, superlet_transform, SuperletConfig};
+pub use zapline::{zapline_clean, ZapLineConfig, ZapLineReport};

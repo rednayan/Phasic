@@ -150,9 +150,18 @@ fn process_inner(
     }
 
     // 5. Compile the channel-derivation plans (mirrors do_export's non-ICA branch).
-    let montage_plan = edits.montage.as_ref().map(|spec| spec.compile(&names));
+    let positions = crate::interp::positions_for(&names, electrodes.as_ref());
+    let car_mask: Vec<bool> = {
+        let base = source.channel_meta()
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
+        edits.effective_meta(&base).iter()
+            .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
+            .collect()
+    };
+    let montage_plan = edits.montage.as_ref()
+        .map(|spec| spec.compile_full(&names, Some(&car_mask), Some(&positions)));
     let interp_plan = edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
-        let positions = crate::interp::positions_for(&names, electrodes.as_ref());
         spec.compile(&names, &positions)
     });
     let proj: Option<Vec<(usize, String)>> = if montage_plan.is_some() {
@@ -161,13 +170,13 @@ fn process_inner(
         edits.visible_projection(usize::MAX)
     };
 
-    // 6. ASR: re-calibrate + clean on THIS file, if enabled.
-    let asr = resolve_asr(&source, &edits);
+    // 6. Materialized whole-signal cleaning: ASR (if enabled) → ZapLine-plus (if enabled).
+    let cleaned = resolve_cleaned(&source, &edits);
 
     // 7. Bake (shared with the interactive export) → write.
     let data = crate::io::bake::bake(
         &*source,
-        asr.as_deref(),
+        cleaned.as_deref(),
         interp_plan.as_deref(),
         montage_plan.as_deref(),
         &edits.filters,
@@ -217,21 +226,66 @@ fn resolve_bad_channels(
     detect::suggested_bad(&metrics)
 }
 
-/// Re-calibrate + clean ASR on the source, replicating `Document::ensure_asr`.
-/// Returns the cleaned per-channel samples (source order), or `None` when ASR is
-/// disabled.
-fn resolve_asr(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
-    let spec = edits.asr.filter(|s| s.enabled)?;
+/// Run whole-recording ASR and/or ZapLine-plus on the source, replicating
+/// `Document::ensure_asr`.  Returns the cleaned per-channel samples (source order),
+/// or `None` when both are disabled.
+fn resolve_cleaned(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
+    let asr_spec = edits.asr.filter(|s| s.enabled);
+    let zap_spec = edits.zapline.filter(|s| s.enabled);
+    if asr_spec.is_none() && zap_spec.is_none() {
+        return None;
+    }
     let fs    = source.sfreq() as f64;
     let dur   = source.duration_s();
     let total = source.n_samples();
-    let (cal_start, cal_end) = spec.calib_range(dur);
-    let a = ((cal_start * fs) as usize).min(total);
-    let b = ((cal_end   * fs) as usize).clamp(a, total);
-    // Scope to scalp EEG, exactly like the interactive path.
-    let eeg = eeg_indices(source, edits);
-    Some(asr_clean_scoped(source, &eeg, (a, b), fs, spec.cutoff,
-                          crate::asr::AsrParams::default(), None))
+    let eeg   = eeg_indices(source, edits);
+    let mut channels = if let Some(spec) = asr_spec {
+        let (cal_start, cal_end) = spec.calib_range(dur);
+        let a = ((cal_start * fs) as usize).min(total);
+        let b = ((cal_end   * fs) as usize).clamp(a, total);
+        asr_clean_scoped(source, &eeg, (a, b), fs, spec.cutoff, spec.metric,
+                         crate::asr::AsrParams::default(), None)
+    } else {
+        source.read_raw(0, total)
+    };
+    if let Some(z) = zap_spec {
+        let _ = zapline_clean_scoped(&mut channels, &eeg, fs, z);
+    }
+    Some(channels)
+}
+
+/// Apply ZapLine / ZapLine-plus in place to the `eeg` source channels of `channels`,
+/// leaving non-EEG channels (ECG, EOG, SpO2, IMU, …) completely untouched.  Shared
+/// by the interactive (`Document::ensure_asr`) and batch (`resolve_cleaned`) paths.
+/// Returns `None` if disabled, too few EEG channels (< 3), or Nyquist ≤ `line_hz`.
+pub(crate) fn zapline_clean_scoped(
+    channels: &mut [Vec<f32>],
+    eeg:      &[usize],
+    fs:       f64,
+    spec:     super::edits::ZapLineSpec,
+) -> Option<crate::dsp::ZapLineReport> {
+    if !spec.enabled || eeg.len() < 3 || channels.is_empty() || fs <= 2.0 * spec.line_hz {
+        return None;
+    }
+    let rows: Vec<usize> = eeg.iter().copied().filter(|&c| c < channels.len()).collect();
+    if rows.len() < 3 {
+        return None;
+    }
+    let eeg_f64: Vec<Vec<f64>> = rows.iter()
+        .map(|&c| channels[c].iter().map(|&v| v as f64).collect())
+        .collect();
+    let cfg = crate::dsp::ZapLineConfig {
+        line_hz: spec.line_hz,
+        chunk_s: if spec.adaptive { Some(30.0) } else { None },
+        ..crate::dsp::ZapLineConfig::default()
+    };
+    let (cleaned, report) = crate::dsp::zapline_clean(&eeg_f64, fs, &cfg);
+    for (&c, clean_row) in rows.iter().zip(cleaned.iter()) {
+        for (dst, &src) in channels[c].iter_mut().zip(clean_row.iter()) {
+            *dst = src as f32;
+        }
+    }
+    Some(report)
 }
 
 /// Source-channel indices that are scalp EEG (original source's typed meta + manual
@@ -253,12 +307,14 @@ pub(crate) fn eeg_indices(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Vec<
 /// the untouched source (one extra full read).  Shared by the interactive
 /// (`ensure_asr`) and batch paths so the two can never drift.  Empty `eeg`, or a
 /// degenerate calibration, ⇒ passthrough of the original samples.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn asr_clean_scoped(
     source:    &Arc<dyn FiniteSource>,
     eeg:       &[usize],
     cal_range: (usize, usize),
     fs:        f64,
     cutoff:    f64,
+    metric:    crate::asr::AsrMetric,
     params:    crate::asr::AsrParams,
     progress:  Option<&std::sync::atomic::AtomicU32>,
 ) -> Vec<Vec<f32>> {
@@ -273,7 +329,7 @@ pub(crate) fn asr_clean_scoped(
     let cal: Vec<Vec<f64>> = rows.iter()
         .map(|&c| cal_all[c].iter().map(|&v| v as f64).collect())
         .collect();
-    match crate::asr::calibrate(&cal, fs, cutoff) {
+    match crate::asr::calibrate_with_metric(&cal, fs, cutoff, metric) {
         Some(state) => {
             let reader = source.clone();
             let sel = rows.clone();
@@ -462,6 +518,7 @@ mod tests {
         let total = reader.n_samples();
         let orig  = reader.read_raw(0, total);
         let out   = asr_clean_scoped(&reader, &[0], (0, total), 100.0, 5.0,
+                                     crate::asr::AsrMetric::Euclidean,
                                      crate::asr::AsrParams::default(), None);
         let _ = std::fs::remove_file(&path);
 

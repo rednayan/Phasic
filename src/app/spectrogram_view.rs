@@ -11,6 +11,30 @@
 use crate::dsp::FilterSpec;
 use crate::montage::MontageSpec;
 
+/// Estimator used for each time column of the spectrogram.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum SpectrogramMethod {
+    /// Single-taper Hann Welch STFT (fast classic baseline).
+    #[default]
+    Welch,
+    /// Multitaper DPSS (Prerau et al. 2017; NW = 3 → 5 Slepian tapers, Thomson
+    /// adaptive weighting) — sharper oscillatory tracks with lower variance.
+    Multitaper,
+    /// Adaptive Fractional Superlets (Moca et al., *Nature Communications* 2021) —
+    /// time-frequency super-resolution for brief bursts (spindles, gamma, ripples).
+    Superlet,
+}
+
+impl SpectrogramMethod {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            SpectrogramMethod::Welch      => "Welch STFT",
+            SpectrogramMethod::Multitaper => "Multitaper",
+            SpectrogramMethod::Superlet   => "Superlet",
+        }
+    }
+}
+
 /// A computed spectrogram for one channel: a row-major `n_time × n_freq` grid of
 /// power (µV²/Hz), plus the frequency axis.  `power[t * n_freq + f]` is the power
 /// in time column `t` at frequency `freqs[f]`.  Columns are uniform across
@@ -24,6 +48,8 @@ pub(crate) struct SpectrogramData {
     pub(crate) n_freq:       usize,
     /// Which displayed-channel index this grid is for.
     pub(crate) channel:      usize,
+    /// Estimator that produced this grid.
+    pub(crate) method:       SpectrogramMethod,
     pub(crate) duration_s:   f64,
 }
 
@@ -33,6 +59,7 @@ pub(crate) struct SpectrogramData {
 #[derive(Clone, PartialEq)]
 pub(crate) struct SpectrogramKey {
     pub(crate) channel: usize,
+    pub(crate) method:  SpectrogramMethod,
     pub(crate) filters: Vec<FilterSpec>,
     pub(crate) montage: Option<MontageSpec>,
     pub(crate) interp:  Option<crate::interp::InterpSpec>,
@@ -47,6 +74,8 @@ pub(crate) struct SpectrogramView {
     pub(crate) doc:         super::DocId,
     /// Selected displayed-channel index (into the projected / montage channel set).
     pub(crate) channel:     usize,
+    /// Estimator (Welch STFT vs Multitaper DPSS).
+    pub(crate) method:      SpectrogramMethod,
     /// Logarithmic (dB) vs linear power for the colour scale.
     pub(crate) log:         bool,
     /// Upper frequency shown (Hz); the colour grid is clipped to this.
@@ -68,6 +97,7 @@ impl SpectrogramView {
         Self {
             doc,
             channel:     0,
+            method:      SpectrogramMethod::Multitaper,
             log:         true,
             fmax:        45.0,
             pending_nav: None,

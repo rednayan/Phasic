@@ -11,6 +11,13 @@
 //! channel, the two **commute** — montage is always applied first, then filters
 //! run on the derived channels, with no change to the result.
 
+pub mod spline;
+
+fn default_csd_lambda() -> f64 { spline::DEFAULT_CSD_LAMBDA }
+fn default_csd_stiffness() -> u32 { spline::DEFAULT_CSD_STIFFNESS }
+fn default_csd_legendre() -> usize { spline::DEFAULT_CSD_LEGENDRE_TERMS }
+fn default_csd_head_radius() -> f64 { spline::DEFAULT_CSD_HEAD_RADIUS_M }
+
 /// How to derive displayed channels from the recorded ones.  `None` (on
 /// `Edits.montage`) means the raw recorded channels; a `Some` re-derives them.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -23,6 +30,24 @@ pub enum MontageSpec {
     /// Bipolar derivations: each output channel is `chA − chB` for a `(a, b)`
     /// pair.  (UI to build pairs arrives in a later slice.)
     Bipolar { pairs: Vec<(usize, usize)> },
+    /// Current Source Density (Surface Laplacian) via Perrin et al. (1989, 1990)
+    /// spherical splines — reference-free spatial sharpening (`µV/m²` when inputs
+    /// are in `µV` and `head_radius` is in meters).  Applies to positioned scalp
+    /// EEG channels; non-EEG / unpositioned channels pass through unchanged.
+    Csd {
+        /// Tikhonov smoothing parameter `λ²` added to the spline matrix diagonal.
+        #[serde(default = "default_csd_lambda")]
+        lambda: f64,
+        /// Spline order / stiffness `m ≥ 2` (4 = Perrin / MNE default).
+        #[serde(default = "default_csd_stiffness")]
+        stiffness: u32,
+        /// Legendre series truncation terms (50 = MNE default).
+        #[serde(default = "default_csd_legendre")]
+        n_legendre: usize,
+        /// Spherical head radius in meters (0.095 m = standard adult head).
+        #[serde(default = "default_csd_head_radius")]
+        head_radius: f64,
+    },
 }
 
 /// One derived channel: a display name and the source-channel terms summed to
@@ -35,12 +60,28 @@ pub struct MontageChannel {
 }
 
 impl MontageSpec {
+    /// Standard MNE / Kayser & Tenke CSD preset (`λ² = 1e-5`, `m = 4`, `50`
+    /// Legendre terms, `R = 0.095 m`).
+    pub fn csd_default() -> Self {
+        MontageSpec::Csd {
+            lambda:      spline::DEFAULT_CSD_LAMBDA,
+            stiffness:   spline::DEFAULT_CSD_STIFFNESS,
+            n_legendre:  spline::DEFAULT_CSD_LEGENDRE_TERMS,
+            head_radius: spline::DEFAULT_CSD_HEAD_RADIUS_M,
+        }
+    }
+
+    /// True when this montage is a Current Source Density (Surface Laplacian).
+    pub fn is_csd(&self) -> bool {
+        matches!(self, MontageSpec::Csd { .. })
+    }
+
     /// Compile this spec against the source channel `names` into concrete derived
     /// channels.  Out-of-range indices are ignored.  Weights for the same source
     /// channel are merged and (near-)zero terms dropped, so a self-referenced
     /// channel ends up with empty `terms` (drawn flat).
     pub fn compile(&self, names: &[String]) -> Vec<MontageChannel> {
-        self.compile_refs(names, None)
+        self.compile_full(names, None, None)
     }
 
     /// Like [`compile`](Self::compile), but restricts a **Common Average Reference**
@@ -53,6 +94,24 @@ impl MontageSpec {
     /// preserved.  `None` (or an all-`true` mask) reproduces the plain all-channel CAR.
     /// `Reference`/`Bipolar` use explicit user-chosen channels, so they ignore the mask.
     pub fn compile_refs(&self, names: &[String], ref_eligible: Option<&[bool]>) -> Vec<MontageChannel> {
+        self.compile_full(names, ref_eligible, None)
+    }
+
+    /// Full compilation accepting both modality eligibility (`ref_eligible`,
+    /// typically scalp EEG) and 3D unit-sphere electrode `positions` (required
+    /// for [`MontageSpec::Csd`]).
+    ///
+    /// For `Csd`, channels that are both eligible and have a known 3D position
+    /// (≥ 4 required) are transformed via Perrin's spherical-spline surface
+    /// Laplacian; all other channels (non-EEG or unpositioned) pass through
+    /// unchanged.  If `positions` is `None` or fewer than 4 positioned EEG
+    /// electrodes exist, `Csd` safely degrades to the identity plan.
+    pub fn compile_full(
+        &self,
+        names:        &[String],
+        ref_eligible: Option<&[bool]>,
+        positions:    Option<&[Option<[f32; 3]>]>,
+    ) -> Vec<MontageChannel> {
         let n = names.len();
         match self {
             MontageSpec::Average => {
@@ -102,6 +161,45 @@ impl MontageSpec {
                         terms: vec![(a, 1.0), (b, -1.0)],
                     })
                     .collect()
+            }
+            MontageSpec::Csd { lambda, stiffness, n_legendre, head_radius } => {
+                let identity = || -> Vec<MontageChannel> {
+                    (0..n).map(|i| MontageChannel {
+                        name:  names[i].clone(),
+                        terms: vec![(i, 1.0)],
+                    }).collect()
+                };
+                let Some(pos) = positions else { return identity(); };
+                let eligible = |i: usize| ref_eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+
+                // Participating channels = eligible (scalp EEG) with a resolved 3D position.
+                let basis: Vec<(usize, [f64; 3])> = (0..n)
+                    .filter(|&i| eligible(i))
+                    .filter_map(|i| pos.get(i).and_then(|p| *p)
+                        .map(|p| (i, [p[0] as f64, p[1] as f64, p[2] as f64])))
+                    .collect();
+                if basis.len() < 4 {
+                    return identity();
+                }
+
+                let pts: Vec<[f64; 3]> = basis.iter().map(|&(_, p)| p).collect();
+                let solved = spline::csd_weights(&pts, *lambda, *stiffness, *n_legendre, *head_radius);
+
+                let mut csd_terms: std::collections::HashMap<usize, Vec<(usize, f64)>> =
+                    std::collections::HashMap::with_capacity(basis.len());
+                for (&(ch_idx, _), row) in basis.iter().zip(&solved) {
+                    if row.is_empty() { continue; }
+                    let terms: Vec<(usize, f64)> = basis.iter().zip(row)
+                        .filter(|(_, &w)| w.abs() > 1e-12)
+                        .map(|(&(src, _), &w)| (src, w))
+                        .collect();
+                    csd_terms.insert(ch_idx, terms);
+                }
+
+                (0..n).map(|i| {
+                    let terms = csd_terms.remove(&i).unwrap_or_else(|| vec![(i, 1.0)]);
+                    MontageChannel { name: names[i].clone(), terms }
+                }).collect()
             }
         }
     }
@@ -166,7 +264,7 @@ impl MontageSpec {
                 refs:  refs.iter().copied().filter(|&r| r < n).collect(),
                 subtract: Vec::new(),   // Reference re-refs every channel (user-chosen refs)
             }),
-            MontageSpec::Bipolar { .. } => None,
+            MontageSpec::Bipolar { .. } | MontageSpec::Csd { .. } => None,
         }
     }
 }
@@ -415,7 +513,78 @@ mod tests {
             }
         }
 
-        // Bipolar has no common reference.
+        // Bipolar and CSD have no shared scalar common reference.
         assert!(MontageSpec::Bipolar { pairs: vec![(0, 1)] }.common_ref(n).is_none());
+        assert!(MontageSpec::csd_default().common_ref(n).is_none());
+    }
+
+    /// Scoped CSD transforms positioned EEG electrodes (eliminating any common
+    /// offset) while leaving non-EEG / unpositioned channels untouched.
+    #[test]
+    fn scoped_csd_transforms_eeg_and_passes_non_eeg_through() {
+        // Hemisphere cap (vertex + equatorial ring) + non-EEG ECG channel.
+        let nm = names(&["Cz", "Fpz", "Oz", "T7", "T8", "ECG"]);
+        let pos: Vec<Option<[f32; 3]>> = vec![
+            Some([0.0, 0.0, 1.0]),
+            Some([0.0, 1.0, 0.0]),
+            Some([0.0, -1.0, 0.0]),
+            Some([-1.0, 0.0, 0.0]),
+            Some([1.0, 0.0, 0.0]),
+            None, // ECG has no scalp position
+        ];
+        let elig = [true, true, true, true, true, false];
+        let plan = MontageSpec::csd_default().compile_full(&nm, Some(&elig), Some(&pos));
+        assert_eq!(plan.len(), 6);
+        // ECG passes through as exact identity.
+        assert_eq!(plan[5].terms, vec![(5, 1.0)]);
+        // Every EEG channel sums to zero (reference-free) and never references ECG (idx 5).
+        for (i, ch) in plan.iter().enumerate().take(5) {
+            assert!(ch.terms.iter().all(|&(src, _)| src < 5), "ch {i} leaked ECG");
+            let sum: f64 = ch.terms.iter().map(|&(_, w)| w).sum();
+            assert!(sum.abs() < 1e-10, "ch {i} CSD weight sum = {sum}");
+        }
+        // Apply to a positive Cz peak + 50 µV common offset + 800 µV ECG.
+        let source = vec![
+            vec![60.0], // Cz (+10 above 50)
+            vec![50.0], // Fpz
+            vec![50.0], // Oz
+            vec![50.0], // T7
+            vec![50.0], // T8
+            vec![800.0], // ECG
+        ];
+        let out = apply(&plan, &source);
+        assert!(out[0][0] > 0.0, "Cz peak must be positive CSD source, got {}", out[0][0]);
+        assert!(out[1][0] < 0.0, "equatorial ring must be negative CSD sink, got {}", out[1][0]);
+        assert_eq!(out[5][0], 800.0, "ECG must pass through untouched");
+    }
+
+    /// Without positions (or < 4 positioned EEG channels), CSD safely degrades to identity.
+    #[test]
+    fn csd_without_enough_positions_is_identity() {
+        let nm = names(&["Cz", "Fz", "Pz"]);
+        let pos: Vec<Option<[f32; 3]>> = vec![
+            Some([0.0, 0.0, 1.0]), Some([0.0, 1.0, 0.0]), Some([0.0, -1.0, 0.0]),
+        ];
+        let plan_few = MontageSpec::csd_default().compile_full(&nm, None, Some(&pos));
+        for (i, ch) in plan_few.iter().enumerate() {
+            assert_eq!(ch.terms, vec![(i, 1.0)]);
+        }
+        let plan_none = MontageSpec::csd_default().compile(&nm);
+        for (i, ch) in plan_none.iter().enumerate() {
+            assert_eq!(ch.terms, vec![(i, 1.0)]);
+        }
+    }
+
+    /// Serde round-trip and partial-default deserialization for CSD specs in recipes.
+    #[test]
+    fn csd_serde_round_trip_and_defaults() {
+        let spec = MontageSpec::csd_default();
+        let json = serde_json::to_string(&spec).unwrap();
+        let back: MontageSpec = serde_json::from_str(&json).unwrap();
+        assert!(back == spec);
+
+        // Minimal JSON object fills all defaults cleanly.
+        let from_empty: MontageSpec = serde_json::from_str(r#"{"Csd":{}}"#).unwrap();
+        assert!(from_empty == spec);
     }
 }

@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod asr;
 pub mod badchannels;
+pub mod bci;
 pub mod chart;
 pub mod crop;
 pub mod erp;
@@ -152,6 +153,9 @@ pub struct AppCmd {
     /// Open an ICA (independent component analysis) review pane for the focused
     /// document.
     pub open_ica: bool,
+    /// Open a BCI pane (ecHT Phase Tracker + Riemannian MDM/TSM Decoder) for the
+    /// focused document.
+    pub open_bci: bool,
     /// Open a Recipe pane (edit + apply a reusable pipeline) for the focused
     /// document.
     pub open_recipe: bool,
