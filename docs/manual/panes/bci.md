@@ -104,6 +104,14 @@ manifold of Symmetric Positive-Definite (`SPD(C)`) matrices.
      tangent dimension `D = C(C+1)/2` exceeds the trial count `N`, Phasic automatically uses
      the exact Woodbury Matrix Inversion Lemma dual formulation so high-channel fits remain
      fast without approximation.
+   - **xDAWN + RG (xDAWN Spatial Filters + Riemannian Super-Trials)** (Rivet et al., 2009;
+     Barachant & Congedo, 2014) — solves the generalized eigenvalue problem
+     `Σ_signal(k) w = λ Σ_total w` for each class's averaged evoked response `P_k`, retains
+     the top spatial filters `W_k` and projected evoked templates `E_k = W_k P_k`, and builds
+     the super-trial covariance of `[E_0; …; E_{K−1}; W_0 X; …; W_{K−1} X]`. The off-diagonal
+     blocks capture exact phase-locked ERP correlation, unlocking **P300 / oddball / ErrP**
+     decoding inside the same Riemannian `TSM + LDA` pipeline (with leakage-free per-fold
+     fitting in offline CV and online calibration in Live Replay / LSL).
 
 ### Offline vs. Live / Replay mode
 
@@ -142,10 +150,12 @@ The decoder runs an explicit **Calibrate → Decode Live** loop:
 
 ### Paradigm note
 
-Plain covariance-based `MDM` and `TSM + LDA` excel on **oscillatory paradigms** (Motor
-Imagery, Rest vs. Task alpha/beta modulation, mental workload) where classes differ in
-spatial band power. Pure time-locked evoked potentials (such as P300 oddball paradigms) carry
-most of their signal in phase-locked ERP waveforms rather than broadband variance alone.
+- Plain covariance-based **`MDM`** and **`TSM + LDA`** excel on **oscillatory paradigms**
+  (Motor Imagery, Rest vs. Task alpha/beta modulation, mental workload) where classes differ
+  in spatial band power.
+- **`xDAWN + RG`** excels on **phase-locked evoked potentials** (P300 oddball, ErrP,
+  stimulus-locked ERPs) where classes differ in time-locked waveform shape rather than
+  broadband variance alone.
 
 ---
 
@@ -157,6 +167,8 @@ most of their signal in phase-locked ERP waveforms rather than broadband varianc
 - **Barachant, A., Bonnet, S., Congedo, M., & Jutten, C. (2013).** Classification of
   covariance matrices using a Riemannian-based kernel for BCI applications. *Neurocomputing*,
   112, 172–178.
+- **Barachant, A., & Congedo, M. (2014).** A Plug&Play P300 BCI Using Information Geometry.
+  *arXiv:1409.0107*.
 - **Blankertz, B., Lemm, S., Treder, M., Haufe, S., & Müller, K.-R. (2011).** Single-trial
   analysis and classification of ERP components — A tutorial. *NeuroImage*, 56(2), 814–825.
 - **He, H., & Wu, D. (2020).** Transfer Learning for Brain–Computer Interfaces: A Euclidean
@@ -164,6 +176,9 @@ most of their signal in phase-locked ERP waveforms rather than broadband varianc
   399–410.
 - **Ledoit, O., & Wolf, M. (2004).** A well-conditioned estimator for large-dimensional
   covariance matrices. *Journal of Multivariate Analysis*, 88(2), 365–411.
+- **Rivet, B., Souloumiac, A., Attina, V., & Gibert, G. (2009).** xDAWN Algorithm to Enhance
+  Evoked Potentials: Application to Brain–Computer Interface. *IEEE Transactions on
+  Biomedical Engineering*, 56(8), 2035–2043.
 - **Rodrigues, P. L. C., Jutten, C., & Congedo, M. (2019).** Riemannian Procrustes Analysis:
   Transfer Learning for Brain–Computer Interfaces. *IEEE Transactions on Biomedical
   Engineering*, 66(8), 2390–2401.

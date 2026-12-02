@@ -8,10 +8,13 @@
 //!   et al. 2013) with exact Woodbury dual acceleration + stratified CV.
 //! - [`echt`]: **BCI-7** — Endpoint-Corrected Hilbert Transform (Schreglmann
 //!   et al. 2021) for causal live instantaneous phase & amplitude tracking.
+//! - [`xdawn`]: **BCI-3** — xDAWN spatial filtering + Riemannian super-trials
+//!   (Rivet et al. 2009; Barachant & Congedo 2014) for phase-locked ERP / P300 decoding.
 
 pub mod align;
 pub mod echt;
 pub mod riemann;
+pub mod xdawn;
 
 pub use align::{EuclideanAligner, RiemannProcrustes};
 pub use echt::{Echt, EchtConfig, EchtSample, EchtStream, PhaseTrigger};
@@ -19,3 +22,4 @@ pub use riemann::{
     cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport, RiemannMdm,
     TangentSpaceLda,
 };
+pub use xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};

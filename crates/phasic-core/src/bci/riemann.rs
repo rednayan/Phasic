@@ -12,15 +12,19 @@
 //!   supporting MDM / TSM+LDA and optional Euclidean Alignment or RPA.
 
 use crate::bci::align::{EuclideanAligner, RiemannProcrustes};
+use crate::bci::xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};
 use crate::linalg::{cov_lwf, karcher_mean, riemann_distance, tangent_space_log, Matrix};
 
-/// Which Riemannian classifier to fit.
+/// Which BCI classifier to fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BciDecoderKind {
     /// Minimum Distance to Mean on SPD(C) (Barachant et al. 2012).
     Mdm,
     /// Tangent Space Mapping + analytical Ledoit–Wolf Shrinkage LDA (Barachant et al. 2013).
     TangentSpaceLda,
+    /// xDAWN spatial filtering + Riemannian super-trial covariances + TSM + Shrinkage LDA
+    /// (Rivet et al. 2009; Barachant & Congedo 2014) — excels on phase-locked P300 / ERP paradigms.
+    XdawnRiemann,
 }
 
 /// Optional unsupervised alignment applied before classification.
@@ -235,7 +239,9 @@ impl BciDecoder {
     pub fn fit(kind: BciDecoderKind, covs: &[Matrix], labels: &[usize]) -> Option<Self> {
         match kind {
             BciDecoderKind::Mdm => RiemannMdm::fit(covs, labels).map(Self::Mdm),
-            BciDecoderKind::TangentSpaceLda => TangentSpaceLda::fit(covs, labels).map(Self::TangentSpaceLda),
+            BciDecoderKind::TangentSpaceLda | BciDecoderKind::XdawnRiemann => {
+                TangentSpaceLda::fit(covs, labels).map(Self::TangentSpaceLda)
+            }
         }
     }
 
@@ -303,8 +309,14 @@ pub fn cross_validate(
         return None;
     }
 
-    // Precompute trial Ledoit–Wolf covariances once (per-trial, zero cross-trial leakage).
-    let covs: Vec<Matrix> = trials.iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?;
+    // Precompute per-trial covariances once for plain covariance decoders (zero
+    // cross-trial leakage); for xDAWN super-trials, xDAWN MUST be fitted strictly
+    // inside each training fold so evoked prototypes never leak validation labels.
+    let plain_covs: Option<Vec<Matrix>> = if decoder == BciDecoderKind::XdawnRiemann {
+        None
+    } else {
+        Some(trials.iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?)
+    };
 
     // Ensure every class has at least 2 trials; clamp fold count to min class count.
     let min_per_cls = classes.iter()
@@ -323,20 +335,52 @@ pub fn cross_validate(
     let mut total_eval = 0usize;
 
     for val_idx in &folds {
-        let mut tr_covs = Vec::with_capacity(n - val_idx.len());
-        let mut tr_lbls = Vec::with_capacity(n - val_idx.len());
-        let mut va_covs = Vec::with_capacity(val_idx.len());
-        let mut va_lbls = Vec::with_capacity(val_idx.len());
-
-        for i in 0..n {
-            if val_idx.contains(&i) {
-                va_covs.push(covs[i].clone());
-                va_lbls.push(labels[i]);
-            } else {
-                tr_covs.push(covs[i].clone());
-                tr_lbls.push(labels[i]);
+        let (tr_covs, tr_lbls, va_covs, va_lbls) = if let Some(covs) = plain_covs.as_ref() {
+            let mut tr_c = Vec::with_capacity(n - val_idx.len());
+            let mut tr_l = Vec::with_capacity(n - val_idx.len());
+            let mut va_c = Vec::with_capacity(val_idx.len());
+            let mut va_l = Vec::with_capacity(val_idx.len());
+            for i in 0..n {
+                if val_idx.contains(&i) {
+                    va_c.push(covs[i].clone());
+                    va_l.push(labels[i]);
+                } else {
+                    tr_c.push(covs[i].clone());
+                    tr_l.push(labels[i]);
+                }
             }
-        }
+            (tr_c, tr_l, va_c, va_l)
+        } else {
+            // Leakage-free fold-local xDAWN fit on training epochs only.
+            let mut tr_ep = Vec::with_capacity(n - val_idx.len());
+            let mut tr_l  = Vec::with_capacity(n - val_idx.len());
+            let mut va_ep = Vec::with_capacity(val_idx.len());
+            let mut va_l  = Vec::with_capacity(val_idx.len());
+            for i in 0..n {
+                if val_idx.contains(&i) {
+                    va_ep.push(trials[i].clone());
+                    va_l.push(labels[i]);
+                } else {
+                    tr_ep.push(trials[i].clone());
+                    tr_l.push(labels[i]);
+                }
+            }
+            let xd = Xdawn::fit(&tr_ep, &tr_l, DEFAULT_XDAWN_FILTERS)?;
+            // Use leave-one-out prototypes on training epochs so small training sets
+            // never overfit in-sample self-correlation.
+            let mut tr_counts = vec![0usize; classes.len()];
+            for &y in &tr_l {
+                if let Ok(ci) = classes.binary_search(&y) { tr_counts[ci] += 1; }
+            }
+            let tr_c = tr_ep.iter().zip(&tr_l)
+                .map(|(ep, &y)| {
+                    let cnt = classes.binary_search(&y).map_or(0, |ci| tr_counts[ci]);
+                    xd.super_trial_cov_loo(ep, y, cnt)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let va_c = va_ep.iter().map(|ep| xd.super_trial_cov(ep)).collect::<Option<Vec<_>>>()?;
+            (tr_c, tr_l, va_c, va_l)
+        };
 
         // Fit alignment on training fold only and transform both train and val.
         let (tr_aligned, va_aligned) = match align {

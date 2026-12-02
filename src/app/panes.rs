@@ -1379,6 +1379,8 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
             .on_hover_text("Minimum Distance to Mean on SPD(C) (Barachant et al. 2012) — zero hyperparameters");
         ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA")
             .on_hover_text("Tangent Space Mapping + analytical Ledoit–Wolf Shrinkage LDA (Barachant et al. 2013)");
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::XdawnRiemann, "xDAWN + RG")
+            .on_hover_text("xDAWN spatial filters + Riemannian super-trial covariances + TSM+LDA (Rivet 2009; Barachant & Congedo 2014) — ideal for P300 / evoked ERPs");
 
         ui.separator();
         ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
@@ -1480,6 +1482,8 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let prev_dec = view.decoder;
         ui.selectable_value(&mut view.decoder, BciDecoderKind::Mdm, "MDM");
         ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA");
+        ui.selectable_value(&mut view.decoder, BciDecoderKind::XdawnRiemann, "xDAWN + RG")
+            .on_hover_text("xDAWN spatial filters + Riemannian super-trials — unlocks phase-locked P300 / ERP live decoding");
         if view.decoder != prev_dec { need_refit = true; }
 
         ui.separator();
@@ -1586,19 +1590,20 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         };
     };
 
-    // Helper: extract SPD covariance over [t0, t1] from the live stream.
-    let extract_cov = |t0: f64, t1: f64, picked: &mut Vec<usize>| -> Option<crate::linalg::Matrix> {
+    // Helper: extract uniformly sampled epoch `seg[c][t]` over [t0, t1] from the live stream.
+    let extract_seg = |t0: f64, t1: f64, picked: &mut Vec<usize>| -> Option<Vec<Vec<f64>>> {
         if t0 < 0.0 || t1 > dur || t1 <= t0 + 0.05 || fs <= 0.0 { return None; }
+        let times = crate::dsp::epoch::grid(0.0, t1 - t0, fs);
+        if times.len() < 4 { return None; }
         let wsamp  = ((t1 - t0) * fs).ceil() as usize;
         let target = wsamp * 2 + 16;
         let cache  = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
         ensure_picked(picked, &cache);
         if picked.len() < 2 { return None; }
         let seg: Vec<Vec<f64>> = picked.iter()
-            .map(|&ci| cache.trace(ci).map(crate::data::stats::to_f64).unwrap_or_default())
+            .map(|&ci| times.iter().map(|&tr| cache.value_at(ci, t0 + tr).unwrap_or(0.0)).collect())
             .collect();
-        if seg.iter().any(|s| s.len() < 4) { return None; }
-        cov_lwf(&seg)
+        Some(seg)
     };
 
     // ── Ingest any newly completed event markers from the live stream ─────────
@@ -1637,7 +1642,10 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let w1 = onset_s + post_s;
         if view.live.model.is_none() {
             if !view.live.collecting { continue; }
-            let Some(raw_cov) = extract_cov(w0, w1, &mut view.live.picked_ch) else {
+            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch) else {
+                continue;
+            };
+            let Some(raw_cov) = cov_lwf(&seg) else {
                 continue;
             };
             view.live.color_for(&label);
@@ -1647,6 +1655,7 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 label:   label.clone(),
             });
             view.live.calib_covs.push(raw_cov);
+            view.live.calib_trials.push(seg);
             view.live.calib_labels.push(label.clone());
             *view.live.calib_counts.entry(label).or_default() += 1;
             if view.live.auto_fit
@@ -1656,7 +1665,10 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 view.live.fit_now(view.decoder, view.align);
             }
         } else if let Ok(true_ci) = view.live.classes.binary_search(&label) {
-            let Some(raw_cov) = extract_cov(w0, w1, &mut view.live.picked_ch) else {
+            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch) else {
+                continue;
+            };
+            let Some(raw_cov) = view.live.featurize_window(&seg) else {
                 continue;
             };
             let aligned_cov = if let Some(ea) = &mut view.live.ea {
@@ -1794,7 +1806,9 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     // ── Phase 2: Decoding Live (sliding window every 100 ms) ──────────────────
     if dur >= win_len && (dur - view.live.last_eval_t >= 0.10 || view.live.last_eval_t > dur) {
         view.live.last_eval_t = dur;
-        if let Some(raw_cov) = extract_cov(dur - win_len, dur, &mut view.live.picked_ch) {
+        if let Some(raw_cov) = extract_seg(dur - win_len, dur, &mut view.live.picked_ch)
+            .and_then(|seg| view.live.featurize_window(&seg))
+        {
             let aligned = if let Some(ea) = &view.live.ea {
                 ea.align_cov(&raw_cov).unwrap_or(raw_cov)
             } else if let Some(rpa) = &view.live.rpa {

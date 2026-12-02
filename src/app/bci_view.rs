@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::bci::{
     BciAlignKind, BciDecoder, BciDecoderKind, CvReport, EuclideanAligner, RiemannProcrustes,
+    Xdawn, DEFAULT_XDAWN_FILTERS,
 };
 use crate::dsp::FilterSpec;
 use crate::linalg::Matrix;
@@ -95,8 +96,9 @@ pub(crate) struct LiveBciState {
     pub(crate) captured_windows: Vec<CapturedWindow>,
     /// Annotation ids already ingested for calibration or online scoring.
     pub(crate) seen_ann_ids:     HashSet<u64>,
-    /// Collected calibration trial covariances and their class labels.
+    /// Collected calibration trial covariances, raw epochs (for xDAWN), and class labels.
     pub(crate) calib_covs:       Vec<Matrix>,
+    pub(crate) calib_trials:     Vec<Vec<Vec<f64>>>,
     pub(crate) calib_labels:     Vec<String>,
     /// Per-class calibration counts (for live progress UI).
     pub(crate) calib_counts:     HashMap<String, usize>,
@@ -104,6 +106,8 @@ pub(crate) struct LiveBciState {
     pub(crate) picked_ch:        Vec<usize>,
     /// Fitted live model once calibrated (`None` while still collecting).
     pub(crate) model:            Option<BciDecoder>,
+    /// Optional fitted xDAWN spatial filter + prototype bank (when decoder is `XdawnRiemann`).
+    pub(crate) xdawn:            Option<Xdawn>,
     /// Mean pairwise AIRM Riemannian distance `δ_R(M_i, M_j)` between class Karcher means.
     pub(crate) class_separation: Option<f64>,
     /// Sorted class names corresponding to `model` class indices `0..K`.
@@ -140,10 +144,12 @@ impl Default for LiveBciState {
             captured_windows: Vec::new(),
             seen_ann_ids:     HashSet::new(),
             calib_covs:       Vec::new(),
+            calib_trials:     Vec::new(),
             calib_labels:     Vec::new(),
             calib_counts:     HashMap::new(),
             picked_ch:        Vec::new(),
             model:            None,
+            xdawn:            None,
             class_separation: None,
             classes:          Vec::new(),
             ea:               None,
@@ -199,7 +205,18 @@ impl LiveBciState {
         self.calib_counts.values().filter(|&&c| c >= 2).count() >= 2
     }
 
-    /// Fit the chosen Riemannian decoder + alignment on all collected calibration
+    /// Map a raw multichannel live window `seg[c][t]` into the SPD covariance
+    /// expected by the currently fitted live model (super-trial covariance when
+    /// xDAWN is active, otherwise Ledoit–Wolf spatial covariance).
+    pub(crate) fn featurize_window(&self, seg: &[Vec<f64>]) -> Option<Matrix> {
+        if let Some(xd) = &self.xdawn {
+            xd.super_trial_cov(seg)
+        } else {
+            crate::linalg::cov_lwf(seg)
+        }
+    }
+
+    /// Fit the chosen BCI decoder + alignment on all collected calibration
     /// trials and transition into live decoding mode.
     pub(crate) fn fit_now(&mut self, decoder: BciDecoderKind, align: BciAlignKind) -> bool {
         let mut classes: Vec<String> = self.calib_counts.iter()
@@ -210,14 +227,52 @@ impl LiveBciState {
         if classes.len() < 2 {
             return false;
         }
-        let mut covs = Vec::new();
-        let mut labels = Vec::new();
-        for (c, lbl) in self.calib_covs.iter().zip(&self.calib_labels) {
-            if let Ok(ci) = classes.binary_search(lbl) {
-                covs.push(c.clone());
-                labels.push(ci);
+
+        let (covs, labels, xdawn_opt) = if decoder == BciDecoderKind::XdawnRiemann {
+            let mut raw_trials = Vec::new();
+            let mut lbls = Vec::new();
+            let mut min_t = usize::MAX;
+            for (tr, lbl) in self.calib_trials.iter().zip(&self.calib_labels) {
+                if let Ok(ci) = classes.binary_search(lbl) {
+                    if let Some(t0) = tr.first().map(Vec::len) {
+                        min_t = min_t.min(t0);
+                        raw_trials.push(tr.clone());
+                        lbls.push(ci);
+                    }
+                }
             }
-        }
+            if raw_trials.len() < 4 || min_t < 4 || min_t == usize::MAX {
+                return false;
+            }
+            // Harmonize exact sample length if epoch window was edited mid-collection.
+            for tr in &mut raw_trials {
+                for ch in tr.iter_mut() {
+                    ch.truncate(min_t);
+                }
+            }
+            let Some(xd) = Xdawn::fit(&raw_trials, &lbls, DEFAULT_XDAWN_FILTERS) else {
+                return false;
+            };
+            let mut cls_counts = vec![0usize; classes.len()];
+            for &y in &lbls { cls_counts[y] += 1; }
+            let Some(st_covs) = raw_trials.iter().zip(&lbls)
+                .map(|(tr, &y)| xd.super_trial_cov_loo(tr, y, cls_counts[y]))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            (st_covs, lbls, Some(xd))
+        } else {
+            let mut c_vec = Vec::new();
+            let mut lbls = Vec::new();
+            for (c, lbl) in self.calib_covs.iter().zip(&self.calib_labels) {
+                if let Ok(ci) = classes.binary_search(lbl) {
+                    c_vec.push(c.clone());
+                    lbls.push(ci);
+                }
+            }
+            (c_vec, lbls, None)
+        };
         if covs.len() < 4 {
             return false;
         }
@@ -280,6 +335,7 @@ impl LiveBciState {
         self.recent_events    = vec![Vec::new(); classes.len()];
         self.classes          = classes;
         self.model            = Some(model);
+        self.xdawn            = xdawn_opt;
         self.class_separation = separation;
         self.ea               = ea_opt;
         self.rpa              = rpa_opt;

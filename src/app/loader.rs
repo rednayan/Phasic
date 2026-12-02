@@ -1366,7 +1366,8 @@ impl Document {
         self.bci.begin(key, rx);
         std::thread::spawn(move || {
             use crate::bci::{
-                cross_validate, BciAlignKind, BciDecoder, EuclideanAligner, RiemannProcrustes,
+                cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, EuclideanAligner,
+                RiemannProcrustes, Xdawn, DEFAULT_XDAWN_FILTERS,
             };
             use crate::dsp::epoch;
             use crate::linalg::cov_lwf;
@@ -1431,12 +1432,27 @@ impl Document {
 
             // Fit final decoder + alignment on all trials to score a sliding-window
             // posterior probability timeline over the recording.
-            let raw_covs: Option<Vec<_>> = trials.iter().map(|tr| cov_lwf(tr)).collect();
+            let xdawn_opt = if decoder == BciDecoderKind::XdawnRiemann {
+                let Some(xd) = Xdawn::fit(&trials, &labels, DEFAULT_XDAWN_FILTERS) else { return };
+                Some(xd)
+            } else {
+                None
+            };
+            let raw_covs: Option<Vec<_>> = if let Some(xd) = &xdawn_opt {
+                let mut cls_counts = vec![0usize; classes.len()];
+                for &y in &labels { cls_counts[y] += 1; }
+                trials.iter().zip(&labels)
+                    .map(|(tr, &y)| xd.super_trial_cov_loo(tr, y, cls_counts[y]))
+                    .collect()
+            } else {
+                trials.iter().map(|tr| cov_lwf(tr)).collect()
+            };
             let Some(raw_covs) = raw_covs else { return };
+            let cov_dim = raw_covs[0].rows;
             let (fit_covs, ea_opt, rpa_opt) = match align {
                 BciAlignKind::None => (raw_covs, None, None),
                 BciAlignKind::Euclidean => {
-                    let mut ea = EuclideanAligner::new(picked_idx.len(), None);
+                    let mut ea = EuclideanAligner::new(cov_dim, None);
                     for c in &raw_covs { if ea.update_cov(c).is_none() { return; } }
                     let aligned: Option<Vec<_>> = raw_covs.iter().map(|c| ea.align_cov(c)).collect();
                     let Some(aligned) = aligned else { return };
@@ -1463,10 +1479,22 @@ impl Document {
                     let target = wsamp * 2 + 16;
                     let cache  = src.decode_view(
                         t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let seg: Vec<Vec<f64>> = picked_idx.iter().map(|&ch_i| {
-                        cache.trace(ch_i).map(crate::data::stats::to_f64).unwrap_or_default()
-                    }).collect();
-                    let Some(mut cov) = cov_lwf(&seg) else { continue };
+                    let seg: Vec<Vec<f64>> = if xdawn_opt.is_some() {
+                        picked_idx.iter().map(|&ch_i| {
+                            times.iter()
+                                .map(|&tr| cache.value_at(ch_i, t0 + (tr - pre_s)).unwrap_or(0.0))
+                                .collect()
+                        }).collect()
+                    } else {
+                        picked_idx.iter().map(|&ch_i| {
+                            cache.trace(ch_i).map(crate::data::stats::to_f64).unwrap_or_default()
+                        }).collect()
+                    };
+                    let Some(mut cov) = (if let Some(xd) = &xdawn_opt {
+                        xd.super_trial_cov(&seg)
+                    } else {
+                        cov_lwf(&seg)
+                    }) else { continue };
                     if let Some(ea) = &ea_opt {
                         let Some(c2) = ea.align_cov(&cov) else { continue };
                         cov = c2;
