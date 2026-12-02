@@ -49,8 +49,8 @@ Section: science
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Maintainer: Phasic Contributors <https://github.com/rednayan/Phasic>
-Homepage: https://rednayan.github.io/Phasic/
+Maintainer: Phasic Contributors <noreply@phasicapp.com>
+Homepage: https://phasicapp.com
 Description: GPU-accelerated biosignal viewer, editor & live LSL workspace
  Fast, GPU-accelerated desktop viewer, editor, and live Lab Streaming Layer
  (LSL) acquisition workspace for multimodal biosignals (EEG, EOG, ECG, EMG,
@@ -76,5 +76,5 @@ cp "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/postrm"
 chmod 0755 "$PKG/DEBIAN/postrm"
 
 rm -f "$OUT"
-dpkg-deb --build --root-owner-group "$PKG" "$OUT"
+dpkg-deb --build -Zxz --root-owner-group "$PKG" "$OUT"
 echo "Built $OUT"
