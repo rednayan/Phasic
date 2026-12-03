@@ -6,7 +6,7 @@ description: The signal itself — traces, navigation, annotations and the live 
 # Plot pane
 
 ```
-Tab:        the file name (● when edited)
+Tab:        the file name (* when edited)
 Opened by:  opening a recording, or Files ▸ open in a new pane
 Requires:   (no feature flag)
 Applies to: all channel kinds
@@ -37,6 +37,9 @@ and its own trace colouring, rather than forcing everything onto one amplitude a
 
 ## Navigation
 
+Every plot opens showing **all available channels up to 64** simultaneously (adapting label
+size, dividers, and trace stroke thickness for dense 32–64 channel views).
+
 The floating overlay appears **only once data has been decoded**:
 
 | Button | Action |
@@ -45,9 +48,13 @@ The floating overlay appears **only once data has been decoded**:
 | **Zoom in / out** | Time axis, around the centre |
 | **Pan left / right** | By a quarter of the visible window |
 | **− / +** | Step the displayed scale along a 1/2/5 ladder |
-| **Channel up / down** | Only when channels overflow the pane |
+| **`{N} ch`** | Choose visible channels per page (`8 / 16 / 32 / All`, capped at 64; shown when `> 8` ch) |
+| **Channel up / down (`^` / `v`)** | Step by 1 channel (`Shift + click` for a full page); hidden when all channels fit |
+| **PNG / SVG** | Export the current plot view as raster PNG or vector SVG |
 
-Mouse: drag to pan, scroll to zoom at the cursor, **Shift + scroll** for amplitude.
+Mouse & keyboard: drag to pan, scroll to zoom at the cursor, **Shift + scroll** for amplitude,
+**Alt + scroll** (or scroll over the channel labels / scrollbar) to pan channels, click the
+right scrollbar track to jump, and **`PageUp` / `PageDown`** to page channels.
 
 **Any manual navigation turns live-follow off.** The scale buttons also turn off automatic
 scaling.
@@ -70,17 +77,22 @@ A live recording gets a control bar above the plot:
 
 | Control | Purpose |
 |---|---|
-| **● LIVE** | Running sample count and duration |
-| **Throughput** | Measured rate, **reddened when it drifts more than 10% from nominal** |
-| **Lost samples** | Hidden when zero |
-| **Signal quality** | `· N poor`, with per-channel reasons on hover |
+| **● LIVE** | Solid red live indicator and elapsed duration (total sample count on hover) |
+| **Stream** | Measured delivery rate, transport (`SHM` / `UDP` / `TCP`), and link health (**warned** if rate drifts > 10% or samples drop) |
+| **Electrodes** | Passive signal quality across all channels (per-channel reasons and `meta/1` impedance on hover) |
 | **Follow** | Pin to the live edge. Any pan or zoom pauses it |
+| **`↔ {W} s`** | Live time window width (`1 s` – `60 s`) |
+| **`☰ {N} ch`** | Visible channels per page (`8 / 16 / 32 / All` up to 64; shown when `> 8` ch) |
+| **Filter** | One-click causal EEG viewing filter (`0.5–40 Hz` + mains notch); raw samples are still recorded to XDF |
+| **Reset view** | Shown only when drifted from default live follow/window/scale |
 | **Trail** | Phosphor persistence — off, subtle or dramatic |
-| **Link** | Synchronise pan and zoom with the session's other panes |
-| **Auto scale** | |
-| **ASR** | Toggle, with a σ cutoff and calibrate/recalibrate |
+| **Link** | Synchronise pan and zoom with other panes of a multi-stream session (hidden on single-stream sessions) |
+| **Fit / Auto** | One-shot vertical fit or spike-resistant continuous auto-scale |
+| **ASR** | Toggle online artifact cleaning, `σ` cutoff, Euclidean / `rASR` switch, and calibrate/recalibrate |
 | **Audio** | Level meter with clip indicator, play/mute, volume — **only in `audio` builds** |
-| **Stop** | Stop this stream. **Stop session** appears for multi-stream sessions |
+| **Record / Stop rec** | Start or finalize an explicit XDF recording (Save As opens off-thread on stop) |
+| **BCI** | Open or focus the split [BCI pane](bci.md) |
+| **Disconnect** | Disconnect this stream (**Disconnect all** appears for multi-stream sessions) |
 
 Measured throughput is worth watching: a rate drifting from nominal usually means the source
 is struggling, and the reddening is the earliest warning you get.

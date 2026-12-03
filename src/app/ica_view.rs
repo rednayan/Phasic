@@ -38,26 +38,33 @@ pub(crate) struct IcaData {
 /// decomposition and needs no refit.
 #[derive(Clone, PartialEq)]
 pub(crate) struct IcaKey {
-    pub(crate) filters:  Vec<FilterSpec>,
-    pub(crate) montage:  Option<MontageSpec>,
-    pub(crate) interp:   Option<crate::interp::InterpSpec>,
-    pub(crate) proj:     Option<Vec<(usize, String)>>,
+    pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) montage:      Option<MontageSpec>,
+    pub(crate) interp:       Option<crate::interp::InterpSpec>,
+    pub(crate) proj:         Option<Vec<(usize, String)>>,
+    /// PCA dimensionality cap (`None` = full channel count, `Some(m)` = top-`m` PCA subspace).
+    pub(crate) n_components: Option<usize>,
     /// FastICA max iterations + seed — part of the reproducibility signature.
-    pub(crate) max_iter: usize,
-    pub(crate) seed:     u64,
+    pub(crate) max_iter:     usize,
+    pub(crate) seed:         u64,
 }
 
 /// A viewport-less pane rendering the ICA components for `doc`.
 pub(crate) struct IcaView {
     /// The document this decomposition visualises.
-    pub(crate) doc:      super::DocId,
-    /// Selected component (its time course + spectrum are shown); `None` = none
-    /// selected yet.
-    pub(crate) selected: Option<usize>,
+    pub(crate) doc:          super::DocId,
+    /// Selected component (its time course + spectrum are shown); auto-selects
+    /// `Some(0)` (highest scalp variance) once the model is ready.
+    pub(crate) selected:     Option<usize>,
+    /// Requested PCA component cap (`Some(20)` default — matches MNE's standard
+    /// tutorial cap on high-density EEG; `None` = all channels).
+    pub(crate) n_components: Option<usize>,
+    /// Component PSD range: `false` = EEG focus (`0–60 Hz`), `true` = full Nyquist.
+    pub(crate) psd_full:     bool,
 }
 
 impl IcaView {
     pub(crate) fn new(doc: super::DocId) -> Self {
-        Self { doc, selected: None }
+        Self { doc, selected: None, n_components: Some(20), psd_full: false }
     }
 }

@@ -336,18 +336,20 @@ impl App {
     /// Apply the preprocess section's actions to the focused document (undoable).
     /// These only affect the exported file, so no re-decode is triggered.
     fn apply_preprocess_actions(&mut self, res: crate::ui::preprocess::PreprocessResult) {
-        let Some(doc) = self.focused_doc_mut() else {
-            return;
-        };
-        if let Some(hz) = res.set_resample {
-            if doc.edits.preprocess.resample_hz != hz {
-                doc.commit(|e| e.set_resample(hz));
+        if let Some(doc) = self.focused_doc_mut() {
+            if let Some(hz) = res.set_resample {
+                if doc.edits.preprocess.resample_hz != hz {
+                    doc.commit(|e| e.set_resample(hz));
+                }
+            }
+            if let Some(on) = res.set_normalize {
+                if doc.edits.preprocess.normalize != on {
+                    doc.commit(|e| e.set_normalize(on));
+                }
             }
         }
-        if let Some(on) = res.set_normalize {
-            if doc.edits.preprocess.normalize != on {
-                doc.commit(|e| e.set_normalize(on));
-            }
+        if res.export {
+            self.request_export();
         }
     }
 
@@ -465,6 +467,9 @@ impl App {
         }
         if let Some(start) = res.jump_to {
             view.view_x0 = start - view.view_width * 0.5;
+        }
+        if res.export {
+            self.request_export();
         }
     }
 

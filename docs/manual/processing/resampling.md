@@ -6,7 +6,7 @@ description: Changing the sample rate and rescaling amplitudes, both applied at 
 # Resampling and normalization
 
 ```
-Panel:      Tools ▸ Preprocess
+Panel:      Tools ▸ Export prep
 Requires:   (no feature flag)
 Applies to: all channel kinds
 ```
@@ -30,7 +30,9 @@ low-pass filtered to prevent aliasing, then decimated by the denominator.
 
 **Downsampling is band-limited.** The low-pass stage removes content above the new Nyquist
 frequency before decimation, so no aliasing is introduced. Content above that frequency is
-gone — resampling is not reversible.
+gone — resampling is not reversible. If you pick a target rate above the recording's source
+rate, **Export prep** shows an upsampling reminder noting that upsampling does not add
+high-frequency detail.
 
 **Resampling applies to every channel.** On a heterogeneous recording, remember that
 [BDF and EDF](../formats/bdf-edf.md#heterogeneous-sample-rates) have already placed every
@@ -60,4 +62,5 @@ value.
 
 **Normalization destroys physical units.** A normalised channel is no longer in microvolts or
 any other unit; the values are dimensionless. This is why it is applied at export rather than
-to the display, where the amplitude scale needs to stay meaningful.
+to the display, where the amplitude scale needs to stay meaningful. Use the **Export…** button
+at the bottom of **Export prep** to review the full pipeline summary and save.

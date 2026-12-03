@@ -18,8 +18,7 @@ Recordings are grouped under their subject, each row showing its remaining entit
 `ses-1  task-rest  run-2` — with the file extension on the right.
 
 - A recording already open is tinted and offers to focus it instead
-- **Unsupported formats are faint and cannot be clicked**, with the reason on hover:
-  *Unsupported format (BrainVision / EEGLAB) — reader coming soon*
+- **Unsupported formats (e.g. EEGLAB `.set`) are faint and cannot be clicked**, with the reason on hover
 - **Right-click the dataset name** for *Run recipe on dataset…* and *Close dataset*
 
 ## Files
@@ -38,28 +37,28 @@ second plot view of the same recording rather than focusing the existing one —
 
 ## Processing
 
-Shown only when a loaded recording is focused. Six stages, always in this order:
+Shown only when a loaded recording is focused. Six stages, listed in **DSP execution order**:
 
 | Stage | Summary shown |
 |---|---|
-| **Filters** | `Off`, or the chain — `HP 1 Hz · Notch 50 Hz` |
-| **Montage** | `CAR`, `Re-ref (n)`, `Bipolar (n)` |
-| **Bad channels** | `n bad` |
 | **ASR clean** | `cutoff 5` |
-| **Preprocess** | `128 Hz · z-scored` |
-| **Crop regions** | `3 regions` |
+| **Bad channels** | `n bad` |
+| **Montage** | `CAR`, `Re-ref (n)`, `Bipolar (n)`, `CSD` |
+| **Filters** | `Off`, or the chain — `HP 1 Hz · Notch 50 Hz` |
+| **Export prep** | `128 Hz · z-scored` |
+| **Crop regions** | `1 region` / `3 regions` |
 
 Each row shows a live one-line summary of its current setting and is tinted when active, so
 the whole processing state is legible at a glance without opening anything.
 
-**Clicking a row opens that stage's controls** in the [tools panel](tools-panel.md).
-
-One quirk: if the tools panel was closed with its ✕, the first click on a Processing row only
-reopens the panel with its previous selection — it takes a second click to switch stage.
+**Clicking a row opens that stage's controls** in the [tools panel](tools-panel.md) (folding
+other processing sections automatically so nothing gets clipped).
 
 ## Channels
 
-Fills the rest of the panel, listing the focused recording's channels.
+Fills the rest of the panel, listing the focused recording's channels (and remaining populated
+even when an analysis pane such as ERP, ICA, or Spectrum is focused). Includes a
+**`Filter channels…`** search box above the list.
 
 | Action | Result |
 |---|---|

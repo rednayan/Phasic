@@ -20,7 +20,7 @@ use eframe::egui_wgpu::{self, wgpu};
 use std::collections::HashMap;
 
 use super::gpu;
-use super::trace::{half_px, Pass, Xform, FEATHER_PX, POINT_BYTES, QUAD};
+use super::trace::{Pass, Xform, POINT_BYTES, QUAD};
 
 /// Frame-wide vertex-shader uniforms, packed into `vec4`s so the Rust struct and the WGSL
 /// one agree without per-field padding rules to remember.
@@ -36,11 +36,11 @@ struct Globals {
 }
 
 impl Globals {
-    fn new(xf: &Xform, vp: (f32, f32)) -> Self {
+    fn new(xf: &Xform, vp: (f32, f32), stroke: (f32, f32)) -> Self {
         Self {
             win:  [xf.x0, xf.x_span.max(1e-9), xf.y_lo, xf.y_hi],
             fade: [xf.amp, xf.head, xf.phosphor, xf.floor],
-            px:   [vp.0, vp.1, half_px(), FEATHER_PX],
+            px:   [vp.0, vp.1, stroke.0 + stroke.1, stroke.1],
         }
     }
 }
@@ -155,12 +155,13 @@ pub fn draw(
     rect:    egui::Rect,
     id:      egui::Id,
     xf:      Xform,
+    stroke:  (f32, f32),
     passes:  Vec<Pass>,
 ) -> bool {
     let frame = painter.ctx().cumulative_pass_nr();
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
-        TraceCallback { key: id.value(), frame, rect, xf, passes },
+        TraceCallback { key: id.value(), frame, rect, xf, stroke, passes },
     ));
     true
 }
@@ -173,6 +174,8 @@ struct TraceCallback {
     /// too late to write a uniform buffer.
     rect:   egui::Rect,
     xf:     Xform,
+    /// `(core_half_px, feather_px)` — adapts stroke thickness for dense 32–64 ch views.
+    stroke: (f32, f32),
     passes: Vec<Pass>,
 }
 
@@ -436,7 +439,11 @@ impl egui_wgpu::CallbackTrait for TraceCallback {
             screen_size_px:   screen.size_in_pixels,
         }
         .viewport_in_pixels();
-        let globals = Globals::new(&self.xf, (vp.width_px.max(1) as f32, vp.height_px.max(1) as f32));
+        let globals = Globals::new(
+            &self.xf,
+            (vp.width_px.max(1) as f32, vp.height_px.max(1) as f32),
+            self.stroke,
+        );
         queue.write_buffer(&view.globals, 0, bytemuck::bytes_of(&globals));
 
         // ── Vertices: all passes concatenated, so one buffer serves the frame.

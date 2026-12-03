@@ -6,10 +6,10 @@ description: Real-time causal phase tracking (ecHT) and Riemannian geometry BCI 
 # BCI pane
 
 ```
-Tab:        ◎ file name
-Opened by:  + View ▸ BCI, or automatically on ▶ Live Replay, or BCI in the live bar
+Tab:        BCI · file name
+Opened by:  + View ▸ BCI, or automatically on Replay, or BCI in the live bar
 Requires:   a scalp-EEG channel; no feature flag (pure Rust, zero ONNX)
-Applies to: scalp EEG channels (up to 32 strided channels for Riemannian covariances)
+Applies to: scalp EEG channels (up to 20 evenly-spaced channels for Riemannian covariances)
 ```
 
 The BCI pane hosts Phasic's deterministic, zero-ONNX brain-computer interface algorithms in
@@ -63,6 +63,7 @@ error at band centre).
 | **Target** | Desired trigger phase (`Peak 0°`, `90°`, `Trough 180°`, `-90°`, or custom angle) |
 | **Gate (µV)** | Minimum instantaneous amplitude `A` required to arm a trigger (suppresses noise triggers during flat/low-power stretches) |
 | **Refract (ms)** | Minimum refractory interval between consecutive triggers |
+| **Triggers** | Show or hide target-phase trigger markers on the band-signal chart |
 
 On a live LSL stream or [Live Replay](../live/#live-replay), the polar phase dial tracks the
 live stream head continuously; on a static file, it follows the plot cursor.
@@ -156,6 +157,8 @@ The decoder runs an explicit **Calibrate → Decode Live** loop:
 - **`xDAWN + RG`** excels on **phase-locked evoked potentials** (P300 oddball, ErrP,
   stimulus-locked ERPs) where classes differ in time-locked waveform shape rather than
   broadband variance alone.
+- When no bandpass filter is active, both Offline and Live Decoder tabs offer one-click
+  **Apply MI 8–30 Hz** and **Apply P300 0.5–15 Hz** preset buttons directly in the tip banner.
 
 ---
 

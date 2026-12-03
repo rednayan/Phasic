@@ -132,50 +132,44 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         // baseline window: how its start is chosen (Auto/Manual), its extent, and a
         // monospace readout of the resolved segment ASR actually learns from.
         let auto = *bufs.calib_auto;
-        egui::Frame::none()
-            .fill(theme::bg())
-            .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
-            .rounding(theme::RADIUS)
-            .inner_margin(egui::Margin::same(theme::space::MD))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add_enabled_ui(enabled, |ui| {
-                    ui.muted_label("Calibration reference");
-                    ui.add_space(theme::space::SM);
+        theme::card(ui, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.muted_label("Calibration reference");
+                ui.add_space(theme::space::SM);
 
-                    // Source: where the clean window starts — Auto (20% in, usually
-                    // past the settling transient) or a Manual start.
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [theme::CAP_W, theme::CONTROL_H],
-                            egui::Label::new(egui::RichText::new("Source").color(theme::text_muted()).size(theme::text::BODY)).truncate(),
-                        );
-                        if let Some(i) = theme::segmented(ui, &["Auto", "Manual"], if auto { 0 } else { 1 }) {
-                            *bufs.calib_auto = i == 0;
-                            res.set = Some(settings(&bufs, enabled, metric));
-                        }
-                    });
-
-                    // Manual start (disabled under Auto), then the window length.
-                    let commit = ui.add_enabled_ui(enabled && !*bufs.calib_auto, |ui| {
-                        theme::tick_slider(ui, "Start", &mut *bufs.calib_start, 0.0..=(dur - 1.0).max(0.0), 1.0, " s")
-                    }).inner;
-                    if enabled && !*bufs.calib_auto && commit {
+                // Source: where the clean window starts — Auto (20% in, usually
+                // past the settling transient) or a Manual start.
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [theme::CAP_W, theme::CONTROL_H],
+                        egui::Label::new(egui::RichText::new("Source").color(theme::text_muted()).size(theme::text::BODY)).truncate(),
+                    );
+                    if let Some(i) = theme::segmented(ui, &["Auto", "Manual"], if auto { 0 } else { 1 }) {
+                        *bufs.calib_auto = i == 0;
                         res.set = Some(settings(&bufs, enabled, metric));
                     }
-                    let commit = theme::tick_slider(ui, "Length", &mut *bufs.calib_len, calib_min..=dur, 1.0, " s");
-                    if enabled && commit {
-                        res.set = Some(settings(&bufs, enabled, metric));
-                    }
-
-                    // Resolved window (mirrors AsrSpec::calib_range) so the user sees
-                    // the exact segment used, as a monospace readout.
-                    ui.add_space(theme::space::XS);
-                    let start = if *bufs.calib_auto { dur * 0.2 } else { *bufs.calib_start }.clamp(0.0, (dur - 1.0).max(0.0));
-                    let end = (start + *bufs.calib_len).min(dur).max((start + 1.0).min(dur));
-                    ui.mono_faint(format!("▸ {start:.0}s–{end:.0}s  ·  {:.0}s window", end - start));
                 });
+
+                // Manual start (disabled under Auto), then the window length.
+                let commit = ui.add_enabled_ui(enabled && !*bufs.calib_auto, |ui| {
+                    theme::tick_slider(ui, "Start", &mut *bufs.calib_start, 0.0..=(dur - 1.0).max(0.0), 1.0, " s")
+                }).inner;
+                if enabled && !*bufs.calib_auto && commit {
+                    res.set = Some(settings(&bufs, enabled, metric));
+                }
+                let commit = theme::tick_slider(ui, "Length", &mut *bufs.calib_len, calib_min..=dur, 1.0, " s");
+                if enabled && commit {
+                    res.set = Some(settings(&bufs, enabled, metric));
+                }
+
+                // Resolved window (mirrors AsrSpec::calib_range) so the user sees
+                // the exact segment used, as a monospace readout.
+                ui.add_space(theme::space::XS);
+                let start = if *bufs.calib_auto { dur * 0.2 } else { *bufs.calib_start }.clamp(0.0, (dur - 1.0).max(0.0));
+                let end = (start + *bufs.calib_len).min(dur).max((start + 1.0).min(dur));
+                ui.mono_faint(format!("▸ {start:.0}s–{end:.0}s  ·  {:.0}s window", end - start));
             });
+        });
         ui.add_space(theme::space::MD);
 
         // ── Overlay state + legend ─────────────────────────────────────────────────

@@ -9,7 +9,8 @@
 //! - Tangent space map at `M`: `s = upper_√2(log(M^(−1/2) Σ M^(−1/2)))`
 //!   satisfying `‖s‖₂ = δ_R(Σ, M)` identically.
 
-use super::eigen::{jacobi_eigen, mat_exp_sym, mat_inv_sqrt_sym, mat_log_sym, mat_sqrt_sym};
+use rayon::prelude::*;
+use super::eigen::{jacobi_eigen, mat_exp_sym, mat_inv_sqrt_sym, mat_log_sym, mat_sqrt_sym, reconstruct_sym};
 use super::Matrix;
 
 /// Unbiased sample covariance `(1 / (T − 1)) · X_c X_cᵀ` for `C` channels of
@@ -124,7 +125,17 @@ pub fn riemann_distance(a: &Matrix, b: &Matrix) -> Option<f64> {
         return None;
     }
     let a_isq = mat_inv_sqrt_sym(a, 1e-15)?;
-    let mut m = a_isq.matmul(b).matmul(&a_isq);
+    riemann_distance_prewhitened(b, &a_isq)
+}
+
+/// AIRM geodesic distance using a precomputed `a_inv_sqrt = A^(−1/2)`:
+/// `δ_R(A, B) = ‖log(A^(−1/2) B A^(−1/2))‖_F`.  Saves an eigendecomposition when
+/// scoring many trials against fixed class prototypes.
+pub fn riemann_distance_prewhitened(b: &Matrix, a_inv_sqrt: &Matrix) -> Option<f64> {
+    if !a_inv_sqrt.is_square() || a_inv_sqrt.rows != b.rows || a_inv_sqrt.cols != b.cols || a_inv_sqrt.is_empty() {
+        return None;
+    }
+    let mut m = a_inv_sqrt.matmul(b).matmul(a_inv_sqrt);
     m.symmetrize();
     let (evals, _) = jacobi_eigen(&m);
     if evals.iter().any(|&x| !x.is_finite() || x <= 0.0) {
@@ -180,15 +191,39 @@ pub fn karcher_mean(
 
     let mut prev_crit = f64::INFINITY;
     for _ in 0..max_iter.max(1) {
-        let m_sq  = mat_sqrt_sym(&mean);
-        let m_isq = mat_inv_sqrt_sym(&mean, 1e-15)?;
+        // Compute M^(1/2) and M^(−1/2) from a single eigendecomposition of `mean`.
+        let (evals, v) = jacobi_eigen(&mean);
+        let dmax = evals.iter().copied().fold(0.0f64, f64::max);
+        if !dmax.is_finite() || dmax <= 0.0 {
+            return None;
+        }
+        let cutoff = dmax * 1e-15;
+        let mut sq_w  = Vec::with_capacity(n);
+        let mut isq_w = Vec::with_capacity(n);
+        for &e in &evals {
+            if !e.is_finite() || e <= cutoff {
+                return None;
+            }
+            let s = e.sqrt();
+            sq_w.push(s);
+            isq_w.push(1.0 / s);
+        }
+        let m_sq  = reconstruct_sym(&v, &sq_w, n);
+        let m_isq = reconstruct_sym(&v, &isq_w, n);
+
+        // Evaluate per-trial whitened matrix logs in parallel.
+        let logs: Option<Vec<(f64, Matrix)>> = mats.par_iter().zip(&w)
+            .filter(|&(_, &wk)| wk != 0.0)
+            .map(|(mat, &wk)| {
+                let mut whitened = m_isq.matmul(mat).matmul(&m_isq);
+                whitened.symmetrize();
+                mat_log_sym(&whitened).map(|lw| (wk, lw))
+            })
+            .collect();
+        let logs = logs?;
 
         let mut j = Matrix::zeros(n, n);
-        for (mat, &wk) in mats.iter().zip(&w) {
-            if wk == 0.0 { continue; }
-            let mut whitened = m_isq.matmul(mat).matmul(&m_isq);
-            whitened.symmetrize();
-            let log_w = mat_log_sym(&whitened)?;
+        for (wk, log_w) in &logs {
             for (dst, &src) in j.data.iter_mut().zip(&log_w.data) {
                 *dst += wk * src;
             }
@@ -220,7 +255,17 @@ pub fn tangent_space_log(cov: &Matrix, ref_mean: &Matrix) -> Option<Vec<f64>> {
         return None;
     }
     let m_isq = mat_inv_sqrt_sym(ref_mean, 1e-15)?;
-    let mut whitened = m_isq.matmul(cov).matmul(&m_isq);
+    tangent_space_log_prewhitened(cov, &m_isq)
+}
+
+/// Tangent space projection using a precomputed `ref_inv_sqrt = ref_mean^(−1/2)`.
+/// Identical to [`tangent_space_log`] without repeating the reference eigendecomposition.
+pub fn tangent_space_log_prewhitened(cov: &Matrix, ref_inv_sqrt: &Matrix) -> Option<Vec<f64>> {
+    let n = ref_inv_sqrt.rows;
+    if !ref_inv_sqrt.is_square() || cov.rows != n || cov.cols != n || n == 0 {
+        return None;
+    }
+    let mut whitened = ref_inv_sqrt.matmul(cov).matmul(ref_inv_sqrt);
     whitened.symmetrize();
     let s = mat_log_sym(&whitened)?;
 

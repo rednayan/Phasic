@@ -10,7 +10,7 @@
 use eframe::egui;
 use egui_phosphor::regular as icon;
 use crate::io::xdf::header::{StreamId, StreamInfo};
-use crate::ui::theme;
+use crate::ui::theme::{self, UiExt};
 
 /// What the picker decided this frame.
 pub(crate) struct XdfPickResult {
@@ -79,8 +79,8 @@ pub(crate) fn show(
                     1 => "Open 1 stream".to_string(),
                     n => format!("Open {n} streams"),
                 };
-                if ui.add_enabled(n > 0, egui::Button::new(egui::RichText::new(label).strong()))
-                    .clicked()
+                if ui.add_enabled_ui(n > 0, |ui| ui.primary_button(label))
+                    .inner.clicked()
                 {
                     open = streams.iter().filter(|s| s.is_signal() && picked.contains(&s.id))
                         .map(|s| s.id).collect();

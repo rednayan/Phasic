@@ -26,16 +26,24 @@ type Mat = Vec<Vec<f64>>;
 #[derive(Clone, Copy, PartialEq)]
 pub struct IcaOpts {
     /// Maximum fixed-point iterations before giving up on convergence.
-    pub max_iter: usize,
+    pub max_iter:     usize,
     /// Convergence tolerance on the per-component direction change.
-    pub tol:      f64,
+    pub tol:          f64,
     /// Seed for the deterministic initial unmixing.
-    pub seed:     u64,
+    pub seed:         u64,
+    /// Optional PCA dimensionality cap (`m <= n`).  `None` keeps all `n`
+    /// components; `Some(m)` fits FastICA in the top-`m` principal subspace
+    /// (standard MNE/EEGLAB practice for 64–256 ch EEG — fast and robust to
+    /// rank deficiency from CAR/interpolation).
+    pub n_components: Option<usize>,
 }
 
 impl Default for IcaOpts {
     fn default() -> Self {
-        IcaOpts { max_iter: 200, tol: 1e-6, seed: 0x1234_5678_9abc_def0 }
+        // Standard EEG FastICA stopping tolerance (1e-4) and iteration cap (120)
+        // — matches MNE/EEGLAB defaults and avoids burning extra iterations on
+        // noisy high-channel recordings.
+        IcaOpts { max_iter: 120, tol: 1e-4, seed: 0x1234_5678_9abc_def0, n_components: None }
     }
 }
 
@@ -78,41 +86,55 @@ pub fn fit(data: &[Vec<f64>], opts: IcaOpts) -> Option<Fit> {
     let mut cov = cov;
     for i in 0..n { for j in 0..i { cov[i][j] = cov[j][i]; } }
 
-    // ── Whiten: C = V·diag(d)·Vᵀ ⇒ sphering K, row i = vᵢ / √dᵢ. ──────────────
+    // ── Whiten in top-m PCA subspace: C = V·diag(d)·Vᵀ ⇒ K (m×n). ────────────
     let (d, v) = jacobi_eigen(&cov);
-    // Guard non-positive eigenvalues (rank deficiency): clamp to a small floor
-    // relative to the largest so √d⁻¹ can't blow up.
     let dmax = d.iter().cloned().fold(0.0f64, f64::max);
     if dmax <= 0.0 { return None; }
     let floor = dmax * 1e-12;
-    let k: Mat = (0..n).map(|i| {
-        let inv_sqrt = 1.0 / d[i].max(floor).sqrt();
-        (0..n).map(|j| v[j][i] * inv_sqrt).collect() // vᵢ[j] = V[j][i]
+
+    // Sort eigenpairs descending so keeping the top `m` captures maximum variance
+    // and naturally drops zero/rank-deficient directions (e.g. CAR reference).
+    let mut eig_order: Vec<usize> = (0..n).collect();
+    eig_order.sort_by(|&a, &b| d[b].total_cmp(&d[a]));
+    let m = opts.n_components.map_or(n, |cap| cap.clamp(2, n));
+    let kept: Vec<usize> = eig_order.into_iter().take(m).collect();
+
+    let k: Mat = kept.iter().map(|&ei| {
+        let inv_sqrt = 1.0 / d[ei].max(floor).sqrt();
+        (0..n).map(|j| v[j][ei] * inv_sqrt).collect()
     }).collect();
 
-    // Z = K·Xc  (whitened: rows unit-variance, uncorrelated), n×T.
-    let z: Mat = (0..n).into_par_iter().map(|i| {
-        (0..t).map(|col| (0..n).map(|j| k[i][j] * xc[j][col]).sum()).collect()
-    }).collect();
+    // Zᵀ = (K·Xc)ᵀ stored flat and time-major (`z_t[col * m + i]`), so each
+    // sample's m-component vector is contiguous in L1 cache during FastICA.
+    let mut z_t = vec![0.0f64; t * m];
+    z_t.par_chunks_mut(m).enumerate().for_each(|(col, out)| {
+        for i in 0..m {
+            let ki = &k[i];
+            let mut s = 0.0;
+            for j in 0..n { s += ki[j] * xc[j][col]; }
+            out[i] = s;
+        }
+    });
 
-    // ── Symmetric FastICA on the whitened data. ──────────────────────────────
-    let mut w = random_orthogonal(n, opts.seed);
+    // ── Symmetric FastICA on the m-dimensional whitened subspace. ────────────
+    let mut w = random_orthogonal(m, opts.seed);
     let mut converged = false;
     for _ in 0..opts.max_iter {
         // One fixed-point update of every component, in parallel:
         //   wᵢ⁺ = E[z·g(wᵢᵀz)] − E[g′(wᵢᵀz)]·wᵢ,  g = tanh.
-        let w_new: Mat = (0..n).into_par_iter().map(|i| {
+        let w_new: Mat = (0..m).into_par_iter().map(|i| {
             let wi = &w[i];
-            let mut acc = vec![0.0; n];
+            let mut acc = vec![0.0; m];
             let mut gp_sum = 0.0;
-            for col in 0..t {
-                let y: f64 = (0..n).map(|j| wi[j] * z[j][col]).sum();
+            for row in z_t.chunks_exact(m) {
+                let mut y = 0.0;
+                for j in 0..m { y += wi[j] * row[j]; }
                 let g = y.tanh();
                 gp_sum += 1.0 - g * g;        // g′(y) = 1 − tanh²(y)
-                for j in 0..n { acc[j] += z[j][col] * g; }
+                for j in 0..m { acc[j] += row[j] * g; }
             }
             let gp_mean = gp_sum * inv_t;
-            (0..n).map(|j| acc[j] * inv_t - gp_mean * wi[j]).collect()
+            (0..m).map(|j| acc[j] * inv_t - gp_mean * wi[j]).collect()
         }).collect();
 
         // Symmetric decorrelation: W ← (W·Wᵀ)^(−1/2)·W (keeps rows orthonormal
@@ -121,7 +143,7 @@ pub fn fit(data: &[Vec<f64>], opts: IcaOpts) -> Option<Fit> {
 
         // Convergence: every component direction is (nearly) unchanged, up to
         // sign — max |1 − |⟨wᵢ_new, wᵢ_old⟩|| below tolerance.
-        let delta = (0..n).map(|i| {
+        let delta = (0..m).map(|i| {
             let dot: f64 = w_dec[i].iter().zip(&w[i]).map(|(&a, &b)| a * b).sum();
             (1.0 - dot.abs()).abs()
         }).fold(0.0f64, f64::max);
@@ -130,9 +152,17 @@ pub fn fit(data: &[Vec<f64>], opts: IcaOpts) -> Option<Fit> {
     }
     let _ = converged; // non-convergence still yields a usable (if rougher) fit.
 
-    // ── Fold whitening back in: U = W·K, A = U⁻¹. ─────────────────────────────
-    let unmixing = matmul(&w, &k);
-    let mixing = mat_inverse(&unmixing)?;
+    // ── Fold whitening back in: U = W·K (m×n), A = V_m·diag(√d_m)·Wᵀ (n×m). ──
+    // Analytical pseudo-inverse avoids dense matrix inversion and stays exact
+    // even for rectangular PCA-reduced or CAR rank-deficient models (`U·A = I_m`).
+    let unmixing: Mat = (0..m).map(|i| {
+        (0..n).map(|j| (0..m).map(|r| w[i][r] * k[r][j]).sum()).collect()
+    }).collect();
+    let mixing: Mat = (0..n).map(|ch| {
+        (0..m).map(|comp| {
+            (0..m).map(|r| v[ch][kept[r]] * d[kept[r]].max(floor).sqrt() * w[comp][r]).sum()
+        }).collect()
+    }).collect();
     // Reject a non-finite decomposition (a near-singular whitening/inverse on
     // rank-deficient input — e.g. a CAR-referenced or ASR-cleaned signal — can
     // yield NaN/Inf).  Bailing here lets the caller report "couldn't decompose"
@@ -195,6 +225,7 @@ fn jacobi_eigen(a_in: &[Vec<f64>]) -> (Vec<f64>, Mat) {
 }
 
 /// Inverse of a small `n×n` matrix via partial-pivoting LU in [`crate::linalg`].
+#[cfg(test)]
 fn mat_inverse(m: &[Vec<f64>]) -> Option<Mat> {
     crate::linalg::Matrix::from_rows(m).inverse().map(|inv| inv.to_rows())
 }

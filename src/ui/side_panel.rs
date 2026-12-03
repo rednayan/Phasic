@@ -143,8 +143,8 @@ pub struct SidePanelResult {
     pub toggle_processing: Option<ProcessingTool>,
 }
 
-const HEADER_H: f32 = 24.0;
-const ROW_H:    f32 = 24.0;
+const HEADER_H: f32 = 26.0;
+const ROW_H:    f32 = 26.0;
 
 pub fn show(
     ctx:      &egui::Context,
@@ -156,7 +156,7 @@ pub fn show(
 
     egui::SidePanel::left("inspector")
         .resizable(true)
-        .default_width(220.0)
+        .default_width(248.0)
         .min_width(160.0)
         .max_width(440.0)
         .show(ctx, |ui| {
@@ -165,7 +165,9 @@ pub fn show(
             // to it, so a long file/dataset name (or a width mismatch across the
             // stacked sections) would leave the surplus showing the black window
             // backdrop.  Mirrors the right tools panel's fix.
-            ui.set_min_width(ui.max_rect().width());
+            let panel_w = ui.max_rect().width();
+            ui.set_min_width(panel_w);
+            ui.set_max_width(panel_w);
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::panel());
 
             // Datasets — only when at least one is registered.  Sits above Files.
@@ -183,7 +185,9 @@ pub fn show(
                     .show_inside(ui, |ui| {
                         toggle = section_header(ui, "DATASETS", open);
                         if open {
-                            datasets_body(ui, data, &mut res);
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(theme::space::MD, 0.0))
+                                .show(ui, |ui| datasets_body(ui, data, &mut res));
                         }
                     });
                 if toggle { sections.datasets = !sections.datasets; }
@@ -203,7 +207,9 @@ pub fn show(
                 .show_inside(ui, |ui| {
                     toggle_files = section_header(ui, "FILES", files_open);
                     if files_open {
-                        files_body(ui, data, &mut res);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(theme::space::MD, 0.0))
+                            .show(ui, |ui| files_body(ui, data, &mut res));
                     }
                 });
             if toggle_files { sections.files = !sections.files; }
@@ -212,17 +218,19 @@ pub fn show(
             // Hidden entirely when no file is focused (nothing to process).
             if !data.processing.is_empty() {
                 let open = sections.processing;
-                let rows_h = data.processing.len() as f32 * ROW_H;
+                let rows_h = data.processing.len() as f32 * (ROW_H + theme::space::XS) + theme::space::SM;
                 let panel = egui::TopBottomPanel::top("sec_processing")
                     .resizable(false)
-                    .exact_height(if open { HEADER_H + rows_h + theme::space::SM } else { HEADER_H });
+                    .exact_height(if open { HEADER_H + rows_h + theme::space::GAP } else { HEADER_H });
                 let mut toggle = false;
                 panel
                     .frame(egui::Frame::none())
                     .show_inside(ui, |ui| {
                         toggle = section_header(ui, "PROCESSING", open);
                         if open {
-                            processing_body(ui, data, &mut res);
+                            egui::Frame::none()
+                                .inner_margin(egui::Margin::symmetric(theme::space::MD, 0.0))
+                                .show(ui, |ui| processing_body(ui, data, &mut res));
                         }
                     });
                 if toggle { sections.processing = !sections.processing; }
@@ -236,7 +244,9 @@ pub fn show(
                 .show_inside(ui, |ui| {
                     toggle_ch = section_header(ui, "CHANNELS", ch_open);
                     if ch_open {
-                        channels_body(ui, data, bufs.ch_name, bufs.ch_focus, &mut res);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(theme::space::MD, 0.0))
+                            .show(ui, |ui| channels_body(ui, data, bufs.ch_name, bufs.ch_focus, &mut res));
                     }
                 });
             if toggle_ch { sections.channels = !sections.channels; }
@@ -256,7 +266,7 @@ fn section_header(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     );
     let color = if resp.hovered() { theme::text_primary() } else { theme::text_muted() };
     ui.painter().text(
-        egui::pos2(rect.left() + theme::space::SM, rect.center().y),
+        egui::pos2(rect.left() + theme::space::MD, rect.center().y),
         egui::Align2::LEFT_CENTER,
         format!("{caret}  {title}"),
         egui::FontId::proportional(theme::text::SMALL),
@@ -386,13 +396,25 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (i, f) in data.files.iter().enumerate() {
-            ui.horizontal(|ui| {
-                // Two trailing icon buttons: open-in-new-pane and close.
-                let btns_w = 44.0;
-                if f.loading {
-                    super::loading::Busy::new("Loading").inline(ui, 12.0, false);
+            // Place the trailing icon buttons first (right-to-left) so the name
+            // cell takes the exact remaining width with zero magic pixel guesses
+            // — otherwise larger fonts make the row overflow and push the whole
+            // SidePanel wider frame after frame.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), ROW_H),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text("Close file").clicked() {
+                    res.file_close = Some(i);
                 }
-                let name_w = (ui.available_width() - btns_w).max(10.0);
+                if ui.add(egui::Button::new(icon::COLUMNS_PLUS_RIGHT).frame(false))
+                    .on_hover_text("Open in a new pane")
+                    .clicked()
+                {
+                    res.file_new_pane = Some(i);
+                }
+                let name_w = ui.available_width().max(10.0);
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(name_w, ROW_H), egui::Sense::click(),
                 );
@@ -404,19 +426,20 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                 }
                 let mut x = rect.left() + 6.0;
                 let cy = rect.center().y;
+                if f.loading {
+                    let spinner_rect = egui::Rect::from_center_size(
+                        egui::pos2(x + 6.0, cy), egui::vec2(12.0, 12.0),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(spinner_rect), |ui| {
+                        super::loading::Busy::new("Loading").inline(ui, 12.0, false);
+                    });
+                    x += 16.0;
+                }
                 if f.dirty {
                     ui.painter().circle_filled(egui::pos2(x + 3.0, cy), 3.5, theme::accent());
                     x += 12.0;
                 }
                 // Format tag, right-aligned and faint, like the dataset browser's rows.
-                //
-                // Shown verbatim ("XDF", "LIVE") rather than as a dotted extension: this is the
-                // *source's* format, not the filename's, and a live stream is not a `.live`
-                // file. The two genuinely differ — a stopped session is an XDF named after the
-                // stream, and an EDF is read by the BDF reader but is still an EDF.
-                //
-                // Painted before the name so its width is known: the name then clips against
-                // it, running out *under* the tag rather than over it.
                 let tag_w = if f.format.is_empty() { 0.0 } else {
                     let galley = ui.painter().layout_no_wrap(
                         f.format.to_string(),
@@ -430,8 +453,6 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                     w + 12.0
                 };
                 let color = if f.failed { theme::error() } else { theme::text_primary() };
-                // `max(x)` because a narrow sidebar can leave less room than the tag needs, and
-                // an inverted rect clips the name away entirely rather than merely truncating.
                 let clip = egui::Rect::from_min_max(
                     egui::pos2(x, rect.top()),
                     egui::pos2((rect.right() - tag_w).max(x), rect.bottom()),
@@ -442,20 +463,10 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                 );
                 let resp = resp.on_hover_text(f.name);
                 if resp.clicked() { res.file_activate = Some(i); }
-
-                if ui.add(egui::Button::new(icon::COLUMNS_PLUS_RIGHT).frame(false))
-                    .on_hover_text("Open in a new pane")
-                    .clicked()
-                {
-                    res.file_new_pane = Some(i);
-                }
-                if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text("Close file").clicked() {
-                    res.file_close = Some(i);
-                }
             });
             if i == data.active_file && !f.meta.is_empty() {
                 let (mrect, mresp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 16.0),
+                    egui::vec2(ui.available_width(), 18.0),
                     egui::Sense::hover(),
                 );
                 let clip = egui::Rect::from_min_max(
@@ -479,6 +490,7 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
 /// summary on the right (accent when the feature is applied), each opening its
 /// editor dialog on click.
 fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
+    ui.spacing_mut().item_spacing.y = theme::space::XS;
     ui.add_space(theme::space::XS);
     let body_font = egui::FontId::proportional(theme::text::BODY);
     let small_font = egui::FontId::proportional(theme::text::SMALL);
@@ -570,26 +582,30 @@ fn channels_body(
     let filter_id = ui.id().with("side_panel_ch_filter");
     let mut query: String = ui.ctx().data(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
     let mut query_changed = false;
-    ui.horizontal(|ui| {
-        let clear_w = if query.is_empty() { 0.0 } else { 22.0 };
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut query)
-                .hint_text(format!("{} Filter channels…", icon::MAGNIFYING_GLASS))
-                .desired_width((ui.available_width() - clear_w - 10.0).max(40.0)),
-        );
-        if resp.changed() {
-            query_changed = true;
-        }
-        if !query.is_empty()
-            && ui
-                .add(egui::Button::new(icon::X).frame(false))
-                .on_hover_text("Clear filter")
-                .clicked()
-        {
-            query.clear();
-            query_changed = true;
-        }
-    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::CONTROL_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = theme::space::SM;
+            if !query.is_empty()
+                && ui
+                    .add(egui::Button::new(icon::X).frame(false))
+                    .on_hover_text("Clear filter")
+                    .clicked()
+            {
+                query.clear();
+                query_changed = true;
+            }
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text(format!("{} Filter channels…", icon::MAGNIFYING_GLASS))
+                    .desired_width(ui.available_width().max(40.0)),
+            );
+            if resp.changed() {
+                query_changed = true;
+            }
+        },
+    );
     if query_changed {
         ui.ctx().data_mut(|d| d.insert_temp(filter_id, query.clone()));
     }

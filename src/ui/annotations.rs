@@ -43,8 +43,8 @@ pub struct AnnotationsResult {
 }
 
 // Column widths for the marker table (label takes the remainder).
-const TIME_W: f32 = 76.0;
-const DUR_W:  f32 = 60.0;
+const TIME_W: f32 = 82.0;
+const DUR_W:  f32 = 64.0;
 
 /// Render the annotations section into `ui`.
 pub fn body(
@@ -119,50 +119,16 @@ pub fn body(
                 ui.add_space(theme::space::XS);
                 let mut changed = false;
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
                     let all_active = class_filter.is_none();
-                    if ui
-                        .selectable_label(all_active, egui::RichText::new(format!("All ({})", rows.len())).small())
-                        .clicked()
-                    {
+                    if theme::chip_toggle(ui, &format!("All ({})", rows.len()), all_active, None).clicked() {
                         class_filter = None;
                         changed = true;
                     }
                     for (cls_idx, &(lbl, count)) in class_counts.iter().enumerate() {
                         let col = theme::categorical(cls_idx);
                         let active = class_filter.as_deref() == Some(lbl);
-                        let txt = format!("{lbl} ({count})");
-                        let font = egui::FontId::proportional(theme::text::SMALL);
-                        let galley = ui.painter().layout_no_wrap(
-                            txt,
-                            font,
-                            if active { theme::text_primary() } else { theme::text_muted() },
-                        );
-                        let pad = egui::vec2(6.0, 3.0);
-                        let dot_space = 11.0;
-                        let size = egui::vec2(
-                            galley.size().x + dot_space + pad.x * 2.0,
-                            (galley.size().y + pad.y * 2.0).max(20.0),
-                        );
-                        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if active {
-                            ui.painter().rect_filled(rect, theme::RADIUS_SM, theme::accent_weak());
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(rect, theme::RADIUS_SM, theme::control_hover());
-                        }
-                        let cy = rect.center().y;
-                        ui.painter().circle_filled(
-                            egui::pos2(rect.left() + pad.x + 3.2, cy),
-                            3.2,
-                            col,
-                        );
-                        ui.painter().galley(
-                            egui::pos2(rect.left() + pad.x + dot_space, cy - galley.size().y * 0.5),
-                            galley,
-                            if active { theme::text_primary() } else { theme::text_muted() },
-                        );
-                        if resp.clicked() {
+                        if theme::chip_toggle(ui, &format!("{lbl} ({count})"), active, Some(col)).clicked() {
                             class_filter = if active { None } else { Some(lbl.to_string()) };
                             changed = true;
                         }
@@ -293,21 +259,26 @@ fn editor(ui: &mut egui::Ui, row: &AnnRow<'_>, bufs: EditBuffers<'_>, res: &mut 
         }
     });
 
-    ui.horizontal(|ui| {
-        ui.muted_label("Label");
-        let resp = ui.add(egui::TextEdit::singleline(bufs.label).desired_width(200.0));
-        // Commit on focus loss (Enter also drops focus) — one undo step per edit.
-        if resp.lost_focus() {
-            res.set_text = Some((row.id, bufs.label.clone()));
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::CONTROL_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
             if ui
                 .button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::error()))
                 .clicked()
             {
                 res.delete = Some(row.id);
             }
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.muted_label("Label");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(bufs.label).desired_width(ui.available_width().max(60.0)),
+                );
+                // Commit on focus loss (Enter also drops focus) — one undo step per edit.
+                if resp.lost_focus() {
+                    res.set_text = Some((row.id, bufs.label.clone()));
+                }
+            });
+        },
+    );
 }

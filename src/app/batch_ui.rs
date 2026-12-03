@@ -30,6 +30,15 @@ impl App {
                     let name = self.recipe.name.clone();
                     self.recipe = crate::recipe::Recipe::from_edits(&doc.edits);
                     self.recipe.name = name;      // an extract keeps the current name
+                    let active = self.recipe.active_stage_count();
+                    let msg = if active == 0 {
+                        "Extracted recipe (no active stages on current file)".to_string()
+                    } else if active == 1 {
+                        "Extracted recipe (1 active stage)".to_string()
+                    } else {
+                        format!("Extracted recipe ({active} active stages)")
+                    };
+                    self.notice = Some((msg, std::time::Instant::now()));
                     self.invalidate_recipe_panes();
                 }
             }
@@ -42,6 +51,17 @@ impl App {
                 // Bad channels can't be resolved without the file's data — defer to
                 // the background detector (applied in `poll_background`).
                 self.pending_badchan_apply = recipe.wants_auto_badchan().then_some(doc_id);
+                let active = recipe.active_stage_count();
+                let msg = if recipe.wants_auto_badchan() {
+                    format!("Applied “{}” (detecting bad channels…)", recipe.name)
+                } else if active == 0 {
+                    format!("Applied “{}” (cleared processing stages)", recipe.name)
+                } else if active == 1 {
+                    format!("Applied “{}” (1 active stage)", recipe.name)
+                } else {
+                    format!("Applied “{}” ({active} active stages)", recipe.name)
+                };
+                self.notice = Some((msg, std::time::Instant::now()));
             }
             RecipeMeta::Save => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -153,9 +173,11 @@ impl App {
     /// The "Run recipe on dataset" modal: a config phase (pick pipeline name +
     /// output layout, Run) then a running/done phase (progress + per-file status).
     pub(super) fn show_batch_window(&mut self, ctx: &egui::Context) {
-        use crate::ui::theme;
+        use crate::ui::theme::{self, UiExt};
+        use egui_phosphor::regular as icon;
         let ok_color = egui::Color32::from_rgb(70, 170, 100);
         let recipe_name = self.recipe.name.clone();
+        let active_stages = self.recipe.active_stage_count();
         let mut open = true;
         let (mut run, mut load, mut pick_folder, mut close) = (false, false, false, false);
         if let Some(batch) = self.batch.as_mut() {
@@ -165,26 +187,34 @@ impl App {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.set_min_width(380.0);
+                    ui.set_min_width(400.0);
+                    ui.spacing_mut().item_spacing.y = theme::space::SM;
                     ui.label(egui::RichText::new(&batch.dataset_name).strong());
                     ui.separator();
                     match &batch.job {
                         None => {
                             ui.horizontal(|ui| {
-                                ui.label("Recipe:");
+                                ui.spacing_mut().item_spacing.x = theme::space::GAP;
+                                ui.muted_label("Recipe");
                                 ui.label(egui::RichText::new(&recipe_name).italics());
+                                let st_col = if active_stages > 0 { theme::accent_active() } else { theme::text_muted() };
+                                let _ = theme::chip_kv(ui, "Active", theme::text_muted(), &format!("{active_stages}/6"), st_col);
                                 if ui.button("Load…").on_hover_text("Load a recipe .json to run").clicked() {
                                     load = true;
                                 }
                             });
                             ui.horizontal(|ui| {
-                                ui.label("Pipeline name:");
+                                ui.muted_label("Pipeline name");
                                 ui.text_edit_singleline(&mut batch.pipeline_buf);
                             });
-                            ui.add_space(theme::space::SM);
-                            ui.label("Output");
-                            ui.radio_value(&mut batch.derivatives, true, "BIDS derivatives tree");
-                            ui.radio_value(&mut batch.derivatives, false, "Flat folder");
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal(|ui| {
+                                ui.muted_label("Output");
+                                let cur = if batch.derivatives { 0 } else { 1 };
+                                if let Some(i) = theme::segmented(ui, &["BIDS derivatives", "Flat folder"], cur) {
+                                    batch.derivatives = i == 0;
+                                }
+                            });
                             if !batch.derivatives {
                                 ui.horizontal(|ui| {
                                     if ui.button("Choose folder…").clicked() { pick_folder = true; }
@@ -200,12 +230,18 @@ impl App {
                                 batch.flat_dir.as_ref().map(|p| p.display().to_string())
                                     .unwrap_or_else(|| "(choose a folder)".into())
                             };
-                            ui.add_space(theme::space::XS);
-                            ui.label(egui::RichText::new(preview).small().color(theme::text_muted()));
-                            ui.add_space(theme::space::MD);
-                            ui.horizontal(|ui| {
+                            theme::card(ui, |ui| {
+                                ui.label(egui::RichText::new(preview).small().color(theme::text_muted()));
+                            });
+                            ui.add_space(theme::space::SM);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::MD;
                                 let ready = batch.derivatives || batch.flat_dir.is_some();
-                                if ui.add_enabled(ready, egui::Button::new("Run")).clicked() { run = true; }
+                                ui.add_enabled_ui(ready, |ui| {
+                                    if ui.primary_button(format!("{}  Run batch", icon::PLAY)).clicked() {
+                                        run = true;
+                                    }
+                                });
                                 if ui.button("Cancel").clicked() { close = true; }
                             });
                         }
@@ -214,14 +250,14 @@ impl App {
                             ui.add_space(theme::space::XS);
                             ui.label(format!("{done} / {} processed", job.total));
                             let frac = if job.total == 0 { 0.0 } else { done as f32 / job.total as f32 };
-                            ui.add(egui::ProgressBar::new(frac).desired_width(360.0));
+                            ui.add(egui::ProgressBar::new(frac).desired_width(380.0));
                             ui.add_space(theme::space::XS);
                             egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, false]).show(ui, |ui| {
                                 for s in &job.statuses {
                                     ui.horizontal(|ui| {
                                         match &s.result {
-                                            Ok(_)  => ui.colored_label(ok_color, "✓"),
-                                            Err(_) => ui.colored_label(theme::error(), "✗"),
+                                            Ok(_)  => ui.colored_label(ok_color, icon::CHECK),
+                                            Err(_) => ui.colored_label(theme::error(), icon::X),
                                         };
                                         ui.label(egui::RichText::new(&s.name).small());
                                     });

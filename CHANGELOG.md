@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Configurable plot channel density (all channels by default):** Every plot view (offline files, live LSL streams, Live Replay, and XDF sessions) now opens showing all available channels up to `64`, with an `8 / 16 / 32 / All` (`64 ch` max) density picker in both the floating plot overlay and the live control bar, adaptive compact row typography/separators/GPU trace stroke width, click-to-jump vertical scrollbar, `Alt+scroll` / gutter wheel scrolling, `PageUp`/`PageDown` paging, and `Shift+click` full-page stepping.
+- **Pre-export confirmation modal & batch polish:** Clicking **Export** now opens a centered **Export recording** dialog with a `BDF (24-bit) | XDF (f32) | BrainVision` selector, framed pipeline summary card, inline `Concatenate | 1 file each` crop switch, and completion toast; **Export prep** and **Crop regions** include direct **Export…** actions and upsampling warnings.
+- **Recipe presets & clean routing:** Added four 1-click recipe templates (**Standard EEG**, **Motor Imagery**, **P300 ERP**, **Clean & Export**), **Clear all stages**, an `Active N/6` pill, numbered stage headers, per-row card heights, and gutter-routed wrap wires.
+- **ICA PCA subspace & component selector:** Added PCA subspace capping (`15 / 20 / 30 / 40 / All`, defaulting to `20 (PCA)` on `> 15` ch recordings), variance-sorted component cards with `IC0` auto-selected, and a `0–60 Hz | Full` PSD toggle.
+- **Multi-channel ERP & `±SEM` bands:** Upgraded the ERP pane with a multi-channel selector, clickable scrollable right-hand legend, shaded `±SEM` confidence bands, `Epochs` summary pill, and parallel single-span raw epoch slicing.
+- **Real-time BCI Studio & Live Replay:** Added causal **Phase Tracker (ecHT)** with polar phase dial + trigger gating, **Riemannian Decoder** (`MDM`, `TSM + Shrinkage LDA`, `xDAWN + RG`, `EA` / `RPA`), **Live Replay** of offline files with a high-contrast seek bar, 1-click MI/P300 filter preset tips, and a 30-check real-human EEG conformance suite against MNE/SciPy/pyRiemann/specparam.
+- **Permanent UI layout & spacing system:** Standardized `docs/design/ui-layout-rules.md` and `src/ui/theme.rs` primitives (`pane_bar`, `bar_divider`, `segmented`, `pane_card`, `card`, `chip_toggle`, `chip_kv`, `chip_badge`, `drawer_body`) and bumped global typography across panes and drawers.
+
+### Changed
+
+- **LSL Connect Browser & Live Bar:** Grouped streams deterministically into **Signal streams** (auto-selecting a sole signal stream) and **Marker streams**, added **Connected** badges to active streams, tucked `enc/1` behind a collapsible **Security (enc/1)** disclosure, added a **Replay** shortcut in the empty state, labeled the toolbar **Replay** button, replaced hollow `○` live/record icons with filled red status dots, hid `Link` on single-stream sessions, and showed **Reset view** only when drifted.
+- **Inspector & Processing order:** Reordered Processing stages into true DSP execution order (**ASR clean → Bad channels → Montage → Filters → Export prep → Crop regions**), added channel & event search filters, and kept the **Channels** list visible when analysis panes are focused.
+
+### Fixed
+
+- **Analysis raw decoding:** Fixed hidden min/max `(envelope)` decimation in ERP, ICA, and BCI analysis decoders by sizing raw decode budgets properly; accelerated Riemannian `karcher_mean` and `cross_validate` with single-eigensolve + `rayon` parallelism.
+- **First-sweep X-axis ticks & toast placement:** Suppressed negative (`-3`, `-2`, `-1`) tick labels ahead of the write head on the initial oscilloscope sweep, and anchored transient notices near top-center below the toolbar so they never overlap the floating `PNG SVG` bar.
+- **Trailing-dot 10–20 labels & tofu glyphs:** Normalized BCI2000/PhysioNet trailing-dot labels (`Fc5.`/`Cz..`/`Oz..`) for CSD/interpolation/topomap/BCI, and replaced raw Unicode geometric symbols with Phosphor icons or vector shapes.
+
 ## [0.1.3] - 2026-11-30
 
 ### Added

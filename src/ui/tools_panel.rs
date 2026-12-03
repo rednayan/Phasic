@@ -168,8 +168,8 @@ pub struct PanelResult {
     pub ann:         annotations::AnnotationsResult,
 }
 
-const HEADER_H:  f32 = 24.0;
-const ROW_H:     f32 = 24.0;
+const HEADER_H:  f32 = 26.0;
+const ROW_H:     f32 = 26.0;
 /// Default height of an expanded, non-last section before the user resizes it.
 /// Sized to fit full tool drawers like ASR Cleaning (with calibration box + legend)
 /// without clipping.
@@ -236,18 +236,20 @@ pub fn show(
 
     egui::SidePanel::right("tools_panel")
         .resizable(true)
-        .default_width(360.0)
+        .default_width(380.0)
         .min_width(260.0)
         .max_width(560.0)
         .show(ctx, |ui| {
-            ui.set_min_width(ui.max_rect().width());
+            let panel_w = ui.max_rect().width();
+            ui.set_min_width(panel_w);
+            ui.set_max_width(panel_w);
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::panel());
 
             // Close bar: a trailing ✕ that hides the whole panel without
             // touching which sections are selected.
             egui::TopBottomPanel::top("ts_closebar")
                 .exact_height(HEADER_H)
-                .frame(egui::Frame::none())
+                .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(theme::space::PAD_X, 0.0)))
                 .show_inside(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(icon::X).frame(false))
@@ -431,8 +433,9 @@ fn section(
     let inner = |ui: &mut egui::Ui| {
         toggled = module_header(ui, glyph, title, open, status);
         if open {
-            ui.add_space(theme::space::SM);
-            body(ui);
+            theme::drawer_body(ui, |ui| {
+                body(ui);
+            });
         }
     };
 
@@ -492,9 +495,9 @@ fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, open: bool, status
     x += gw + GAP;
     p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, title, font_t, title_col);
 
-    // State LED, right-aligned.
+    // State LED, right-aligned to the drawer's PAD_X grid.
     if let Some(s) = status {
-        let c = egui::pos2(rect.right() - theme::space::MD - 3.0, cy);
+        let c = egui::pos2(rect.right() - theme::space::PAD_X - 3.0, cy);
         let col = s.color();
         if s != StageStatus::Off {
             p.circle_filled(c, 5.5, col.gamma_multiply(0.30));

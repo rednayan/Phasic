@@ -159,7 +159,7 @@ impl Pane {
             Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel, v.method)),
             Pane::Erp(v) => v.event.clone().map(|e|
                 DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline, v.autoreject)),
-            Pane::Ica(v) => Some(DataNeed::Ica(v.doc)),
+            Pane::Ica(v) => Some(DataNeed::Ica(v.doc, v.n_components)),
             Pane::Bci(v) if v.tab == BciTab::Decoder && v.selected_classes.len() >= 2 =>
                 Some(DataNeed::Bci(
                     v.doc, v.selected_classes.clone(), v.decoder, v.align, v.pre_s, v.post_s, v.n_folds,
@@ -199,7 +199,7 @@ pub(crate) enum DataNeed {
     Spectrum(DocId, crate::dsp::SpectrumMethod),
     Spectrogram(DocId, usize, super::SpectrogramMethod),
     Erp(DocId, String, f64, f64, Option<(f64, f64)>, bool),
-    Ica(DocId),
+    Ica(DocId, Option<usize>),
     Bci(DocId, Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
 }
 
@@ -328,10 +328,14 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // file's Nyquist to bound the filter fields.  Step edits mutate the
             // shared recipe here; meta actions bubble up via `recipe_meta`.
             Pane::Recipe(view) => {
-                let nyq = self.documents.iter().find(|d| d.id == view.doc)
+                let doc = self.documents.iter().find(|d| d.id == view.doc);
+                let nyq = doc
                     .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
                     .unwrap_or(256.0);
-                render_recipe(ui, view, self.recipe, nyq, self.recipe_meta)
+                let mains = doc
+                    .and_then(|d| d.info.as_ref().and_then(|i| i.power_line_hz))
+                    .unwrap_or(50.0);
+                render_recipe(ui, view, self.recipe, nyq, mains, self.recipe_meta)
             }
             // Running a model attaches its predictions to the document, so this pane needs
             // mutable access (like the plot and ICA).
@@ -404,8 +408,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
 /// scalp map with contours + electrode selection.  Returns whether the map body
 /// was clicked (so the tile focuses).
 fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>) -> bool {
-    // ── Control bar: scalar mode, and the band when in band-power mode ─────────
-    ui.horizontal(|ui| {
+    // ── Control bar: scalar mode, band/scope, and 2D/3D segmented switch ──────
+    theme::pane_bar_wrapped(ui, |ui| {
         ui.label(egui::RichText::new("Show").small().color(theme::text_muted()));
         egui::ComboBox::from_id_salt(ui.id().with("topo_mode"))
             .selected_text(view.scalar.label())
@@ -435,6 +439,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
                         SpectrumScope::CurrentView.label());
                 });
         } else if let Some(inp) = input {
+            theme::bar_divider(ui);
             let hint = if doc.is_live() {
                 format!("t = {:.2} s · live", inp.time)
             } else {
@@ -442,11 +447,11 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             };
             ui.label(egui::RichText::new(hint).small().color(theme::text_faint()));
         }
-        // 2D disc vs 3D head, right-aligned.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.selectable_value(&mut view.dim, Dim::D3, "3D");
-            ui.selectable_value(&mut view.dim, Dim::D2, "2D");
-        });
+        theme::bar_divider(ui);
+        let cur_dim = if view.dim == Dim::D2 { 0 } else { 1 };
+        if let Some(i) = theme::segmented(ui, &["2D", "3D"], cur_dim) {
+            view.dim = if i == 0 { Dim::D2 } else { Dim::D3 };
+        }
     });
 
     let rect = ui.available_rect_before_wrap();
@@ -603,74 +608,102 @@ fn render_spectrum(
     doc:   &Document,
     input: Option<&AnalysisInput>,
 ) -> bool {
-    // ── Control bar (wrapped so nothing clips on narrower panes) ──────────────
+    // ── Control bar (framed strip, responsive 1-row wide / 2-row split so
+    //    nothing ever clips or overflows the pane boundary) ──────────────────
     let names = doc.display_channel_names();
-    if view.channel.is_some_and(|i| i >= names.len()) {
-        view.channel = None;
-    }
-    let mut legend_on = view.show_legend.unwrap_or(names.len() <= 12);
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt(ui.id().with("spec_scope"))
-            .selected_text(view.scope.label())
-            .show_ui(ui, |ui| {
-                // A live recording offers the rolling recent window (its natural default) plus the
-                // frozen whole-recording aggregate; a file offers whole-recording + visible window.
-                if doc.is_live() {
-                    ui.selectable_value(&mut view.scope, SpectrumScope::LiveRolling,
-                        SpectrumScope::LiveRolling.label());
+    view.selected_channels.retain(|&i| i < names.len());
+    theme::pane_bar(ui, |ui| {
+        let wide = ui.available_width() >= 960.0;
+        let row1 = |ui: &mut egui::Ui, view: &mut SpectrumView| {
+            egui::ComboBox::from_id_salt(ui.id().with("spec_scope"))
+                .selected_text(view.scope.label())
+                .show_ui(ui, |ui| {
+                    if doc.is_live() {
+                        ui.selectable_value(&mut view.scope, SpectrumScope::LiveRolling,
+                            SpectrumScope::LiveRolling.label());
+                    }
+                    ui.selectable_value(&mut view.scope, SpectrumScope::WholeRecording,
+                        SpectrumScope::WholeRecording.label());
+                    if !doc.is_live() {
+                        ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
+                            SpectrumScope::CurrentView.label());
+                    }
+                });
+            egui::ComboBox::from_id_salt(ui.id().with("spec_method"))
+                .selected_text(view.method.label())
+                .show_ui(ui, |ui| {
+                    use crate::dsp::SpectrumMethod;
+                    ui.selectable_value(&mut view.method, SpectrumMethod::Welch,      SpectrumMethod::Welch.label());
+                    ui.selectable_value(&mut view.method, SpectrumMethod::Multitaper, SpectrumMethod::Multitaper.label());
+                    ui.selectable_value(&mut view.method, SpectrumMethod::Raw,        SpectrumMethod::Raw.label());
+                });
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Channels").small().color(theme::text_muted()));
+            let cur_ch = match view.selected_channels.as_slice() {
+                [] => "All".to_string(),
+                [i] => names.get(*i).cloned().unwrap_or_else(|| "1 ch".into()),
+                many => format!("{} ch", many.len()),
+            };
+            ui.menu_button(format!("{cur_ch}  {}", icon::CARET_DOWN), |ui| {
+                if ui.selectable_label(view.selected_channels.is_empty(), "All").clicked() {
+                    view.selected_channels.clear();
                 }
-                ui.selectable_value(&mut view.scope, SpectrumScope::WholeRecording,
-                    SpectrumScope::WholeRecording.label());
-                if !doc.is_live() {
-                    ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
-                        SpectrumScope::CurrentView.label());
-                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        let mut on = view.selected_channels.contains(&i);
+                        if ui.checkbox(&mut on, n).changed() {
+                            if on {
+                                if !view.selected_channels.contains(&i) {
+                                    view.selected_channels.push(i);
+                                    view.selected_channels.sort_unstable();
+                                }
+                            } else {
+                                view.selected_channels.retain(|&x| x != i);
+                            }
+                        }
+                    }
+                });
             });
-        egui::ComboBox::from_id_salt(ui.id().with("spec_method"))
-            .selected_text(view.method.label())
-            .show_ui(ui, |ui| {
-                use crate::dsp::SpectrumMethod;
-                ui.selectable_value(&mut view.method, SpectrumMethod::Welch,      SpectrumMethod::Welch.label());
-                ui.selectable_value(&mut view.method, SpectrumMethod::Multitaper, SpectrumMethod::Multitaper.label());
-                ui.selectable_value(&mut view.method, SpectrumMethod::Raw,        SpectrumMethod::Raw.label());
+            theme::bar_divider(ui);
+            egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
+                .selected_text(format!("0–{:.0} Hz", view.fmax))
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for f in SpectrumView::FMAX_CHOICES {
+                        ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
+                    }
+                });
+        };
+        let row2 = |ui: &mut egui::Ui, view: &mut SpectrumView| {
+            ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
+            if let Some(i) = theme::segmented(ui, &["dB", "Linear"], if view.log_y { 0 } else { 1 }) {
+                view.log_y = i == 0;
+            }
+            theme::bar_divider(ui);
+            ui.checkbox(&mut view.show_bands, "Bands");
+            ui.checkbox(&mut view.show_specparam, "1/f Fit")
+                .on_hover_text("FOOOF / specparam: separate 1/f aperiodic background from oscillatory peaks");
+            ui.checkbox(&mut view.show_legend, "Legend")
+                .on_hover_text("Show/hide scrollable channel legend beside the plot");
+        };
+        if wide {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                row1(ui, view);
+                theme::bar_divider(ui);
+                row2(ui, view);
             });
-        ui.separator();
-        ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
-        let cur_ch = view.channel
-            .and_then(|i| names.get(i).cloned())
-            .unwrap_or_else(|| "All".into());
-        egui::ComboBox::from_id_salt(ui.id().with("spec_ch"))
-            .selected_text(cur_ch)
-            .width(72.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut view.channel, None, "All");
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut view.channel, Some(i), n);
-                }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                row1(ui, view);
             });
-        ui.separator();
-        ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
-        ui.selectable_value(&mut view.log_y, true,  "dB");
-        ui.selectable_value(&mut view.log_y, false, "Linear");
-        ui.separator();
-        ui.checkbox(&mut view.show_bands, "Bands");
-        ui.checkbox(&mut view.show_specparam, "1/f Fit")
-            .on_hover_text("FOOOF / specparam: separate 1/f aperiodic background from oscillatory peaks");
-        if ui.checkbox(&mut legend_on, "Legend")
-            .on_hover_text("Show/hide scrollable channel legend beside the plot (auto-hidden for > 12 channels)")
-            .changed()
-        {
-            view.show_legend = Some(legend_on);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                row2(ui, view);
+            });
         }
-        ui.separator();
-        egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
-            .selected_text(format!("0–{:.0} Hz", view.fmax))
-            .width(74.0)
-            .show_ui(ui, |ui| {
-                for f in SpectrumView::FMAX_CHOICES {
-                    ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
-                }
-            });
     });
 
     // A one-shot toolbar zoom/pan/fit command, applied to the plot this frame.
@@ -781,7 +814,9 @@ fn finish_spectrum(
         Vec::new()
     };
 
-    // ── Optional FOOOF / specparam 1/f parameterization strip + overlay ──────
+    view.selected_channels.retain(|&i| i < curves.len());
+
+    // ── Optional FOOOF / specparam 1/f parameterization card + overlay ───────
     let sp_result: Option<dsp::SpecParamResult> = if view.show_specparam {
         if view.fit_channel.is_some_and(|i| i >= curves.len()) {
             view.fit_channel = None;
@@ -794,6 +829,9 @@ fn finish_spectrum(
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (view.ap_mode as u8).hash(&mut h);
             view.fit_channel.hash(&mut h);
+            if view.fit_channel.is_none() {
+                view.selected_channels.hash(&mut h);
+            }
             view.fmax.to_bits().hash(&mut h);
             (view.method as u8).hash(&mut h);
             curves.len().hash(&mut h);
@@ -804,8 +842,16 @@ fn finish_spectrum(
                     Psd { freqs: c.psd.freqs.clone(), psd: c.psd.psd.clone() }
                 }),
                 None => {
-                    let refs: Vec<&Psd> = curves.iter().map(|c| c.psd).collect();
-                    let mean = dsp::specparam::mean_psd(&refs);
+                    let refs: Vec<&Psd> = if view.selected_channels.is_empty() {
+                        curves.iter().map(|c| c.psd).collect()
+                    } else {
+                        view.selected_channels.iter().filter_map(|&i| curves.get(i).map(|c| c.psd)).collect()
+                    };
+                    let mean = if refs.len() == 1 {
+                        Some(Psd { freqs: refs[0].freqs.clone(), psd: refs[0].psd.clone() })
+                    } else {
+                        dsp::specparam::mean_psd(&refs)
+                    };
                     if let Some(ref m) = mean {
                         m.freqs.len().hash(&mut h);
                         for v in m.psd.iter().step_by(4) { v.to_bits().hash(&mut h); }
@@ -826,51 +872,120 @@ fn finish_spectrum(
             view.specparam_cache.as_ref().and_then(|(_, r)| r.clone())
         };
 
-        // Compact readout & controls strip directly above the plot.
-        ui.horizontal_wrapped(|ui| {
-            let target_lbl = match view.fit_channel.and_then(|i| curves.get(i)) {
-                Some(c) => c.label.to_string(),
-                None    => "Mean".to_string(),
-            };
-            egui::ComboBox::from_id_salt(ui.id().with("sp_target"))
-                .selected_text(format!("Fit: {target_lbl}"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut view.fit_channel, None, "Mean (all channels)");
-                    for (i, c) in curves.iter().enumerate() {
-                        ui.selectable_value(&mut view.fit_channel, Some(i), c.label);
+        // Clean framed 2-row summary card above the plot with consistent outer clearance.
+        theme::pane_card(ui, |ui| {
+            // ── Row 1: target + mode + aperiodic metrics + inline curve key
+            let card_sz = theme::text::SMALL;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                let auto_lbl = match view.selected_channels.as_slice() {
+                    []  => "Mean (all)".to_string(),
+                    [i] => curves.get(*i).map(|c| c.label.to_string()).unwrap_or_else(|| "Selected".into()),
+                    sel => format!("Selected ({} ch)", sel.len()),
+                };
+                let target_lbl = match view.fit_channel.and_then(|i| curves.get(i)) {
+                    Some(c) => c.label.to_string(),
+                    None    => auto_lbl.clone(),
+                };
+                ui.label(egui::RichText::new("1/f Fit").size(card_sz).strong().color(theme::text_muted()));
+                egui::ComboBox::from_id_salt(ui.id().with("sp_target"))
+                    .selected_text(target_lbl)
+                    .width(114.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut view.fit_channel, None, format!("Auto · {auto_lbl}"));
+                        ui.separator();
+                        for (i, c) in curves.iter().enumerate() {
+                            ui.selectable_value(&mut view.fit_channel, Some(i), c.label);
+                        }
+                    });
+                let cur_ap = if view.ap_mode == dsp::AperiodicMode::Fixed { 0 } else { 1 };
+                if let Some(i) = theme::segmented_tips(
+                    ui,
+                    &[
+                        ("Fixed", "Fixed 1/f power law (no low-frequency bend)"),
+                        ("Knee", "1/f power law with a low-frequency knee/roll-off"),
+                    ],
+                    cur_ap,
+                ) {
+                    view.ap_mode = if i == 0 { dsp::AperiodicMode::Fixed } else { dsp::AperiodicMode::Knee };
+                }
+
+                theme::bar_divider(ui);
+                if view.method == dsp::SpectrumMethod::Raw {
+                    ui.label(egui::RichText::new("Switch to Welch or Multitaper PSD for 1/f fit")
+                        .size(card_sz).color(theme::text_faint()));
+                } else if let Some(ref sp) = fit_res {
+                    let ap = &sp.aperiodic;
+                    let stat = |ui: &mut egui::Ui, lbl: &str, val: String, tip: &str| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::SM;
+                            ui.label(egui::RichText::new(lbl).size(card_sz).color(theme::text_muted()))
+                                .on_hover_text(tip);
+                            ui.label(egui::RichText::new(val).size(card_sz).strong().color(theme::text_primary()))
+                                .on_hover_text(tip);
+                        });
+                    };
+                    stat(ui, "Exponent", format!("{:.2}", ap.exponent),
+                        "Aperiodic 1/f slope (χ): higher values mean a steeper 1/f falloff");
+                    ui.label(egui::RichText::new("·").size(card_sz).color(theme::text_faint()));
+                    stat(ui, "Offset", format!("{:.2}", ap.offset),
+                        "Broadband aperiodic power offset (log10) at 1 Hz");
+                    if let Some(fk) = ap.knee_freq_hz() {
+                        ui.label(egui::RichText::new("·").size(card_sz).color(theme::text_faint()));
+                        stat(ui, "Knee", format!("{fk:.1} Hz"),
+                            "Frequency where the aperiodic spectrum bends");
+                    }
+                    ui.label(egui::RichText::new("·").size(card_sz).color(theme::text_faint()));
+                    stat(ui, "R²", format!("{:.3}", sp.r_squared),
+                        "Model goodness of fit (1.000 = exact fit)");
+
+                    // Inline mini-key for the two fitted curves.
+                    theme::bar_divider(ui);
+                    let (r1, _) = ui.allocate_exact_size(egui::vec2(14.0, theme::CONTROL_H), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [egui::pos2(r1.left(), r1.center().y), egui::pos2(r1.right(), r1.center().y)],
+                        egui::Stroke::new(2.2, theme::text_primary()),
+                    );
+                    ui.label(egui::RichText::new("Model").size(card_sz).color(theme::text_muted()));
+
+                    let (r2, _) = ui.allocate_exact_size(egui::vec2(14.0, theme::CONTROL_H), egui::Sense::hover());
+                    let cy = r2.center().y;
+                    ui.painter().line_segment(
+                        [egui::pos2(r2.left(), cy), egui::pos2(r2.left() + 5.0, cy)],
+                        egui::Stroke::new(2.2, theme::warn()),
+                    );
+                    ui.painter().line_segment(
+                        [egui::pos2(r2.left() + 9.0, cy), egui::pos2(r2.right(), cy)],
+                        egui::Stroke::new(2.2, theme::warn()),
+                    );
+                    ui.label(egui::RichText::new("1/f").size(card_sz).color(theme::text_muted()));
+                } else {
+                    ui.label(egui::RichText::new("Too few frequency bins in 1–fmax Hz")
+                        .size(card_sz).color(theme::text_faint()));
+                }
+            });
+
+            // ── Row 2: Oscillatory peaks as uniform non-breaking pills ───────
+            if let Some(ref sp) = fit_res {
+                ui.add_space(theme::space::XS);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
+                    ui.label(egui::RichText::new("Peaks").size(card_sz).color(theme::text_muted()));
+                    if sp.peaks.is_empty() {
+                        ui.label(egui::RichText::new("None detected above 1/f background")
+                            .size(card_sz).color(theme::text_faint()));
+                    } else {
+                        for pk in &sp.peaks {
+                            let cf = format!("{:.1} Hz", pk.cf_hz);
+                            let pw = format!("+{:.1} dB", pk.pw_db());
+                            theme::chip_kv(ui, &cf, theme::warn(), &pw, theme::text_muted())
+                                .on_hover_text(format!(
+                                    "Oscillatory peak\nCenter: {:.2} Hz\nPower above 1/f: +{:.2} dB\nBandwidth (FWHM): {:.2} Hz",
+                                    pk.cf_hz, pk.pw_db(), pk.bw_hz
+                                ));
+                        }
                     }
                 });
-            ui.selectable_value(&mut view.ap_mode, dsp::AperiodicMode::Fixed, "Fixed");
-            ui.selectable_value(&mut view.ap_mode, dsp::AperiodicMode::Knee,  "Knee");
-            ui.separator();
-            if view.method == dsp::SpectrumMethod::Raw {
-                ui.label(egui::RichText::new("Switch to Welch or Multitaper PSD for 1/f fit")
-                    .small().color(theme::text_faint()));
-            } else if let Some(ref sp) = fit_res {
-                let ap = &sp.aperiodic;
-                let knee_txt = ap.knee_freq_hz()
-                    .map(|fk| format!(" · Knee {fk:.1} Hz"))
-                    .unwrap_or_default();
-                let summary = format!(
-                    "χ = {:.2} · Offset = {:.2}{} · R² = {:.3}",
-                    ap.exponent, ap.offset, knee_txt, sp.r_squared
-                );
-                ui.label(egui::RichText::new(summary).small().color(theme::warn()));
-                if !sp.peaks.is_empty() {
-                    let pk_txt: Vec<String> = sp.peaks.iter()
-                        .map(|p| format!("{:.1} Hz (+{:.1} dB, BW {:.1})", p.cf_hz, p.pw_db(), p.bw_hz))
-                        .collect();
-                    ui.separator();
-                    ui.label(egui::RichText::new(format!("Peaks: {}", pk_txt.join(" · ")))
-                        .small().color(theme::text_muted()));
-                } else {
-                    ui.separator();
-                    ui.label(egui::RichText::new("Peaks: none")
-                        .small().color(theme::text_faint()));
-                }
-            } else {
-                ui.label(egui::RichText::new("Too few bins in 1–fmax Hz")
-                    .small().color(theme::text_faint()));
             }
         });
         fit_res
@@ -878,19 +993,22 @@ fn finish_spectrum(
         None
     };
 
-    if view.channel.is_some_and(|i| i >= curves.len()) {
-        view.channel = None;
-    }
-    let show_legend = view.show_legend.unwrap_or(curves.len() <= 12);
     let result = ui::spectrum::draw(
         ui, curves, &bands, view.method, view.log_y, view.fmax, nav, csd,
-        view.channel, show_legend, sp_result.as_ref(),
+        &view.selected_channels, view.show_legend, sp_result.as_ref(),
     );
-    if let Some(sel) = result.clicked {
-        view.channel = match sel {
-            Some(i) if view.channel == Some(i) => None,
-            s => s,
-        };
+    if let Some(action) = result.clicked {
+        match action {
+            None => view.selected_channels.clear(),
+            Some(i) => {
+                if let Some(pos) = view.selected_channels.iter().position(|&x| x == i) {
+                    view.selected_channels.remove(pos);
+                } else {
+                    view.selected_channels.push(i);
+                    view.selected_channels.sort_unstable();
+                }
+            }
+        }
     }
     let resp = result.response;
     // Floating zoom/pan/fit overlay anchored to the plot rect (stays clear of
@@ -909,7 +1027,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     let names = doc.display_channel_names();
 
     // ── Control bar ───────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
+    theme::pane_bar_wrapped(ui, |ui| {
         ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
         let cur = names.get(view.channel).cloned().unwrap_or_else(|| "—".into());
         egui::ComboBox::from_id_salt(ui.id().with("spectro_ch"))
@@ -919,7 +1037,7 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
                     ui.selectable_value(&mut view.channel, i, n);
                 }
             });
-        ui.separator();
+        theme::bar_divider(ui);
         egui::ComboBox::from_id_salt(ui.id().with("spectro_method"))
             .selected_text(view.method.label())
             .show_ui(ui, |ui| {
@@ -928,19 +1046,20 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
                 ui.selectable_value(&mut view.method, SpectrogramMethod::Superlet,   SpectrogramMethod::Superlet.label());
                 ui.selectable_value(&mut view.method, SpectrogramMethod::Welch,      SpectrogramMethod::Welch.label());
             });
-        ui.separator();
+        theme::bar_divider(ui);
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
-        ui.selectable_value(&mut view.log, true,  "dB");
-        ui.selectable_value(&mut view.log, false, "Linear");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(ui.id().with("spectro_fmax"))
-                .selected_text(format!("0–{:.0} Hz", view.fmax))
-                .show_ui(ui, |ui| {
-                    for f in SpectrogramView::FMAX_CHOICES {
-                        ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
-                    }
-                });
-        });
+        if let Some(i) = theme::segmented(ui, &["dB", "Linear"], if view.log { 0 } else { 1 }) {
+            view.log = i == 0;
+        }
+        theme::bar_divider(ui);
+        egui::ComboBox::from_id_salt(ui.id().with("spectro_fmax"))
+            .selected_text(format!("0–{:.0} Hz", view.fmax))
+            .width(86.0)
+            .show_ui(ui, |ui| {
+                for f in SpectrogramView::FMAX_CHOICES {
+                    ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
+                }
+            });
     });
 
     let nav = view.pending_nav.take();
@@ -1008,88 +1127,144 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
         view.event = labels.first().map(|(l, _)| l.clone());
     }
     let names = doc.display_channel_names();
+    view.selected_channels.retain(|&i| i < names.len());
 
-    // ── Control bar ─────────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Event").small().color(theme::text_muted()));
-        let cur = view.event.clone().unwrap_or_else(|| "—".into());
-        egui::ComboBox::from_id_salt(ui.id().with("erp_event"))
-            .selected_text(cur)
-            .show_ui(ui, |ui| {
-                for (l, c) in &labels {
-                    let sel = view.event.as_deref() == Some(l.as_str());
-                    if ui.selectable_label(sel, format!("{l}  ({c})")).clicked() {
-                        view.event = Some(l.clone());
+    // Ready ERP data matching the selected event + autoreject mode (looked up
+    // up front so the epoch summary pill sits cleanly inside the control bar
+    // instead of floating over the Y-axis ticks).
+    let selected = view.event.clone().unwrap_or_default();
+    let ready_data = doc.erp.value.as_ref()
+        .filter(|d| d.event == selected && d.autoreject == view.autoreject);
+
+    // ── Control bar (event / channels / options + epoch window, baseline & stats)
+    theme::pane_bar(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Event").small().color(theme::text_muted()));
+            let cur = view.event.clone().unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_salt(ui.id().with("erp_event"))
+                .selected_text(cur)
+                .show_ui(ui, |ui| {
+                    for (l, c) in &labels {
+                        let sel = view.event.as_deref() == Some(l.as_str());
+                        if ui.selectable_label(sel, format!("{l}  ({c})")).clicked() {
+                            view.event = Some(l.clone());
+                        }
                     }
+                });
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Channels").small().color(theme::text_muted()));
+            let cur_ch = match view.selected_channels.as_slice() {
+                [] => "All".to_string(),
+                [i] => names.get(*i).cloned().unwrap_or_else(|| "1 ch".into()),
+                many => format!("{} ch", many.len()),
+            };
+            ui.menu_button(format!("{cur_ch}  {}", icon::CARET_DOWN), |ui| {
+                if ui.selectable_label(view.selected_channels.is_empty(), "All").clicked() {
+                    view.selected_channels.clear();
                 }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        let mut on = view.selected_channels.contains(&i);
+                        if ui.checkbox(&mut on, n).changed() {
+                            if on {
+                                if !view.selected_channels.contains(&i) {
+                                    view.selected_channels.push(i);
+                                    view.selected_channels.sort_unstable();
+                                }
+                            } else {
+                                view.selected_channels.retain(|&x| x != i);
+                            }
+                        }
+                    }
+                });
             });
-        ui.separator();
-        ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
-        let cur_ch = view.channel.and_then(|i| names.get(i).cloned())
-            .unwrap_or_else(|| "All".into());
-        egui::ComboBox::from_id_salt(ui.id().with("erp_ch"))
-            .selected_text(cur_ch)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut view.channel, None, "All");
-                for (i, n) in names.iter().enumerate() {
-                    ui.selectable_value(&mut view.channel, Some(i), n);
-                }
-            });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut view.show_gfp, "GFP")
-                .on_hover_text("Global Field Power: spatial spread across channels");
+            theme::bar_divider(ui);
             ui.checkbox(&mut view.autoreject, "Autoreject")
                 .on_hover_text("Cross-validated epoch rejection & local Perrin spherical-spline sensor repair (Jas et al. 2017)");
+            ui.checkbox(&mut view.show_gfp, "GFP")
+                .on_hover_text("Global Field Power: spatial spread across channels");
+            ui.checkbox(&mut view.show_sem, "±SEM")
+                .on_hover_text("Shade ±1 Standard Error of the Mean around selected channels (up to 6 channels)");
+            ui.checkbox(&mut view.show_legend, "Legend")
+                .on_hover_text("Show/hide scrollable channel legend beside the plot");
         });
-    });
 
-    // ── Epoch window & baseline controls (editable peri-event range) ──────────
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Window").small().color(theme::text_muted()));
-        let mut pre  = view.pre_s;
-        let mut post = view.post_s;
-        ui.add(egui::DragValue::new(&mut pre)
-            .speed(0.02).range(-2.0..=0.0).fixed_decimals(2).suffix(" s"))
-            .on_hover_text("Epoch start relative to event onset (s)");
-        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
-        ui.add(egui::DragValue::new(&mut post)
-            .speed(0.02).range(0.05..=5.0).fixed_decimals(2).suffix(" s"))
-            .on_hover_text("Epoch end relative to event onset (s)");
-        if post < pre + 0.05 { post = pre + 0.05; }
-        view.pre_s  = (pre  * 100.0).round() / 100.0;
-        view.post_s = (post * 100.0).round() / 100.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Window").small().color(theme::text_muted()));
+            let mut pre  = view.pre_s;
+            let mut post = view.post_s;
+            ui.add(egui::DragValue::new(&mut pre)
+                .speed(0.02).range(-2.0..=0.0).fixed_decimals(2).suffix(" s"))
+                .on_hover_text("Epoch start relative to event onset (s)");
+            ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+            ui.add(egui::DragValue::new(&mut post)
+                .speed(0.02).range(0.05..=5.0).fixed_decimals(2).suffix(" s"))
+                .on_hover_text("Epoch end relative to event onset (s)");
+            if post < pre + 0.05 { post = pre + 0.05; }
+            view.pre_s  = (pre  * 100.0).round() / 100.0;
+            view.post_s = (post * 100.0).round() / 100.0;
 
-        ui.separator();
-        let mut bl_on = view.baseline.is_some();
-        if ui.checkbox(&mut bl_on, "Baseline")
-            .on_hover_text("Subtract each epoch's mean over this baseline span before averaging")
-            .changed()
-        {
-            if bl_on {
-                let (lo, hi) = view.last_baseline;
-                let lo = lo.clamp(view.pre_s, view.post_s);
-                let hi = hi.clamp(lo, view.post_s);
-                view.baseline = Some((lo, hi));
-            } else {
-                if let Some(b) = view.baseline { view.last_baseline = b; }
-                view.baseline = None;
+            theme::bar_divider(ui);
+            let mut bl_on = view.baseline.is_some();
+            if ui.checkbox(&mut bl_on, "Baseline")
+                .on_hover_text("Subtract each epoch's mean over this baseline span before averaging")
+                .changed()
+            {
+                if bl_on {
+                    let (lo, hi) = view.last_baseline;
+                    let lo = lo.clamp(view.pre_s, view.post_s);
+                    let hi = hi.clamp(lo, view.post_s);
+                    view.baseline = Some((lo, hi));
+                } else {
+                    if let Some(b) = view.baseline { view.last_baseline = b; }
+                    view.baseline = None;
+                }
             }
-        }
-        if let Some((mut lo, mut hi)) = view.baseline {
-            lo = lo.clamp(view.pre_s, view.post_s);
-            hi = hi.clamp(lo, view.post_s);
-            ui.add(egui::DragValue::new(&mut lo)
-                .speed(0.02).range(view.pre_s..=view.post_s).fixed_decimals(2).suffix(" s"))
-                .on_hover_text("Baseline start (s)");
-            ui.label(egui::RichText::new("..").small().color(theme::text_faint()));
-            ui.add(egui::DragValue::new(&mut hi)
-                .speed(0.02).range(lo..=view.post_s).fixed_decimals(2).suffix(" s"))
-                .on_hover_text("Baseline end (s)");
-            lo = (lo * 100.0).round() / 100.0;
-            hi = ((hi.max(lo)) * 100.0).round() / 100.0;
-            view.baseline      = Some((lo, hi));
-            view.last_baseline = (lo, hi);
-        }
+            if let Some((mut lo, mut hi)) = view.baseline {
+                lo = lo.clamp(view.pre_s, view.post_s);
+                hi = hi.clamp(lo, view.post_s);
+                ui.add(egui::DragValue::new(&mut lo)
+                    .speed(0.02).range(view.pre_s..=view.post_s).fixed_decimals(2).suffix(" s"))
+                    .on_hover_text("Baseline start (s)");
+                ui.label(egui::RichText::new("..").small().color(theme::text_faint()));
+                ui.add(egui::DragValue::new(&mut hi)
+                    .speed(0.02).range(lo..=view.post_s).fixed_decimals(2).suffix(" s"))
+                    .on_hover_text("Baseline end (s)");
+                lo = (lo * 100.0).round() / 100.0;
+                hi = ((hi.max(lo)) * 100.0).round() / 100.0;
+                view.baseline      = Some((lo, hi));
+                view.last_baseline = (lo, hi);
+            }
+
+            if let Some(data) = ready_data {
+                theme::bar_divider(ui);
+                let mut detail = vec![format!("{} averaged", data.erp.n_epochs)];
+                let mut val_parts = vec![format!("{}", data.erp.n_epochs)];
+                if data.n_repaired > 0 {
+                    val_parts.push(format!("{} rep", data.n_repaired));
+                    detail.push(format!("{} locally repaired by Autoreject", data.n_repaired));
+                }
+                if data.n_ar_dropped > 0 {
+                    val_parts.push(format!("{} rej", data.n_ar_dropped));
+                    detail.push(format!("{} rejected by Autoreject", data.n_ar_dropped));
+                }
+                if data.n_dropped > 0 {
+                    val_parts.push(format!("{} OOB", data.n_dropped));
+                    detail.push(format!("{} out-of-bounds (window extends past recording edge)", data.n_dropped));
+                }
+                theme::chip_kv(
+                    ui,
+                    "Epochs",
+                    theme::text_muted(),
+                    &val_parts.join(" · "),
+                    theme::text_primary(),
+                )
+                .on_hover_text(detail.join("\n"));
+            }
+        });
     });
 
     let nav = view.pending_nav.take();
@@ -1097,10 +1272,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
 
     // Data must exist and match the selected event + autoreject mode (a just-switched
     // event or autoreject toggle triggers a background rebuild; show progress until it lands).
-    let selected = view.event.clone().unwrap_or_default();
-    let Some(data) = doc.erp.value.as_ref()
-        .filter(|d| d.event == selected && d.autoreject == view.autoreject)
-    else {
+    let Some(data) = ready_data else {
         let busy_lbl = if view.autoreject { "Running Autoreject + ERP" } else { "Computing ERP" };
         return ui::loading::Busy::new(busy_lbl).centered_focus(ui, rect);
     };
@@ -1109,10 +1281,12 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
             &format!("No “{selected}” epochs fit the recording"));
     }
 
-    // Butterfly of channel means; highlight the selected channel (others dimmed).
+    // Butterfly of channel means (or multi-channel comparison when selected);
+    // passes `stderr` so ±SEM bands can render on selected channels.
     let erp = &data.erp;
+    view.selected_channels.retain(|&i| i < erp.channels.len());
     let traces: Vec<ui::erp::Trace> = erp.channels.iter().enumerate().map(|(i, c)| {
-        ui::erp::Trace { ch: i, label: &c.name, times: &erp.times, mean: &c.mean }
+        ui::erp::Trace { ch: i, label: &c.name, times: &erp.times, mean: &c.mean, stderr: &c.stderr }
     }).collect();
     let gfp_vec;
     let gfp = if view.show_gfp {
@@ -1123,39 +1297,39 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     };
 
     let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
-    let result = ui::erp::draw(ui, &traces, view.channel, view.baseline, gfp, nav, unit);
-    // Clicking a trace is the in-plot twin of the channel dropdown — both drive
-    // the same `view.channel`.  Clicking the selected trace again clears it;
-    // clicking empty space clears it too.
-    if let Some(sel) = result.clicked {
-        view.channel = match sel {
-            Some(i) if view.channel == Some(i) => None,
-            s => s,
-        };
+    let result = ui::erp::draw(
+        ui,
+        &traces,
+        &view.selected_channels,
+        view.show_legend,
+        view.show_sem,
+        view.baseline,
+        gfp,
+        nav,
+        unit,
+    );
+    // Clicking a trace or side-legend row toggles that channel in/out of the
+    // comparison set; clicking empty space or "All" clears back to butterfly.
+    if let Some(action) = result.clicked {
+        match action {
+            None => view.selected_channels.clear(),
+            Some(i) => {
+                if let Some(pos) = view.selected_channels.iter().position(|&x| x == i) {
+                    view.selected_channels.remove(pos);
+                } else {
+                    view.selected_channels.push(i);
+                    view.selected_channels.sort_unstable();
+                }
+            }
+        }
     }
     let resp = result.response;
 
-    // Epoch-count caption, top-left over the plot.
-    let mut parts = vec![format!("n = {} epochs", erp.n_epochs)];
-    if data.n_repaired > 0 {
-        parts.push(format!("{} repaired", data.n_repaired));
-    }
-    if data.n_ar_dropped > 0 {
-        parts.push(format!("{} rejected", data.n_ar_dropped));
-    }
-    if data.n_dropped > 0 {
-        parts.push(format!("{} out-of-bounds", data.n_dropped));
-    }
-    let cap = parts.join("  ·  ");
-    ui.painter().text(
-        rect.left_top() + egui::vec2(48.0, 8.0),
-        egui::Align2::LEFT_TOP, cap,
-        egui::FontId::proportional(theme::text::SMALL), theme::text_muted());
-
-    // Floating zoom/pan/fit overlay (time axis).
+    // Floating zoom/pan/fit overlay anchored to the plot rect (stays clear of
+    // the scrollable side legend when Legend is enabled).
     let nav_used = analysis_nav_overlay(
-        ui, rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
-    resp.clicked() || resp.dragged() || nav_used
+        ui, resp.rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
+    resp.clicked() || resp.dragged() || nav_used || result.clicked.is_some()
 }
 
 /// Draw the BCI pane: switches between **Phase Tracker (ecHT)** (BCI-7) and
@@ -1167,13 +1341,21 @@ fn render_bci(
     input: Option<&AnalysisInput>,
 ) -> bool {
     // ── Mode bar ──────────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut view.tab, BciTab::PhaseTracker, format!("{}  Phase Tracker (ecHT)", icon::COMPASS))
-            .on_hover_text("Causal Endpoint-Corrected Hilbert Transform (Schreglmann 2021): real-time phase dial, envelope & triggers");
-        ui.selectable_value(&mut view.tab, BciTab::Decoder, format!("{}  Riemannian Decoder", icon::BRAIN))
-            .on_hover_text("SPD Riemannian MDM & Tangent Space Shrinkage LDA with Euclidean Alignment / RPA");
+    theme::pane_bar(ui, |ui| {
+        let lbl_phase = format!("{}  Phase Tracker (ecHT)", icon::COMPASS);
+        let lbl_dec = format!("{}  Riemannian Decoder", icon::BRAIN);
+        let cur = if view.tab == BciTab::PhaseTracker { 0 } else { 1 };
+        if let Some(i) = theme::segmented_tips(
+            ui,
+            &[
+                (&lbl_phase, "Causal Endpoint-Corrected Hilbert Transform (Schreglmann 2021): real-time phase dial, envelope & triggers"),
+                (&lbl_dec, "SPD Riemannian MDM & Tangent Space Shrinkage LDA with Euclidean Alignment / RPA"),
+            ],
+            cur,
+        ) {
+            view.tab = if i == 0 { BciTab::PhaseTracker } else { BciTab::Decoder };
+        }
     });
-    ui.separator();
 
     match view.tab {
         BciTab::PhaseTracker => {
@@ -1200,78 +1382,88 @@ fn render_bci_phase_tracker(
     let nyq = (fs * 0.48).max(2.0);
     let dur = src.duration_s();
 
-    // Auto-pick a sensible default scalp channel (Oz/O1/Pz/Cz) once.
+    // Auto-pick a sensible default scalp channel (Oz/O1/O2/Pz/Cz) once, stripping
+    // trailing dots from BCI2000 / PhysioNet labels (e.g. "Oz..", "Cz..").
     if view.phase_ch.is_none() && !names.is_empty() {
         let pick = names.iter().position(|n| {
-            let l = n.trim().to_ascii_lowercase();
-            matches!(l.as_str(), "oz" | "o1" | "o2" | "pz" | "cz")
+            let k = n.trim().trim_end_matches('.').to_ascii_lowercase();
+            matches!(k.as_str(), "oz" | "o1" | "o2" | "pz" | "cz")
         }).unwrap_or(0);
         view.phase_ch = Some(pick);
     }
     let ch_idx = view.phase_ch.unwrap_or(0).min(names.len().saturating_sub(1));
 
-    // ── Control bar: channel + frequency band ─────────────────────────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Ch").small().color(theme::text_muted()));
-        let cur_ch = names.get(ch_idx).cloned().unwrap_or_else(|| "—".into());
-        egui::ComboBox::from_id_salt(ui.id().with("bci_ph_ch"))
-            .selected_text(cur_ch)
-            .width(76.0)
-            .show_ui(ui, |ui| {
-                for (i, n) in names.iter().enumerate() {
-                    if ui.selectable_label(ch_idx == i, n).clicked() {
-                        view.phase_ch = Some(i);
+    // ── Control bar: channel + frequency band & target phase + gate ───────────
+    theme::pane_bar(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Ch").small().color(theme::text_muted()));
+            let cur_ch = names.get(ch_idx).cloned().unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_salt(ui.id().with("bci_ph_ch"))
+                .selected_text(cur_ch)
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(ch_idx == i, n).clicked() {
+                            view.phase_ch = Some(i);
+                        }
+                    }
+                });
+
+            theme::bar_divider(ui);
+            for (lbl, lo, hi) in [
+                ("θ 4–8", 4.0, 8.0),
+                ("α 8–12.5", 8.0, 12.5),
+                ("β 13–30", 13.0, 30.0),
+                ("γ 30–45", 30.0, 45.0),
+            ] {
+                if hi < nyq {
+                    let active = (view.band_lo_hz - lo).abs() < 0.1 && (view.band_hi_hz - hi).abs() < 0.1;
+                    if theme::chip_toggle(ui, lbl, active, None).clicked() {
+                        view.band_lo_hz = lo;
+                        view.band_hi_hz = hi;
                     }
                 }
-            });
+            }
+            ui.add(egui::DragValue::new(&mut view.band_lo_hz)
+                .speed(0.2).range(0.5..=(nyq - 1.0).max(1.0)).fixed_decimals(1).suffix(" Hz"));
+            ui.label(egui::RichText::new("–").small().color(theme::text_faint()));
+            let lo_min = (view.band_lo_hz + 0.5).min(nyq);
+            ui.add(egui::DragValue::new(&mut view.band_hi_hz)
+                .speed(0.2).range(lo_min..=nyq).fixed_decimals(1).suffix(" Hz"));
+            if view.band_hi_hz <= view.band_lo_hz + 0.4 {
+                view.band_hi_hz = (view.band_lo_hz + 0.5).min(nyq);
+            }
+        });
 
-        ui.separator();
-        for (lbl, lo, hi) in [
-            ("θ 4–8", 4.0, 8.0),
-            ("α 8–12.5", 8.0, 12.5),
-            ("β 13–30", 13.0, 30.0),
-            ("γ 30–45", 30.0, 45.0),
-        ] {
-            if hi < nyq {
-                let active = (view.band_lo_hz - lo).abs() < 0.1 && (view.band_hi_hz - hi).abs() < 0.1;
-                if ui.selectable_label(active, lbl).clicked() {
-                    view.band_lo_hz = lo;
-                    view.band_hi_hz = hi;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Target").small().color(theme::text_muted()));
+            ui.add(egui::DragValue::new(&mut view.target_deg)
+                .speed(2.0).range(-180.0..=180.0).fixed_decimals(0).suffix("°"));
+            for (lbl, deg) in [("Peak 0°", 0.0), ("90°", 90.0), ("Trough 180°", 180.0), ("-90°", -90.0)] {
+                if theme::chip_toggle(ui, lbl, (view.target_deg - deg).abs() < 1.0, None).clicked() {
+                    view.target_deg = deg;
                 }
             }
-        }
-        ui.add(egui::DragValue::new(&mut view.band_lo_hz)
-            .speed(0.2).range(0.5..=(nyq - 1.0).max(1.0)).fixed_decimals(1).suffix(" Hz"));
-        ui.label(egui::RichText::new("–").small().color(theme::text_faint()));
-        let lo_min = (view.band_lo_hz + 0.5).min(nyq);
-        ui.add(egui::DragValue::new(&mut view.band_hi_hz)
-            .speed(0.2).range(lo_min..=nyq).fixed_decimals(1).suffix(" Hz"));
-        if view.band_hi_hz <= view.band_lo_hz + 0.4 {
-            view.band_hi_hz = (view.band_lo_hz + 0.5).min(nyq);
-        }
-    });
-
-    // ── Control bar 2: target phase + amplitude gate + refractory ─────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Target").small().color(theme::text_muted()));
-        ui.add(egui::DragValue::new(&mut view.target_deg)
-            .speed(2.0).range(-180.0..=180.0).fixed_decimals(0).suffix("°"));
-        for (lbl, deg) in [("Peak 0°", 0.0), ("90°", 90.0), ("Trough 180°", 180.0), ("-90°", -90.0)] {
-            if ui.selectable_label((view.target_deg - deg).abs() < 1.0, lbl).clicked() {
-                view.target_deg = deg;
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Gate").small().color(theme::text_muted()));
+            ui.add(egui::DragValue::new(&mut view.min_amp)
+                .speed(0.2).range(0.0..=500.0).fixed_decimals(1).suffix(" µV"))
+                .on_hover_text("Minimum instantaneous envelope amplitude required to fire a phase trigger");
+            ui.label(egui::RichText::new("Refract").small().color(theme::text_muted()));
+            let mut ref_ms = view.refractory_s * 1000.0;
+            ui.add(egui::DragValue::new(&mut ref_ms)
+                .speed(5.0).range(10.0..=2000.0).fixed_decimals(0).suffix(" ms"))
+                .on_hover_text("Minimum refractory interval between consecutive triggers");
+            view.refractory_s = ref_ms / 1000.0;
+            if theme::chip_toggle(ui, "Triggers", view.show_triggers, Some(theme::warn()))
+                .on_hover_text("Show/hide vertical phase-trigger lines on the ecHT trace")
+                .clicked()
+            {
+                view.show_triggers = !view.show_triggers;
             }
-        }
-        ui.separator();
-        ui.label(egui::RichText::new("Gate").small().color(theme::text_muted()));
-        ui.add(egui::DragValue::new(&mut view.min_amp)
-            .speed(0.2).range(0.0..=500.0).fixed_decimals(1).suffix(" µV"))
-            .on_hover_text("Minimum instantaneous envelope amplitude required to fire a phase trigger");
-        ui.label(egui::RichText::new("Refract").small().color(theme::text_muted()));
-        let mut ref_ms = view.refractory_s * 1000.0;
-        ui.add(egui::DragValue::new(&mut ref_ms)
-            .speed(5.0).range(10.0..=2000.0).fixed_decimals(0).suffix(" ms"))
-            .on_hover_text("Minimum refractory interval between consecutive triggers");
-        view.refractory_s = ref_ms / 1000.0;
+        });
     });
 
     let rect = ui.available_rect_before_wrap();
@@ -1279,7 +1471,7 @@ fn render_bci_phase_tracker(
         return note_focus(ui, rect, "Waiting for signal data…");
     }
 
-    // Read a crisp native-rate 4-second window ending near the plot cursor (or live edge).
+    // Read a crisp native-rate 4-second window centered near the plot cursor (or live edge).
     let win_span = 4.0f64.min(dur);
     let cursor_t = if doc.is_live() {
         dur
@@ -1293,59 +1485,99 @@ fn render_bci_phase_tracker(
     };
     let t0 = (t1 - win_span).max(0.0);
 
-    let wsamp = ((t1 - t0) * fs).ceil() as usize;
-    let target = wsamp * 2 + 16;
-    let m_slice = doc.montage.as_deref().map(Vec::as_slice);
-    let cache = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
-    let proj = doc.edits.channel_projection(&cache.channel_names);
-    let Some((src_ci, _)) = proj.get(ch_idx) else {
-        return note_focus(ui, rect, "Selected channel unavailable");
+    // Build a cache key so idle UI frames reuse the cached ecHT trace instead of
+    // re-decoding EDF/BDF and re-running the Hilbert transform on every repaint.
+    let cache_key = super::bci_view::PhaseTrackerKey {
+        ch_idx,
+        band_lo_bits: view.band_lo_hz.to_bits(),
+        band_hi_bits: view.band_hi_hz.to_bits(),
+        target_bits:  view.target_deg.to_bits(),
+        min_amp_bits: view.min_amp.to_bits(),
+        refr_bits:    view.refractory_s.to_bits(),
+        t0_ms:        (t0 * 1000.0).round() as i64,
+        t1_ms:        (t1 * 1000.0).round() as i64,
+        filters:      doc.edits.filters.clone(),
+        has_montage:  doc.montage.is_some(),
+        has_ica:      doc.edits.ica.is_some(),
     };
-    let Some(raw_f32) = cache.trace(*src_ci) else {
-        return note_focus(ui, rect, "Channel trace empty");
-    };
-    let sig = crate::data::stats::to_f64(raw_f32);
-    let cfg = crate::bci::EchtConfig::band(view.band_lo_hz, view.band_hi_hz, fs);
-    let Some(mut echt) = crate::bci::Echt::new(fs, cfg) else {
-        return note_focus(ui, rect, "Invalid ecHT frequency band for sample rate");
-    };
-    if sig.len() < echt.win_len() {
-        return note_focus(ui, rect, "Window shorter than ecHT FFT buffer — zoom or wait for more data");
-    }
 
-    // Step every 1–2 samples so the causal trace + triggers are crisp and sub-ms fast.
-    let hop = ((sig.len() / 600).max(1)).min(4);
-    let tracked = echt.track_signal(&sig, hop);
-    if tracked.is_empty() {
-        return note_focus(ui, rect, "Insufficient samples for ecHT");
-    }
-
-    let mut times = Vec::with_capacity(tracked.len());
-    let mut real  = Vec::with_capacity(tracked.len());
-    let mut amp   = Vec::with_capacity(tracked.len());
-    let mut triggers = Vec::new();
-    let mut trig_det = crate::bci::PhaseTrigger::new(view.target_deg, view.min_amp, view.refractory_s);
-    let mut max_amp = 1e-6f64;
-
-    for &(idx, s) in &tracked {
-        let ts = cache.timestamps.get(idx).copied().unwrap_or(t0 + idx as f64 / fs);
-        times.push(ts);
-        real.push(s.real);
-        amp.push(s.amplitude);
-        if s.amplitude > max_amp { max_amp = s.amplitude; }
-        if trig_det.update(ts, s) {
-            triggers.push(ts);
+    if view.phase_cache.as_ref().is_none_or(|c| c.key != cache_key) {
+        let wsamp = ((t1 - t0) * fs).ceil() as usize;
+        // True raw (non-enveloped) decode: generous target guarantees raw_per_bin == 1.
+        let target = (wsamp.saturating_mul(8)).max(65_536);
+        let m_slice = doc.montage.as_deref().map(Vec::as_slice);
+        let cache = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
+        let proj = doc.edits.channel_projection(&cache.channel_names);
+        let Some((src_ci, _)) = proj.get(ch_idx) else {
+            return note_focus(ui, rect, "Selected channel unavailable");
+        };
+        let Some(raw_f32) = cache.trace(*src_ci) else {
+            return note_focus(ui, rect, "Channel trace empty");
+        };
+        let sig = crate::data::stats::to_f64(raw_f32);
+        let cfg = crate::bci::EchtConfig::band(view.band_lo_hz, view.band_hi_hz, fs);
+        let Some(mut echt) = crate::bci::Echt::new(fs, cfg) else {
+            return note_focus(ui, rect, "Invalid ecHT frequency band for sample rate");
+        };
+        if sig.len() < echt.win_len() {
+            return note_focus(ui, rect, "Window shorter than ecHT FFT buffer — zoom or wait for more data");
         }
+
+        // Step every 1–2 samples so the causal trace + triggers are crisp and sub-ms fast.
+        let hop = ((sig.len() / 600).max(1)).min(4);
+        let tracked = echt.track_signal(&sig, hop);
+        if tracked.is_empty() {
+            return note_focus(ui, rect, "Insufficient samples for ecHT");
+        }
+
+        let mut times = Vec::with_capacity(tracked.len());
+        let mut real  = Vec::with_capacity(tracked.len());
+        let mut amp   = Vec::with_capacity(tracked.len());
+        let mut phase = Vec::with_capacity(tracked.len());
+        let mut triggers = Vec::new();
+        let mut trig_det = crate::bci::PhaseTrigger::new(view.target_deg, view.min_amp, view.refractory_s);
+        let mut max_amp = 1e-6f64;
+
+        for &(idx, s) in &tracked {
+            let ts = cache.timestamps.get(idx).copied().unwrap_or(t0 + idx as f64 / fs);
+            times.push(ts);
+            real.push(s.real);
+            amp.push(s.amplitude);
+            phase.push(s.phase_rad);
+            if s.amplitude > max_amp { max_amp = s.amplitude; }
+            if trig_det.update(ts, s) {
+                triggers.push(ts);
+            }
+        }
+        view.phase_cache = Some(super::bci_view::PhaseTrackerCache {
+            key: cache_key,
+            times, real, amp, phase, triggers, max_amp,
+            win_len: echt.win_len(),
+        });
+    }
+
+    let Some(pc) = view.phase_cache.as_ref() else {
+        return note_focus(ui, rect, "Insufficient samples for ecHT");
+    };
+    if pc.times.is_empty() {
+        return note_focus(ui, rect, "Insufficient samples for ecHT");
     }
 
     // Sample the dial at the plot's cursor time (or live right edge).
     let dial_idx = if doc.is_live() {
-        tracked.len() - 1
+        pc.times.len() - 1
     } else {
-        times.partition_point(|&t| t < cursor_t).min(tracked.len() - 1)
+        pc.times.partition_point(|&t| t < cursor_t).min(pc.times.len() - 1)
     };
-    let cur_sample = tracked[dial_idx].1;
-    let cur_t = times[dial_idx];
+    let cur_phase = pc.phase[dial_idx];
+    let cur_amp   = pc.amp[dial_idx];
+    let cur_sample = crate::bci::EchtSample {
+        real:      pc.real[dial_idx],
+        imag:      cur_amp * cur_phase.sin(),
+        amplitude: cur_amp,
+        phase_rad: cur_phase,
+    };
+    let cur_t = pc.times[dial_idx];
     let phase_err = crate::bci::echt::wrap_pi(cur_sample.phase_rad - view.target_deg.to_radians()).abs();
     let near_trig = phase_err < 18.0_f64.to_radians() && cur_sample.amplitude >= view.min_amp;
     let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
@@ -1353,32 +1585,52 @@ fn render_bci_phase_tracker(
     let nav = view.pending_nav.take();
     let mut interacted = false;
 
-    ui.horizontal(|ui| {
-        // Left column: polar phase dial + telemetry readout.
-        ui.vertical(|ui| {
-            ui.set_width(168.0);
+    egui::SidePanel::left(ui.id().with("bci_phase_dial_col"))
+        .exact_width(204.0)
+        .resizable(false)
+        .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y)))
+        .show_inside(ui, |ui| {
             ui::bci::draw_polar_dial(
-                ui, 152.0, cur_sample, max_amp, view.target_deg, view.min_amp, near_trig, unit,
+                ui, 184.0, cur_sample, pc.max_amp, view.target_deg, view.min_amp, near_trig, unit,
             );
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(format!("φ  {:+.1}°", cur_sample.phase_deg()))
-                .monospace().strong().color(if near_trig { theme::asr_clean() } else { theme::text_primary() }));
-            ui.label(egui::RichText::new(format!("A  {:.2} {unit}", cur_sample.amplitude))
-                .small().monospace().color(theme::text_muted()));
-            let tracked_dur = (times.last().copied().unwrap_or(0.0) - times.first().copied().unwrap_or(0.0)).max(1e-3);
-            let rate = triggers.len() as f64 / tracked_dur;
-            ui.label(egui::RichText::new(format!("{} trig ({rate:.1} Hz)", triggers.len()))
-                .small().monospace().color(theme::warn()));
-            ui.label(egui::RichText::new(format!("t = {cur_t:.2} s · N = {}", echt.win_len()))
-                .small().monospace().color(theme::text_faint()));
+            ui.add_space(theme::space::GAP);
+            let tracked_dur = (pc.times.last().copied().unwrap_or(0.0) - pc.times.first().copied().unwrap_or(0.0)).max(1e-3);
+            let rate = pc.triggers.len() as f64 / tracked_dur;
+            theme::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::space::SM;
+                let row = |ui: &mut egui::Ui, lbl: &str, val: String, col: egui::Color32, bold: bool| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(lbl).small().color(theme::text_muted()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut rt = egui::RichText::new(val).small().monospace().color(col);
+                            if bold { rt = rt.strong(); }
+                            ui.label(rt);
+                        });
+                    });
+                };
+                row(ui, "Phase", format!("{:+.1}°", cur_sample.phase_deg()),
+                    if near_trig { theme::asr_clean() } else { theme::text_primary() }, true);
+                row(ui, "Envelope", format!("{:.2} {unit}", cur_sample.amplitude), theme::text_primary(), false);
+                row(ui, "Triggers", format!("{} ({rate:.1} Hz)", pc.triggers.len()), theme::warn(), false);
+                row(ui, "Cursor", format!("{cur_t:.2} s"), theme::text_muted(), false);
+                ui.label(egui::RichText::new(if doc.is_live() {
+                    format!("FFT N = {} · live edge", pc.win_len)
+                } else {
+                    format!("FFT N = {} · hover plot to scrub", pc.win_len)
+                }).small().color(theme::text_faint()));
+            });
         });
 
-        // Right column: causal ecHT waveform + amplitude envelope + trigger ticks.
-        let resp = ui::bci::draw_echt_trace(
-            ui, &times, &real, &amp, &triggers, Some(cur_t), nav, unit,
-        );
-        interacted = resp.clicked() || resp.dragged();
-    });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().inner_margin(egui::Margin {
+            left: 0.0, right: theme::space::PAD_X, top: theme::space::SM, bottom: theme::space::SM,
+        }))
+        .show_inside(ui, |ui| {
+            let resp = ui::bci::draw_echt_trace(
+                ui, &pc.times, &pc.real, &pc.amp, &pc.triggers, view.show_triggers, Some(cur_t), nav, unit,
+            );
+            interacted = resp.clicked() || resp.dragged();
+        });
 
     interacted
 }
@@ -1421,59 +1673,94 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
         view.selected_classes = eligible.iter().take(4).map(|(l, _)| l.clone()).collect();
     }
 
-    // ── Control bar 1: Decoder, Alignment, Epoch Window, Folds ────────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::Mdm, "MDM")
-            .on_hover_text("Minimum Distance to Mean on SPD(C) (Barachant et al. 2012) — zero hyperparameters");
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA")
-            .on_hover_text("Tangent Space Mapping + analytical Ledoit–Wolf Shrinkage LDA (Barachant et al. 2013)");
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::XdawnRiemann, "xDAWN + RG")
-            .on_hover_text("xDAWN spatial filters + Riemannian super-trial covariances + TSM+LDA (Rivet 2009; Barachant & Congedo 2014) — ideal for P300 / evoked ERPs");
+    // ── Control bar: Decoder, Alignment, Epoch Window, Folds & Classes ────────
+    theme::pane_bar(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
+            let cur_dec = match view.decoder {
+                BciDecoderKind::Mdm             => 0,
+                BciDecoderKind::TangentSpaceLda => 1,
+                BciDecoderKind::XdawnRiemann    => 2,
+            };
+            if let Some(i) = theme::segmented_tips(
+                ui,
+                &[
+                    ("MDM", "Minimum Distance to Mean on SPD(C) (Barachant et al. 2012) — zero hyperparameters"),
+                    ("TSM + LDA", "Tangent Space Mapping + analytical Ledoit–Wolf Shrinkage LDA (Barachant et al. 2013)"),
+                    ("xDAWN + RG", "xDAWN spatial filters + Riemannian super-trial covariances + TSM+LDA (Rivet 2009; Barachant & Congedo 2014) — ideal for P300 / evoked ERPs"),
+                ],
+                cur_dec,
+            ) {
+                view.decoder = match i {
+                    0 => BciDecoderKind::Mdm,
+                    1 => BciDecoderKind::TangentSpaceLda,
+                    _ => BciDecoderKind::XdawnRiemann,
+                };
+            }
 
-        ui.separator();
-        ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
-        ui.selectable_value(&mut view.align, BciAlignKind::None, "None");
-        ui.selectable_value(&mut view.align, BciAlignKind::Euclidean, "EA")
-            .on_hover_text("Euclidean Alignment: whiten trial covariances by R̄^(−1/2) (He & Wu 2020)");
-        ui.selectable_value(&mut view.align, BciAlignKind::RiemannProcrustes, "RPA")
-            .on_hover_text("Riemannian Procrustes Analysis: recenter Karcher mean + normalize dispersion (Rodrigues 2019)");
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
+            let cur_aln = match view.align {
+                BciAlignKind::None              => 0,
+                BciAlignKind::Euclidean         => 1,
+                BciAlignKind::RiemannProcrustes => 2,
+            };
+            if let Some(i) = theme::segmented_tips(
+                ui,
+                &[
+                    ("None", "No cross-session covariance alignment"),
+                    ("EA", "Euclidean Alignment: whiten trial covariances by R̄^(−1/2) (He & Wu 2020)"),
+                    ("RPA", "Riemannian Procrustes Analysis: recenter Karcher mean + normalize dispersion (Rodrigues 2019)"),
+                ],
+                cur_aln,
+            ) {
+                view.align = match i {
+                    0 => BciAlignKind::None,
+                    1 => BciAlignKind::Euclidean,
+                    _ => BciAlignKind::RiemannProcrustes,
+                };
+            }
 
-        ui.separator();
-        ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
-        ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
-        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
-        ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
-        if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
-        view.pre_s  = (view.pre_s  * 100.0).round() / 100.0;
-        view.post_s = (view.post_s * 100.0).round() / 100.0;
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
+            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+            ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+            if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
+            view.pre_s  = (view.pre_s  * 100.0).round() / 100.0;
+            view.post_s = (view.post_s * 100.0).round() / 100.0;
 
-        ui.separator();
-        ui.label(egui::RichText::new("Folds").small().color(theme::text_muted()));
-        ui.add(egui::DragValue::new(&mut view.n_folds).speed(0.1).range(2..=10));
-    });
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Folds").small().color(theme::text_muted()));
+            ui.add(egui::DragValue::new(&mut view.n_folds).speed(0.1).range(2..=10));
+        });
 
-    // ── Control bar 2: Class selector checkboxes ──────────────────────────────
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Classes").small().color(theme::text_muted()));
-        for (lbl, cnt) in &eligible {
-            let mut on = view.selected_classes.contains(lbl);
-            if ui.checkbox(&mut on, format!("{lbl} ({cnt})")).changed() {
-                if on {
-                    view.selected_classes.push(lbl.clone());
-                } else if view.selected_classes.len() > 2 {
-                    view.selected_classes.retain(|x| x != lbl);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
+            ui.label(egui::RichText::new("Classes").small().color(theme::text_muted()));
+            for (ci, (lbl, cnt)) in eligible.iter().enumerate() {
+                let on = view.selected_classes.contains(lbl);
+                if theme::chip_toggle(ui, &format!("{lbl} ({cnt})"), on, Some(theme::categorical(ci))).clicked() {
+                    if !on {
+                        view.selected_classes.push(lbl.clone());
+                    } else if view.selected_classes.len() > 2 {
+                        view.selected_classes.retain(|x| x != lbl);
+                    }
                 }
             }
-        }
+        });
     });
 
     let nav = view.pending_nav.take();
     let rect = ui.available_rect_before_wrap();
 
-    let Some(data) = doc.bci.value.as_ref() else {
+    let Some(data) = doc.bci.value.clone() else {
         return ui::loading::Busy::new("Cross-validating Riemannian BCI").centered_focus(ui, rect);
     };
+    if let Some(err) = &data.error {
+        return note_focus(ui, rect, err);
+    }
 
     // ── Metrics summary strip + significance badge + pre-flight diagnostics ───
     let r = &data.report;
@@ -1495,64 +1782,90 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
         (format!("p = {p_val:.2} · not above chance"), theme::warn())
     };
 
-    ui.horizontal_wrapped(|ui| {
-        if imbalanced {
-            ui.label(egui::RichText::new(format!("Balanced: {:.1}%", r.balanced_accuracy * 100.0))
-                .strong().color(theme::accent()))
-                .on_hover_text("Macro-averaged per-class recall — primary metric when classes are imbalanced");
-            ui.label(egui::RichText::new(format!("·  Raw acc: {:.1}%", r.accuracy * 100.0))
-                .small().color(theme::text_primary()));
-        } else {
-            ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
-                .strong().color(theme::accent()));
-            ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
-                .small().color(theme::text_primary()));
-        }
-        ui.label(egui::RichText::new(format!("·  Chance: {chance:.1}%"))
-            .small().color(theme::text_muted()));
-        ui.label(egui::RichText::new(format!("·  {sig_txt}"))
-            .small().strong().color(sig_col))
-            .on_hover_text("Exact one-sided binomial test against max(1/K, majority-class rate)");
-        ui.label(egui::RichText::new(format!(
-            "·  {} trials · {} EEG ch · {}-fold CV",
-            data.n_epochs, data.n_channels, r.fold_accuracies.len()
-        )).small().color(theme::text_faint()));
-    });
-
-    // Inline self-diagnosing hints so misconfigurations are never silent.
     let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
-    if no_filter || (imbalanced && view.decoder != BciDecoderKind::XdawnRiemann) || min_cls_n < 5 {
+    let mut apply_band: Option<(f64, f64)> = None;
+    theme::pane_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if no_filter {
-                ui.label(egui::RichText::new(
-                    "Tip: No filter active — add 8–30 Hz (Motor Imagery) or 0.5–15 Hz (P300) in Tools ▸ Filters."
-                ).small().color(theme::warn()));
-            } else if imbalanced && view.decoder != BciDecoderKind::XdawnRiemann {
-                ui.label(egui::RichText::new(format!(
-                    "Note: Skewed classes ({min_cls_n}–{max_cls_n} tr) — watch Balanced Accuracy; try xDAWN + RG for P300/ERP."
-                )).small().color(theme::text_muted()));
-            } else if min_cls_n < 5 {
-                ui.label(egui::RichText::new(format!(
-                    "Note: Only {min_cls_n} trials in smallest class — CV estimates have high variance."
-                )).small().color(theme::warn()));
+            if imbalanced {
+                ui.label(egui::RichText::new(format!("Balanced: {:.1}%", r.balanced_accuracy * 100.0))
+                    .strong().color(theme::accent()))
+                    .on_hover_text("Macro-averaged per-class recall — primary metric when classes are imbalanced");
+                ui.label(egui::RichText::new(format!("·  Raw acc: {:.1}%", r.accuracy * 100.0))
+                    .small().color(theme::text_primary()));
+            } else {
+                ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
+                    .strong().color(theme::accent()));
+                ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
+                    .small().color(theme::text_primary()));
             }
+            ui.label(egui::RichText::new(format!("·  Chance: {chance:.1}%"))
+                .small().color(theme::text_muted()));
+            ui.label(egui::RichText::new(format!("·  {sig_txt}"))
+                .small().strong().color(sig_col))
+                .on_hover_text("Exact one-sided binomial test against max(1/K, majority-class rate)");
+            ui.label(egui::RichText::new(format!(
+                "·  {} trials · {} EEG ch · {}-fold CV",
+                data.n_epochs, data.n_channels, r.fold_accuracies.len()
+            )).small().color(theme::text_faint()));
         });
+
+        // Inline self-diagnosing hints with 1-click filter presets so misconfigurations are never silent.
+        if no_filter || (imbalanced && view.decoder != BciDecoderKind::XdawnRiemann) || min_cls_n < 5 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
+                if no_filter {
+                    ui.label(egui::RichText::new(
+                        "Tip: No filter active — apply a bandpass preset or open Tools → Filters:"
+                    ).small().color(theme::warn()));
+                    if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None)
+                        .on_hover_text("Apply 8–30 Hz sensorimotor rhythm bandpass + mains notch")
+                        .clicked()
+                    {
+                        apply_band = Some((8.0, 30.0));
+                    }
+                    if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None)
+                        .on_hover_text("Apply 0.5–15 Hz evoked ERP bandpass + mains notch")
+                        .clicked()
+                    {
+                        apply_band = Some((0.5, 15.0));
+                    }
+                } else if imbalanced && view.decoder != BciDecoderKind::XdawnRiemann {
+                    ui.label(egui::RichText::new(format!(
+                        "Note: Skewed classes ({min_cls_n}–{max_cls_n} tr) — watch Balanced Accuracy; try xDAWN + RG for P300/ERP."
+                    )).small().color(theme::text_muted()));
+                } else if min_cls_n < 5 {
+                    ui.label(egui::RichText::new(format!(
+                        "Note: Only {min_cls_n} trials in smallest class — CV estimates have high variance."
+                    )).small().color(theme::warn()));
+                }
+            });
+        }
+    });
+    if let Some(band) = apply_band {
+        let sfreq = doc.decode_source().map_or(0.0, |s| s.sfreq() as f64);
+        if sfreq > 0.0 {
+            let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(50.0);
+            let specs = crate::dsp::band_preset(band, mains, sfreq);
+            doc.commit(|e| e.set_filters(specs));
+        }
     }
 
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
-        .default_open(true)
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::XS))
         .show(ui, |ui| {
-            ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+            egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+                });
         });
-    ui.add_space(4.0);
 
     // ── Sliding-window decoded class probability timeline ─────────────────────
     let resp = ui::bci::draw_prob_timeline(
         ui, &data.timeline_t, &data.class_names, &data.timeline_probs, &data.event_onsets, nav,
     );
     let nav_used = analysis_nav_overlay(
-        ui, rect, ui.id().with("bcinav"), &mut view.pending_nav, true);
+        ui, resp.rect, ui.id().with("bcinav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
 }
 
@@ -1572,100 +1885,143 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     let dur = src.duration_s();
     let m_slice = doc.montage.as_deref().map(Vec::as_slice);
 
-    // ── Control bar: Decoder · Alignment · Epoch · Target trials · Controls ───
+    // ── Control bar: Decoder · Alignment · Epoch · Target trials · Manual cues ─
     let mut need_refit = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
-        let prev_dec = view.decoder;
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::Mdm, "MDM");
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::TangentSpaceLda, "TSM + LDA");
-        ui.selectable_value(&mut view.decoder, BciDecoderKind::XdawnRiemann, "xDAWN + RG")
-            .on_hover_text("xDAWN spatial filters + Riemannian super-trials — unlocks phase-locked P300 / ERP live decoding");
-        if view.decoder != prev_dec { need_refit = true; }
-
-        ui.separator();
-        ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
-        let prev_aln = view.align;
-        ui.selectable_value(&mut view.align, BciAlignKind::None, "None");
-        ui.selectable_value(&mut view.align, BciAlignKind::Euclidean, "EA")
-            .on_hover_text("Causal online Euclidean Alignment: adapts R̄^(−1/2) on each new window");
-        ui.selectable_value(&mut view.align, BciAlignKind::RiemannProcrustes, "RPA");
-        if view.align != prev_aln { need_refit = true; }
-
-        ui.separator();
-        ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
-        ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
-        ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
-        ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
-        if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
-
-        ui.separator();
-        ui.checkbox(&mut view.live.auto_fit, "Auto-fit at")
-            .on_hover_text("Automatically fit and start decoding once this many calibration windows have been captured");
-        ui.add_enabled(
-            view.live.auto_fit,
-            egui::DragValue::new(&mut view.live.target_trials).speed(0.2).range(4..=100).suffix(" tr"),
-        );
-
-        if view.live.model.is_some() {
-            if ui.button(format!("{}  Recalibrate", icon::ARROW_COUNTER_CLOCKWISE))
-                .on_hover_text("Discard the current model and collect fresh calibration windows from now onward")
-                .clicked()
-            {
-                view.live.reset(dur);
-            }
-        } else {
-            let (btn_ic, btn_lbl) = if view.live.collecting {
-                (icon::PAUSE, "Pause calib")
-            } else {
-                (icon::RECORD, "Start calib")
+    theme::pane_bar(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
+            let cur_dec = match view.decoder {
+                BciDecoderKind::Mdm             => 0,
+                BciDecoderKind::TangentSpaceLda => 1,
+                BciDecoderKind::XdawnRiemann    => 2,
             };
-            if ui.selectable_label(view.live.collecting, format!("{btn_ic}  {btn_lbl}"))
-                .on_hover_text("Capture incoming event windows [onset + pre .. onset + post] into the calibration set")
+            if let Some(i) = theme::segmented_tips(
+                ui,
+                &[
+                    ("MDM", "Minimum Distance to Mean on SPD(C)"),
+                    ("TSM + LDA", "Tangent Space Mapping + Shrinkage LDA"),
+                    ("xDAWN + RG", "xDAWN spatial filters + Riemannian super-trials — unlocks phase-locked P300 / ERP live decoding"),
+                ],
+                cur_dec,
+            ) {
+                let next = match i {
+                    0 => BciDecoderKind::Mdm,
+                    1 => BciDecoderKind::TangentSpaceLda,
+                    _ => BciDecoderKind::XdawnRiemann,
+                };
+                if next != view.decoder {
+                    view.decoder = next;
+                    need_refit = true;
+                }
+            }
+
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Align").small().color(theme::text_muted()));
+            let cur_aln = match view.align {
+                BciAlignKind::None              => 0,
+                BciAlignKind::Euclidean         => 1,
+                BciAlignKind::RiemannProcrustes => 2,
+            };
+            if let Some(i) = theme::segmented_tips(
+                ui,
+                &[
+                    ("None", "No online alignment"),
+                    ("EA", "Causal online Euclidean Alignment: adapts R̄^(−1/2) on each new window"),
+                    ("RPA", "Riemannian Procrustes Analysis"),
+                ],
+                cur_aln,
+            ) {
+                let next = match i {
+                    0 => BciAlignKind::None,
+                    1 => BciAlignKind::Euclidean,
+                    _ => BciAlignKind::RiemannProcrustes,
+                };
+                if next != view.align {
+                    view.align = next;
+                    need_refit = true;
+                }
+            }
+
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
+            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+            ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
+            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+            if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.checkbox(&mut view.live.auto_fit, "Auto-fit at")
+                .on_hover_text("Automatically fit and start decoding once this many calibration windows have been captured");
+            ui.add_enabled(
+                view.live.auto_fit,
+                egui::DragValue::new(&mut view.live.target_trials).speed(0.2).range(4..=100).suffix(" tr"),
+            );
+
+            theme::bar_divider(ui);
+            if view.live.model.is_some() {
+                if ui.button(format!("{}  Recalibrate", icon::ARROW_COUNTER_CLOCKWISE))
+                    .on_hover_text("Discard the current model and collect fresh calibration windows from now onward")
+                    .clicked()
+                {
+                    view.live.reset(dur);
+                }
+            } else {
+                let (btn_ic, btn_lbl) = if view.live.collecting {
+                    (icon::PAUSE, "Pause calib")
+                } else {
+                    (icon::RECORD, "Start calib")
+                };
+                if ui.add(egui::Button::new(format!("{btn_ic}  {btn_lbl}")).selected(view.live.collecting))
+                    .on_hover_text("Capture incoming event windows [onset + pre .. onset + post] into the calibration set")
+                    .clicked()
+                {
+                    view.live.collecting = !view.live.collecting;
+                }
+                if ui.add_enabled(view.live.can_fit(), egui::Button::new(format!("{}  Fit model", icon::PLAY)))
+                    .on_hover_text("Fit immediately on the captured windows and begin live decoding")
+                    .clicked()
+                {
+                    view.live.fit_now(view.decoder, view.align);
+                }
+                if !view.live.calib_covs.is_empty()
+                    && ui.button(icon::TRASH).on_hover_text("Clear captured calibration windows and start fresh from now").clicked()
+                {
+                    view.live.reset(dur);
+                }
+            }
+        });
+
+        // ── Manual live cue bar (lets you calibrate marker-free files or raw LSL!) ─
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Manual cue").small().color(theme::text_muted()))
+                .on_hover_text("Drop a live marker right at the current stream head to capture a calibration window or test live decoding");
+            ui.add(egui::TextEdit::singleline(&mut view.live.cue_a).desired_width(68.0));
+            let col_a = theme::categorical(view.live.color_for(&view.live.cue_a.clone()));
+            if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_a)).color(col_a))
+                .on_hover_text("Insert this class marker at the live head right now")
                 .clicked()
+                && !view.live.cue_a.trim().is_empty()
             {
-                view.live.collecting = !view.live.collecting;
+                doc.edits.add_annotation(dur, view.live.cue_a.trim().to_string());
             }
-            if ui.add_enabled(view.live.can_fit(), egui::Button::new(format!("{}  Fit model", icon::PLAY)))
-                .on_hover_text("Fit immediately on the captured windows and begin live decoding")
+            ui.add(egui::TextEdit::singleline(&mut view.live.cue_b).desired_width(68.0));
+            let col_b = theme::categorical(view.live.color_for(&view.live.cue_b.clone()));
+            if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_b)).color(col_b))
+                .on_hover_text("Insert this class marker at the live head right now")
                 .clicked()
+                && !view.live.cue_b.trim().is_empty()
             {
-                view.live.fit_now(view.decoder, view.align);
+                doc.edits.add_annotation(dur, view.live.cue_b.trim().to_string());
             }
-            if !view.live.calib_covs.is_empty()
-                && ui.button(icon::TRASH).on_hover_text("Clear captured calibration windows and start fresh from now").clicked()
-            {
-                view.live.reset(dur);
-            }
-        }
+        });
     });
     if need_refit && view.live.model.is_some() {
         view.live.fit_now(view.decoder, view.align);
     }
-
-    // ── Manual live cue bar (lets you calibrate marker-free files or raw LSL!) ─
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Manual cue:").small().color(theme::text_muted()))
-            .on_hover_text("Drop a live marker right at the current stream head to capture a calibration window or test live decoding");
-        ui.add(egui::TextEdit::singleline(&mut view.live.cue_a).desired_width(64.0));
-        let col_a = ui::spectrum::curve_color(view.live.color_for(&view.live.cue_a.clone()));
-        if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_a)).color(col_a))
-            .on_hover_text("Insert this class marker at the live head right now")
-            .clicked()
-            && !view.live.cue_a.trim().is_empty()
-        {
-            doc.edits.add_annotation(dur, view.live.cue_a.trim().to_string());
-        }
-        ui.add(egui::TextEdit::singleline(&mut view.live.cue_b).desired_width(64.0));
-        let col_b = ui::spectrum::curve_color(view.live.color_for(&view.live.cue_b.clone()));
-        if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_b)).color(col_b))
-            .on_hover_text("Insert this class marker at the live head right now")
-            .clicked()
-            && !view.live.cue_b.trim().is_empty()
-        {
-            doc.edits.add_annotation(dur, view.live.cue_b.trim().to_string());
-        }
-    });
 
     // Helper: pick scalp-EEG channels once (capped to 32 for fast <2 ms live eigen).
     let ensure_picked = |picked: &mut Vec<usize>, cache: &PlotCache| {
@@ -1693,7 +2049,7 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let times = crate::dsp::epoch::grid(0.0, t1 - t0, fs);
         if times.len() < 4 { return None; }
         let wsamp  = ((t1 - t0) * fs).ceil() as usize;
-        let target = wsamp * 2 + 16;
+        let target = (wsamp.saturating_mul(8)).max(65_536);
         let cache  = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
         ensure_picked(picked, &cache);
         if picked.len() < 2 { return None; }
@@ -1843,74 +2199,88 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let collected = view.live.calib_covs.len();
         let target = view.live.target_trials.max(4);
         ui.add_space(theme::space::XS);
-        ui.horizontal_wrapped(|ui| {
-            let (badge, col) = if view.live.collecting {
-                (format!("{}  CALIBRATING", icon::TARGET), theme::warn())
-            } else {
-                (format!("{}  CALIBRATION PAUSED", icon::PAUSE_CIRCLE), theme::text_muted())
-            };
-            ui.label(egui::RichText::new(badge).strong().color(col));
-            let since = if view.live.calib_start_s > 0.0 {
-                format!("  ·  since {:.1}s", view.live.calib_start_s)
-            } else {
-                String::new()
-            };
-            ui.label(egui::RichText::new(format!(
-                "{collected} / {target} windows  ·  [{:+.2}..{:+.2} s]{since}",
-                pre_s, post_s
-            )).small().monospace().color(theme::text_muted()));
-        });
-        ui.add_space(3.0);
+        theme::pane_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (badge, col) = if view.live.collecting {
+                    (format!("{}  CALIBRATING", icon::TARGET), theme::warn())
+                } else {
+                    (format!("{}  CALIBRATION PAUSED", icon::PAUSE_CIRCLE), theme::text_muted())
+                };
+                ui.label(egui::RichText::new(badge).strong().color(col));
+                let since = if view.live.calib_start_s > 0.0 {
+                    format!("  ·  since {:.1}s", view.live.calib_start_s)
+                } else {
+                    String::new()
+                };
+                ui.label(egui::RichText::new(format!(
+                    "{collected} / {target} windows  ·  [{:+.2}..{:+.2} s]{since}",
+                    pre_s, post_s
+                )).small().monospace().color(theme::text_muted()));
+            });
 
-        // Compact segmented calibration-slot meter (1 slot per target trial, hoverable).
-        let slot_captured: Vec<(f64, f64, &str, usize)> = view.live.captured_windows.iter()
-            .map(|cw| (cw.start_s, cw.end_s, cw.label.as_str(), view.live.color_of(&cw.label)))
-            .collect();
-        let slot_filling = filling_now.first()
-            .map(|&(_, _, ref lbl, pct)| (pct, view.live.color_of(lbl), lbl.as_str()));
-        ui::bci::draw_calib_slots(ui, target, &slot_captured, slot_filling);
-        ui.add_space(3.0);
+            // Compact segmented calibration-slot meter (1 slot per target trial, hoverable).
+            let slot_captured: Vec<(f64, f64, &str, usize)> = view.live.captured_windows.iter()
+                .map(|cw| (cw.start_s, cw.end_s, cw.label.as_str(), view.live.color_of(&cw.label)))
+                .collect();
+            let slot_filling = filling_now.first()
+                .map(|&(_, _, ref lbl, pct)| (pct, view.live.color_of(lbl), lbl.as_str()));
+            ui::bci::draw_calib_slots(ui, target, &slot_captured, slot_filling);
 
-        // Single clean summary row: per-class counts + live capture status.
-        ui.horizontal_wrapped(|ui| {
-            if view.live.calib_counts.is_empty() && filling_now.is_empty() {
-                ui.label(egui::RichText::new(
-                    "Waiting for markers — windows shade onto the EEG trace & timeline below, \
-                     or click '+ Rest' / '+ Task' to mark manually.",
-                ).small().color(theme::text_muted()));
-            } else {
-                let mut sorted: Vec<(&String, &usize)> = view.live.calib_counts.iter().collect();
-                sorted.sort_by(|a, b| a.0.cmp(b.0));
-                for (k, v) in &sorted {
-                    let col = ui::spectrum::curve_color(view.live.color_of(k));
-                    ui.label(egui::RichText::new(format!("● {k} {v}"))
-                        .small().monospace().strong().color(col));
+            // Single clean summary row: per-class counts + live capture status.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
+                if view.live.calib_counts.is_empty() && filling_now.is_empty() {
+                    ui.label(egui::RichText::new(
+                        "Waiting for markers — windows shade onto the EEG trace & timeline below, \
+                         or click '+ Rest' / '+ Task' to mark manually.",
+                    ).small().color(theme::text_muted()));
+                } else {
+                    let mut sorted: Vec<(&String, &usize)> = view.live.calib_counts.iter().collect();
+                    sorted.sort_by(|a, b| a.0.cmp(b.0));
+                    for (k, v) in &sorted {
+                        let col = theme::categorical(view.live.color_of(k));
+                        let _ = theme::chip_kv(ui, k, col, &v.to_string(), theme::text_primary());
+                    }
+                    if let Some(&(w0, w_cur, ref lbl, pct)) = filling_now.first() {
+                        let col = theme::categorical(view.live.color_of(lbl));
+                        ui.label(egui::RichText::new(format!(
+                            "·  {} {lbl} [{w0:.1}–{w_cur:.1}s · {:.0}%]",
+                            icon::CARET_RIGHT, pct * 100.0
+                        )).small().color(col));
+                    }
                 }
-                if let Some(&(w0, w_cur, ref lbl, pct)) = filling_now.first() {
-                    let col = ui::spectrum::curve_color(view.live.color_of(lbl));
-                    ui.label(egui::RichText::new(format!(
-                        "·  ▸ {lbl} [{w0:.1}–{w_cur:.1}s · {:.0}%]",
-                        pct * 100.0
-                    )).small().monospace().color(col));
+            });
+            let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
+            let mut live_apply_band: Option<(f64, f64)> = None;
+            if no_filter || view.live.calib_counts.len() > 4 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
+                    if view.live.calib_counts.len() > 4 {
+                        ui.label(egui::RichText::new(format!(
+                            "Note: Saw {} distinct event labels — BCI works best with 2–4 clean class labels.",
+                            view.live.calib_counts.len()
+                        )).small().color(theme::warn()));
+                    } else if no_filter {
+                        ui.label(egui::RichText::new(
+                            "Tip: No filter active — apply a preset or open Tools → Filters:"
+                        ).small().color(theme::warn()));
+                        if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None).clicked() {
+                            live_apply_band = Some((8.0, 30.0));
+                        }
+                        if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None).clicked() {
+                            live_apply_band = Some((0.5, 15.0));
+                        }
+                    }
+                });
+            }
+            if let Some(band) = live_apply_band {
+                if fs > 0.0 {
+                    let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(50.0);
+                    let specs = crate::dsp::band_preset(band, mains, fs);
+                    doc.commit(|e| e.set_filters(specs));
                 }
             }
         });
-        let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
-        if no_filter || view.live.calib_counts.len() > 4 {
-            ui.horizontal_wrapped(|ui| {
-                if view.live.calib_counts.len() > 4 {
-                    ui.label(egui::RichText::new(format!(
-                        "Note: Saw {} distinct event labels — BCI works best with 2–4 clean class labels.",
-                        view.live.calib_counts.len()
-                    )).small().color(theme::warn()));
-                } else if no_filter {
-                    ui.label(egui::RichText::new(
-                        "Tip: No filter active — add 8–30 Hz (MI) or 0.5–15 Hz (P300) in Tools ▸ Filters."
-                    ).small().color(theme::warn()));
-                }
-            });
-        }
-        ui.add_space(4.0);
         // Always-visible live timeline graph even during calibration!
         let nav = view.pending_nav.take();
         let resp = ui::bci::draw_live_prob_timeline(
@@ -1963,85 +2333,88 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     doc.bci_overlays = overlays;
 
     // ── Status, model quality (δ_R separation) & online hit-rate strip ────────
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(format!("{}  DECODING LIVE", icon::CIRCLE))
-            .strong().color(theme::asr_clean()));
-        ui.label(egui::RichText::new(format!(
-            "·  trained on {} win · {} EEG ch",
-            view.live.captured_windows.len(), view.live.picked_ch.len()
-        )).small().monospace().color(theme::text_faint()));
-        if let Some(sep) = view.live.class_separation {
-            let (qual, qcol) = if sep >= 0.8 {
-                ("strong", theme::asr_clean())
-            } else if sep >= 0.3 {
-                ("moderate", theme::accent())
-            } else {
-                ("low", theme::warn())
-            };
-            ui.label(egui::RichText::new(format!("·  δ_R = {sep:.2} ({qual})"))
-                .small().monospace().color(qcol))
-                .on_hover_text("Mean pairwise AIRM Riemannian geodesic distance between calibrated class Karcher means (higher = better class separation)");
-        }
-        if let Some(ea) = &view.live.ea {
-            ui.label(egui::RichText::new(format!("·  EA ({} tr)", ea.count()))
-                .small().monospace().color(theme::text_muted()));
-        }
-        if view.live.online_total > 0 {
-            let acc = 100.0 * view.live.online_correct as f64 / view.live.online_total as f64;
-            let seen_cls: Vec<(usize, usize)> = view.live.online_per_cls.iter()
-                .copied().filter(|&(_, tot)| tot > 0).collect();
-            let bal_opt = if seen_cls.len() >= 2 {
-                let b = seen_cls.iter().map(|&(ok, tot)| ok as f64 / tot as f64).sum::<f64>()
-                    / seen_cls.len() as f64;
-                Some(b * 100.0)
-            } else {
-                None
-            };
-            let label_str = match bal_opt {
-                Some(bal) => format!(
-                    "·  Online: {acc:.0}% (bal {bal:.0}%, {}/{})",
-                    view.live.online_correct, view.live.online_total
-                ),
-                None => format!(
-                    "·  Online: {acc:.0}% ({}/{})",
-                    view.live.online_correct, view.live.online_total
-                ),
-            };
-            ui.label(egui::RichText::new(label_str).small().strong().color(theme::accent()));
-            if view.live.online_total >= 4 {
-                let k_cls = view.live.classes.len().max(2);
-                let maj = view.live.online_per_cls.iter().map(|&(_, t)| t).max().unwrap_or(0) as f64
-                    / view.live.online_total as f64;
-                let p0 = maj.max(1.0 / k_cls as f64);
-                let pval = crate::bci::binomial_p_value(
-                    view.live.online_correct, view.live.online_total, p0,
-                );
-                let (st, sc) = if pval < 0.05 {
-                    (format!("above chance (p={pval:.3})"), theme::asr_clean())
+    theme::pane_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("{}  DECODING LIVE", icon::CIRCLE))
+                .strong().color(theme::asr_clean()));
+            ui.label(egui::RichText::new(format!(
+                "·  trained on {} win · {} EEG ch",
+                view.live.captured_windows.len(), view.live.picked_ch.len()
+            )).small().monospace().color(theme::text_faint()));
+            if let Some(sep) = view.live.class_separation {
+                let (qual, qcol) = if sep >= 0.8 {
+                    ("strong", theme::asr_clean())
+                } else if sep >= 0.3 {
+                    ("moderate", theme::accent())
                 } else {
-                    (format!("not above chance (p={pval:.2})"), theme::warn())
+                    ("low", theme::warn())
                 };
-                ui.label(egui::RichText::new(format!("·  {st}")).small().color(sc));
+                ui.label(egui::RichText::new(format!("·  δ_R = {sep:.2} ({qual})"))
+                    .small().monospace().color(qcol))
+                    .on_hover_text("Mean pairwise AIRM Riemannian geodesic distance between calibrated class Karcher means (higher = better class separation)");
             }
-        }
-        if let Some((ref t_lbl, ref p_lbl, ok)) = view.live.last_verdict {
-            let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
-            ui.label(egui::RichText::new(format!("·  {mark} {p_lbl} (true: {t_lbl})"))
-                .small().color(col));
+            if let Some(ea) = &view.live.ea {
+                ui.label(egui::RichText::new(format!("·  EA ({} tr)", ea.count()))
+                    .small().monospace().color(theme::text_muted()));
+            }
+            if view.live.online_total > 0 {
+                let acc = 100.0 * view.live.online_correct as f64 / view.live.online_total as f64;
+                let seen_cls: Vec<(usize, usize)> = view.live.online_per_cls.iter()
+                    .copied().filter(|&(_, tot)| tot > 0).collect();
+                let bal_opt = if seen_cls.len() >= 2 {
+                    let b = seen_cls.iter().map(|&(ok, tot)| ok as f64 / tot as f64).sum::<f64>()
+                        / seen_cls.len() as f64;
+                    Some(b * 100.0)
+                } else {
+                    None
+                };
+                let label_str = match bal_opt {
+                    Some(bal) => format!(
+                        "·  Online: {acc:.0}% (bal {bal:.0}%, {}/{})",
+                        view.live.online_correct, view.live.online_total
+                    ),
+                    None => format!(
+                        "·  Online: {acc:.0}% ({}/{})",
+                        view.live.online_correct, view.live.online_total
+                    ),
+                };
+                ui.label(egui::RichText::new(label_str).small().strong().color(theme::accent()));
+                if view.live.online_total >= 4 {
+                    let k_cls = view.live.classes.len().max(2);
+                    let maj = view.live.online_per_cls.iter().map(|&(_, t)| t).max().unwrap_or(0) as f64
+                        / view.live.online_total as f64;
+                    let p0 = maj.max(1.0 / k_cls as f64);
+                    let pval = crate::bci::binomial_p_value(
+                        view.live.online_correct, view.live.online_total, p0,
+                    );
+                    let (st, sc) = if pval < 0.05 {
+                        (format!("above chance (p={pval:.3})"), theme::asr_clean())
+                    } else {
+                        (format!("not above chance (p={pval:.2})"), theme::warn())
+                    };
+                    ui.label(egui::RichText::new(format!("·  {st}")).small().color(sc));
+                }
+            }
+            if let Some((ref t_lbl, ref p_lbl, ok)) = view.live.last_verdict {
+                let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
+                ui.label(egui::RichText::new(format!("·  {mark} {p_lbl} (true: {t_lbl})"))
+                    .small().color(col));
+            }
+        });
+        if view.live.min_calib_class > 0 && view.live.min_calib_class < 5 {
+            ui.label(egui::RichText::new(format!(
+                "Note: Only {} calibration trial(s) in smallest class — collect ≥ 5–10/class for stable live decoding.",
+                view.live.min_calib_class
+            )).small().color(theme::warn()));
         }
     });
-    if view.live.min_calib_class > 0 && view.live.min_calib_class < 5 {
-        ui.label(egui::RichText::new(format!(
-            "Note: Only {} calibration trial(s) in smallest class — collect ≥ 5–10/class for stable live decoding.",
-            view.live.min_calib_class
-        )).small().color(theme::warn()));
-    }
 
-    ui.add_space(6.0);
-    // Clean instrument-grade live class-probability readout cards.
-    ui::bci::draw_live_prob_readout(ui, &view.live.classes, &view.live.latest_probs);
-    ui.add_space(6.0);
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::XS))
+        .show(ui, |ui| {
+            // Clean instrument-grade live class-probability readout cards.
+            ui::bci::draw_live_prob_readout(ui, &view.live.classes, &view.live.latest_probs);
+        });
 
     // Rolling 20-second class probability timeline with incoming event ticks.
     let times: Vec<f64> = view.live.history.iter().map(|(t, _)| *t).collect();
@@ -2090,94 +2463,245 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
             .or_else(|| crate::topo::lookup(name))
             .map(|e| e.pos2)
     }).collect();
-    // Grid-wide symmetric colour scale so component maps are comparable.
-    let vmax = (0..n).flat_map(|c| model.map(c))
-        .fold(1e-6f64, |a, v| a.max(v.abs())) as f32;
+    // Auto-select IC0 (highest scalp variance) once the decomposition lands so
+    // the detail charts are immediately populated instead of an empty half-pane.
+    if view.selected.is_none() || view.selected.is_some_and(|c| c >= n) {
+        view.selected = Some(0);
+    }
 
     let mut interacted = false;
     let mut changed = false;
 
     // ── Control bar ───────────────────────────────────────────────────────────
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{n} components")).small().color(theme::text_muted()));
-        ui.separator();
-        ui.label(egui::RichText::new(format!("{} rejected", rejected.len()))
-            .small().color(theme::text_muted()));
-        if ui.add_enabled(!rejected.is_empty(), egui::Button::new("Clear").small()).clicked() {
+    let total_ch = model.cols.len();
+    theme::pane_bar_wrapped(ui, |ui| {
+        if total_ch > 15 {
+            ui.label(egui::RichText::new("Components").small().color(theme::text_muted()));
+            let effective = view.n_components.filter(|&c| c < total_ch);
+            let cur_lbl = match effective {
+                Some(c) => format!("{c} / {total_ch}"),
+                None    => format!("All ({total_ch})"),
+            };
+            let mut chosen = effective;
+            egui::ComboBox::from_id_salt(ui.id().with("ica_ncomp"))
+                .selected_text(cur_lbl)
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for &preset in &[15usize, 20, 30, 40] {
+                        if preset < total_ch {
+                            let lbl = format!("{preset} (PCA)");
+                            if ui.selectable_value(&mut chosen, Some(preset), lbl).clicked() {
+                                interacted = true;
+                            }
+                        }
+                    }
+                    if ui.selectable_value(&mut chosen, None, format!("All ({total_ch})")).clicked() {
+                        interacted = true;
+                    }
+                })
+                .response
+                .on_hover_text("Number of independent components to extract (top PCA subspace for fast, rank-safe fits)");
+            if chosen != effective {
+                view.n_components = chosen;
+            }
+        } else {
+            let _ = theme::chip_kv(ui, "Components", theme::text_muted(), &n.to_string(), theme::text_primary());
+        }
+        theme::bar_divider(ui);
+        let rej_col = if rejected.is_empty() { theme::text_primary() } else { theme::error() };
+        let rej_lbl = if rejected.is_empty() { theme::text_muted() } else { theme::error() };
+        let _ = theme::chip_kv(ui, "Rejected", rej_lbl, &rejected.len().to_string(), rej_col);
+        if ui.add_enabled(!rejected.is_empty(), egui::Button::new("Clear all")).clicked() {
             rejected.clear();
             changed = true;
             interacted = true;
         }
+        theme::bar_divider(ui);
+        ui.label(egui::RichText::new("Sorted by scalp variance · click a card to inspect")
+            .small().color(theme::text_faint()));
     });
 
-    // ── Component grid (scrollable), reserving the lower part for the detail. ──
-    const CELL: f32 = 92.0;
-    let detail_h = 190.0;
+    // ── Component grid (scrollable, shrinks cleanly for small channel counts) ──
+    const CARD_W: f32 = 116.0;
+    const MAP_SZ: f32 = 88.0;
     let avail = ui.available_rect_before_wrap();
-    let grid_h = (avail.height() - detail_h).max(CELL + 40.0);
-    let cols = ((avail.width() / CELL).floor() as usize).max(1);
+    let max_grid_h = (avail.height() * 0.48).max(176.0);
+    let inner_w = (avail.width() - theme::space::PAD_X * 2.0).max(CARD_W);
+    let cols = ((inner_w / (CARD_W + theme::space::MD)).floor() as usize).max(1);
 
-    egui::ScrollArea::vertical().max_height(grid_h).show(ui, |ui| {
-        for chunk in (0..n).collect::<Vec<_>>().chunks(cols) {
-            ui.horizontal(|ui| {
-                for &c in chunk {
-                    let markers: Vec<([f32; 2], f32)> = positions.iter().zip(model.map(c))
-                        .filter_map(|(p, v)| p.map(|pp| (pp, v as f32)))
-                        .collect();
-                    ui.vertical(|ui| {
-                        let (map_rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(CELL, CELL), egui::Sense::click());
-                        let painter = ui.painter_at(map_rect);
-                        if rejected.contains(&c) {
-                            painter.rect_filled(map_rect, 4.0,
-                                egui::Color32::from_rgba_unmultiplied(200, 60, 60, 32));
-                        }
-                        ui::ica::mini_map(&painter, map_rect, &markers, vmax);
-                        if view.selected == Some(c) {
-                            painter.rect_stroke(map_rect, 4.0, egui::Stroke::new(2.0, theme::accent()));
-                        }
-                        if resp.clicked() { view.selected = Some(c); interacted = true; }
-
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::GAP))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(ui.id().with("ica_grid_scroll"))
+                .max_height(max_grid_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::MD);
+                    for chunk in (0..n).collect::<Vec<_>>().chunks(cols) {
                         ui.horizontal(|ui| {
-                            let lbl = egui::RichText::new(format!("IC{c}"))
-                                .small().color(theme::text_muted());
-                            ui.label(lbl);
-                            let mut rej = rejected.contains(&c);
-                            if ui.checkbox(&mut rej, "✕")
-                                .on_hover_text("Reject this component (remove it from the signal)")
-                                .changed()
-                            {
-                                if rej { rejected.push(c); } else { rejected.retain(|&x| x != c); }
-                                changed = true;
-                                interacted = true;
+                            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::MD);
+                            for &c in chunk {
+                                let is_sel = view.selected == Some(c);
+                                let is_rej = rejected.contains(&c);
+                                let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
+                                let vals = model.map(c);
+                                // Per-component symmetric colour scale so every component's
+                                // topography reads crisply (relative magnitude is on the badge).
+                                let comp_vmax = vals.iter().fold(1e-6f64, |a, &v| a.max(v.abs())) as f32;
+                                let markers: Vec<([f32; 2], f32)> = positions.iter().zip(&vals)
+                                    .filter_map(|(p, &v)| p.map(|pp| (pp, v as f32)))
+                                    .collect();
+
+                                let fill = if is_rej {
+                                    theme::error().gamma_multiply(0.08)
+                                } else if is_sel {
+                                    theme::accent_weak().gamma_multiply(0.45)
+                                } else {
+                                    theme::surface()
+                                };
+                                let stroke = if is_sel {
+                                    egui::Stroke::new(2.0, theme::accent())
+                                } else if is_rej {
+                                    egui::Stroke::new(1.5, theme::error().gamma_multiply(0.75))
+                                } else {
+                                    egui::Stroke::new(theme::BORDER_W, theme::border())
+                                };
+
+                                egui::Frame::none()
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .rounding(theme::RADIUS)
+                                    .inner_margin(egui::Margin::same(theme::space::GAP))
+                                    .show(ui, |ui| {
+                                        let card_inner_w = CARD_W - theme::space::GAP * 2.0;
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
+                                            ui.spacing_mut().item_spacing.y = theme::space::SM;
+
+                                            // Card header: component id + % scalp variance
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(card_inner_w, 18.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(egui::RichText::new(format!("IC{c}"))
+                                                        .small().strong()
+                                                        .color(if is_rej { theme::error() } else { theme::text_primary() }));
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        let pct_txt = if pct >= 10.0 {
+                                                            format!("{pct:.0}%")
+                                                        } else {
+                                                            format!("{pct:.1}%")
+                                                        };
+                                                        ui.label(egui::RichText::new(pct_txt)
+                                                            .small().num().color(theme::text_faint()));
+                                                    });
+                                                },
+                                            );
+
+                                            // Centered scalp topography thumbnail (click to inspect)
+                                            ui.vertical_centered(|ui| {
+                                                let (map_rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(MAP_SZ, MAP_SZ), egui::Sense::click());
+                                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(format!("Inspect IC{c} ({pct:.1}% scalp variance)"));
+                                                let painter = ui.painter_at(map_rect);
+                                                ui::ica::mini_map(&painter, map_rect, &markers, comp_vmax);
+                                                if resp.clicked() {
+                                                    view.selected = Some(c);
+                                                    interacted = true;
+                                                }
+                                            });
+
+                                            // Explicit Reject / Rejected toggle chip
+                                            ui.vertical_centered(|ui| {
+                                                let (lbl, dot) = if is_rej {
+                                                    ("Rejected", Some(theme::error()))
+                                                } else {
+                                                    ("Reject", None)
+                                                };
+                                                if theme::chip_toggle(ui, lbl, is_rej, dot)
+                                                    .on_hover_text(if is_rej {
+                                                        "Click to keep this component in the signal"
+                                                    } else {
+                                                        "Click to reject (remove) this component from the signal"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    if is_rej {
+                                                        rejected.retain(|&x| x != c);
+                                                    } else {
+                                                        rejected.push(c);
+                                                    }
+                                                    changed = true;
+                                                    interacted = true;
+                                                }
+                                            });
+                                        });
+                                    });
                             }
                         });
-                    });
-                }
-            });
-        }
-    });
+                    }
+                });
+        });
 
-    // ── Selected-component detail: activation time course + spectrum. ─────────
-    ui.separator();
+    // ── Selected-component detail: header bar + activation & spectrum charts ──
     if let Some(c) = view.selected.filter(|&c| c < n) {
         let color = ui::spectrum::curve_color(c);
         let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
-        ui.label(egui::RichText::new(format!("IC{c}  ·  {pct:.1}% of scalp variance"))
-            .small().color(theme::text_muted()));
-        let act = data.activations.get(c).map(Vec::as_slice).unwrap_or(&[]);
-        let psd = data.spectra.get(c);
-        ui.columns(2, |cols| {
-            let r0 = ui::ica::draw_activation(&mut cols[0], &data.times, act, color);
-            if r0.clicked() || r0.dragged() { interacted = true; }
-            if let Some(p) = psd {
-                let r1 = ui::ica::draw_spectrum(&mut cols[1], &p.freqs, &p.psd, color);
-                if r1.clicked() || r1.dragged() { interacted = true; }
+        let is_rej = rejected.contains(&c);
+
+        // Top hairline divider into detail strip
+        let sep_r = ui.available_rect_before_wrap();
+        ui.painter().line_segment(
+            [egui::pos2(sep_r.left(), sep_r.top()), egui::pos2(sep_r.right(), sep_r.top())],
+            egui::Stroke::new(theme::BORDER_W, theme::border()),
+        );
+        theme::pane_bar_wrapped(ui, |ui| {
+            ui.label(egui::RichText::new(format!("IC{c}"))
+                .strong().color(if is_rej { theme::error() } else { theme::text_primary() }));
+            ui.label(egui::RichText::new(format!("{pct:.1}% of scalp variance"))
+                .small().color(theme::text_muted()));
+            theme::bar_divider(ui);
+            let btn_txt = if is_rej {
+                egui::RichText::new(format!("{}  Keep IC{c}", icon::ARROW_COUNTER_CLOCKWISE))
+                    .color(theme::accent())
+            } else {
+                egui::RichText::new(format!("{}  Reject IC{c}", icon::PROHIBIT))
+                    .color(theme::error())
+            };
+            if ui.button(btn_txt)
+                .on_hover_text("Toggle whether this component is subtracted from the cleaned EEG")
+                .clicked()
+            {
+                if is_rej { rejected.retain(|&x| x != c); } else { rejected.push(c); }
+                changed = true;
+                interacted = true;
+            }
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("PSD").small().color(theme::text_muted()));
+            if let Some(i) = theme::segmented(ui, &["0–60 Hz", "Full"], if view.psd_full { 1 } else { 0 }) {
+                view.psd_full = i == 1;
+                interacted = true;
             }
         });
-    } else {
-        ui.label(egui::RichText::new("Select a component to see its time course and spectrum")
-            .small().color(theme::text_faint()));
+
+        let act = data.activations.get(c).map(Vec::as_slice).unwrap_or(&[]);
+        let psd = data.spectra.get(c);
+        let fmax = if view.psd_full { None } else { Some(60.0) };
+        egui::Frame::none()
+            .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::SM))
+            .show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    let r0 = ui::ica::draw_activation(&mut cols[0], &data.times, act, color);
+                    if r0.clicked() || r0.dragged() { interacted = true; }
+                    if let Some(p) = psd {
+                        let r1 = ui::ica::draw_spectrum(&mut cols[1], &p.freqs, &p.psd, color, fmax);
+                        if r1.clicked() || r1.dragged() { interacted = true; }
+                    }
+                });
+            });
     }
 
     // Commit a rejection change as one undoable edit (embeds this decomposition).
@@ -2306,18 +2830,19 @@ fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
 /// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
 /// up to `App` via `meta`.  Returns whether the pane was interacted with.
 fn render_recipe(
-    ui:      &mut egui::Ui,
-    view:    &mut RecipeView,
-    recipe:  &mut Recipe,
-    nyquist: f64,
-    meta:    &mut Option<(DocId, RecipeMeta)>,
+    ui:       &mut egui::Ui,
+    view:     &mut RecipeView,
+    recipe:   &mut Recipe,
+    nyquist:  f64,
+    mains_hz: f64,
+    meta:     &mut Option<(DocId, RecipeMeta)>,
 ) -> bool {
     use crate::ui::recipe::{self, RecipeBuffers, Canvas};
     view.seed_always(recipe);
     view.seed_filter(recipe);
     view.seed_layout();
 
-    let res = recipe::body(ui, recipe, nyquist, RecipeBuffers {
+    let res = recipe::body(ui, recipe, nyquist, mains_hz, RecipeBuffers {
         name:          &mut view.name,
         selected:      &mut view.selected,
         cutoff:        &mut view.cutoff,
@@ -2330,14 +2855,27 @@ fn render_recipe(
         asr_calib_len: &mut view.asr_calib_len,
         resample_rate: &mut view.resample_rate,
     }, Canvas {
-        pan:      &mut view.pan,
-        zoom:     &mut view.zoom,
-        node_pos: &mut view.node_pos,
-        auto:     &mut view.auto,
-        row_h:    &mut view.row_h,
+        pan:         &mut view.pan,
+        zoom:        &mut view.zoom,
+        node_pos:    &mut view.node_pos,
+        auto:        &mut view.auto,
+        row_heights: &mut view.row_heights,
     });
 
     let mut interacted = false;
+    // ── Preset / clear replace the working recipe wholesale ───────────────────
+    if let Some(preset) = res.load_preset {
+        *recipe = preset;
+        view.selected = None;
+        view.invalidate();
+        interacted = true;
+    }
+    if res.clear_all {
+        *recipe = Recipe::default();
+        view.selected = None;
+        view.invalidate();
+        interacted = true;
+    }
     // ── Step edits mutate the shared recipe directly ──────────────────────────
     if let Some(name) = res.set_name       { recipe.name = name; interacted = true; }
     if let Some(s)    = res.set_asr         { recipe.asr = s; interacted = true; }
@@ -2597,12 +3135,13 @@ fn render_pane(
 
     // Apply the document's channel projection (subset / reorder / rename) to the
     // decoded cache: `proj[display_row] = (source_channel, display_name)`.
+    let n_vis = view.visible_rows();
     let layout = view.cache.as_deref().map(|c| {
         let proj       = doc.edits.channel_projection(&c.channel_names);
         let n_total    = proj.len();
-        let max_scroll = n_total.saturating_sub(N_VISIBLE);
+        let max_scroll = n_total.saturating_sub(n_vis);
         let ch_start   = view.ch_scroll.min(max_scroll);
-        let ch_end     = (ch_start + N_VISIBLE).min(n_total);
+        let ch_end     = (ch_start + n_vis).min(n_total);
         let row_h      = c.row_height_uv;
         // Display offset for a projected row (top row highest µV).
         let off = |d: usize| (n_total - 1 - d) as f64 * row_h;
@@ -2797,6 +3336,7 @@ fn render_pane(
                 max_scroll:    l.max_scroll,
                 ch_scroll:     view.ch_scroll,
                 ch_scroll_f:   view.ch_scroll_f,
+                n_visible:     n_vis,
                 duration_s:    dur,
                 zoomed_in,
                 sweep:         live_follow && super::view::LIVE_SWEEP,
@@ -2940,7 +3480,7 @@ fn render_pane(
     }
     let mut nav_used = false;
     if view.cache.is_some() && !hide_overlay {
-        let (n_total, max_scroll) = layout.as_ref().map_or((0, 0), |l| (l.n_total, l.max_scroll));
+        let n_total = layout.as_ref().map_or(0, |l| l.n_total);
         nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
             let mut hit = false;
             // Fit: a file fits the whole recording; a live stream has no "whole", so the same
@@ -3010,24 +3550,37 @@ fn render_pane(
                 doc.live_scale_auto = false;
                 hit = true;
             }
-            // Channel-scroll only when the channels overflow the visible window.
+            // Channel density & scrolling (shown whenever > 8 channels exist).
             if n_total > N_VISIBLE {
                 ui.separator();
-                if ui::paneoverlay::tool(ui, icon::CARET_UP, "Scroll to earlier channels").clicked() {
-                    let n = view.ch_scroll.saturating_sub(1);
-                    view.ch_scroll = n;
-                    view.ch_scroll_f = n as f64;
-                    hit = true;
-                }
-                if ui::paneoverlay::tool(ui, icon::CARET_DOWN, "Scroll to later channels").clicked() {
-                    let n = (view.ch_scroll + 1).min(max_scroll);
-                    view.ch_scroll = n;
-                    view.ch_scroll_f = n as f64;
-                    hit = true;
+                hit |= channel_density_menu(ui, view, n_total, false);
+                let cur_max = n_total.saturating_sub(view.visible_rows());
+                if cur_max > 0 {
+                    let step = if ui.input(|i| i.modifiers.shift) { view.visible_rows() } else { 1 };
+                    if ui::paneoverlay::tool(
+                        ui,
+                        icon::CARET_UP,
+                        "Previous channel (Shift+click: previous page)",
+                    ).clicked() {
+                        let n = view.ch_scroll.saturating_sub(step);
+                        view.ch_scroll = n;
+                        view.ch_scroll_f = n as f64;
+                        hit = true;
+                    }
+                    if ui::paneoverlay::tool(
+                        ui,
+                        icon::CARET_DOWN,
+                        "Next channel (Shift+click: next page)",
+                    ).clicked() {
+                        let n = (view.ch_scroll + step).min(cur_max);
+                        view.ch_scroll = n;
+                        view.ch_scroll_f = n as f64;
+                        hit = true;
+                    }
                 }
             }
             ui.separator();
-            if ui::paneoverlay::tool(ui, icon::EXPORT, "Export plot as PNG image").clicked() {
+            if ui::paneoverlay::tool(ui, "PNG", "Export visible plot as PNG image").clicked() {
                 let stem = doc.file_name.as_deref()
                     .and_then(|n| std::path::Path::new(n).file_stem())
                     .and_then(|s| s.to_str())
@@ -3045,7 +3598,7 @@ fn render_pane(
                         .to_string();
                     let title = doc.file_name.clone().unwrap_or_else(|| "Phasic".into());
                     let start = view.ch_scroll.min(cache.n_channels);
-                    let end = (start + N_VISIBLE).min(cache.n_channels);
+                    let end = (start + view.visible_rows()).min(cache.n_channels);
                     let base_row = (row_height_uv / view.amplitude.max(1e-6)).max(1e-6);
                     let channels: Vec<crate::io::svg_export::SvgChannel> = (start..end)
                         .filter_map(|ci| {
@@ -3228,7 +3781,7 @@ fn channel_impedance<'a>(
 
 fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) -> bool {
     let mut hit = false;
-    ui.horizontal(|ui| {
+    theme::pane_bar_wrapped(ui, |ui| {
         ui.label(egui::RichText::new(format!("{} SESSION", icon::LINK_SIMPLE))
             .color(theme::accent()).strong());
         // Where this stream sits in the session — the reason its pane's time axis doesn't
@@ -3242,6 +3795,111 @@ fn render_session_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &Document) ->
         hit |= link_toggle(ui, view);
     });
     hit
+}
+
+/// Shared visible-channel density menu (`8 ch / 16 ch / 32 ch / All (64 ch)`)
+/// used by both the floating plot overlay and the live control bar.
+fn channel_density_menu(
+    ui: &mut egui::Ui,
+    view: &mut PlotView,
+    n_total: usize,
+    with_icon: bool,
+) -> bool {
+    let mut changed = false;
+    let cur_vis = view.visible_rows();
+    let shown = cur_vis.min(n_total);
+    let lbl = if with_icon {
+        format!("{}  {shown} ch", icon::ROWS)
+    } else {
+        format!("{shown} ch")
+    };
+    ui.menu_button(lbl, |ui| {
+        for &p in &crate::ui::VISIBLE_CH_PRESETS {
+            if p < n_total {
+                if ui.selectable_label(cur_vis == p, format!("{p} ch")).clicked() {
+                    view.set_visible_rows(p, n_total);
+                    changed = true;
+                    ui.close_menu();
+                }
+            }
+        }
+        if n_total <= crate::ui::MAX_VISIBLE_CH {
+            if ui.selectable_label(cur_vis >= n_total, format!("All ({n_total} ch)")).clicked() {
+                view.set_visible_rows(n_total, n_total);
+                changed = true;
+                ui.close_menu();
+            }
+        } else if ui.selectable_label(
+            cur_vis == crate::ui::MAX_VISIBLE_CH,
+            format!("{} ch (max)", crate::ui::MAX_VISIBLE_CH),
+        ).clicked() {
+            view.set_visible_rows(crate::ui::MAX_VISIBLE_CH, n_total);
+            changed = true;
+            ui.close_menu();
+        }
+    }).response.on_hover_text(
+        "Visible channels per page (Alt+scroll or scroll channel labels to pan; PgUp/PgDn to page)",
+    );
+    changed
+}
+
+/// Solid filled status indicator dot (`LIVE`, `REC`), avoiding hollow outline
+/// icons that read like unselected radio buttons.
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, theme::CONTROL_H), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.8, color);
+}
+
+/// Compact elapsed time readout for the live bar (`4.2 s` under a minute, `1:05` above).
+fn format_elapsed(secs: f64) -> String {
+    if secs < 60.0 {
+        format!("{secs:.1} s")
+    } else {
+        let total = secs as u64;
+        format!("{}:{:02}", total / 60, total % 60)
+    }
+}
+
+/// High-contrast painted seek bar for Live Replay transport (always visible in both
+/// Light and Dark themes, replacing `egui::Slider`'s low-contrast rail).
+fn replay_seek_bar(ui: &mut egui::Ui, cur_s: f64, tot_s: f64) -> Option<f64> {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(124.0, theme::CONTROL_H),
+        egui::Sense::click_and_drag(),
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Seek replay position in source recording");
+
+    let pad_x = 6.0;
+    let track = egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2((rect.width() - pad_x * 2.0).max(12.0), 5.0),
+    );
+    let frac = if tot_s > 0.0 { (cur_s / tot_s).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let knob_x = egui::lerp(track.left()..=track.right(), frac);
+
+    let p = ui.painter();
+    p.rect(track, 2.5, theme::scroll_track(), egui::Stroke::new(1.0, theme::border()));
+    if frac > 0.0 {
+        let filled = egui::Rect::from_min_max(track.min, egui::pos2(knob_x, track.bottom()));
+        p.rect_filled(filled, 2.5, theme::accent());
+    }
+    let r = if resp.hovered() || resp.dragged() { 6.0 } else { 5.0 };
+    p.circle(
+        egui::pos2(knob_x, track.center().y),
+        r,
+        theme::surface(),
+        egui::Stroke::new(1.5, theme::accent()),
+    );
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+            return Some(f * tot_s);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3278,7 +3936,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
 
     let is_replay = doc.replay.is_some();
     let mut hit = false;
-    ui.horizontal_wrapped(|ui| {
+    theme::pane_bar_wrapped(ui, |ui| {
         if let Some(ctrl) = doc.replay.clone() {
             // ── Replay transport controls ─────────────────────────────────────
             let paused = ctrl.is_paused();
@@ -3318,23 +3976,22 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 hit = true;
             }
             let (cur_s, tot_s) = ctrl.progress_s();
-            let mut seek_s = cur_s;
-            let slider = ui.add(
-                egui::Slider::new(&mut seek_s, 0.0..=tot_s.max(0.01))
-                    .show_value(false)
-                    .trailing_fill(true),
-            ).on_hover_text("Seek replay position in source recording");
-            if slider.changed() {
-                let target_samp = (seek_s * ctrl.sfreq as f64).round() as usize;
+            if let Some(target_s) = replay_seek_bar(ui, cur_s, tot_s) {
+                let target_samp = (target_s * ctrl.sfreq as f64).round() as usize;
                 ctrl.request_seek(target_samp);
                 hit = true;
             }
             ui.label(egui::RichText::new(format!("{cur_s:.1} / {tot_s:.1} s"))
                 .small().num().color(theme::text_muted()));
         } else {
-            ui.label(egui::RichText::new(format!("{} LIVE", icon::CIRCLE)).color(theme::error()).strong());
-            ui.label(egui::RichText::new(format!("{n} samples · {secs:.1} s"))
-                .small().num().color(theme::text_muted()));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                status_dot(ui, theme::error());
+                ui.label(egui::RichText::new("LIVE").color(theme::error()).strong());
+            });
+            ui.label(egui::RichText::new(format_elapsed(secs))
+                .small().num().color(theme::text_muted()))
+                .on_hover_text(format!("{n} samples received ({sfreq:.0} Hz nominal)"));
 
             // ── Stream (LSL connection / delivery) ────────────────────────────
             match doc.live_seen {
@@ -3512,7 +4169,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 },
             ).response.on_hover_text(preview);
         }
-        ui.separator();
+        theme::bar_divider(ui);
         if ui.selectable_label(view.follow, format!("{}  Follow", icon::FAST_FORWARD))
             .on_hover_text("Keep the view pinned to the live edge (dragging back in time pauses it; zoom doesn't)")
             .clicked()
@@ -3533,6 +4190,12 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 }
             }
         }).response.on_hover_text("Seconds of signal on screen  ·  scroll to step");
+        // Visible channels per page (live & replay) when stream has > 8 channels.
+        let n_total_ch = doc.source.as_ref()
+            .map_or(0, |s| doc.edits.channel_projection(s.channel_names()).len());
+        if n_total_ch > N_VISIBLE {
+            hit |= channel_density_menu(ui, view, n_total_ch, true);
+        }
         // One-click EEG filter (0.5–40 Hz + mains notch) — the same preset as the Filters
         // panel, as a toggle.  A raw stream is usually dominated by mains hum and drift;
         // this is what other EEG viewers show by default.  Undoable; display/export only
@@ -3551,18 +4214,20 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             hit = true;
         }
         // One click back to the default live view — follow, default window, auto scale.
-        // Highlighted whenever the view has drifted from it, so it's obvious it's there.
+        // Shown only when the view has drifted from default so the bar stays uncluttered.
         let off_default = !view.follow
             || (view.view_width - super::view::LIVE_WINDOW_S).abs() > 1e-6
             || (view.amplitude - 1.0).abs() > 1e-6;
-        let reset = egui::RichText::new(format!("{}  Live view", icon::ARROW_COUNTER_CLOCKWISE));
-        let reset = if off_default { reset.color(theme::accent()) } else { reset };
-        if ui.add_enabled(off_default, egui::Button::new(reset).frame(false))
-            .on_hover_text("Back to the default live view: follow the live edge, 6 s window, auto scale  ·  Home")
-            .clicked()
-        {
-            view.go_live(doc);
-            hit = true;
+        if off_default {
+            let reset = egui::RichText::new(format!("{}  Reset view", icon::ARROW_COUNTER_CLOCKWISE))
+                .color(theme::accent());
+            if ui.add(egui::Button::new(reset).frame(false))
+                .on_hover_text("Back to the default live view: follow the live edge, 6 s window, auto scale  ·  Home")
+                .clicked()
+            {
+                view.go_live(doc);
+                hit = true;
+            }
         }
         // Phosphor "trail" intensity — how strongly older ink fades toward the live write
         // head (oscilloscope look).  GPU-only polish; takes effect while following.
@@ -3579,7 +4244,9 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         }).response.on_hover_text(
             "Phosphor trail — fade older ink toward the live edge, brightest at the write \
              head (oscilloscope look).  GPU only.");
-        hit |= link_toggle(ui, view);
+        if view.link_group.is_some_and(|sid| session_multi.contains(&sid)) {
+            hit |= link_toggle(ui, view);
+        }
         // Vertical scaling: one-click `Fit` snaps cleanly to the current window and holds
         // rock-steady; opt-in `Auto` continuously adapts using spike-resistant log-space EMA.
         if ui.button(format!("{}  Fit", icon::ARROWS_VERTICAL))
@@ -3723,12 +4390,16 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
 
         // ── Record / Stop recording (XDF) ────────────────────────────────────────
         if let Some(sid) = view.link_group {
-            ui.separator();
+            theme::bar_divider(ui);
             if let Some(&rec_s) = session_rec_s.get(&sid) {
                 let mins = (rec_s as u64) / 60;
                 let secs = (rec_s as u64) % 60;
-                ui.label(egui::RichText::new(format!("{} REC {mins:02}:{secs:02}", icon::CIRCLE))
-                    .small().strong().color(theme::error()));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    status_dot(ui, theme::error());
+                    ui.label(egui::RichText::new(format!("REC {mins:02}:{secs:02}"))
+                        .small().strong().num().color(theme::error()));
+                });
                 if ui.button(egui::RichText::new(format!("{}  Stop rec", icon::STOP)).color(theme::error()))
                     .on_hover_text("Stop recording, save the XDF file, and open it (stays connected to live stream)")
                     .clicked()
@@ -3736,7 +4407,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                     *record_toggle = Some(sid);
                     hit = true;
                 }
-            } else if ui.button(egui::RichText::new(format!("{}  Record", icon::CIRCLE)).color(theme::error()))
+            } else if theme::chip_toggle(ui, "Record", false, Some(theme::error()))
                 .on_hover_text("Start recording this live session to XDF (Save As opens when you stop)")
                 .clicked()
             {
@@ -3747,7 +4418,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
 
         // One-click BCI Studio launcher on any live or replay stream.
         if doc.ch_meta.iter().any(|m| m.kind == crate::signal::ChannelKind::Eeg) {
-            ui.separator();
+            theme::bar_divider(ui);
             if ui.button(egui::RichText::new(format!("{}  BCI", icon::BRAIN)).color(theme::accent()))
                 .on_hover_text("Open Live BCI Studio (ecHT Phase Tracker & Online Riemannian Decoder)")
                 .clicked()
@@ -3757,11 +4428,11 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             }
         }
 
-        ui.separator();
+        theme::bar_divider(ui);
         let (stop_icon, stop_lbl, stop_tip) = if is_replay {
             (icon::STOP, "Stop replay", "Stop live replay and close this replay tab")
         } else {
-            (icon::PLUGS_CONNECTED, "Disconnect", "Disconnect from this live stream (saves any active recording first)")
+            (icon::PLUGS, "Disconnect", "Disconnect from this live stream (saves any active recording first)")
         };
         if ui.button(egui::RichText::new(format!("{stop_icon}  {stop_lbl}")).color(theme::text_muted()))
             .on_hover_text(stop_tip)

@@ -6,7 +6,7 @@ description: Ingesting Lab Streaming Layer sources, Live Replay of offline files
 # Live and streaming
 
 ```
-Opened by:  Connect LSL or Live Replay (▶) in the toolbar, or "LSL visualizer" on the welcome screen
+Opened by:  LSL or Replay in the toolbar, or "LSL visualizer" on the welcome screen
 Requires:   `lsl` feature for LSL ingest (enabled by default); Live Replay needs no feature flag
 Applies to: all channel kinds
 ```
@@ -71,14 +71,24 @@ See [XDF](../formats/xdf.md#recording-xdf) for what the written file contains �
 that Phasic deliberately writes no clock-offset chunks, because its inputs are already
 corrected as they arrive.
 
+## Connect live stream browser
+
+Clicking **LSL** scans the network off-thread and groups discovered sources deterministically
+into **Signal streams** (sorted alphabetically; a sole available signal stream is selected
+automatically so **Connect 1 stream** works in one click) and **Marker streams** (attached
+automatically to the session). Clicking anywhere on a stream card toggles its selection, and
+streams already active in a live session show a **Connected** badge to prevent duplicates.
+When no LSL streams are found and an offline recording is open, the empty state offers a
+direct **Replay** shortcut.
+
 ## Encrypted streams (`enc/1`)
 
-In the **Connect live stream** browser, you can configure optional `labstream` `enc/1`
-transport encryption:
+Under the collapsible **Security (enc/1)** disclosure in the **Connect live stream** browser,
+you can configure optional `labstream` `enc/1` transport encryption:
 
 - **Off** *(default)* — standard unencrypted LSL connections.
-- **Opportunistic** — encrypts when the outlet supports `enc/1`, otherwise connects unencrypted.
-- **Required** — refuses unencrypted outlets.
+- **Prefer** — encrypts when the outlet supports `enc/1`, otherwise connects unencrypted.
+- **Require** — refuses unencrypted outlets.
 
 Enter a **pre-shared key** (masked field) when connecting to outlets configured with a PSK.
 
@@ -103,13 +113,16 @@ between Euclidean ASR and Riemannian **`rASR`** directly from the live control b
 
 ## Monitoring what you are receiving
 
-The live control bar reports more than sample count, and it is worth watching:
+The live control bar reports connection health, electrode quality, and view controls:
 
-| Readout | Meaning |
+| Readout / Control | Meaning |
 |---|---|
-| **Throughput** | Measured rate. **Turns red when it drifts more than 10% from nominal** |
-| **Lost samples** | Hidden when zero |
-| **Signal quality** | `· N poor`, with per-channel reasons on hover |
+| **● LIVE** | Solid red indicator and elapsed duration (total sample count on hover) |
+| **Stream** | Measured delivery rate, transport (`SHM`/`UDP`/`TCP`), and link health (**warned** if rate drifts > 10% or samples drop) |
+| **Electrodes** | Passive signal quality across all channels (`meta/1` hardware impedance on hover) |
+| **`↔ {W} s` / `☰ {N} ch`** | Time window width (`1–60 s`) and visible channels per page (`8 / 16 / 32 / All` up to 64) |
+| **Reset view** | Shown only when drifted from the default live follow/window/scale |
+| **Record / Stop rec** | Start or finalize XDF capture; **Disconnect** ends the stream |
 
 A measured rate drifting from nominal usually means the source is struggling, and is the
 earliest warning available.
@@ -129,8 +142,8 @@ It is best-effort throughout: any problem produces silence rather than a stall.
 ## Live Replay
 
 You do not need live hardware or an external LSL sender to test a real-time processing or BCI
-pipeline. With any offline recording open, click the **`▶` (Live Replay)** button beside
-**Connect LSL** in the toolbar to stream that file back through Phasic's real-time engine.
+pipeline. With any offline recording open, click **Replay** beside **LSL** in the toolbar to
+stream that file back through Phasic's real-time engine.
 
 ### How it works
 

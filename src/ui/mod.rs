@@ -38,6 +38,10 @@ pub mod tools_panel;
 pub mod xdf;
 
 pub const N_VISIBLE: usize = 8;
+/// Maximum simultaneous channel rows per plot viewport (prevents unreadable 3 px rows on 256-ch caps).
+pub const MAX_VISIBLE_CH: usize = 64;
+/// Preset channel-density rungs offered in the plot overlay and live bar.
+pub const VISIBLE_CH_PRESETS: [usize; 4] = [8, 16, 32, 64];
 
 /// What a drag on the plot body does.  Annotate and Crop are mutually exclusive
 /// toolbar toggles; Normal pans.

@@ -17,7 +17,8 @@ pub use eigen::{
     pinv, sym_func,
 };
 pub use spd::{
-    cov_lwf, karcher_mean, riemann_distance, sample_cov, tangent_space_exp, tangent_space_log,
+    cov_lwf, karcher_mean, riemann_distance, riemann_distance_prewhitened, sample_cov,
+    tangent_space_exp, tangent_space_log, tangent_space_log_prewhitened,
 };
 
 /// A dense `rows × cols` matrix stored flat in row-major order.

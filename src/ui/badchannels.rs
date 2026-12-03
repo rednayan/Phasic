@@ -8,6 +8,7 @@
 //! undoable commit that re-decodes through the interpolation.  Mirrors montage.
 
 use eframe::egui;
+use egui_phosphor::regular as icon;
 use crate::interp::detect::ChannelMetrics;
 use super::theme::{self, UiExt};
 
@@ -26,9 +27,6 @@ pub struct BadChannelsView<'a> {
 pub struct BadChannelsResult {
     pub set: Option<Vec<usize>>,
 }
-
-/// Soft red for a suggested-bad reason.
-const FLAG_COLOR: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x6C, 0x6C);
 
 /// Render the bad-channel section into `ui`.
 pub fn body(ui: &mut egui::Ui, view: BadChannelsView<'_>) -> BadChannelsResult {
@@ -85,15 +83,7 @@ pub fn body(ui: &mut egui::Ui, view: BadChannelsView<'_>) -> BadChannelsResult {
                             toggle(m.index, on);
                         }
                         if m.flags.any() {
-                            egui::Frame::none()
-                                .fill(FLAG_COLOR.gamma_multiply(0.14))
-                                .stroke(egui::Stroke::new(1.0, FLAG_COLOR.gamma_multiply(0.5)))
-                                .rounding(egui::Rounding::same(8.0))
-                                .inner_margin(egui::Margin::symmetric(6.0, 1.0))
-                                .show(ui, |ui| {
-                                    ui.colored_label(FLAG_COLOR, format!("⚑ {}", m.flags.reason()));
-                                })
-                                .response
+                            theme::chip_badge(ui, &format!("{} {}", icon::FLAG, m.flags.reason()), theme::error())
                                 .on_hover_text(metric_tooltip(m));
                         }
                     });

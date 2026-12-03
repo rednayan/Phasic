@@ -57,6 +57,7 @@ pub(crate) struct PlotView {
     // ── Viewport ──────────────────────────────────────────────────────────────
     pub(crate) ch_scroll:      usize,
     pub(crate) ch_scroll_f:    f64,
+    pub(crate) n_visible:      usize,
     pub(crate) view_x0:        f64,
     pub(crate) view_width:     f64,
     pub(crate) amplitude:      f64,
@@ -101,6 +102,7 @@ impl PlotView {
             ghost_scope:    crate::data::SweepScope::new(),
             ch_scroll:      0,
             ch_scroll_f:    0.0,
+            n_visible:      crate::ui::MAX_VISIBLE_CH,
             view_x0:        0.0,
             view_width:     1.0,
             amplitude:      1.0,
@@ -111,6 +113,19 @@ impl PlotView {
             scale_gen_seen: 0,
             zoom_accum:     1.0,
         }
+    }
+
+    /// Effective rows shown per page (clamped to `1..=MAX_VISIBLE_CH`).
+    pub(crate) fn visible_rows(&self) -> usize {
+        self.n_visible.clamp(1, crate::ui::MAX_VISIBLE_CH)
+    }
+
+    /// Change visible row count and clamp `ch_scroll` to the new bounds.
+    pub(crate) fn set_visible_rows(&mut self, rows: usize, n_total: usize) {
+        self.n_visible = rows.clamp(1, crate::ui::MAX_VISIBLE_CH);
+        let max_scroll = n_total.saturating_sub(self.n_visible);
+        self.ch_scroll = self.ch_scroll.min(max_scroll);
+        self.ch_scroll_f = self.ch_scroll as f64;
     }
 
     /// A viewport for a live source in session `link_group`: starts in follow mode with a
@@ -634,5 +649,36 @@ impl PlotView {
                 ws, we, target, Some(cache.row_height_uv), m, chain.as_deref(), fast.as_ref()));
             let _ = tx.send((cache, ghost, ws, we));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_visible_rows_clamps_density_and_scroll() {
+        let mut v = PlotView::new(0);
+        assert_eq!(v.visible_rows(), crate::ui::MAX_VISIBLE_CH);
+        v.set_visible_rows(8, 64);
+        assert_eq!(v.visible_rows(), 8);
+        v.ch_scroll = 40;
+        v.ch_scroll_f = 40.0;
+
+        // Switching 8 -> 32 on a 64-ch file clamps scroll to 64 - 32 = 32.
+        v.set_visible_rows(32, 64);
+        assert_eq!(v.visible_rows(), 32);
+        assert_eq!(v.ch_scroll, 32);
+        assert_eq!(v.ch_scroll_f, 32.0);
+
+        // Switching to All (64) clamps scroll to 0; exceeding MAX_VISIBLE_CH clamps to 64.
+        v.set_visible_rows(128, 64);
+        assert_eq!(v.visible_rows(), crate::ui::MAX_VISIBLE_CH);
+        assert_eq!(v.ch_scroll, 0);
+        assert_eq!(v.ch_scroll_f, 0.0);
+
+        // Zero clamps to 1.
+        v.set_visible_rows(0, 64);
+        assert_eq!(v.visible_rows(), 1);
     }
 }

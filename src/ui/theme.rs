@@ -444,25 +444,58 @@ pub fn categorical(i: usize) -> Color32 {
     [p.cat_0, p.cat_1, p.cat_2, p.cat_3, p.cat_4, p.cat_5][i % 6]
 }
 
-// ── Spacing & sizing (dense) ─────────────────────────────────────────────────
+// ── Spacing, sizing & permanent layout rules ─────────────────────────────────
+//
+// ## Phasic UI Layout & Spacing System (Permanent Rule)
+//
+// Every current and future UI element in Phasic MUST follow these layout rules
+// (see also `docs/design/ui-layout-rules.md`):
+//
+// 1. **Spacing rhythm (`theme::space`)**: Never invent ad-hoc margins or pixel
+//    offsets. Use the named scale (`XS`, `SM`, `GAP`, `MD`, `LG`, `XL`,
+//    `PAD_X`, `PAD_Y`, `BAR_PAD_X`, `BAR_PAD_Y`).
+// 2. **Uniform control geometry**: All bar controls (`Button`, `ComboBox`,
+//    `menu_button`, `DragValue`, `TextEdit`, `theme::segmented`) share
+//    `CONTROL_H` (26 px) and `RADIUS` (6 px). Binary/multi-option switches on
+//    control bars MUST use `theme::segmented` / `theme::segmented_tips`, never
+//    bare `ui.selectable_value` pairs.
+// 3. **Framed pane control bars (`theme::pane_bar` / `pane_bar_wrapped`)**:
+//    Every analysis pane and plot sub-bar renders its controls inside
+//    `theme::pane_bar`, guaranteeing `BAR_PAD_X` (10 px) horizontal margin,
+//    `BAR_PAD_Y` (6 px) vertical margin, and a full-width 1 px bottom border.
+//    Never draw controls flush against tab borders or pane splitters.
+// 4. **Centered bar dividers (`theme::bar_divider`)**: Separate control groups
+//    on horizontal bars with `theme::bar_divider`, never raw `ui.separator()`.
+// 5. **Framed cards (`theme::card` / `theme::pane_card`)**: Summary strips and
+//    grouped sub-modules use `theme::card` (inside drawers) or `theme::pane_card`
+//    (inside analysis panes, adding outer side and vertical clearance so cards
+//    never touch pane borders or collide with plots).
+// 6. **Uniform chips & pills (`theme::chip_toggle`, `chip_kv`, `chip_badge`)**:
+//    All filter chips, preset chips, and data pills share `CHIP_H` (24 px),
+//    `RADIUS_SM` (4 px), 1 px borders, and `space::GAP` (6 px) spacing.
+// 7. **Uniform side-panel & drawer padding (`theme::drawer_body`)**: Every right
+//    tool drawer and left inspector section keeps consistent outer breathing
+//    room from panel borders; never use magic `- 10.0` width subtractions.
 pub mod space {
     pub const XS: f32 = 2.0;
     pub const SM: f32 = 4.0;
+    /// Standard row gap, chip gap, and compact vertical spacing.
+    pub const GAP: f32 = 6.0;
     pub const MD: f32 = 8.0;
     pub const LG: f32 = 12.0;
-    /// Inner padding of a framed card — the boxes a `Frame` draws around a spec block, a
-    /// callout, a forecast.  Named because two values (`10,8` and `9,7`) were in use for the
-    /// same role, which reads as drift rather than as a decision.
+    pub const XL: f32 = 16.0;
+    /// Inner padding of a framed card or side-panel drawer body.
     pub const PAD_X: f32 = 10.0;
     pub const PAD_Y: f32 = 8.0;
+    /// Inner padding of a pane control bar or toolbar strip.
+    pub const BAR_PAD_X: f32 = 10.0;
+    pub const BAR_PAD_Y: f32 = 6.0;
 }
-/// Corner radius — uniform across buttons and panels.  6 reads as instrument;
-/// 12+ reads as consumer app.
+/// Corner radius — uniform across buttons, cards, and panels.  6 reads as
+/// instrument; 12+ reads as consumer app.
 pub const RADIUS: f32 = 6.0;
-/// Corner radius for small inline elements — chips, tags, colour swatches.  A pill (a meter
-/// bar) is not one of these: it should round to half its own height, which is geometry
-/// rather than a constant.
-pub const RADIUS_SM: f32 = 3.0;
+/// Corner radius for small inline elements — chips, pills, badges, swatches.
+pub const RADIUS_SM: f32 = 4.0;
 /// Hairline width — **structure**: borders, separators, gridlines, axes.
 pub const BORDER_W: f32 = 1.0;
 /// Width of a drawn **data** curve or an emphasised mark — a trace, a hypnogram trajectory,
@@ -472,37 +505,39 @@ pub const BORDER_W: f32 = 1.0;
 /// the same kind of thing; the differences were never chosen and read as noise.  What
 /// separates one curve from another is colour, which the palette already handles.
 pub const TRACE_W: f32 = 1.5;
-/// Compact control height.
-pub const CONTROL_H: f32 = 22.0;
+/// Uniform height for all interactive bar controls (buttons, combos, segmented switches, fields).
+pub const CONTROL_H: f32 = 26.0;
+/// Uniform height for inline filter chips, preset pills, and data pills.
+pub const CHIP_H: f32 = 24.0;
 
 // ── Type sizes ───────────────────────────────────────────────────────────────
 pub mod text {
-    pub const HEADING: f32 = 15.0;
-    pub const BODY: f32 = 13.0;
+    pub const HEADING: f32 = 16.0;
+    pub const BODY: f32 = 14.5;
     /// Top toolbar — a touch larger than body for legibility.
-    pub const TOOLBAR: f32 = 15.0;
-    pub const SMALL: f32 = 11.0;
+    pub const TOOLBAR: f32 = 16.0;
+    pub const SMALL: f32 = 12.5;
     /// The smallest legible label: uppercase section captions, per-tile units, chip
     /// counts.  Named because it was already in use as `SMALL - 1.0` across five files —
     /// a real step in the scale that simply had no name, which is how a scale stops being
     /// one.  Same value as [`UNIT`], different role.
-    pub const MICRO: f32 = 10.0;
+    pub const MICRO: f32 = 11.5;
     /// A card's or module's lead line — one step above body, below a true heading.
     /// Previously spelled `BODY + 1.0`.
-    pub const SUBHEAD: f32 = 14.0;
-    pub const MONO: f32 = 12.0;
+    pub const SUBHEAD: f32 = 15.0;
+    pub const MONO: f32 = 13.5;
     /// In-plot channel labels.
-    pub const CHANNEL: f32 = 14.0;
+    pub const CHANNEL: f32 = 15.0;
     /// Axis tick labels.
-    pub const TICK: f32 = 11.0;
+    pub const TICK: f32 = 12.5;
     /// Axis unit glyph.
-    pub const UNIT: f32 = 10.0;
+    pub const UNIT: f32 = 11.5;
     /// On-plot annotation marker labels.
-    pub const ANNOTATION: f32 = 14.0;
+    pub const ANNOTATION: f32 = 15.0;
     /// On-canvas scale-bar value.
     pub const SCALE_BAR: f32 = 20.0;
     /// Centered empty-state / loading placeholder text.
-    pub const PLACEHOLDER: f32 = 16.0;
+    pub const PLACEHOLDER: f32 = 17.0;
 }
 
 /// The interface + numeric typefaces, embedded in the binary.
@@ -635,12 +670,13 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
     style.visuals = v;
 
-    // Dense spacing.
-    style.spacing.item_spacing = egui::vec2(space::MD, space::SM);
-    style.spacing.button_padding = egui::vec2(space::MD, space::XS + 1.0);
-    style.spacing.window_margin = egui::Margin::same(space::MD);
-    style.spacing.menu_margin = egui::Margin::same(space::SM);
+    // Structured spacing rhythm (see Phasic UI Layout & Spacing System above).
+    style.spacing.item_spacing = egui::vec2(space::MD, space::GAP);
+    style.spacing.button_padding = egui::vec2(space::MD, 3.0);
+    style.spacing.window_margin = egui::Margin::symmetric(space::PAD_X, space::PAD_Y);
+    style.spacing.menu_margin = egui::Margin::same(space::GAP);
     style.spacing.interact_size.y = CONTROL_H;
+    style.spacing.combo_height = 260.0;
 
     // Type scale.
     style.text_styles = [
@@ -833,27 +869,238 @@ pub fn tick_slider(
     committed
 }
 
-/// A segmented switch: adjacent buttons, one selected.  Returns the clicked index
-/// (if any) this frame.  Used for discrete choices (filter order, montage mode).
+/// A segmented switch: adjacent buttons with rounded outer corners and crisp
+/// inner joints, matching [`CONTROL_H`] height pixel-for-pixel.  Returns the
+/// clicked index (if any) this frame.
 pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let items: Vec<(&str, &str)> = labels.iter().map(|&l| (l, "")).collect();
+    segmented_tips(ui, &items, selected)
+}
+
+/// Same as [`segmented`], with an optional per-option hover tooltip (empty
+/// string = no tooltip).
+pub fn segmented_tips(ui: &mut egui::Ui, items: &[(&str, &str)], selected: usize) -> Option<usize> {
     let mut clicked = None;
+    let n = items.len();
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        for (i, &lbl) in labels.iter().enumerate() {
+        ui.spacing_mut().button_padding = egui::vec2(space::MD + 1.0, 3.0);
+        // When placed inside a right-to-left parent bar, egui's `ui.horizontal`
+        // keeps RightToLeft flow; emit segments in reverse order so visual order
+        // is always `[items[0] | ... | items[n-1]]` left-to-right.
+        let order: Vec<usize> = if rtl { (0..n).rev().collect() } else { (0..n).collect() };
+        for i in order {
+            let (lbl, tip) = items[i];
             let sel = i == selected;
             let text = egui::RichText::new(lbl)
                 .color(if sel { accent_active() } else { text_muted() });
             let fill = if sel { accent_weak() } else { control() };
             let stroke = egui::Stroke::new(BORDER_W, if sel { accent() } else { border() });
+            let r_left = if i == 0 { RADIUS } else { 0.0 };
+            let r_right = if i + 1 == n { RADIUS } else { 0.0 };
+            let rounding = egui::Rounding { nw: r_left, sw: r_left, ne: r_right, se: r_right };
             let btn = egui::Button::new(text)
                 .fill(fill)
                 .stroke(stroke)
-                .rounding(0.0)
-                .min_size(egui::vec2(0.0, CONTROL_H - 2.0));
-            if ui.add(btn).clicked() { clicked = Some(i); }
+                .rounding(rounding)
+                .min_size(egui::vec2(0.0, CONTROL_H));
+            let resp = ui.add(btn);
+            let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
+            if resp.clicked() { clicked = Some(i); }
         }
     });
     clicked
+}
+
+// ── Layout & container primitives ────────────────────────────────────────────
+// Every analysis pane bar, card, chip, and side-panel drawer uses these helpers
+// so padding, borders, control heights, and rhythm stay identical across the app.
+
+/// Framed full-width control bar for analysis panes and plot sub-bars.
+/// Provides uniform `BAR_PAD_X × BAR_PAD_Y` breathing room on `theme::panel()`
+/// and paints a crisp 1 px bottom hairline so controls never touch tab borders,
+/// pane splitters, or plots.
+pub fn pane_bar<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let outer_w = ui.available_width();
+    let frame = egui::Frame::none()
+        .fill(panel())
+        .inner_margin(egui::Margin::symmetric(space::BAR_PAD_X, space::BAR_PAD_Y))
+        .show(ui, |ui| {
+            let inner_w = (outer_w - space::BAR_PAD_X * 2.0).max(40.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing = egui::vec2(space::MD, space::GAP);
+            add_contents(ui)
+        });
+    let r = frame.response.rect;
+    ui.painter().line_segment(
+        [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+        egui::Stroke::new(BORDER_W, border()),
+    );
+    frame.inner
+}
+
+/// Shorthand for a single-row wrapping [`pane_bar`] — prevents clipping on
+/// narrow split panes while aligning controls cleanly on wide panes.
+pub fn pane_bar_wrapped<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    pane_bar(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::MD, space::GAP);
+            add_contents(ui)
+        })
+        .inner
+    })
+}
+
+/// Centered 16 px hairline divider for horizontal control bars and toolbars.
+/// Replaces raw `ui.separator()` so dividers never poke into top/bottom borders.
+pub fn bar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(space::MD, CONTROL_H), egui::Sense::hover());
+    let x = rect.center().x;
+    let cy = rect.center().y;
+    ui.painter().line_segment(
+        [egui::pos2(x, cy - 8.0), egui::pos2(x, cy + 8.0)],
+        egui::Stroke::new(BORDER_W, border()),
+    );
+}
+
+/// Framed instrument card on `theme::bg()` with uniform `PAD_X × PAD_Y` inner
+/// padding and 1 px `border()` stroke. Use directly inside drawers.
+pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .fill(bg())
+        .stroke(egui::Stroke::new(BORDER_W, border()))
+        .rounding(RADIUS)
+        .inner_margin(egui::Margin::symmetric(space::PAD_X, space::PAD_Y))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(space::MD, space::GAP);
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Framed card inside an analysis pane (e.g. `1/f Fit` summary, BCI metrics).
+/// Adds uniform outer horizontal (`PAD_X`) and vertical clearance so cards never
+/// touch pane splitters or crowd the chart beneath.
+pub fn pane_card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .inner_margin(egui::Margin {
+            left:   space::PAD_X,
+            right:  space::PAD_X,
+            top:    space::XS,
+            bottom: space::XS,
+        })
+        .show(ui, |ui| card(ui, add_contents))
+        .inner
+}
+
+/// Uniform body padding for side-panel drawers so no field, chip, or card ever
+/// touches panel boundaries.
+pub fn drawer_body<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none()
+        .inner_margin(egui::Margin {
+            left:   space::PAD_X,
+            right:  space::PAD_X,
+            top:    space::SM,
+            bottom: space::PAD_Y,
+        })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::MD, space::GAP);
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Uniform clickable chip / filter pill (`CHIP_H` tall, `RADIUS_SM` corners,
+/// 1 px border, optional colored vector dot).
+pub fn chip_toggle(
+    ui:     &mut egui::Ui,
+    label:  &str,
+    active: bool,
+    dot:    Option<Color32>,
+) -> egui::Response {
+    let font = egui::FontId::proportional(text::SMALL);
+    let fg = if active { accent_active() } else { text_primary() };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let pad_x = space::MD;
+    let dot_space = if dot.is_some() { 12.0 } else { 0.0 };
+    let size = egui::vec2(
+        galley.size().x + dot_space + pad_x * 2.0,
+        CHIP_H,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if active {
+        accent_weak()
+    } else if resp.hovered() {
+        control_hover()
+    } else {
+        control()
+    };
+    let stroke_col = if active || resp.hovered() { accent() } else { border() };
+    let p = ui.painter();
+    p.rect(rect, RADIUS_SM, fill, egui::Stroke::new(BORDER_W, stroke_col));
+    let cy = rect.center().y;
+    let mut x = rect.left() + pad_x;
+    if let Some(col) = dot {
+        p.circle_filled(egui::pos2(x + 3.2, cy), 3.2, col);
+        x += dot_space;
+    }
+    p.galley(egui::pos2(x, cy - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+/// Uniform non-breaking 2-part data pill (e.g. `12.9 Hz  +6.1 dB`), `CHIP_H`
+/// tall with `RADIUS_SM` corners and 1 px `border()` stroke.
+pub fn chip_kv(
+    ui:        &mut egui::Ui,
+    key:       &str,
+    key_color: Color32,
+    val:       &str,
+    val_color: Color32,
+) -> egui::Response {
+    let font = egui::FontId::proportional(text::SMALL);
+    let g_k = ui.painter().layout_no_wrap(key.to_owned(), font.clone(), key_color);
+    let g_v = ui.painter().layout_no_wrap(val.to_owned(), font, val_color);
+    let pad_x = space::MD;
+    let gap = space::GAP;
+    let size = egui::vec2(
+        g_k.size().x + gap + g_v.size().x + pad_x * 2.0,
+        CHIP_H,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, RADIUS_SM, panel(), egui::Stroke::new(BORDER_W, border()));
+    let cy = rect.center().y;
+    let x0 = rect.left() + pad_x;
+    let wk = g_k.size().x;
+    p.galley(egui::pos2(x0, cy - g_k.size().y * 0.5), g_k, key_color);
+    p.galley(egui::pos2(x0 + wk + gap, cy - g_v.size().y * 0.5), g_v, val_color);
+    resp
+}
+
+/// Uniform compact inline status/flag badge (e.g. bad-channel reason tag).
+pub fn chip_badge(ui: &mut egui::Ui, label: &str, tint: Color32) -> egui::Response {
+    let font = egui::FontId::proportional(text::SMALL);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tint);
+    let pad_x = space::MD;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, CHIP_H - 2.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        RADIUS_SM,
+        tint.gamma_multiply(0.14),
+        egui::Stroke::new(BORDER_W, tint.gamma_multiply(0.5)),
+    );
+    p.galley(
+        egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        tint,
+    );
+    resp
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ description: Averaged response time-locked to an event, with editable epoch/base
 # ERP pane
 
 ```
-Tab:        ⎍ file name
+Tab:        ERP · file name
 Opened by:  + View ▸ ERP
 Requires:   the recording must contain annotations; no feature flag
 Applies to: all displayed channels
@@ -22,26 +22,27 @@ The result is drawn as a butterfly plot — every channel's average overlaid.
 | Control | Options |
 |---|---|
 | **Event** | Each distinct annotation label, with its count, most frequent first |
-| **Channel** | `All`, or one channel highlighted with the rest dimmed |
+| **Channels** | `All`, or pick one or more channels (also toggleable from the scrollable right-hand legend) |
 | **Window** | Editable pre-stimulus (`pre`, default `−0.2 s`) and post-stimulus (`post`, default `+0.8 s`) bounds |
 | **Baseline** | Toggle baseline subtraction on/off and adjust the baseline interval (default `−0.2 s` to `0.0 s`) |
 | **Autoreject** | Automatically repair bad single-trial channels and reject corrupted epochs |
+| **±SEM** | Overlay shaded `±1` standard-error confidence bands around selected channels |
 | **GFP** | Overlay Global Field Power — the spatial spread across channels |
+| **Legend** | Show or hide the scrollable right-hand channel key (with an `All` chip) |
 
 The most frequent event label is selected automatically when the pane opens.
 
-Clicking a trace in the plot is equivalent to choosing it in the Channel menu. Click it again,
-or click empty space, to clear.
-
-The legend is **deliberately not clickable** here, so it cannot compete with click-to-select.
+Clicking a trace in the plot or a channel row in the right-hand legend toggles/isolates it so
+you can compare specific electrodes without cluttering a 64-channel butterfly plot.
 
 ## Epoch count
 
-A caption reads `n = N epochs`, with additional suffixes when epochs are excluded or repaired:
+An **Epochs** pill in the control bar reports how many trials entered the average, with suffixes
+when epochs are excluded or repaired (full breakdown on hover):
 
-- `M dropped` — occurrences that fell too close to the start or end of the recording to yield
+- `M OOB` — occurrences that fell too close to the start or end of the recording to yield
   a full epoch.
-- `R repaired · K rejected` (when **Autoreject** is enabled) — how many epochs had one or more
+- `R rep · K rej` (when **Autoreject** is enabled) — how many epochs had one or more
   corrupted channels locally interpolated, and how many were dropped because too many channels
   were corrupted simultaneously.
 

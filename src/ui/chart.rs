@@ -36,6 +36,7 @@ pub struct Chart<'a> {
     nav:       Option<Nav>,
     include_x: Option<(f64, f64)>,
     include_y: Option<(f64, f64)>,
+    x_steps:   Option<[f64; 3]>,
     #[allow(clippy::type_complexity)]
     tooltip:   Option<Box<dyn Fn(&str, &PlotPoint) -> String + 'a>>,
 }
@@ -46,7 +47,7 @@ impl<'a> Chart<'a> {
     pub fn new(id: &'a str) -> Self {
         Self {
             id, x_label: "", y_label: "", legend: None, nav: None,
-            include_x: None, include_y: None, tooltip: None,
+            include_x: None, include_y: None, x_steps: None, tooltip: None,
         }
     }
 
@@ -66,6 +67,9 @@ impl<'a> Chart<'a> {
     /// can still zoom past it).
     pub fn include_x(mut self, lo: f64, hi: f64) -> Self { self.include_x = Some((lo, hi)); self }
     pub fn include_y(mut self, lo: f64, hi: f64) -> Self { self.include_y = Some((lo, hi)); self }
+    /// Preferred major/mid/minor uniform X-axis grid steps (e.g. `[0.5, 0.2, 0.1]`
+    /// so sub-second ERP axes always keep readable decimal tick labels).
+    pub fn x_steps(mut self, steps: [f64; 3]) -> Self { self.x_steps = Some(steps); self }
 
     /// Hover read-out: `(series_name, point) → text`.
     pub fn tooltip(mut self, f: impl Fn(&str, &PlotPoint) -> String + 'a) -> Self {
@@ -93,6 +97,9 @@ impl<'a> Chart<'a> {
         }
         if let Some((lo, hi)) = self.include_x { plot = plot.include_x(lo).include_x(hi); }
         if let Some((lo, hi)) = self.include_y { plot = plot.include_y(lo).include_y(hi); }
+        if let Some(steps) = self.x_steps {
+            plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(move |_| steps));
+        }
         if let Some(fmt) = self.tooltip { plot = plot.label_formatter(fmt); }
 
         let nav = self.nav;

@@ -15,6 +15,17 @@ Exporting writes the recording **as you have it configured** — every edit appl
 than a copy of the source file. The same transform is used by interactive export and by the
 [batch runner](../batch/), so a batch result and a manual save cannot drift apart.
 
+## Export confirmation dialog
+
+Clicking **Export** in the toolbar (or **Export…** inside **Export prep** / **Crop regions**)
+opens the **Export recording** dialog before the OS save dialog appears:
+
+- **Format selector:** `BDF (24-bit) | XDF (f32) | BrainVision` with a short compatibility note.
+- **Pipeline summary card:** Lists output channel count, sample rate (`source → target` when
+  resampling), normalization mode, annotation count, time range, and active processing stages.
+- **Crop output switch:** When crop regions exist, choose **Concatenate** (join into one file)
+  or **1 file each** directly inside the dialog.
+
 ## Processing order
 
 Edits are applied whole-signal, in a fixed order that matches what the plot shows:
@@ -54,8 +65,8 @@ with a live recording.
 **For a recording destined for tools that expect EDF-family files, export to BDF**, accepting
 the quantisation.
 
-Remember that **EDF cannot be written** — a recording opened from `.edf` must be saved as BDF
-or XDF.
+Remember that **EDF cannot be written** — a recording opened from `.edf` must be saved as BDF,
+XDF, or BrainVision.
 
 ## Session export
 
@@ -97,9 +108,9 @@ back in.
 
 Use the plot pane's overlay bar to export the current waveform view as a figure:
 
-- **Export PNG** — hides the floating overlay buttons for the capture frame, crops to the
+- **PNG** — hides the floating overlay buttons for the capture frame, crops to the
   active plot area (including channel labels, scale bar, and time axis), and writes a
   compressed PNG off-thread via Save As.
-- **Export SVG** — renders the visible channels, processed traces, time axis, physical scale
+- **SVG** — renders the visible channels, processed traces, time axis, physical scale
   bar, and in-window annotations as a clean, light-background vector `<svg>` suitable for
   publications, slides, and vector editors (Inkscape / Illustrator).

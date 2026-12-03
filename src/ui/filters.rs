@@ -111,11 +111,11 @@ pub fn body(
     ui.horizontal(|ui| {
         ui.muted_label("Presets");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for m in [60.0, 50.0] {
-                if ui.selectable_label(*bufs.mains == m, format!("{m:.0} Hz"))
-                    .on_hover_text("Mains frequency (50 Hz: Europe, Asia, Africa, Australia; 60 Hz: the Americas)")
-                    .clicked() && *bufs.mains != m
-                {
+            let cur_m = if (*bufs.mains - 50.0).abs() < 1.0 { 0 } else { 1 };
+            let tip = "Mains frequency (50 Hz: Europe, Asia, Africa, Australia; 60 Hz: the Americas)";
+            if let Some(i) = theme::segmented_tips(ui, &[("50 Hz", tip), ("60 Hz", tip)], cur_m) {
+                let m = if i == 0 { 50.0 } else { 60.0 };
+                if (*bufs.mains - m).abs() > 0.5 {
                     *bufs.mains = m;
                     if let Some(band) = active_preset {
                         res.preset = Some(Some((band, m)));
@@ -130,17 +130,12 @@ pub fn body(
         });
     });
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
         for &(name, band, desc) in PARADIGMS {
             let on = active_preset == Some(band);
             let label = format!("{} {name}", if on { icon::CHECK_CIRCLE } else { icon::CIRCLE });
-            let text = if on {
-                egui::RichText::new(label).color(theme::accent()).strong().small()
-            } else {
-                egui::RichText::new(label).small()
-            };
             let hint = format!("{desc} ({:.0} Hz). Click again to clear. Undoable.", *bufs.mains);
-            if ui.add(egui::Button::new(text).selected(on)).on_hover_text(hint).clicked() {
+            if theme::chip_toggle(ui, &label, on, None).on_hover_text(hint).clicked() {
                 res.preset = Some(if on { None } else { Some((band, *bufs.mains)) });
             }
         }

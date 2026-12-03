@@ -106,6 +106,85 @@ impl Recipe {
         self.bad_channels.enabled
     }
 
+    /// Number of enabled processing stages across the 6 editable pipeline steps.
+    pub fn active_stage_count(&self) -> usize {
+        [
+            self.asr.enabled,
+            self.bad_channels.enabled,
+            self.montage.is_some(),
+            self.zapline.enabled || self.filters.iter().any(|f| f.enabled),
+            self.preprocess.resample_hz.is_some(),
+            self.preprocess.normalize.is_on(),
+        ]
+        .into_iter()
+        .filter(|&on| on)
+        .count()
+    }
+
+    /// Built-in starter recipes `(title, subtitle, recipe)` tuned for `mains_hz`.
+    pub fn presets(mains_hz: f64) -> Vec<(&'static str, &'static str, Recipe)> {
+        let mains = if mains_hz > 10.0 { mains_hz } else { 50.0 };
+        let bp = |low_hz, high_hz| FilterSpec {
+            kind: FilterKind::BandPass { low_hz, high_hz, order: 4 },
+            enabled: true,
+        };
+        let notch = FilterSpec {
+            kind: FilterKind::Notch { freq_hz: mains, q: 30.0 },
+            enabled: true,
+        };
+
+        let std_eeg = Recipe {
+            name: "Standard EEG".into(),
+            montage: Some(MontageSpec::Average),
+            filters: vec![bp(0.5, 40.0), notch.clone()],
+            ..Recipe::default()
+        };
+        let motor_imagery = Recipe {
+            name: "Motor Imagery".into(),
+            montage: Some(MontageSpec::Average),
+            filters: vec![bp(8.0, 30.0), notch.clone()],
+            ..Recipe::default()
+        };
+        let p300_erp = Recipe {
+            name: "P300 ERP".into(),
+            montage: Some(MontageSpec::Average),
+            filters: vec![bp(0.5, 15.0), notch.clone()],
+            ..Recipe::default()
+        };
+        let clean_export = Recipe {
+            name: "Clean & Export".into(),
+            asr: AsrSpec { enabled: true, cutoff: 20.0, calib_len_s: 30.0, ..AsrSpec::default() },
+            bad_channels: BadChannelStep { enabled: true },
+            montage: Some(MontageSpec::Average),
+            filters: vec![bp(1.0, 40.0), notch],
+            preprocess: Preprocess { resample_hz: Some(256.0), normalize: crate::io::Normalize::Off },
+            ..Recipe::default()
+        };
+
+        vec![
+            (
+                "Standard EEG (0.5–40 Hz + CAR)",
+                "Common average, 0.5–40 Hz band-pass, mains notch",
+                std_eeg,
+            ),
+            (
+                "Motor Imagery (CAR + 8–30 Hz)",
+                "Common average, 8–30 Hz sensorimotor band-pass, mains notch",
+                motor_imagery,
+            ),
+            (
+                "P300 ERP (0.5–15 Hz + CAR)",
+                "Common average, 0.5–15 Hz evoked band-pass, mains notch",
+                p300_erp,
+            ),
+            (
+                "Clean & Export (ASR + CAR + 1–40 Hz + 256 Hz)",
+                "ASR, auto bad-ch, CAR, 1–40 Hz + notch, 256 Hz resample",
+                clean_export,
+            ),
+        ]
+    }
+
     // ── Filter-chain mutators (mirror the `Edits` filter methods) ──────────────
 
     pub fn add_filter(&mut self, kind: FilterKind) {
@@ -268,5 +347,17 @@ mod tests {
         v.as_object_mut().unwrap().remove("zapline");
         let legacy: Recipe = serde_json::from_value(v).unwrap();
         assert!(!legacy.zapline.enabled);
+    }
+
+    #[test]
+    fn presets_are_valid_non_empty_and_round_trip_json() {
+        let presets = Recipe::presets(50.0);
+        assert_eq!(presets.len(), 4);
+        for (title, _sub, r) in presets {
+            assert!(r.active_stage_count() > 0, "preset {title} must enable at least one stage");
+            let json = serde_json::to_string(&r).unwrap();
+            let back: Recipe = serde_json::from_str(&json).unwrap();
+            assert!(r == back, "preset {title} must survive JSON round-trip");
+        }
     }
 }

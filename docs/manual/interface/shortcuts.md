@@ -7,7 +7,7 @@ description: Every binding, and an honest account of what is not bound.
 
 ## Keyboard
 
-Phasic binds **seven actions**. This is the complete list.
+Phasic binds **nine actions**. This is the complete list.
 
 | Key | Action | Condition |
 |---|---|---|
@@ -15,6 +15,7 @@ Phasic binds **seven actions**. This is the complete list.
 | `Ctrl+Y` or `Ctrl+Shift+Z` · macOS `⌘⇧Z` | Redo | A pane is focused |
 | `+` / `=` | Increase trace amplitude | A plot pane is focused |
 | `-` | Decrease trace amplitude | A plot pane is focused |
+| `PageUp` / `PageDown` | Page channels up / down | Pointer over a plot with overflowing channels |
 | `Delete` | Delete the selected annotation | **Annotate mode only** |
 | `Ctrl` / `⌘` + `S` | Export | A file is open |
 | `F12` | Developer profiler overlay | `dev-profiler` builds only |
@@ -31,7 +32,7 @@ field first to undo a document edit.
 ### What is not bound
 
 Stated explicitly so you do not hunt for them. These have no key: opening a file, closing a pane or file, toggling either side panel, switching
-theme, moving between panes or tabs, zooming or panning the time axis, scrolling channels,
+theme, moving between panes or tabs, zooming or panning the time axis,
 switching between annotate and crop modes, and deleting a crop region.
 
 `Delete` outside Annotate mode does nothing.
@@ -47,6 +48,7 @@ to every plot pane at once, not just the focused one.
 | **Click** | — | Select a nearby marker, or add one | — |
 | **Scroll** | Zoom time, anchored at the pointer | same | same |
 | **Shift + scroll** | Change amplitude | same | same |
+| **Alt + scroll** *(or scroll over channel labels / scrollbar)* | Scroll channels vertically | same | same |
 | **Hover** | Cursor line and time readout | same | same |
 
 In Annotate mode, a click within a few pixels of an existing marker selects it; further away,
@@ -65,8 +67,7 @@ There is no double-click action and **no right-click menu** anywhere in the plot
 Spectrum, spectrogram, ERP and the ICA sub-plots share standard chart gestures: drag to pan,
 scroll to zoom, double-click to reset.
 
-The **spectrum legend is clickable** to hide a series. The **ERP legend is deliberately
-inert**, so it cannot compete with clicking a trace to select a channel.
+The **spectrum and ERP right-hand legends are clickable** to toggle or isolate channels.
 
 ## Mouse — 3D topomap
 

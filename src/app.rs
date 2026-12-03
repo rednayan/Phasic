@@ -1,5 +1,5 @@
 use crate::ui::side_panel;
-use crate::ui::{AppCmd, PlotMode, N_VISIBLE};
+use crate::ui::{AppCmd, PlotMode, MAX_VISIBLE_CH};
 use eframe::egui;
 use egui_tiles::Tile;
 
@@ -151,6 +151,20 @@ pub(crate) enum ExportMode {
     PerRegion,
 }
 
+/// Output file format chosen in the pre-export confirmation modal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportFormat {
+    Bdf,
+    Xdf,
+    BrainVision,
+}
+
+/// State for the pre-export confirmation modal ("Export recording").
+pub(crate) struct ExportDialog {
+    pub(crate) doc_id: DocId,
+    pub(crate) format: ExportFormat,
+}
+
 pub struct App {
     /// Open files (data layer), keyed by stable `DocId`.
     pub(crate) documents: Vec<Document>,
@@ -261,8 +275,10 @@ pub struct App {
     /// Crop export mode: `true` = one file per region, `false` = concatenate
     /// kept regions into one file.  Chosen in the crop panel's export options.
     pub(crate) export_per_region: bool,
-    /// In-flight export: (document being saved, result receiver).
-    pub(crate) saving: Option<(DocId, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    /// Pre-export summary & format confirmation dialog, when open.
+    pub(crate) export_dialog: Option<ExportDialog>,
+    /// In-flight export: (document being saved, success notice message, result receiver).
+    pub(crate) saving: Option<(DocId, String, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
     pub(crate) save_error: Option<String>,
     /// The single working processing recipe (a document-independent template
@@ -413,6 +429,7 @@ impl Default for App {
             ann_duration_buf: 0.0,
             recent: Vec::new(),
             export_per_region: false,
+            export_dialog: None,
             saving: None,
             save_error: None,
             recipe: crate::recipe::Recipe::default(),
@@ -560,7 +577,7 @@ impl App {
         // for the parameterised ones (spectrogram channel, ERP event/window).
         use crate::app::panes::DataNeed;
         let mut want_spectrum:    std::collections::HashMap<DocId, crate::dsp::SpectrumMethod> = std::collections::HashMap::new();
-        let mut want_ica:         std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        let mut want_ica:         std::collections::HashMap<DocId, Option<usize>> = std::collections::HashMap::new();
         let mut want_spectrogram: std::collections::HashMap<DocId, (usize, crate::app::SpectrogramMethod)> =
             std::collections::HashMap::new();
         let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>, bool)> =
@@ -582,7 +599,7 @@ impl App {
             if let Some((d, m)) = p.live_spectrum_doc() { want_live_spectrum.insert(d, m); }
             match p.data_need() {
                 Some(DataNeed::Spectrum(d, method))  => { want_spectrum.insert(d, method); }
-                Some(DataNeed::Ica(d))               => { want_ica.insert(d); }
+                Some(DataNeed::Ica(d, n_comp))       => { want_ica.insert(d, n_comp); }
                 Some(DataNeed::Spectrogram(d, ch, m)) => { want_spectrogram.insert(d, (ch, m)); }
                 Some(DataNeed::Erp(d, e, pre, post, bl, ar)) => { want_erp.insert(d, (e, pre, post, bl, ar)); }
                 Some(DataNeed::Bci(d, cls, dec, aln, pre, post, nf)) => {
@@ -649,11 +666,11 @@ impl App {
             if let Some((event, pre, post, bl, ar)) = want_erp.get(&doc.id) {
                 doc.ensure_erp(event, *pre, *post, *bl, *ar);
             }
-            if want_ica.contains(&doc.id) {
-                doc.ensure_ica();
+            if let Some(&n_comp) = want_ica.get(&doc.id) {
+                doc.ensure_ica(ctx, n_comp);
             }
             if let Some((cls, dec, aln, pre, post, nf)) = want_bci.get(&doc.id) {
-                doc.ensure_bci(cls, *dec, *aln, *pre, *post, *nf);
+                doc.ensure_bci(ctx, cls, *dec, *aln, *pre, *post, *nf);
             }
         }
         if clear_pending_bc { self.pending_badchan_apply = None; }
@@ -1246,13 +1263,27 @@ impl App {
             .and_then(|id| self.documents.iter().position(|d| d.id == id))
             .unwrap_or(usize::MAX);
 
-        // Source channel names of the focused file (owned, for edit closures).
-        let src_names: Vec<String> = self
-            .focused_view()
+        // Source channel names & plot scroll of the focused document (falling
+        // back to an open Plot pane of the same doc, or its source channel
+        // names, so `CHANNELS` stays populated when an analysis pane is focused).
+        let doc_plot_view = self.focused_view().or_else(|| {
+            let doc_id = self.focused_doc_id()?;
+            self.tree.tiles.tiles().find_map(|t| match t {
+                egui_tiles::Tile::Pane(Pane::Plot(v)) if v.doc == doc_id => Some(v),
+                _ => None,
+            })
+        });
+        let src_names: Vec<String> = doc_plot_view
             .and_then(|v| v.cache.as_deref())
             .map(|c| c.channel_names.clone())
+            .or_else(|| {
+                self.focused_doc()
+                    .and_then(|d| d.source.as_ref())
+                    .map(|s| s.channel_names().to_vec())
+            })
             .unwrap_or_default();
-        let ch_scroll = self.focused_view().map_or(0, |v| v.ch_scroll);
+        let ch_scroll = doc_plot_view.map_or(0, |v| v.ch_scroll);
+        let n_vis = doc_plot_view.map_or(MAX_VISIBLE_CH, |v| v.visible_rows());
 
         // Build the channel-edit rows (name, visible, on_screen) in display order.
         // `on_screen` marks the visible rows currently scrolled into the plot.
@@ -1266,7 +1297,7 @@ impl App {
                 let mut vis_k = 0usize;
                 list.into_iter()
                     .map(|(name, visible)| {
-                        let on = visible && vis_k >= ch_scroll && vis_k < ch_scroll + N_VISIBLE;
+                        let on = visible && vis_k >= ch_scroll && vis_k < ch_scroll + n_vis;
                         if visible {
                             vis_k += 1;
                         }
@@ -1491,7 +1522,8 @@ impl App {
             let visible_total = chan_rows.iter().filter(|r| r.1).count();
             let vis_index = chan_rows[..i].iter().filter(|r| r.1).count();
             if chan_rows.get(i).is_some_and(|r| r.1) {
-                let max = visible_total.saturating_sub(N_VISIBLE);
+                let n_vis = self.focused_view().map_or(MAX_VISIBLE_CH, |v| v.visible_rows());
+                let max = visible_total.saturating_sub(n_vis);
                 if let Some(view) = self.focused_view_mut() {
                     view.ch_scroll = vis_index.min(max);
                     view.ch_scroll_f = view.ch_scroll as f64;
@@ -2003,6 +2035,7 @@ impl App {
             .filter_map(|t| match t {
                 Tile::Pane(Pane::Topo(v)) => Some(v.doc),
                 Tile::Pane(Pane::Spectrum(v)) => Some(v.doc),
+                Tile::Pane(Pane::Bci(v)) => Some(v.doc),
                 _ => None,
             })
             .collect();
@@ -2057,6 +2090,11 @@ impl App {
             }
         }
 
+        // Pre-export summary & format confirmation modal.
+        if self.export_dialog.is_some() {
+            self.show_export_window(ctx);
+        }
+
         // Batch-run dialog (config → progress).
         if self.batch.is_some() {
             self.show_batch_window(ctx);
@@ -2077,6 +2115,199 @@ impl App {
         // Channel-types editor (manual kind/unit overrides).
         if self.show_channel_types {
             self.show_channel_types_window(ctx);
+        }
+    }
+
+    /// Pre-export confirmation modal: lets the user review active processing stages,
+    /// channel count, sample rate, crop mode, and pick an output format before the
+    /// OS save dialog opens.
+    fn show_export_window(&mut self, ctx: &egui::Context) {
+        use crate::ui::theme::{self, UiExt};
+        use egui_phosphor::regular as icon;
+
+        let Some(dlg) = self.export_dialog.as_ref() else { return };
+        let doc_id = dlg.doc_id;
+        let Some(doc) = self.documents.iter().find(|d| d.id == doc_id) else {
+            self.export_dialog = None;
+            return;
+        };
+        let Some(src) = doc.source.as_ref() else {
+            self.export_dialog = None;
+            return;
+        };
+
+        // Snapshot metadata so we don't hold a borrow on `self.documents` while mutating.
+        let file_name = doc.file_name.clone().unwrap_or_else(|| "Untitled".into());
+        let src_fmt = src.format().to_string();
+        let src_hz = src.sfreq() as f64;
+        let dur_s = src.duration_s();
+        let total_ch = src.channel_names().len();
+        let disp_ch = doc.display_channel_names().len();
+        let resample_hz = doc.edits.preprocess.resample_hz;
+        let norm_lbl = match doc.edits.preprocess.normalize {
+            crate::io::Normalize::Off    => "Off",
+            crate::io::Normalize::Robust => "Robust (median / IQR)",
+            crate::io::Normalize::ZScore => "Z-score",
+        };
+        let n_anns = doc.edits.annotations.len();
+        let n_crops = doc.edits.crops.len();
+        let kept_s: f64 = doc.edits.crops.iter().map(|c| (c.end_s - c.start_s).max(0.0)).sum();
+
+        let mut stages: Vec<String> = Vec::new();
+        if doc.edits.asr.is_some_and(|s| s.enabled) {
+            stages.push("ASR".into());
+        }
+        if doc.edits.zapline.is_some_and(|s| s.enabled) {
+            stages.push("ZapLine".into());
+        }
+        if let Some(interp) = doc.edits.interp.as_ref().filter(|s| !s.is_empty()) {
+            stages.push(format!("Bad ch ({})", interp.bad.len()));
+        }
+        if let Some(m) = doc.edits.montage.as_ref() {
+            let m_lbl = match m {
+                crate::montage::MontageSpec::Average         => "CAR",
+                crate::montage::MontageSpec::Csd { .. }      => "CSD",
+                crate::montage::MontageSpec::Reference { .. } => "Reference",
+                crate::montage::MontageSpec::Bipolar { .. }  => "Bipolar",
+            };
+            stages.push(m_lbl.into());
+        }
+        let n_flt = doc.edits.filters.iter().filter(|f| f.enabled).count();
+        if n_flt > 0 {
+            stages.push(if n_flt == 1 { "1 filter".into() } else { format!("{n_flt} filters") });
+        }
+        if let Some(ica) = doc.edits.ica.as_ref().filter(|s| !s.is_empty()) {
+            stages.push(format!("ICA ({} rej)", ica.rejected.len()));
+        }
+        let pipeline_str = if stages.is_empty() {
+            "Raw (no active processing)".to_string()
+        } else {
+            stages.join(" · ")
+        };
+
+        let ch_str = if doc.edits.montage.is_some() {
+            format!("{disp_ch} ch (montage)")
+        } else if disp_ch < total_ch {
+            format!("{disp_ch} / {total_ch} ch (visible)")
+        } else {
+            format!("{total_ch} ch")
+        };
+        let rate_str = match resample_hz {
+            Some(hz) => format!("{src_hz:.0} → {hz:.0} Hz"),
+            None     => format!("{src_hz:.0} Hz"),
+        };
+        let range_str = if n_crops == 0 {
+            let mins = (dur_s / 60.0).floor() as u64;
+            let secs = dur_s - mins as f64 * 60.0;
+            if mins > 0 {
+                format!("Whole recording ({mins}:{secs:04.1})")
+            } else {
+                format!("Whole recording ({dur_s:.1} s)")
+            }
+        } else {
+            let noun = if n_crops == 1 { "region" } else { "regions" };
+            format!("{n_crops} {noun} · keep {kept_s:.2} s")
+        };
+
+        let mut open = true;
+        let mut proceed = false;
+        let mut cancel = false;
+        let mut chosen_fmt = self.export_dialog.as_ref().map_or(ExportFormat::Bdf, |d| d.format);
+
+        egui::Window::new("Export recording")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(430.0);
+                ui.spacing_mut().item_spacing.y = theme::space::MD;
+
+                // Header: filename + source format badge.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&file_name).strong());
+                    theme::chip_badge(ui, &src_fmt, theme::text_muted());
+                });
+
+                // Format selector.
+                ui.horizontal(|ui| {
+                    ui.muted_label("Format");
+                    let cur = match chosen_fmt {
+                        ExportFormat::Bdf         => 0,
+                        ExportFormat::Xdf         => 1,
+                        ExportFormat::BrainVision => 2,
+                    };
+                    if let Some(i) = theme::segmented(ui, &["BDF (24-bit)", "XDF (f32)", "BrainVision"], cur) {
+                        chosen_fmt = match i {
+                            0 => ExportFormat::Bdf,
+                            1 => ExportFormat::Xdf,
+                            _ => ExportFormat::BrainVision,
+                        };
+                    }
+                });
+                let fmt_note = match chosen_fmt {
+                    ExportFormat::Bdf =>
+                        "24-bit lossless integer — best compatibility with EEGLAB / MNE (EDF exports as BDF)",
+                    ExportFormat::Xdf =>
+                        "32-bit float — preserves exact floating-point amplitude and timestamps",
+                    ExportFormat::BrainVision =>
+                        "3-file set (.vhdr / .vmrk / .eeg) — standard for BrainVision & BIDS",
+                };
+                ui.label(egui::RichText::new(fmt_note).small().color(theme::text_muted()));
+
+                // Summary card.
+                theme::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::space::SM;
+                    let row = |ui: &mut egui::Ui, lbl: &str, val: &str, col: egui::Color32| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(lbl).small().color(theme::text_muted()));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(val).small().color(col));
+                            });
+                        });
+                    };
+                    row(ui, "Channels", &ch_str, theme::text_primary());
+                    row(ui, "Sample rate", &rate_str,
+                        if resample_hz.is_some() { theme::accent_active() } else { theme::text_primary() });
+                    row(ui, "Normalize", norm_lbl, theme::text_primary());
+                    row(ui, "Annotations", &format!("{n_anns} events"), theme::text_primary());
+                    row(ui, "Time range", &range_str, theme::text_primary());
+                    row(ui, "Pipeline", &pipeline_str,
+                        if stages.is_empty() { theme::text_muted() } else { theme::accent_active() });
+                });
+
+                // Inline crop output mode switch when crop regions exist.
+                if n_crops > 0 {
+                    ui.horizontal(|ui| {
+                        ui.muted_label("Crop output");
+                        let cur = if self.export_per_region { 1 } else { 0 };
+                        if let Some(i) = theme::segmented(ui, &["Concatenate", "1 file each"], cur) {
+                            self.export_per_region = i == 1;
+                        }
+                    });
+                }
+
+                ui.add_space(theme::space::XS);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = theme::space::MD;
+                    if ui.primary_button(format!("{}  Export…", icon::EXPORT)).clicked() {
+                        proceed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if let Some(d) = self.export_dialog.as_mut() {
+            d.format = chosen_fmt;
+        }
+        if !open || cancel {
+            self.export_dialog = None;
+        } else if proceed {
+            self.export_dialog = None;
+            let mode = if self.export_per_region { ExportMode::PerRegion } else { ExportMode::Single };
+            self.do_export(mode, chosen_fmt);
         }
     }
 

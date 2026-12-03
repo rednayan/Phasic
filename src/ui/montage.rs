@@ -132,7 +132,7 @@ fn csd_editor(ui: &mut egui::Ui, view: &MontageView<'_>, res: &mut MontageResult
     ui.add_space(theme::space::XS);
     egui::Grid::new("csd_params_grid")
         .num_columns(2)
-        .spacing([theme::space::SM, theme::space::XS])
+        .spacing([theme::space::MD, theme::space::GAP])
         .show(ui, |ui| {
             // Smoothing λ² (log-spaced presets matching MNE / Kayser & Tenke).
             ui.muted_label("Smoothing λ²");

@@ -136,9 +136,10 @@ impl IcaSpec {
             if d < full { fit_of[d] = Some(m); }
         }
 
-        let a = &self.model.mixing;   // A[fit][comp]  (k×k)
-        let w = &self.model.unmixing; // W[comp][fit]  (k×k)
-        let rej: Vec<usize> = self.rejected.iter().copied().filter(|&i| i < k).collect();
+        let a = &self.model.mixing;   // A[fit][comp]  (k×m)
+        let w = &self.model.unmixing; // W[comp][fit]  (m×k)
+        let n_comp = self.model.n_components();
+        let rej: Vec<usize> = self.rejected.iter().copied().filter(|&i| i < n_comp).collect();
 
         (0..full).map(|d| {
             let name = display_names[d].clone();

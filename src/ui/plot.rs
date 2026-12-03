@@ -3,7 +3,7 @@
 //! (a `CentralPanel` today, a tiling pane later) without relying on surrounding
 //! egui panels.
 
-use super::{theme, AppCmd, N_VISIBLE};
+use super::{theme, AppCmd};
 use crate::data::PlotCache;
 use eframe::egui;
 
@@ -141,6 +141,7 @@ pub struct PlotState<'a> {
     pub max_scroll: usize,
     pub ch_scroll: usize,
     pub ch_scroll_f: f64,
+    pub n_visible: usize,
     pub duration_s: f64,
     pub zoomed_in: bool,
     /// Sweep (oscilloscope) mode: the window is a fixed page and the live write head
@@ -170,9 +171,9 @@ pub enum PlotContent<'a> {
 }
 
 // Widget chrome sizes.
-const LABEL_W: f32 = 76.0;
+const LABEL_W: f32 = 86.0;
 const SCROLL_W: f32 = 14.0;
-const AXIS_H: f32 = 26.0;
+const AXIS_H: f32 = 28.0;
 const HSCROLL_H: f32 = 14.0;
 /// Height of a **curve** lane.  Taller than the bar lane because it carries a magnitude
 /// rather than a category: on a fixed 0..1 axis, 22 px would render a detector's peak as a
@@ -290,6 +291,17 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
 
     // ── Channel-label gutter (mapped over the plot rect so names align with
     //    the traces' baselines exactly) ──────────────────────────────────────
+    let n_vis = s.vis_offset.len();
+    let row_px = if n_vis > 0 { plot_rect.height() / n_vis as f32 } else { 80.0 };
+    let ch_font_px = if row_px >= 34.0 {
+        theme::text::CHANNEL
+    } else if row_px >= 22.0 {
+        11.0
+    } else {
+        (row_px * 0.68).clamp(8.5, 10.0)
+    };
+    let quality_dot_r = if row_px < 20.0 { 2.2 } else { 3.0 };
+
     let y_range = s.y_hi - s.y_lo;
     if y_range > 0.0 {
         let lp = ui.painter_at(labels_rect);
@@ -304,7 +316,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 egui::pos2(labels_rect.right() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
                 name,
-                egui::FontId::proportional(theme::text::CHANNEL),
+                egui::FontId::proportional(ch_font_px),
                 s.vis_color.get(k).copied().unwrap_or(theme::text_primary()),
             );
             // Live signal-quality dot at the gutter's left edge — only for a struggling channel
@@ -312,7 +324,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
             // Hovering the dot explains it — and that it's the electrode, not the connection.
             if let Some(Some((col, tip))) = s.vis_quality.get(k) {
                 let c = egui::pos2(labels_rect.left() + 5.0, y);
-                lp.circle_filled(c, 3.0, *col);
+                lp.circle_filled(c, quality_dot_r, *col);
                 let hot = ui.ctx().pointer_hover_pos()
                     .is_some_and(|p| p.distance(c) < 8.0 && labels_rect.contains(p));
                 if hot {
@@ -321,17 +333,18 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
                 }
             }
             // This group's scale caption, in its own unit, tucked under the channel name at
-            // the group's first row — so each modality's scale reads next to its own trace
-            // (a PSG file with many single-channel groups otherwise piled them all into the
-            // corner and overflowed the axis).
-            if let Some(cap) = s.vis_scale.get(k).filter(|c| !c.is_empty()) {
-                lp.text(
-                    egui::pos2(labels_rect.right() - 6.0, y + theme::text::CHANNEL * 0.85),
-                    egui::Align2::RIGHT_TOP,
-                    cap,
-                    theme::num_font(theme::text::MICRO),
-                    theme::text_muted(),
-                );
+            // the group's first row — skipped on ultra-dense 48–64 ch rows where there's no
+            // vertical room underneath the label.
+            if row_px >= 24.0 {
+                if let Some(cap) = s.vis_scale.get(k).filter(|c| !c.is_empty()) {
+                    lp.text(
+                        egui::pos2(labels_rect.right() - 6.0, y + ch_font_px * 0.85),
+                        egui::Align2::RIGHT_TOP,
+                        cap,
+                        theme::num_font(theme::text::MICRO),
+                        theme::text_muted(),
+                    );
+                }
             }
         }
 
@@ -348,7 +361,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
             }
             let rows = s.vis_group[k..].iter().take_while(|x| **x == *g).count();
             if rows < 2 { continue; }              // lone channel → its name is enough
-            let y = row_y(s.vis_offset[k]) - theme::text::CHANNEL * 0.9;
+            let y = row_y(s.vis_offset[k]) - ch_font_px * 0.85;
             lp.text(
                 egui::pos2(labels_rect.left() + 6.0, y),
                 egui::Align2::LEFT_CENTER,
@@ -372,8 +385,19 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
         }
     }
 
-    // ── Scrollbars ────────────────────────────────────────────────────────────
+    // ── Scrollbars + gutter wheel scrolling ───────────────────────────────────
     draw_ch_scrollbar(ui, chscroll_rect, s, &mut cmd);
+    if s.max_scroll > 0 {
+        let over_ch_strip = ui.ctx().pointer_hover_pos()
+            .is_some_and(|p| labels_rect.contains(p) || chscroll_rect.contains(p));
+        if over_ch_strip {
+            let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let new_f = (s.ch_scroll_f - scroll as f64 / 30.0).clamp(0.0, s.max_scroll as f64);
+                cmd.ch_scroll = Some((new_f.round() as usize, new_f));
+            }
+        }
+    }
     if hscroll_on {
         let hscroll_rect = egui::Rect::from_min_max(
             egui::pos2(mid_left, plot_bottom),
@@ -585,7 +609,7 @@ fn draw_plot(
             }
 
             let base_col = match span.class_color {
-                Some(ci) => super::spectrum::curve_color(ci),
+                Some(ci) => theme::categorical(ci),
                 None     => theme::asr_clean(),
             };
             let [cr, cg, cb, _] = base_col.to_array();
@@ -693,22 +717,28 @@ fn draw_plot(
             ],
             egui::Stroke::new(1.0, theme::tick()),
         );
-        let galley = painter.layout_no_wrap(
-            axis_label(true_time(tick)),
-            tick_font.clone(),
-            theme::tick_label(),
-        );
-        let lw = galley.size().x;
-        let lh = galley.size().y;
-        // Keep the leftmost tick cleanly inside the axis (never sliced in half at
-        // `plot_rect.left()`), and skip any tick that would collide with `"s"`.
-        let draw_left = (px - lw * 0.5).max(tick_left_min);
-        if draw_left + lw <= tick_right_max {
-            painter.galley(
-                egui::pos2(draw_left, axis_rect.center().y + 1.0 - lh * 0.5),
-                galley,
+        // On the very first oscilloscope sweep (before a full page has wrapped),
+        // slots ahead of the write head have no previous page and `true_time` goes
+        // negative — keep the subtle gridline/notch, but omit bogus negative labels.
+        let tt = true_time(tick);
+        if tt >= -1e-6 {
+            let galley = painter.layout_no_wrap(
+                axis_label(tt.max(0.0)),
+                tick_font.clone(),
                 theme::tick_label(),
             );
+            let lw = galley.size().x;
+            let lh = galley.size().y;
+            // Keep the leftmost tick cleanly inside the axis (never sliced in half at
+            // `plot_rect.left()`), and skip any tick that would collide with `"s"`.
+            let draw_left = (px - lw * 0.5).max(tick_left_min);
+            if draw_left + lw <= tick_right_max {
+                painter.galley(
+                    egui::pos2(draw_left, axis_rect.center().y + 1.0 - lh * 0.5),
+                    galley,
+                    theme::tick_label(),
+                );
+            }
         }
         tick += interval;
     }
@@ -722,17 +752,22 @@ fn draw_plot(
     );
 
     // Channel baselines + inter-channel separators (over the projected rows).
+    // On dense 48–64 ch views (`row_px < 22`), omit redundant baselines and soften
+    // separators so 64 traces aren't cluttered by 128 horizontal lines.
     let n_vis = s.vis_offset.len();
+    let row_px = if n_vis > 0 { plot_rect.height() / n_vis as f32 } else { 80.0 };
     for k in 0..n_vis {
         let off = s.vis_offset[k];
-        let cy = to_px_y(off);
-        painter.line_segment(
-            [
-                egui::pos2(plot_rect.left(), cy),
-                egui::pos2(plot_rect.right(), cy),
-            ],
-            egui::Stroke::new(1.0, theme::baseline()),
-        );
+        if row_px >= 22.0 {
+            let cy = to_px_y(off);
+            painter.line_segment(
+                [
+                    egui::pos2(plot_rect.left(), cy),
+                    egui::pos2(plot_rect.right(), cy),
+                ],
+                egui::Stroke::new(1.0, theme::baseline()),
+            );
+        }
         if k + 1 < n_vis {
             let sy = to_px_y((off + s.vis_offset[k + 1]) * 0.5);
             // A *group* boundary (accel → gyro, …) draws a stronger rule than an ordinary
@@ -744,8 +779,12 @@ fn draw_plot(
                 .is_some_and(|(a, b)| !a.is_empty() && a != b);
             let stroke = if boundary {
                 egui::Stroke::new(2.0, theme::group_rule())
-            } else {
+            } else if row_px >= 34.0 {
                 egui::Stroke::new(1.5, theme::separator())
+            } else if row_px >= 22.0 {
+                egui::Stroke::new(1.0, theme::separator())
+            } else {
+                egui::Stroke::new(0.75, theme::baseline())
             };
             painter.line_segment(
                 [
@@ -913,12 +952,21 @@ fn draw_plot(
             phosphor: (decay_frac as f64 * (x1 - x0)) as f32,
             floor,
         };
+        // Adaptive trace stroke thickness: keeps 32–64 ch views razor-sharp without bleeding.
+        let (core_half, feather) = if row_px >= 36.0 {
+            (super::trace::CORE_HALF_PX, super::trace::FEATHER_PX)
+        } else if row_px >= 22.0 {
+            (0.55, 0.85)
+        } else {
+            (0.35, 0.75)
+        };
         // `resp.id` is this pane's stable interaction id — the key the wgpu path files its
         // per-pane buffers under, so two plot panes never share (and clobber) one buffer.
-        super::plot_wgpu::draw(painter, plot_rect, resp.id, xf, passes)
+        super::plot_wgpu::draw(painter, plot_rect, resp.id, xf, (core_half, feather), passes)
     };
 
     if !drew_gpu {
+        let cpu_w = if row_px >= 36.0 { 1.5 } else if row_px >= 22.0 { 1.15 } else { 0.9 };
         let page = x1 - x0;
         // Mirror the GPU path exactly (including the sweep page-shift + seam break), so
         // the fallback is a pixel-for-pixel stand-in rather than a different plot.
@@ -963,7 +1011,7 @@ fn draw_plot(
             let trace = cache.trace(src).unwrap_or(&[]);
             let (i0, i1) = if s.sweep { (0, ts.len()) } else { win(ts) };
             line(ts, trace, &cache.valid, i0, i1, offset, gain,
-                egui::Stroke::new(1.5, row_color(s, k, main_color)));
+                egui::Stroke::new(cpu_w, row_color(s, k, main_color)));
         }
     }
 
@@ -1026,7 +1074,7 @@ fn draw_plot(
         }
     };
 
-    const RIBBON_H: f32 = 18.0;
+    const RIBBON_H: f32 = 20.0;
     let mut last_label_right = f32::NEG_INFINITY;
     for m in s.annotations {
         let end_s = m.onset_s + m.duration_s;
@@ -1369,8 +1417,12 @@ fn draw_plot(
     if resp.hovered() {
         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
         let shift = ctx.input(|i| i.modifiers.shift);
+        let alt = ctx.input(|i| i.modifiers.alt);
         if scroll != 0.0 {
-            if shift {
+            if alt && s.max_scroll > 0 {
+                let new_f = (s.ch_scroll_f - scroll as f64 / 30.0).clamp(0.0, s.max_scroll as f64);
+                cmd.ch_scroll = Some((new_f.round() as usize, new_f));
+            } else if shift {
                 cmd.amp_multiply = Some(if scroll > 0.0 { 1.25 } else { 1.0 / 1.25 });
             } else {
                 let factor = if scroll > 0.0 { 0.85_f64 } else { 1.0 / 0.85 };
@@ -1379,6 +1431,18 @@ fn draw_plot(
                     .map(|p| ((p.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0) as f64)
                     .unwrap_or(0.5);
                 cmd.zoom = Some((factor, anchor_frac));
+            }
+        }
+        if s.max_scroll > 0 && !ctx.wants_keyboard_input() {
+            let page_down = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
+            let page_up = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
+            let step = s.n_visible.max(1);
+            if page_down {
+                let n = (s.ch_scroll + step).min(s.max_scroll);
+                cmd.ch_scroll = Some((n, n as f64));
+            } else if page_up {
+                let n = s.ch_scroll.saturating_sub(step);
+                cmd.ch_scroll = Some((n, n as f64));
             }
         }
     }
@@ -1472,12 +1536,12 @@ fn rgba(c: egui::Color32) -> [f32; 4] {
     [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0]
 }
 
-/// Vertical channel scrollbar within `rect`.
+/// Vertical channel scrollbar within `rect` (supports both smooth drag and click-to-jump).
 fn draw_ch_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd: &mut AppCmd) {
     if s.n_total == 0 {
         return;
     }
-    let resp = ui.allocate_rect(rect, egui::Sense::drag());
+    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
     let active = resp.hovered() || resp.dragged();
     let pad = if active { 1.0_f32 } else { 2.0 };
     let thumb_color = if s.max_scroll == 0 {
@@ -1491,8 +1555,9 @@ fn draw_ch_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::scroll_track());
 
+    let vis = s.n_visible.min(s.n_total);
     let thumb_frac_top = s.ch_scroll as f32 / s.n_total as f32;
-    let thumb_frac_h = N_VISIBLE.min(s.n_total) as f32 / s.n_total as f32;
+    let thumb_frac_h = vis as f32 / s.n_total as f32;
     let thumb_y = rect.top() + thumb_frac_top * rect.height();
     let thumb_h = (thumb_frac_h * rect.height()).max(20.0);
     painter.rect_filled(
@@ -1504,7 +1569,16 @@ fn draw_ch_scrollbar(ui: &mut egui::Ui, rect: egui::Rect, s: &PlotState<'_>, cmd
         thumb_color,
     );
 
-    if resp.drag_started() || resp.dragged() {
+    if s.max_scroll == 0 {
+        return;
+    }
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
+            let new_f = (frac * s.n_total as f64 - vis as f64 * 0.5).clamp(0.0, s.max_scroll as f64);
+            cmd.ch_scroll = Some((new_f.round() as usize, new_f));
+        }
+    } else if resp.drag_started() || resp.dragged() {
         let base = if resp.drag_started() {
             s.ch_scroll as f64
         } else {

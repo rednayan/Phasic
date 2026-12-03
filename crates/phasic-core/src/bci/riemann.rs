@@ -11,9 +11,13 @@
 //! - [`cross_validate`]: Leakage-free stratified K-fold cross-validation
 //!   supporting MDM / TSM+LDA and optional Euclidean Alignment or RPA.
 
+use rayon::prelude::*;
 use crate::bci::align::{EuclideanAligner, RiemannProcrustes};
 use crate::bci::xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};
-use crate::linalg::{cov_lwf, karcher_mean, riemann_distance, tangent_space_log, Matrix};
+use crate::linalg::{
+    cov_lwf, karcher_mean, mat_inv_sqrt_sym, riemann_distance_prewhitened,
+    tangent_space_log_prewhitened, Matrix,
+};
 
 /// Which BCI classifier to fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,9 +46,11 @@ pub enum BciAlignKind {
 #[derive(Clone, Debug)]
 pub struct RiemannMdm {
     /// Sorted unique class labels.
-    pub classes: Vec<usize>,
+    pub classes:    Vec<usize>,
     /// Per-class Karcher/Fréchet geometric means on `SPD(C)`.
-    pub means:   Vec<Matrix>,
+    pub means:      Vec<Matrix>,
+    /// Precomputed `M_k^(−1/2)` per class prototype so prediction avoids redundant eigensolves.
+    means_inv_sqrt: Vec<Matrix>,
 }
 
 impl RiemannMdm {
@@ -60,23 +66,24 @@ impl RiemannMdm {
         if classes.len() < 2 {
             return None;
         }
-        let mut means = Vec::with_capacity(classes.len());
-        for &cls in &classes {
+        let pairs: Option<Vec<(Matrix, Matrix)>> = classes.par_iter().map(|&cls| {
             let group: Vec<Matrix> = covs.iter().zip(labels)
                 .filter(|(_, &y)| y == cls)
                 .map(|(c, _)| c.clone())
                 .collect();
-            let m = karcher_mean(&group, None, 1e-9, 50)?;
-            means.push(m);
-        }
-        Some(Self { classes, means })
+            let m = karcher_mean(&group, None, 1e-6, 25)?;
+            let m_isq = mat_inv_sqrt_sym(&m, 1e-15)?;
+            Some((m, m_isq))
+        }).collect();
+        let (means, means_inv_sqrt): (Vec<_>, Vec<_>) = pairs?.into_iter().unzip();
+        Some(Self { classes, means, means_inv_sqrt })
     }
 
     /// AIRM geodesic distance `δ_R(cov, M_k)` to each class prototype.
     pub fn predict_distances(&self, cov: &Matrix) -> Option<Vec<(usize, f64)>> {
         let mut out = Vec::with_capacity(self.classes.len());
-        for (&cls, mean) in self.classes.iter().zip(&self.means) {
-            let d = riemann_distance(cov, mean)?;
+        for (&cls, mean_isq) in self.classes.iter().zip(&self.means_inv_sqrt) {
+            let d = riemann_distance_prewhitened(cov, mean_isq)?;
             out.push((cls, d));
         }
         Some(out)
@@ -108,6 +115,8 @@ pub struct TangentSpaceLda {
     pub classes:  Vec<usize>,
     /// Global Karcher reference mean `M` on `SPD(C)` where tangent space is anchored.
     pub ref_mean: Matrix,
+    /// Precomputed `M^(−1/2)` so tangent projections avoid repeating eigensolves.
+    ref_inv_sqrt: Matrix,
     /// Linear discriminant weight vectors `w_k = Σ_W^(−1) μ_k`, one per class (length `D = C(C+1)/2`).
     pub weights:  Vec<Vec<f64>>,
     /// Linear discriminant intercepts `b_k = −0.5 μ_kᵀ w_k + ln π_k`, one per class.
@@ -128,12 +137,13 @@ impl TangentSpaceLda {
             return None;
         }
 
-        // 1. Global Karcher mean M on SPD(C) + tangent space projection S ∈ R^{N × D}.
-        let ref_mean = karcher_mean(covs, None, 1e-9, 50)?;
-        let mut feats = Vec::with_capacity(n);
-        for c in covs {
-            feats.push(tangent_space_log(c, &ref_mean)?);
-        }
+        // 1. Global Karcher mean M on SPD(C) + parallel tangent space projection S ∈ R^{N × D}.
+        let ref_mean = karcher_mean(covs, None, 1e-6, 25)?;
+        let ref_inv_sqrt = mat_inv_sqrt_sym(&ref_mean, 1e-15)?;
+        let feats: Option<Vec<Vec<f64>>> = covs.par_iter()
+            .map(|c| tangent_space_log_prewhitened(c, &ref_inv_sqrt))
+            .collect();
+        let feats = feats?;
         let d = feats[0].len();
         if d == 0 {
             return None;
@@ -197,12 +207,12 @@ impl TangentSpaceLda {
             -0.5 * dot
         }).collect();
 
-        Some(Self { classes, ref_mean, weights, biases })
+        Some(Self { classes, ref_mean, ref_inv_sqrt, weights, biases })
     }
 
     /// Log-posterior discriminant scores `w_kᵀ s + b_k` for one SPD covariance matrix.
     pub fn decision_function(&self, cov: &Matrix) -> Option<Vec<(usize, f64)>> {
-        let s = tangent_space_log(cov, &self.ref_mean)?;
+        let s = tangent_space_log_prewhitened(cov, &self.ref_inv_sqrt)?;
         if s.len() != self.weights[0].len() {
             return None;
         }
@@ -318,7 +328,7 @@ pub fn cross_validate(
     let plain_covs: Option<Vec<Matrix>> = if decoder == BciDecoderKind::XdawnRiemann {
         None
     } else {
-        Some(trials.iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?)
+        Some(trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?)
     };
 
     // Ensure every class has at least 2 trials; clamp fold count to min class count.
@@ -332,12 +342,9 @@ pub fn cross_validate(
     let k_folds = n_folds.clamp(2, min_per_cls);
     let folds = stratified_folds(labels, &classes, k_folds);
 
-    let mut confusion = vec![vec![0usize; k_cls]; k_cls];
-    let mut fold_accuracies = Vec::with_capacity(k_folds);
-    let mut total_correct = 0usize;
-    let mut total_eval = 0usize;
-
-    for val_idx in &folds {
+    // Evaluate all K stratified folds in parallel (each fold is strictly leakage-free
+    // and independent), then aggregate deterministically in fold order.
+    let fold_results: Option<Vec<(Vec<(usize, usize)>, usize, usize)>> = folds.par_iter().map(|val_idx| {
         let (tr_covs, tr_lbls, va_covs, va_lbls) = if let Some(covs) = plain_covs.as_ref() {
             let mut tr_c = Vec::with_capacity(n - val_idx.len());
             let mut tr_l = Vec::with_capacity(n - val_idx.len());
@@ -406,19 +413,31 @@ pub fn cross_validate(
         };
 
         let model = BciDecoder::fit(decoder, &tr_aligned, &tr_lbls)?;
+        let mut pairs = Vec::with_capacity(va_lbls.len());
         let mut fold_ok = 0usize;
         for (c, &y_true) in va_aligned.iter().zip(&va_lbls) {
             let y_pred = model.predict(c)?;
             let ti = classes.binary_search(&y_true).ok()?;
             let pi = classes.binary_search(&y_pred).ok()?;
-            confusion[ti][pi] += 1;
+            pairs.push((ti, pi));
             if ti == pi {
                 fold_ok += 1;
             }
         }
-        fold_accuracies.push(fold_ok as f64 / va_lbls.len().max(1) as f64);
+        Some((pairs, fold_ok, va_lbls.len()))
+    }).collect();
+
+    let mut confusion = vec![vec![0usize; k_cls]; k_cls];
+    let mut fold_accuracies = Vec::with_capacity(k_folds);
+    let mut total_correct = 0usize;
+    let mut total_eval = 0usize;
+    for (pairs, fold_ok, n_va) in fold_results? {
+        for (ti, pi) in pairs {
+            confusion[ti][pi] += 1;
+        }
+        fold_accuracies.push(fold_ok as f64 / n_va.max(1) as f64);
         total_correct += fold_ok;
-        total_eval += va_lbls.len();
+        total_eval += n_va;
     }
 
     let accuracy = total_correct as f64 / total_eval.max(1) as f64;

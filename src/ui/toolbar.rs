@@ -52,8 +52,8 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
 
     egui::TopBottomPanel::top("toolbar")
         .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(
-            theme::space::MD,
-            theme::space::MD + theme::space::XS,
+            theme::space::BAR_PAD_X,
+            theme::space::BAR_PAD_Y,
         )))
         .show(ctx, |ui| {
             // Enlarge toolbar typography (scoped to this panel only).
@@ -72,7 +72,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 {
                     cmd.toggle_sidebar = true;
                 }
-                ui.separator();
+                theme::bar_divider(ui);
 
                 // File group: the single primary action + dataset + recent history.
                 if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
@@ -100,7 +100,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 }
 
                 // Stream group: connect a live LSL stream or live-replay the focused file.
-                ui.separator();
+                theme::bar_divider(ui);
                 if ui.button(format!("{}  LSL", icon::BROADCAST))
                     .on_hover_text("Connect a live LSL stream")
                     .clicked()
@@ -108,7 +108,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     cmd.open_lsl = true;
                 }
                 if s.has_file {
-                    let replay_btn = ui.add_enabled(s.can_replay, egui::Button::new(icon::PLAY));
+                    let replay_btn = ui.add_enabled(
+                        s.can_replay,
+                        egui::Button::new(format!("{}  Replay", icon::PLAY)),
+                    );
                     let replay_resp = if s.can_replay {
                         replay_btn.on_hover_text("Live Replay focused recording (streams raw samples causally into BCI mode)")
                     } else {
@@ -121,7 +124,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
 
                 // View group: inspect the focused file.
                 if s.has_file {
-                    ui.separator();
+                    theme::bar_divider(ui);
                     if tool(ui, icon::INFO, "File information").clicked() {
                         cmd.toggle_info = true;
                     }
@@ -145,11 +148,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     if ui.add(egui::Button::new(glyph).frame(false)).on_hover_text(tip).clicked() {
                         cmd.cycle_theme = true;
                     }
-                    ui.separator();
 
                     // Export the focused document to a new file.
                     if s.has_file {
-                        ui.separator();
+                        theme::bar_divider(ui);
                         if s.saving {
                             super::loading::Busy::new("Exporting").inline(ui, 14.0, false);
                             ui.add_enabled(false, egui::Button::new(format!("{}  Export", icon::EXPORT)));
@@ -181,7 +183,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     // so this reads left→right as:
                     //   Annotations · edit-modes · Processing ▾ · Add-view ▾ · undo · redo
                     if s.has_file {
-                        ui.separator();
+                        theme::bar_divider(ui);
                         if ui
                             .add_enabled(s.can_redo, egui::Button::new(icon::ARROW_CLOCKWISE))
                             .on_hover_text("Redo")
@@ -197,7 +199,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             cmd.undo = true;
                         }
 
-                        ui.separator();
+                        theme::bar_divider(ui);
 
                         // Add-view menu: collapses the three pane-openers
                         // (Topomap / Spectrum / Spectrogram) into one dropdown.
@@ -267,7 +269,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         .response
                         .on_hover_text("Add an analysis view");
 
-                        ui.separator();
+                        theme::bar_divider(ui);
 
                         // Inference — the marquee action, promoted out of the +View menu into
                         // its own split button: the label opens the panel, the caret offers
@@ -314,7 +316,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             }
                         });
                         #[cfg(feature = "onnx")]
-                        ui.separator();
+                        theme::bar_divider(ui);
 
                         // Crop mode — an on-plot interaction mode (drag to select).
                         // The signal-processing *dialogs* (Filters / Montage / Bad

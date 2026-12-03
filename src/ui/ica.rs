@@ -51,28 +51,42 @@ pub fn draw_activation(ui: &mut egui::Ui, times: &[f64], activation: &[f64], col
     // can't poison the plot bounds.
     let pts = times.iter().zip(activation).map(|(&t, &v)| [t, v]);
     Chart::new("ica_act")
-        .x_label("time (s)")
-        .y_label("amplitude (arb)")
+        .x_label("Time (s)")
+        .y_label("Amplitude (arb)")
+        .x_steps([10.0, 5.0, 1.0])
         .tooltip(|_, p| format!("{:.3} s\n{:.2}", p.x, p.y))
         .show(ui, |pui| {
             if let Some(line) = chart::finite_line(pts) {
-                pui.line(line.color(color).width(1.2));
+                pui.line(line.color(color).width(1.3));
             }
         }).response
 }
 
 /// Draw the selected component's Welch spectrum (log power) into an interactive
-/// plot.  Returns the plot response for pane focus.
-pub fn draw_spectrum(ui: &mut egui::Ui, freqs: &[f64], psd: &[f64], color: Color32) -> egui::Response {
+/// plot.  `fmax` caps the plotted frequency range (e.g. `Some(60.0)` for EEG
+/// readability, `None` for full Nyquist).  Returns the plot response for focus.
+pub fn draw_spectrum(
+    ui:    &mut egui::Ui,
+    freqs: &[f64],
+    psd:   &[f64],
+    color: Color32,
+    fmax:  Option<f64>,
+) -> egui::Response {
     // Log power (dB) — the same convention as the spectrum pane's default.
-    let pts = freqs.iter().zip(psd).map(|(&f, &p)| [f, 10.0 * (p.max(1e-20)).log10()]);
-    Chart::new("ica_psd")
-        .x_label("frequency (Hz)")
-        .y_label("power (dB)")
-        .tooltip(|_, p| format!("{:.1} Hz\n{:.2} dB", p.x, p.y))
-        .show(ui, |pui| {
-            if let Some(line) = chart::finite_line(pts) {
-                pui.line(line.color(color).width(1.2));
-            }
-        }).response
+    let pts = freqs.iter().zip(psd)
+        .filter(|(&f, _)| fmax.is_none_or(|hi| f <= hi))
+        .map(|(&f, &p)| [f, 10.0 * (p.max(1e-20)).log10()]);
+    let chart = Chart::new("ica_psd")
+        .x_label("Frequency (Hz)")
+        .y_label("Power (dB)")
+        .tooltip(|_, p| format!("{:.1} Hz\n{:.2} dB", p.x, p.y));
+    let chart = match fmax {
+        Some(hi) => chart.include_x(0.0, hi).x_steps([20.0, 10.0, 5.0]),
+        None => chart,
+    };
+    chart.show(ui, |pui| {
+        if let Some(line) = chart::finite_line(pts) {
+            pui.line(line.color(color).width(1.4));
+        }
+    }).response
 }

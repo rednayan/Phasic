@@ -80,11 +80,10 @@ pub(crate) struct SpectrumView {
     pub(crate) log_y:      bool,
     /// Shade the canonical EEG bands (δ/θ/α/β/γ) behind the curves.
     pub(crate) show_bands: bool,
-    /// Show the scrollable side channel legend (`None` = auto: shown when ≤ 12
-    /// channels, hidden on dense 32–256ch arrays so the plot gets full width).
-    pub(crate) show_legend: Option<bool>,
-    /// Isolated display-channel index (`None` = show all channels overlaid).
-    pub(crate) channel: Option<usize>,
+    /// Show the scrollable side channel legend beside the plot (on by default).
+    pub(crate) show_legend: bool,
+    /// Selected display-channel indices to display (`empty` = show all channels).
+    pub(crate) selected_channels: Vec<usize>,
     /// Overlay FOOOF / `specparam` 1/f aperiodic fit + detected oscillatory peaks.
     pub(crate) show_specparam: bool,
     /// Aperiodic background model (`Fixed` 1/f vs `Knee`).
@@ -110,10 +109,10 @@ impl SpectrumView {
             scope:           SpectrumScope::WholeRecording,
             method:          SpectrumMethod::Welch,
             log_y:           true,
-            show_bands:      true,
-            show_legend:     None,
-            channel:         None,
-            show_specparam:  false,
+            show_bands:        true,
+            show_legend:       true,
+            selected_channels: Vec::new(),
+            show_specparam:    false,
             ap_mode:         AperiodicMode::Fixed,
             fit_channel:     None,
             specparam_cache: None,

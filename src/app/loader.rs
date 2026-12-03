@@ -358,7 +358,8 @@ impl super::App {
         }
         let Some((msg, _)) = self.notice.clone() else { return };
         egui::Area::new(egui::Id::new("dataset_notice"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
+            .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -435,46 +436,37 @@ impl super::App {
         self.recent.truncate(RECENT_MAX);
     }
 
-    /// Begin an export of the focused document.  The mode follows the crop
-    /// panel's export option (`export_per_region`); with no crop regions both
-    /// modes collapse to a single full-file export.
+    /// Open the pre-export confirmation modal for the focused document so the user
+    /// can review active stages, channel/rate/crop summary, and choose a format.
     pub(crate) fn request_export(&mut self) {
         if self.saving.is_some() { return; }
-        let mode = if self.export_per_region {
-            super::ExportMode::PerRegion
-        } else {
-            super::ExportMode::Single
+        let Some(doc) = self.focused_doc() else { return };
+        let Some(src) = doc.source.as_ref() else { return };
+        let format = match src.format() {
+            "XDF" | "LIVE" => super::ExportFormat::Xdf,
+            "BrainVision"  => super::ExportFormat::BrainVision,
+            _              => super::ExportFormat::Bdf,
         };
-        self.do_export(mode);
+        self.export_dialog = Some(super::ExportDialog { doc_id: doc.id, format });
     }
 
-    /// Run the export (format defaults to the source format).  Reads full-res
-    /// signal + edits off-thread and writes one file (`Single`: full, or all crop
-    /// regions concatenated) or one file per crop region (`PerRegion`).
-    pub(crate) fn do_export(&mut self, mode: super::ExportMode) {
+    /// Run the export in `format`.  Reads full-res signal + edits off-thread and
+    /// writes one file (`Single`: full, or all crop regions concatenated) or one
+    /// file per crop region (`PerRegion`).
+    pub(crate) fn do_export(&mut self, mode: super::ExportMode, format: super::ExportFormat) {
         if self.saving.is_some() { return; }
         let Some(doc) = self.focused_doc() else { return };
         let Some(plan) = doc.export_plan() else { return };
         let source = plan.source.clone();
         let id = doc.id;
-        // Default to the format that costs this source the least. XDF keeps `f32` exactly, so
-        // an XDF source (a recorded live session, or a file) exports as XDF rather than being
-        // re-quantised onto BDF's 24-bit grid — the whole reason live recording stopped using
-        // BDF. EDF has no writer, so it re-encodes to BDF as it always has.
-        //
-        // The other format stays offered: the dialog lists both and `writer::write`
-        // dispatches on whatever extension comes back, so exporting a session to BDF for a
-        // tool that demands it is still one dropdown away.
-        let (fmt_label, ext) = match source.format() {
-            "XDF" | "LIVE" => ("XDF", "xdf"),
-            "BrainVision"  => ("BrainVision", "vhdr"),
-            _              => ("BDF", "bdf"),
+        let (fmt_label, ext) = match format {
+            super::ExportFormat::Xdf         => ("XDF", "xdf"),
+            super::ExportFormat::BrainVision => ("BrainVision", "vhdr"),
+            super::ExportFormat::Bdf         => ("BDF", "bdf"),
         };
         let others: Vec<(&str, &str)> = [("XDF", "xdf"), ("BDF", "bdf"), ("BrainVision", "vhdr")]
             .into_iter().filter(|(_, e)| *e != ext).collect();
-        // Propose the source's name but with the export extension (an EDF source
-        // saves as `.bdf`, so its `.edf` name must not be offered verbatim — the
-        // writer dispatches on extension and rejects `.edf`).
+        // Propose the source's name with the chosen export extension (EDF exports as BDF).
         let default_name = doc.file_name.as_deref()
             .map(|n| {
                 let stem = Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or(n);
@@ -496,13 +488,20 @@ impl super::App {
             .set_title("Export to a new file")
             .set_file_name(&default_name)
             .add_filter(fmt_label, &[ext]);
-        // The source's own format leads; the rest follow, so a different one is a dropdown
-        // away rather than unavailable.
         for (label, e) in &others {
             dialog = dialog.add_filter(*label, &[*e]);
         }
         let Some(path) = dialog.save_file() else {
             return;
+        };
+
+        let ok_msg = match mode {
+            super::ExportMode::PerRegion if !regions.is_empty() =>
+                format!("Exported {} region files", regions.len()),
+            _ => {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                format!("Exported {fname}")
+            }
         };
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -551,7 +550,7 @@ impl super::App {
             let _ = tx.send(res);
         });
         self.save_error = None;
-        self.saving = Some((id, rx));
+        self.saving = Some((id, ok_msg, rx));
     }
 
     /// Unique documents making up the session `sid` (its `link_group`), in pane order.  A
@@ -652,6 +651,10 @@ impl super::App {
             return;
         };
 
+        let ok_msg = format!(
+            "Exported {}",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("session.xdf")
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // Bake each stream off-thread (same core as single export), then write them all into
@@ -678,20 +681,23 @@ impl super::App {
             let _ = tx.send(res);
         });
         self.save_error = None;
-        self.saving = Some((lead_id, rx));
+        self.saving = Some((lead_id, ok_msg, rx));
     }
 
-    /// Poll the in-flight export; on success, clear the document's dirty flag.
+    /// Poll the in-flight export; on success, clear the document's dirty flag and
+    /// surface a confirmation toast.
     pub(crate) fn poll_save(&mut self, ctx: &eframe::egui::Context) {
-        let Some((id, rx)) = self.saving.as_ref() else { return };
+        let Some((id, ok_msg, rx)) = self.saving.as_ref() else { return };
         match rx.try_recv() {
             Ok(result) => {
                 let id = *id;
+                let ok_msg = ok_msg.clone();
                 match result {
                     Ok(()) => {
                         if let Some(d) = self.documents.iter_mut().find(|d| d.id == id) {
                             d.dirty = false;
                         }
+                        self.notice = Some((ok_msg, std::time::Instant::now()));
                     }
                     Err(e) => self.save_error = Some(e),
                 }
@@ -1260,44 +1266,107 @@ impl Document {
         self.erp.begin(key, rx);
         std::thread::spawn(move || {
             use crate::dsp::{autoreject as ar, epoch};
+            use rayon::prelude::*;
 
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = montage_c.as_deref();
             let times   = epoch::grid(pre_s, post_s, sfreq as f64);
             let bl_idx  = baseline.map(|(lo, hi)| epoch::baseline_indices(&times, lo, hi));
 
-            // One epoch per in-bounds onset: decode the peri-event window (raw,
-            // non-enveloped) and sample each display channel onto the shared grid.
-            let mut epochs:     Vec<Vec<Vec<f64>>> = Vec::new();
-            let mut disp_names: Vec<String>        = Vec::new();
+            let mut in_bounds: Vec<f64> = Vec::with_capacity(onsets.len());
             let mut n_dropped = 0usize;
-
             for &onset in &onsets {
                 let (t0, t1) = (onset + pre_s, onset + post_s);
                 if t0 < 0.0 || t1 > dur {
                     n_dropped += 1; // window runs off the start/end of the file
-                    continue;
+                } else {
+                    in_bounds.push(onset);
                 }
-                let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
-                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw decode
-                let cache  = src.decode_view(
-                    t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-
-                // Display channels: the projection (no montage) or every decoded
-                // (montage-derived) channel.
-                let display: Vec<(usize, String)> = match &proj {
-                    Some(p) => p.clone(),
-                    None => cache.channel_names.iter().enumerate()
-                        .map(|(i, n)| (i, n.clone())).collect(),
-                };
-                if disp_names.is_empty() {
-                    disp_names = display.iter().map(|(_, n)| n.clone()).collect();
-                }
-                let epoch_ch: Vec<Vec<f64>> = display.iter().map(|(ci, _)| {
-                    times.iter().map(|&tr| cache.value_at(*ci, onset + tr).unwrap_or(0.0)).collect()
-                }).collect();
-                epochs.push(epoch_ch);
             }
+
+            // Fast path: when epochs overlap or pack densely inside a moderate
+            // continuous span (e.g. 100 P300 stimuli in 31 s at 2048 Hz),
+            // decode `[t_min, t_max]` ONCE at full native sample rate and slice
+            // all epochs out of memory in parallel (avoiding 100× redundant
+            // EDF/filter passes and per-epoch filter edge transients).
+            let (mut epochs, disp_names): (Vec<Vec<Vec<f64>>>, Vec<String>) = if in_bounds.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let t_min = in_bounds.iter().fold(f64::INFINITY, |a, &o| a.min(o + pre_s));
+                let t_max = in_bounds.iter().fold(f64::NEG_INFINITY, |a, &o| a.max(o + post_s));
+                let span_s = (t_max - t_min).max(0.0);
+                let total_epoch_s = in_bounds.len() as f64 * (post_s - pre_s).max(0.0);
+                let span_samples = span_s * sfreq as f64;
+
+                // Precompute nearest-neighbour indices into `cache.timestamps`
+                // ONCE per epoch (a monotonic O(M) scan shared across all
+                // channels instead of repeating O(log N) binary searches per
+                // channel × sample).
+                let slice_epoch = |cache: &crate::data::PlotCache, display: &[(usize, String)], onset: f64| -> Vec<Vec<f64>> {
+                    let ts = &cache.timestamps;
+                    if ts.is_empty() {
+                        return vec![vec![0.0; times.len()]; display.len()];
+                    }
+                    let last = ts.len() - 1;
+                    let mut pos = ts.partition_point(|&x| x < onset + times[0]).min(last);
+                    let idxs: Vec<usize> = times.iter().map(|&tr| {
+                        let t = onset + tr;
+                        while pos < last && ts[pos] < t {
+                            pos += 1;
+                        }
+                        if pos == 0 {
+                            0
+                        } else if (ts[pos] - t).abs() < (t - ts[pos - 1]).abs() {
+                            pos
+                        } else {
+                            pos - 1
+                        }
+                    }).collect();
+                    display.iter().map(|&(ci, _)| {
+                        match cache.trace(ci) {
+                            Some(tr) => idxs.iter().map(|&i| tr.get(i).copied().unwrap_or(0.0) as f64).collect(),
+                            None => vec![0.0; times.len()],
+                        }
+                    }).collect()
+                };
+
+                if span_s <= total_epoch_s * 1.25 && span_samples <= 300_000.0 {
+                    let target = ((span_samples.ceil() as usize).saturating_mul(4)).max(65_536);
+                    let cache = src.decode_view(
+                        t_min, t_max, target, None, m_slice, Some(&chain), fast.as_ref());
+                    let display: Vec<(usize, String)> = match &proj {
+                        Some(p) => p.clone(),
+                        None => cache.channel_names.iter().enumerate()
+                            .map(|(i, n)| (i, n.clone())).collect(),
+                    };
+                    let dnames: Vec<String> = display.iter().map(|(_, n)| n.clone()).collect();
+                    let eps: Vec<Vec<Vec<f64>>> = in_bounds.par_iter()
+                        .map(|&onset| slice_epoch(&cache, &display, onset))
+                        .collect();
+                    (eps, dnames)
+                } else {
+                    // Sparse epochs across a long recording: decode each epoch
+                    // at true native sample rate in parallel across cores.
+                    let wsamp = ((post_s - pre_s) * sfreq as f64).ceil() as usize;
+                    let target = (wsamp.saturating_mul(8)).max(65_536);
+                    let decoded: Vec<(Vec<String>, Vec<Vec<f64>>)> = in_bounds.par_iter().map(|&onset| {
+                        let (t0, t1) = (onset + pre_s, onset + post_s);
+                        let cache = src.decode_view(
+                            t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                        let display: Vec<(usize, String)> = match &proj {
+                            Some(p) => p.clone(),
+                            None => cache.channel_names.iter().enumerate()
+                                .map(|(i, n)| (i, n.clone())).collect(),
+                        };
+                        let dnames: Vec<String> = display.iter().map(|(_, n)| n.clone()).collect();
+                        let ep = slice_epoch(&cache, &display, onset);
+                        (dnames, ep)
+                    }).collect();
+                    let dnames = decoded.first().map(|(n, _)| n.clone()).unwrap_or_default();
+                    let eps = decoded.into_iter().map(|(_, ep)| ep).collect();
+                    (eps, dnames)
+                }
+            };
 
             // Optional Autoreject (Jas et al. 2017): cross-validated per-channel
             // thresholds + local spherical-spline repair + consensus epoch drop.
@@ -1329,6 +1398,7 @@ impl Document {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_bci(
         &mut self,
+        ctx:     &egui::Context,
         classes: &[String],
         decoder: crate::bci::BciDecoderKind,
         align:   crate::bci::BciAlignKind,
@@ -1368,77 +1438,164 @@ impl Document {
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.bci.begin(key, rx);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
+            use rayon::prelude::*;
             use crate::bci::{
-                cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, EuclideanAligner,
-                RiemannProcrustes, Xdawn, DEFAULT_XDAWN_FILTERS,
+                cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport,
+                EuclideanAligner, RiemannProcrustes, Xdawn, DEFAULT_XDAWN_FILTERS,
             };
             use crate::dsp::epoch;
             use crate::linalg::cov_lwf;
+
+            let fail = |msg: &str| {
+                let empty_report = CvReport {
+                    classes: Vec::new(),
+                    accuracy: 0.0,
+                    balanced_accuracy: 0.0,
+                    confusion: Vec::new(),
+                    fold_accuracies: Vec::new(),
+                    n_trials: 0,
+                };
+                let _ = tx.send(super::BciData {
+                    class_names: Vec::new(),
+                    report: empty_report,
+                    timeline_t: Vec::new(),
+                    timeline_probs: Vec::new(),
+                    event_onsets: Vec::new(),
+                    n_channels: 0,
+                    n_epochs: 0,
+                    error: Some(msg.to_string()),
+                });
+                ctx.request_repaint();
+            };
 
             let fs      = sfreq as f64;
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = montage_c.as_deref();
             let times   = epoch::grid(pre_s, post_s, fs);
-            if times.len() < 8 { return; }
+            if times.len() < 8 {
+                fail("Epoch window is too short for the current sample rate");
+                return;
+            }
 
-            let mut trials: Vec<Vec<Vec<f64>>> = Vec::new();
-            let mut labels: Vec<usize>         = Vec::new();
-            let mut event_onsets = vec![Vec::<f64>::new(); classes.len()];
-            let mut picked_idx: Vec<usize> = Vec::new();
-
-            for &(ci, onset) in &events {
-                let (t0, t1) = (onset + pre_s, onset + post_s);
-                if t0 < 0.0 || t1 > dur { continue; }
-                let wsamp  = ((t1 - t0) * fs).ceil() as usize;
-                let target = wsamp * 2 + 16;
-                let cache  = src.decode_view(
-                    t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-
-                if picked_idx.is_empty() {
-                    let display: Vec<(usize, String)> = match &proj {
-                        Some(p) => p.clone(),
-                        None => cache.channel_names.iter().enumerate()
-                            .map(|(i, n)| (i, n.clone())).collect(),
-                    };
-                    // Prefer scalp-EEG channels (resolve_file with µV so bare 10-20 names
-                    // like Oz/Cz stay Eeg while EOG/EMG/ECG/Status are excluded!).
-                    let eeg_disp: Vec<usize> = display.iter()
-                        .filter(|(_, n)| {
-                            crate::signal::ChannelMeta::resolve_file(n, "uV").kind
-                                == crate::signal::ChannelKind::Eeg
-                        })
-                        .map(|(i, _)| *i)
-                        .collect();
-                    let pool = if eeg_disp.len() >= 2 { eeg_disp } else {
-                        display.iter().map(|(i, _)| *i).collect()
-                    };
-                    // Cap to 32 channels (strided evenly) for fast interactive SPD eigen.
-                    const MAX_CH: usize = 32;
-                    picked_idx = if pool.len() <= MAX_CH {
-                        pool
-                    } else {
-                        (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
-                    };
+            // Pick up to 32 evenly-spaced scalp-EEG channels once from a cache header.
+            let pick_channels = |cache: &crate::data::PlotCache| -> Vec<usize> {
+                let display: Vec<(usize, String)> = match &proj {
+                    Some(p) => p.clone(),
+                    None => cache.channel_names.iter().enumerate()
+                        .map(|(i, n)| (i, n.clone())).collect(),
+                };
+                let eeg_disp: Vec<usize> = display.iter()
+                    .filter(|(_, n)| {
+                        crate::signal::ChannelMeta::resolve_file(n, "uV").kind
+                            == crate::signal::ChannelKind::Eeg
+                    })
+                    .map(|(i, _)| *i)
+                    .collect();
+                let pool = if eeg_disp.len() >= 2 { eeg_disp } else {
+                    display.iter().map(|(i, _)| *i).collect()
+                };
+                // Cap to 20 evenly-spaced scalp-EEG channels (~full 10-20 coverage) so
+                // SPD eigendecompositions stay fast and well-conditioned on 30–100 trials.
+                const MAX_CH: usize = 20;
+                if pool.len() <= MAX_CH {
+                    pool
+                } else {
+                    (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
                 }
-                if picked_idx.len() < 2 { return; }
+            };
 
-                let ep: Vec<Vec<f64>> = picked_idx.iter().map(|&ch_i| {
-                    times.iter().map(|&tr| cache.value_at(ch_i, onset + tr).unwrap_or(0.0)).collect()
-                }).collect();
-                trials.push(ep);
-                labels.push(ci);
+            // Monotonic O(M) timestamp index lookup shared across all channels of a window.
+            let slice_from_cache = |cache: &crate::data::PlotCache, picked: &[usize], base_t: f64, grid: &[f64]| -> Vec<Vec<f64>> {
+                let ts = &cache.timestamps;
+                let n_ts = ts.len();
+                let mut idxs = Vec::with_capacity(grid.len());
+                if n_ts > 0 {
+                    let mut p = ts.partition_point(|&x| x < base_t + grid[0]);
+                    for &tr in grid {
+                        let qt = base_t + tr;
+                        while p < n_ts && ts[p] < qt { p += 1; }
+                        let idx = if p == 0 {
+                            0
+                        } else if p >= n_ts {
+                            n_ts - 1
+                        } else if (ts[p] - qt).abs() < (qt - ts[p - 1]).abs() {
+                            p
+                        } else {
+                            p - 1
+                        };
+                        idxs.push(idx);
+                    }
+                }
+                picked.iter().map(|&ch_i| {
+                    let Some(tr) = cache.trace(ch_i) else { return vec![0.0; grid.len()]; };
+                    idxs.iter().map(|&ix| tr.get(ix).map_or(0.0, |&v| v as f64)).collect()
+                }).collect()
+            };
+
+            // Single continuous true-raw decode for typical recordings (≤ 400k samples/ch),
+            // eliminating ~190 repeated EDF/BDF window reads across epochs + sliding timeline.
+            let total_samples = (dur * fs).ceil() as usize;
+            let full_cache = (total_samples > 0 && total_samples <= 400_000).then(|| {
+                let target = (total_samples.saturating_mul(8)).max(65_536);
+                src.decode_view(0.0, dur, target, None, m_slice, Some(&chain), fast.as_ref())
+            });
+
+            let valid_events: Vec<(usize, f64)> = events.iter().copied()
+                .filter(|&(_, onset)| onset + pre_s >= 0.0 && onset + post_s <= dur)
+                .collect();
+            if valid_events.len() < 4 {
+                fail("Fewer than 4 in-bounds trials for the selected classes and epoch window");
+                return;
+            }
+
+            let picked_idx: Vec<usize> = if let Some(fc) = &full_cache {
+                pick_channels(fc)
+            } else {
+                let (_, o0) = valid_events[0];
+                let wsamp = ((post_s - pre_s) * fs).ceil() as usize;
+                let target = (wsamp.saturating_mul(8)).max(65_536);
+                let probe = src.decode_view(
+                    o0 + pre_s, o0 + post_s, target, None, m_slice, Some(&chain), fast.as_ref());
+                pick_channels(&probe)
+            };
+            if picked_idx.len() < 2 {
+                fail("Need at least 2 EEG channels to compute SPD covariances");
+                return;
+            }
+
+            let trials: Vec<Vec<Vec<f64>>> = if let Some(fc) = &full_cache {
+                valid_events.par_iter()
+                    .map(|&(_, onset)| slice_from_cache(fc, &picked_idx, onset, &times))
+                    .collect()
+            } else {
+                let wsamp = ((post_s - pre_s) * fs).ceil() as usize;
+                let target = (wsamp.saturating_mul(8)).max(65_536);
+                valid_events.par_iter().map(|&(_, onset)| {
+                    let cache = src.decode_view(
+                        onset + pre_s, onset + post_s, target, None, m_slice, Some(&chain), fast.as_ref());
+                    slice_from_cache(&cache, &picked_idx, onset, &times)
+                }).collect()
+            };
+            let labels: Vec<usize> = valid_events.iter().map(|&(ci, _)| ci).collect();
+            let mut event_onsets = vec![Vec::<f64>::new(); classes.len()];
+            for &(ci, onset) in &valid_events {
                 event_onsets[ci].push(onset);
             }
 
             let Some(report) = cross_validate(&trials, &labels, decoder, align, n_folds) else {
+                fail("Could not cross-validate — ensure ≥ 2 in-bounds trials per class with non-flat signal");
                 return;
             };
 
             // Fit final decoder + alignment on all trials to score a sliding-window
             // posterior probability timeline over the recording.
             let xdawn_opt = if decoder == BciDecoderKind::XdawnRiemann {
-                let Some(xd) = Xdawn::fit(&trials, &labels, DEFAULT_XDAWN_FILTERS) else { return };
+                let Some(xd) = Xdawn::fit(&trials, &labels, DEFAULT_XDAWN_FILTERS) else {
+                    fail("xDAWN spatial filter fit failed on the selected trials");
+                    return;
+                };
                 Some(xd)
             } else {
                 None
@@ -1446,73 +1603,90 @@ impl Document {
             let raw_covs: Option<Vec<_>> = if let Some(xd) = &xdawn_opt {
                 let mut cls_counts = vec![0usize; classes.len()];
                 for &y in &labels { cls_counts[y] += 1; }
-                trials.iter().zip(&labels)
+                trials.par_iter().zip(&labels)
                     .map(|(tr, &y)| xd.super_trial_cov_loo(tr, y, cls_counts[y]))
                     .collect()
             } else {
-                trials.iter().map(|tr| cov_lwf(tr)).collect()
+                trials.par_iter().map(|tr| cov_lwf(tr)).collect()
             };
-            let Some(raw_covs) = raw_covs else { return };
+            let Some(raw_covs) = raw_covs else {
+                fail("Covariance estimation failed (degenerate or flat epochs)");
+                return;
+            };
             let cov_dim = raw_covs[0].rows;
             let (fit_covs, ea_opt, rpa_opt) = match align {
                 BciAlignKind::None => (raw_covs, None, None),
                 BciAlignKind::Euclidean => {
                     let mut ea = EuclideanAligner::new(cov_dim, None);
-                    for c in &raw_covs { if ea.update_cov(c).is_none() { return; } }
-                    let aligned: Option<Vec<_>> = raw_covs.iter().map(|c| ea.align_cov(c)).collect();
-                    let Some(aligned) = aligned else { return };
+                    for c in &raw_covs {
+                        if ea.update_cov(c).is_none() {
+                            fail("Euclidean alignment failed on covariance set");
+                            return;
+                        }
+                    }
+                    let aligned: Option<Vec<_>> = raw_covs.par_iter().map(|c| ea.align_cov(c)).collect();
+                    let Some(aligned) = aligned else {
+                        fail("Euclidean alignment transform failed");
+                        return;
+                    };
                     (aligned, Some(ea), None)
                 }
                 BciAlignKind::RiemannProcrustes => {
-                    let Some(rpa) = RiemannProcrustes::fit(&raw_covs, true) else { return };
-                    let aligned: Option<Vec<_>> = raw_covs.iter().map(|c| rpa.transform(c)).collect();
-                    let Some(aligned) = aligned else { return };
+                    let Some(rpa) = RiemannProcrustes::fit(&raw_covs, true) else {
+                        fail("Riemannian Procrustes alignment failed");
+                        return;
+                    };
+                    let aligned: Option<Vec<_>> = raw_covs.par_iter().map(|c| rpa.transform(c)).collect();
+                    let Some(aligned) = aligned else {
+                        fail("Riemannian Procrustes transform failed");
+                        return;
+                    };
                     (aligned, None, Some(rpa))
                 }
             };
-            let Some(model) = BciDecoder::fit(decoder, &fit_covs, &labels) else { return };
+            let Some(model) = BciDecoder::fit(decoder, &fit_covs, &labels) else {
+                fail("Riemannian decoder fit failed on the selected trials");
+                return;
+            };
 
-            const TIMELINE_STEPS: usize = 160;
+            const TIMELINE_STEPS: usize = 120;
             let win_len_s = (post_s - pre_s).max(0.2);
+            let win_grid = epoch::grid(0.0, win_len_s, fs);
             let mut timeline_t = Vec::with_capacity(TIMELINE_STEPS);
             let mut timeline_probs = vec![Vec::<f64>::with_capacity(TIMELINE_STEPS); classes.len()];
             if dur > win_len_s {
-                for step in 0..TIMELINE_STEPS {
+                let wsamp = (win_len_s * fs).ceil() as usize;
+                let target = (wsamp.saturating_mul(8)).max(65_536);
+                let step_rows: Vec<Option<(f64, Vec<f64>)>> = (0..TIMELINE_STEPS).into_par_iter().map(|step| {
                     let t0 = (dur - win_len_s) * (step as f64) / ((TIMELINE_STEPS - 1) as f64);
                     let t1 = t0 + win_len_s;
-                    let wsamp  = (win_len_s * fs).ceil() as usize;
-                    let target = wsamp * 2 + 16;
-                    let cache  = src.decode_view(
-                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let seg: Vec<Vec<f64>> = if xdawn_opt.is_some() {
-                        picked_idx.iter().map(|&ch_i| {
-                            times.iter()
-                                .map(|&tr| cache.value_at(ch_i, t0 + (tr - pre_s)).unwrap_or(0.0))
-                                .collect()
-                        }).collect()
+                    let seg: Vec<Vec<f64>> = if let Some(fc) = &full_cache {
+                        slice_from_cache(fc, &picked_idx, t0, &win_grid)
                     } else {
-                        picked_idx.iter().map(|&ch_i| {
-                            cache.trace(ch_i).map(crate::data::stats::to_f64).unwrap_or_default()
-                        }).collect()
+                        let cache = src.decode_view(
+                            t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                        slice_from_cache(&cache, &picked_idx, t0, &win_grid)
                     };
-                    let Some(mut cov) = (if let Some(xd) = &xdawn_opt {
-                        xd.super_trial_cov(&seg)
+                    let mut cov = if let Some(xd) = &xdawn_opt {
+                        xd.super_trial_cov(&seg)?
                     } else {
-                        cov_lwf(&seg)
-                    }) else { continue };
+                        cov_lwf(&seg)?
+                    };
                     if let Some(ea) = &ea_opt {
-                        let Some(c2) = ea.align_cov(&cov) else { continue };
-                        cov = c2;
+                        cov = ea.align_cov(&cov)?;
                     } else if let Some(rpa) = &rpa_opt {
-                        let Some(c2) = rpa.transform(&cov) else { continue };
-                        cov = c2;
+                        cov = rpa.transform(&cov)?;
                     }
-                    if let Some(probs) = model.predict_proba(&cov) {
-                        timeline_t.push(t0 + 0.5 * win_len_s);
-                        for (ci, p_vec) in timeline_probs.iter_mut().enumerate() {
-                            let p = probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p);
-                            p_vec.push(p);
-                        }
+                    let probs = model.predict_proba(&cov)?;
+                    let row: Vec<f64> = (0..classes.len())
+                        .map(|ci| probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p))
+                        .collect();
+                    Some((t0 + 0.5 * win_len_s, row))
+                }).collect();
+                for entry in step_rows.into_iter().flatten() {
+                    timeline_t.push(entry.0);
+                    for (ci, p_vec) in timeline_probs.iter_mut().enumerate() {
+                        p_vec.push(entry.1[ci]);
                     }
                 }
             }
@@ -1525,7 +1699,9 @@ impl Document {
                 event_onsets,
                 n_channels: picked_idx.len(),
                 n_epochs: trials.len(),
+                error: None,
             });
+            ctx.request_repaint();
         });
     }
 
@@ -1539,7 +1715,7 @@ impl Document {
     /// the FastICA parameters (so it rebuilds when the processed data or the fit
     /// settings change, but *not* when the rejected set changes — that needs no
     /// refit).
-    fn ica_key(&self) -> super::IcaKey {
+    fn ica_key(&self, n_components: Option<usize>) -> super::IcaKey {
         // The fit runs on the display base (montage ∘ interp ∘ projection), so the
         // key captures that projection directly — independent of `edits.ica`, so
         // rejecting components reuses the same decomposition (no refit).  Mirrors
@@ -1554,7 +1730,7 @@ impl Document {
             })
         };
         super::IcaKey {
-            filters: self.edits.filters.clone(), montage, interp, proj,
+            filters: self.edits.filters.clone(), montage, interp, proj, n_components,
             max_iter: crate::ica::fastica::IcaOpts::default().max_iter,
             seed:     crate::ica::fastica::IcaOpts::default().seed,
         }
@@ -1567,27 +1743,38 @@ impl Document {
     /// windows and concatenate them along time), then precomputes per-component
     /// activation previews and spectra so the pane is pure-draw.  Called only
     /// while an ICA review pane is open for this document.
-    pub(crate) fn ensure_ica(&mut self) {
+    pub(crate) fn ensure_ica(&mut self, ctx: &egui::Context, n_components: Option<usize>) {
         let Some(src) = self.decode_source() else { return };
-        let key = self.ica_key();
-        if self.ica.is_current(&key) { return; }
-
         // Base display plan (montage ∘ interp ∘ projection) — the full display channel
         // set; compiled fresh from the specs, WITHOUT ICA cleaning.
         let names = src.channel_names().to_vec();
         let base = self.compile_display_base(&names);
-        let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
         // Scope the decomposition to electrophysiology (Phase 3): fit only the EEG/EOG/
         // ECG/EMG display channels; SpO2 / respiration / position pass through cleaning.
         // For an all-electrophys document this is every channel (unchanged behaviour).
         let cols = self.ica_fit_cols(&base, &names);
+        // Normalize the requested cap against actual fitted channel count so e.g.
+        // `Some(20)` on an 8-ch recording maps cleanly to `None` (all 8 channels).
+        let cap = n_components.filter(|&c| c < cols.len()).map(|c| c.max(2));
+        let key = self.ica_key(cap);
+        if self.ica.is_current(&key) { return; }
+
+        let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
         let filters = key.filters.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
-        let opts  = crate::ica::fastica::IcaOpts::default();
+        let mut opts = crate::ica::fastica::IcaOpts::default();
+        opts.n_components = cap;
+        // High-dimensional fits (> 12 components) use interactive convergence
+        // settings so 20–64 component decompositions stay responsive.
+        if cap.unwrap_or(cols.len()) > 12 {
+            opts.max_iter = 60;
+            opts.tol = 1e-3;
+        }
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.ica.begin(key, rx);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             /// Total seconds of signal fed to the fit (spread across the file).
             const ICA_BUDGET_S: f64 = 60.0;
@@ -1595,14 +1782,18 @@ impl Document {
             const ICA_WINDOW_S: f64 = 20.0;
             /// Contiguous window (from the start) used for the activation preview.
             const PREVIEW_S: f64 = 20.0;
+            /// Upper bound on time samples fed to FastICA so high-rate / multi-channel
+            /// recordings stay responsive without losing temporal spread.
+            const MAX_FIT_SAMPLES: usize = 4_000;
 
+            use rayon::prelude::*;
             let n = base.len();                 // full display width
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
             let m_slice = Some(base.as_slice());
 
             let decode_window = |t0: f64, t1: f64| -> Vec<Vec<f64>> {
                 let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
-                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw (non-enveloped)
+                let target = (wsamp.saturating_mul(8)).max(65_536); // true raw (non-enveloped)
                 let cache  = src.decode_view(t0, t1, target, None, m_slice, Some(&chain), None);
                 (0..n).map(|ci| cache.trace(ci).map(crate::data::stats::to_f64)
                                 .unwrap_or_default()).collect()
@@ -1615,13 +1806,22 @@ impl Document {
             let fit_names: Vec<String> = cols.iter().map(|&c| disp_names[c].clone()).collect();
 
             // Fit matrix X (k × T): concatenate evenly-spread windows along time, keeping
-            // only the electrophys rows.
+            // only the electrophys rows, then uniformly subsample if over the fit budget.
             let windows = crate::dsp::spread_windows(dur, ICA_BUDGET_S, ICA_WINDOW_S);
             let mut x: Vec<Vec<f64>> = vec![Vec::new(); k];
             for (t0, t1) in windows {
                 let w = pick(&decode_window(t0, t1));
                 for (ci, col) in w.into_iter().enumerate() {
                     if let Some(row) = x.get_mut(ci) { row.extend(col); }
+                }
+            }
+            let raw_t = x.first().map_or(0, Vec::len);
+            if raw_t > MAX_FIT_SAMPLES {
+                let idx: Vec<usize> = (0..MAX_FIT_SAMPLES)
+                    .map(|i| i * raw_t / MAX_FIT_SAMPLES)
+                    .collect();
+                for row in &mut x {
+                    *row = idx.iter().map(|&j| row[j]).collect();
                 }
             }
 
@@ -1634,38 +1834,50 @@ impl Document {
                 }),
                 times: Vec::new(), activations: Vec::new(), spectra: Vec::new(), var_explained: Vec::new(),
             };
-            let Some(f) = crate::ica::fastica::fit(&x, opts) else { let _ = tx.send(empty); return; };
+            let Some(f) = crate::ica::fastica::fit(&x, opts) else {
+                let _ = tx.send(empty);
+                ctx.request_repaint();
+                return;
+            };
+            let m = f.unmixing.len();
+
+            // Order components descending by scalp variance explained (‖A[:,i]‖²),
+            // matching EEGLAB / MNE so dominant artifact & brain components appear first.
+            let raw_energy: Vec<f64> = (0..m).map(|i| {
+                (0..k).map(|ch| f.mixing[ch][i].powi(2)).sum()
+            }).collect();
+            let mut order: Vec<usize> = (0..m).collect();
+            order.sort_by(|&a, &b| raw_energy[b].total_cmp(&raw_energy[a]));
+
+            let unmixing: Vec<Vec<f64>> = order.iter().map(|&i| f.unmixing[i].clone()).collect();
+            let mixing: Vec<Vec<f64>> = (0..k).map(|ch| {
+                order.iter().map(|&i| f.mixing[ch][i]).collect()
+            }).collect();
+            let total: f64 = raw_energy.iter().sum::<f64>().max(1e-12);
+            let var_explained: Vec<f64> = order.iter().map(|&i| raw_energy[i] / total).collect();
+
             let model = std::sync::Arc::new(crate::ica::IcaModel {
-                unmixing: f.unmixing, mixing: f.mixing, mean: f.mean,
+                unmixing, mixing, mean: f.mean,
                 names: fit_names, display: disp_names, cols: cols.clone(),
             });
 
             // Contiguous preview window → per-component activation (U·preview) and
-            // its Welch PSD.  Preview data is already ~centred, so apply the
-            // unmixing directly (no second mean subtraction).  Preview is subset to the
-            // fitted rows so it aligns with the k×k model.
+            // its Welch PSD (computed in parallel across components).
             let preview = pick(&decode_window(0.0, PREVIEW_S.min(dur)));
             let tp = preview.first().map_or(0, |r| r.len());
             let times: Vec<f64> = (0..tp).map(|s| s as f64 / sfreq as f64).collect();
             let nperseg = crate::dsp::default_nperseg(tp);
-            let activations: Vec<Vec<f64>> = (0..k).map(|i| {
+            let activations: Vec<Vec<f64>> = (0..m).into_par_iter().map(|i| {
                 let u = &model.unmixing[i];
                 (0..tp).map(|t| (0..k).map(|j| u[j] * preview[j][t]).sum()).collect()
             }).collect();
-            let spectra: Vec<crate::dsp::Psd> = activations.iter().map(|a| {
+            let spectra: Vec<crate::dsp::Psd> = activations.par_iter().map(|a| {
                 if nperseg > 0 { crate::dsp::welch(a, sfreq as f64, nperseg, nperseg / 2) }
                 else { crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() } }
             }).collect();
 
-            // Variance each component accounts for on the scalp ∝ ‖A[:,i]‖²
-            // (activations are unit-variance), normalised to a fraction.
-            let energy: Vec<f64> = (0..k).map(|i| {
-                (0..k).map(|ch| model.mixing[ch][i].powi(2)).sum()
-            }).collect();
-            let total: f64 = energy.iter().sum::<f64>().max(1e-12);
-            let var_explained: Vec<f64> = energy.iter().map(|e| e / total).collect();
-
             let _ = tx.send(super::IcaData { model, times, activations, spectra, var_explained });
+            ctx.request_repaint();
         });
     }
 

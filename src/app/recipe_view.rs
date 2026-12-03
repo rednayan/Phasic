@@ -41,8 +41,8 @@ pub(crate) struct RecipeView {
     /// Auto-arrange: while true the nodes re-flow into a responsive grid every
     /// frame (adapting to pane width); dragging a node turns it off.
     pub(crate) auto:     bool,
-    /// Tallest node measured last frame — the auto grid's row height.
-    pub(crate) row_h:    f32,
+    /// Per-row max heights measured last frame — spaces each auto-grid row tightly.
+    pub(crate) row_heights: Vec<f32>,
     /// Whether `node_pos` has been seeded (length-initialised).
     laid_out: bool,
 }
@@ -55,7 +55,7 @@ impl RecipeView {
             cutoff: 1.0, low: 1.0, high: 40.0, freq: 50.0, q: 30.0, order: 2,
             asr_cutoff: 5.0, asr_calib_len: 30.0, resample_rate: 128.0,
             pan: egui::Vec2::ZERO, zoom: 1.0, node_pos: Vec::new(),
-            auto: true, row_h: 150.0, laid_out: false,
+            auto: true, row_heights: Vec::new(), laid_out: false,
         }
     }
 
@@ -63,7 +63,7 @@ impl RecipeView {
     /// responsive re-flow in `ui::recipe::body` fills the actual positions).
     pub(crate) fn seed_layout(&mut self) {
         if self.laid_out { return; }
-        self.node_pos = crate::ui::recipe::layout_grid(880.0, self.row_h).to_vec();
+        self.node_pos = crate::ui::recipe::layout_grid(880.0, 110.0).to_vec();
         self.laid_out = true;
     }
 

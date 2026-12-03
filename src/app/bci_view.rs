@@ -43,6 +43,37 @@ pub(crate) struct BciData {
     pub(crate) n_channels:     usize,
     /// Total epochs included across selected classes.
     pub(crate) n_epochs:       usize,
+    /// Non-`None` if cross-validation / fitting could not complete (prevents infinite spinner).
+    pub(crate) error:          Option<String>,
+}
+
+/// Cache key for the Phase Tracker's lazy ecHT window so idle UI frames never
+/// re-decode EDF/BDF data or re-run the causal Hilbert transform.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PhaseTrackerKey {
+    pub(crate) ch_idx:       usize,
+    pub(crate) band_lo_bits: u64,
+    pub(crate) band_hi_bits: u64,
+    pub(crate) target_bits:  u64,
+    pub(crate) min_amp_bits: u64,
+    pub(crate) refr_bits:    u64,
+    pub(crate) t0_ms:        i64,
+    pub(crate) t1_ms:        i64,
+    pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) has_montage:  bool,
+    pub(crate) has_ica:      bool,
+}
+
+/// Cached causal ecHT trace for [`BciView`].
+pub(crate) struct PhaseTrackerCache {
+    pub(crate) key:      PhaseTrackerKey,
+    pub(crate) times:    Vec<f64>,
+    pub(crate) real:     Vec<f64>,
+    pub(crate) amp:      Vec<f64>,
+    pub(crate) phase:    Vec<f64>,
+    pub(crate) triggers: Vec<f64>,
+    pub(crate) max_amp:  f64,
+    pub(crate) win_len:  usize,
 }
 
 /// Cache key for `Document::bci`: any change to classes, decoder, alignment,
@@ -377,6 +408,10 @@ pub(crate) struct BciView {
     pub(crate) min_amp:          f64,
     /// Minimum refractory interval between consecutive triggers (s).
     pub(crate) refractory_s:     f64,
+    /// Whether to overlay vertical phase-trigger markers on the ecHT trace.
+    pub(crate) show_triggers:    bool,
+    /// Cached ecHT window so idle UI frames don't re-decode or re-run ecHT.
+    pub(crate) phase_cache:      Option<PhaseTrackerCache>,
     // ── Riemannian Decoder controls ───────────────────────────────────────────
     pub(crate) decoder:          BciDecoderKind,
     pub(crate) align:            BciAlignKind,
@@ -404,6 +439,8 @@ impl BciView {
             target_deg:       0.0,
             min_amp:          2.0,
             refractory_s:     0.08,
+            show_triggers:    true,
+            phase_cache:      None,
             decoder:          BciDecoderKind::TangentSpaceLda,
             align:            BciAlignKind::Euclidean,
             selected_classes: Vec::new(),

@@ -224,7 +224,31 @@ impl App {
     pub(super) fn poll_lsl_resolve(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.lsl_resolving else { return };
         match rx.try_recv() {
-            Ok(res) => { self.lsl_streams = res; self.lsl_resolving = None; ctx.request_repaint(); }
+            Ok(mut res) => {
+                if let Ok(streams) = &mut res {
+                    // Deterministic order: signals before markers, then case-insensitive name.
+                    streams.sort_by(|a, b| {
+                        (!a.is_signal()).cmp(&(!b.is_signal()))
+                            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                            .then_with(|| a.key().cmp(b.key()))
+                    });
+                    let connected: std::collections::HashSet<String> = self.live_sessions.iter()
+                        .flat_map(|s| &s.streams)
+                        .map(|st| st.desc.key().to_string())
+                        .collect();
+                    let available_signals: Vec<String> = streams.iter()
+                        .filter(|s| s.is_signal() && !connected.contains(s.key()))
+                        .map(|s| s.key().to_string())
+                        .collect();
+                    self.lsl_selected.retain(|k| available_signals.iter().any(|a| a == k));
+                    if self.lsl_selected.is_empty() && available_signals.len() == 1 {
+                        self.lsl_selected.insert(available_signals[0].clone());
+                    }
+                }
+                self.lsl_streams = res;
+                self.lsl_resolving = None;
+                ctx.request_repaint();
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lsl_resolving = None,
         }
@@ -731,7 +755,7 @@ impl App {
     /// The LSL connect browser: list resolved streams as themed cards (name /
     /// type / rate / channels), with Refresh and a Connect action per signal stream.
     pub(super) fn show_lsl_window(&mut self, ctx: &egui::Context) {
-        use crate::ui::theme;
+        use crate::ui::theme::{self, UiExt};
         use egui_phosphor::regular as icon;
         let mut open = true;
         let mut refresh = false;
@@ -745,6 +769,14 @@ impl App {
         let mut expanded = self.lsl_expanded.clone();
         let mut describe_req: Option<crate::io::lsl::StreamDesc> = None;
         let mut connect_batch: Vec<crate::io::lsl::StreamDesc> = Vec::new();
+        let mut launch_replay: Option<DocId> = None;
+        let connected_keys: std::collections::HashSet<String> = self.live_sessions.iter()
+            .flat_map(|s| &s.streams)
+            .map(|st| st.desc.key().to_string())
+            .collect();
+        let replay_candidate: Option<(DocId, String)> = self.focused_doc()
+            .filter(|d| d.source.is_some() && !d.is_live())
+            .map(|d| (d.id, d.file_name.clone().unwrap_or_else(|| "recording".into())));
         // Additive join: a new connect joins the active session unless the user opts out.
         // Only offered once a session actually exists to join.
         let active = self.active_session.filter(|sid| self.live_sessions.iter().any(|s| s.id == *sid));
@@ -807,28 +839,6 @@ impl App {
                     ui.add_space(theme::space::XS);
                 }
 
-                // Opt-in transport encryption (`enc/1`, X25519 + ChaCha20-Poly1305).
-                ui.horizontal(|ui| {
-                    use crate::io::lsl::EncMode;
-                    ui.label(egui::RichText::new("Encryption (enc/1):").small().color(theme::text_muted()));
-                    ui.selectable_value(&mut enc_mode, EncMode::Off, egui::RichText::new("Off").small())
-                        .on_hover_text("Plain LSL transport (default)");
-                    ui.selectable_value(&mut enc_mode, EncMode::Opportunistic, egui::RichText::new("Prefer").small())
-                        .on_hover_text("Encrypt with labstream peers that enable enc/1; fall back to plain LSL otherwise");
-                    ui.selectable_value(&mut enc_mode, EncMode::Required, egui::RichText::new("Require").small())
-                        .on_hover_text("Require enc/1 encryption and refuse unencrypted peers");
-                });
-                if enc_mode != crate::io::lsl::EncMode::Off {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Pre-shared key:").small().color(theme::text_muted()));
-                        ui.add(egui::TextEdit::singleline(&mut enc_psk)
-                            .password(true)
-                            .hint_text("optional PSK")
-                            .desired_width(180.0));
-                    });
-                }
-                ui.add_space(theme::space::XS);
-
                 // ── Body: connecting / scanning / error / empty / list ────────────
                 // A connect in progress takes over the body with its own spinner — the
                 // immediate feedback the Connect click was missing.
@@ -854,48 +864,84 @@ impl App {
                 }
                 match &self.lsl_streams {
                     Err(e) => lsl_state_note(ui, icon::WARNING_CIRCLE, theme::error(), e),
-                    Ok(streams) if streams.is_empty() => lsl_state_note(
-                        ui, icon::WIFI_SLASH, theme::text_faint(),
-                        "No streams found. Start an LSL source, then Refresh — or run Diagnose.",
-                    ),
+                    Ok(streams) if streams.is_empty() => {
+                        lsl_state_note(
+                            ui, icon::WIFI_SLASH, theme::text_faint(),
+                            "No streams found. Start an LSL source, then Refresh — or run Diagnose.",
+                        );
+                        ui.vertical_centered(|ui| {
+                            if let Some((doc_id, ref fname)) = replay_candidate {
+                                ui.label(egui::RichText::new(
+                                    "No headset connected? Test live mode with your open file:",
+                                ).small().color(theme::text_muted()));
+                                ui.add_space(theme::space::XS);
+                                if ui.button(format!("{}  Replay {}", icon::PLAY, fname))
+                                    .on_hover_text("Stream this recording causally in Live Replay mode")
+                                    .clicked()
+                                {
+                                    launch_replay = Some(doc_id);
+                                }
+                            } else {
+                                ui.label(egui::RichText::new(
+                                    "Tip: open any recording and click Replay in the toolbar to test live mode without hardware.",
+                                ).small().color(theme::text_faint()));
+                            }
+                        });
+                        ui.add_space(theme::space::SM);
+                        lsl_security_disclosure(ui, &mut enc_mode, &mut enc_psk);
+                    }
                     Ok(streams) => {
-                        // The marker stream currently in effect (for the radios' selected
-                        // state): every selected marker stream is recorded (default: all).
                         let marker_keys: Vec<String> = streams.iter()
                             .filter(|s| s.is_marker()).map(|s| s.key().to_string()).collect();
+                        let signals: Vec<&crate::io::lsl::StreamDesc> = streams.iter()
+                            .filter(|s| s.is_signal()).collect();
+                        let markers: Vec<&crate::io::lsl::StreamDesc> = streams.iter()
+                            .filter(|s| s.is_marker()).collect();
+
                         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(340.0)
                             .show(ui, |ui| {
-                                for s in streams {
-                                    if s.is_signal() {
+                                if !signals.is_empty() {
+                                    ui.label(egui::RichText::new("SIGNAL STREAMS")
+                                        .size(theme::text::MICRO).strong().color(theme::text_faint()));
+                                    ui.add_space(theme::space::XS);
+                                    for s in &signals {
                                         let key = s.key().to_string();
-                                        let mut sel = selected.contains(&key);
-                                        let is_expanded = expanded.as_deref() == Some(key.as_str());
+                                        let is_connected = connected_keys.contains(&key);
+                                        let mut sel = !is_connected && selected.contains(&key);
+                                        let is_expanded = !is_connected && expanded.as_deref() == Some(key.as_str());
                                         let cfg = stream_selects.entry(key.clone()).or_default();
                                         let full_desc = self.lsl_described.get(&key);
                                         let loading_ch = self.lsl_describing.as_ref()
                                             .is_some_and(|(k, _)| k == &key);
                                         let toggled = lsl_stream_card(
-                                            ui, s, full_desc, loading_ch,
+                                            ui, s, full_desc, loading_ch, is_connected,
                                             &mut sel, cfg, is_expanded,
                                         );
-                                        if toggled {
+                                        if toggled && !is_connected {
                                             if is_expanded {
                                                 expanded = None;
                                             } else {
                                                 expanded = Some(key.clone());
                                                 if full_desc.is_none() {
-                                                    describe_req = Some(s.clone());
+                                                    describe_req = Some((*s).clone());
                                                 }
                                             }
                                         }
                                         if !cfg.is_active() {
                                             stream_selects.remove(&key);
                                         }
-                                        if sel { selected.insert(key); }
-                                        else   { selected.remove(&key); }
-                                    } else {
-                                        // Marker stream: a checkbox includes it in the session's
-                                        // markers (several may be captured, all on the anchor).
+                                        if sel && !is_connected { selected.insert(key); }
+                                        else                    { selected.remove(&key); }
+                                    }
+                                }
+                                if !markers.is_empty() {
+                                    if !signals.is_empty() {
+                                        ui.add_space(theme::space::XS);
+                                    }
+                                    ui.label(egui::RichText::new("MARKER STREAMS · attached automatically")
+                                        .size(theme::text::MICRO).strong().color(theme::text_faint()));
+                                    ui.add_space(theme::space::XS);
+                                    for s in &markers {
                                         let mut sel = marker_pick.contains(s.key());
                                         if lsl_marker_card(ui, s, &mut sel) {
                                             marker_pick.toggle(s.key(), sel, &marker_keys);
@@ -903,9 +949,13 @@ impl App {
                                     }
                                 }
                             });
+
+                        lsl_security_disclosure(ui, &mut enc_mode, &mut enc_psk);
+
                         // Footer: connect the checked streams together as one session.
                         let picked: Vec<&crate::io::lsl::StreamDesc> = streams.iter()
-                            .filter(|s| s.is_signal() && selected.contains(s.key())).collect();
+                            .filter(|s| s.is_signal() && !connected_keys.contains(s.key()) && selected.contains(s.key()))
+                            .collect();
                         ui.add_space(theme::space::XS);
                         ui.separator();
                         ui.add_space(theme::space::XS);
@@ -915,8 +965,8 @@ impl App {
                                 1 => "Connect 1 stream".to_string(),
                                 n => format!("Connect {n} streams"),
                             };
-                            if ui.add_enabled(!picked.is_empty(),
-                                egui::Button::new(egui::RichText::new(label).strong())).clicked()
+                            if ui.add_enabled_ui(!picked.is_empty(), |ui| ui.primary_button(label))
+                                .inner.clicked()
                             {
                                 connect_batch = picked.iter().map(|s| (*s).clone()).collect();
                             }
@@ -975,17 +1025,80 @@ impl App {
             self.show_lsl = false;
             self.lsl_connect_error = None;
         }
+        if let Some(doc_id) = launch_replay {
+            self.show_lsl = false;
+            self.lsl_connect_error = None;
+            self.start_replay(doc_id, ctx);
+        }
     }
+}
+
+/// Collapsible `enc/1` transport encryption controls — tucked out of the way by
+/// default so students connecting local LSL sources aren't confronted with protocol
+/// options upfront.
+fn lsl_security_disclosure(
+    ui: &mut egui::Ui,
+    enc_mode: &mut crate::io::lsl::EncMode,
+    enc_psk: &mut String,
+) {
+    use crate::io::lsl::EncMode;
+    use crate::ui::theme;
+    let title = match *enc_mode {
+        EncMode::Off           => egui::RichText::new("Security (enc/1)").small().color(theme::text_muted()),
+        EncMode::Opportunistic => egui::RichText::new("Security · Encryption: Prefer").small().color(theme::accent()),
+        EncMode::Required      => egui::RichText::new("Security · Encryption: Require").small().color(theme::accent()),
+    };
+    egui::CollapsingHeader::new(title)
+        .id_salt("lsl_security_hdr")
+        .default_open(*enc_mode != EncMode::Off)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Encryption:").small().color(theme::text_muted()));
+                let cur = match *enc_mode {
+                    EncMode::Off           => 0,
+                    EncMode::Opportunistic => 1,
+                    EncMode::Required      => 2,
+                };
+                if let Some(idx) = theme::segmented_tips(
+                    ui,
+                    &[
+                        ("Off", "Plain LSL transport (default)"),
+                        ("Prefer", "Encrypt with labstream peers that enable enc/1; fall back to plain LSL otherwise"),
+                        ("Require", "Require enc/1 encryption and refuse unencrypted peers"),
+                    ],
+                    cur,
+                ) {
+                    *enc_mode = match idx {
+                        1 => EncMode::Opportunistic,
+                        2 => EncMode::Required,
+                        _ => EncMode::Off,
+                    };
+                }
+            });
+            if *enc_mode != EncMode::Off {
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Pre-shared key:").small().color(theme::text_muted()));
+                    ui.add(egui::TextEdit::singleline(enc_psk)
+                        .password(true)
+                        .hint_text("optional PSK")
+                        .desired_width(180.0));
+                });
+            }
+        });
 }
 
 /// One resolved LSL stream, drawn as a themed card: name + metadata on the left, and on
 /// the right a `select/1` options toggle (rate decimation + channel subset) and a
-/// **select** checkbox.  Returns `true` if the options toggle was clicked.
+/// **select** checkbox (or a `Connected` badge if already streaming).  Returns `true` if
+/// the options toggle was clicked.
+#[allow(clippy::too_many_arguments)]
 fn lsl_stream_card(
     ui: &mut egui::Ui,
     s: &crate::io::lsl::StreamDesc,
     full_desc: Option<&crate::io::lsl::StreamDesc>,
     loading_channels: bool,
+    is_connected: bool,
     selected: &mut bool,
     select: &mut crate::io::lsl::StreamSelect,
     expanded: bool,
@@ -994,14 +1107,21 @@ fn lsl_stream_card(
     use egui_phosphor::regular as icon;
     let mut toggle_expand = false;
     let active = select.is_active();
+    let border_col = if is_connected {
+        theme::accent().gamma_multiply(0.6)
+    } else if *selected || expanded {
+        theme::accent()
+    } else {
+        theme::border()
+    };
     egui::Frame::none()
         .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, if expanded { theme::accent() } else { theme::border() }))
+        .stroke(egui::Stroke::new(theme::BORDER_W, border_col))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+                let info_resp = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(egui::RichText::new(&s.name)
                         .size(theme::text::BODY).strong().color(theme::text_primary()));
@@ -1010,19 +1130,31 @@ fn lsl_stream_card(
                     } else {
                         format!("{}  ·  irregular", s.stream_type)
                     };
-                    if active {
+                    if active && !is_connected {
                         let eff_hz = s.sfreq / select.factor() as f32;
                         let ch_n = if select.channels.is_empty() { s.n_channels() } else { select.channels.len() };
                         meta.push_str(&format!("  →  {eff_hz:.0} Hz · {ch_n} ch"));
                     }
                     ui.label(egui::RichText::new(meta).small()
-                        .color(if active { theme::accent() } else { theme::text_muted() }));
-                });
+                        .color(if active && !is_connected { theme::accent() } else { theme::text_muted() }));
+                }).response;
+                if s.is_signal() && !is_connected {
+                    let hit = ui.interact(
+                        info_resp.rect,
+                        ui.id().with(("lsl_sig_hit", s.key())),
+                        egui::Sense::click(),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if hit.clicked() {
+                        *selected = !*selected;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Only continuous (rate-bearing) streams can be ingested as a signal.
-                    if s.is_signal() {
+                    if is_connected {
+                        theme::chip_badge(ui, "Connected", theme::accent())
+                            .on_hover_text("Already streaming in an active live session");
+                    } else if s.is_signal() {
                         ui.checkbox(selected, "")
-                            .on_hover_text("Select to record — check several to capture them as one session");
+                            .on_hover_text("Select to stream — check several to capture them as one session");
                         let btn_text = egui::RichText::new(icon::SLIDERS_HORIZONTAL)
                             .color(if active || expanded { theme::accent() } else { theme::text_muted() });
                         if ui.add(egui::Button::new(btn_text).frame(false))
@@ -1136,6 +1268,11 @@ fn lsl_stream_card(
 fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: &mut bool) -> bool {
     use crate::ui::theme;
     let mut changed = false;
+    let sub = if s.stream_type.is_empty() || s.stream_type.eq_ignore_ascii_case("markers") {
+        "Event markers".to_string()
+    } else {
+        format!("{}  ·  event markers", s.stream_type)
+    };
     egui::Frame::none()
         .fill(theme::surface())
         .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
@@ -1143,15 +1280,24 @@ fn lsl_marker_card(ui: &mut egui::Ui, s: &crate::io::lsl::StreamDesc, selected: 
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::MD - 1.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
+                let info_resp = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(egui::RichText::new(&s.name)
                         .size(theme::text::BODY).strong().color(theme::text_primary()));
-                    ui.label(egui::RichText::new(format!("{}  ·  markers", s.stream_type))
+                    ui.label(egui::RichText::new(&sub)
                         .small().color(theme::text_muted()));
-                });
+                }).response;
+                let hit = ui.interact(
+                    info_resp.rect,
+                    ui.id().with(("lsl_mrk_hit", s.key())),
+                    egui::Sense::click(),
+                ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if hit.clicked() {
+                    *selected = !*selected;
+                    changed = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed = ui.checkbox(selected, "")
+                    changed |= ui.checkbox(selected, "")
                         .on_hover_text("Record this stream's markers with the session").changed();
                 });
             });
@@ -1252,7 +1398,7 @@ fn lsl_unavailable_note(ui: &mut egui::Ui) {
     ui.add_space(theme::space::XS);
     ui.label(egui::RichText::new(
         "Rebuild with `cargo run --features lsl` to resolve and stream live Lab Streaming \
-         Layer sources (needs CMake + a C++ toolchain).")
+         Layer sources.")
         .small().color(theme::text_muted()));
 }
 

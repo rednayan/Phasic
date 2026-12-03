@@ -6,7 +6,7 @@ description: The processing pipeline as an editable node graph, and the template
 # Recipe pane
 
 ```
-Tab:        ⚗ file name
+Tab:        Recipe · file name
 Opened by:  + View ▸ Recipe
 Requires:   (no feature flag, no data requirement)
 Applies to: all channel kinds
@@ -37,13 +37,16 @@ act on, and reading the sample rate to bound the filter controls.
 | Control | Action |
 |---|---|
 | **Name** | Name this recipe |
+| **Presets ▾** | Load a built-in template (**Standard EEG**, **Motor Imagery**, **P300 ERP**, **Clean & Export**) or **Clear all stages** |
+| **Active `N/6`** | Live count of enabled processing stages |
 | **Extract from current** | Replace the recipe with the focused recording's current processing |
 | **Apply to current** | Apply these steps to the focused recording, as one undoable edit |
 | **Save… / Load…** | Store and retrieve recipes as JSON |
-| **Auto-arrange** | Re-flow the nodes to fit the pane. Dragging any node turns it off |
+| **Auto-arrange** | Re-flow the numbered stage cards (`1 · ASR cleaning` … `6 · Normalize`) and reset canvas pan/zoom |
 
-Each node carries its stage's own controls — filter kinds and parameters, ASR cutoff and
-calibration length, resample rate, normalization mode.
+Each node carries its stage's own controls — Euclidean/`rASR` mode and cutoff, bad-channel
+auto-detection, montage/CSD, filter chain + `ZapLine-plus` (`50 Hz | 60 Hz`), resample rate,
+and normalization mode.
 
 ## Navigation
 

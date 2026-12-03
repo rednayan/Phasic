@@ -63,42 +63,48 @@ pub(crate) struct ErpKey {
 /// A viewport-less pane rendering the ERP for `doc`.
 pub(crate) struct ErpView {
     /// The document this ERP visualises.
-    pub(crate) doc:           super::DocId,
+    pub(crate) doc:               super::DocId,
     /// Selected event label; `None` until first chosen (defaults to the most
     /// frequent label the first time the pane renders).
-    pub(crate) event:         Option<String>,
-    /// Highlighted display-channel index (drawn bold, others dimmed); `None` =
-    /// all channels equal (plain butterfly).
-    pub(crate) channel:       Option<usize>,
+    pub(crate) event:             Option<String>,
+    /// Display-channel indices to show; empty = all channels (butterfly).
+    /// Selecting 1..N channels compares those channels cleanly (e.g. Fz/Cz/Pz).
+    pub(crate) selected_channels: Vec<usize>,
+    /// Show the scrollable right-hand channel-key legend beside the plot.
+    pub(crate) show_legend:       bool,
+    /// Shade per-channel ±SEM confidence bands when viewing a small channel subset.
+    pub(crate) show_sem:          bool,
     /// Overlay the Global Field Power trace.
-    pub(crate) show_gfp:      bool,
+    pub(crate) show_gfp:          bool,
     /// Run Autoreject (cross-validated epoch rejection + local spherical-spline repair).
-    pub(crate) autoreject:    bool,
+    pub(crate) autoreject:        bool,
     /// Epoch window start (s, relative to the event; negative = before).
-    pub(crate) pre_s:         f64,
+    pub(crate) pre_s:             f64,
     /// Epoch window end (s, relative to the event).
-    pub(crate) post_s:        f64,
+    pub(crate) post_s:            f64,
     /// Baseline-correction window `(lo_s, hi_s)`; `None` = off.
-    pub(crate) baseline:      Option<(f64, f64)>,
+    pub(crate) baseline:          Option<(f64, f64)>,
     /// Remembered baseline span when toggled off, so re-enabling restores it.
-    pub(crate) last_baseline: (f64, f64),
+    pub(crate) last_baseline:     (f64, f64),
     /// A one-shot navigation from the toolbar's zoom/pan/fit buttons.
-    pub(crate) pending_nav:   Option<crate::ui::plotnav::Nav>,
+    pub(crate) pending_nav:       Option<crate::ui::plotnav::Nav>,
 }
 
 impl ErpView {
     pub(crate) fn new(doc: super::DocId) -> Self {
         Self {
             doc,
-            event:         None,
-            channel:       None,
-            show_gfp:      false,
-            autoreject:    false,
-            pre_s:         -0.2,
-            post_s:        0.8,
-            baseline:      Some((-0.2, 0.0)),
-            last_baseline: (-0.2, 0.0),
-            pending_nav:   None,
+            event:             None,
+            selected_channels: Vec::new(),
+            show_legend:       true,
+            show_sem:          true,
+            show_gfp:          false,
+            autoreject:        false,
+            pre_s:             -0.2,
+            post_s:            0.8,
+            baseline:          Some((-0.2, 0.0)),
+            last_baseline:     (-0.2, 0.0),
+            pending_nav:       None,
         }
     }
 }

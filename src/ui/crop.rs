@@ -6,7 +6,6 @@
 
 use eframe::egui;
 use egui_phosphor::regular as icon;
-use crate::format::format_time;
 use super::theme::{self, UiExt};
 
 /// One editable crop region, as handed to the window for display.
@@ -43,6 +42,8 @@ pub struct CropResult {
     pub set_name:  Option<(u64, String)>,
     /// Change the export mode: `true` = one file per region, `false` = concatenate.
     pub set_per_region: Option<bool>,
+    /// Open the Export confirmation modal.
+    pub export:    bool,
 }
 
 const TIME_W: f32 = 80.0;
@@ -76,11 +77,21 @@ pub fn body(
 
                 ui.label(egui::RichText::new("On export").strong());
                 ui.add_space(theme::space::XS);
-                if ui.radio(!per_region, "Concatenate kept regions into one file").clicked() && per_region {
-                    res.set_per_region = Some(false);
+                let cur = if per_region { 1 } else { 0 };
+                if let Some(i) = theme::segmented(ui, &["Concatenate", "1 file each"], cur) {
+                    res.set_per_region = Some(i == 1);
                 }
-                if ui.radio(per_region, "One file per region").clicked() && !per_region {
-                    res.set_per_region = Some(true);
+                ui.muted_label(if per_region {
+                    "Write one separate file per kept region."
+                } else {
+                    "Join kept regions into one file."
+                });
+                ui.add_space(theme::space::XS);
+                if ui.primary_button(format!("{}  Export…", icon::EXPORT))
+                    .on_hover_text("Review pipeline summary and export recording")
+                    .clicked()
+                {
+                    res.export = true;
                 }
             });
     }
@@ -94,8 +105,15 @@ pub fn body(
                     res.add = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let kept: f64 = rows.iter().map(|r| (r.end_s - r.start_s).max(0.0)).sum();
-                    ui.muted_label(format!("{} regions · keep {:.2} s", rows.len(), kept));
+                    if rows.is_empty() {
+                        ui.muted_label("0 regions");
+                    } else {
+                        let kept: f64 = rows
+                            .iter()
+                            .fold(0.0_f64, |acc, r| acc + (r.end_s - r.start_s).max(0.0));
+                        let noun = if rows.len() == 1 { "region" } else { "regions" };
+                        ui.muted_label(format!("{} {noun} · keep {:.2} s", rows.len(), kept));
+                    }
                 });
             });
             ui.add_space(theme::space::SM);
@@ -146,9 +164,9 @@ fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &m
         let cy = rect.center().y;
         let left = rect.left();
         p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.start_s), mono.clone(), theme::text_primary());
+            format!("{:.2}s", row.start_s), mono.clone(), theme::text_primary());
         p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.end_s), mono.clone(), theme::text_primary());
+            format!("{:.2}s", row.end_s), mono.clone(), theme::text_primary());
         let name_rect = egui::Rect::from_min_max(
             egui::pos2(left + TIME_W * 2.0, rect.top()), rect.right_bottom());
         p.with_clip_rect(name_rect).text(
@@ -175,17 +193,22 @@ fn editor(ui: &mut egui::Ui, row: &CropRow<'_>, duration: f64, bufs: CropBuffers
         if r.drag_stopped() || r.lost_focus() { res.set_end = Some((row.id, *bufs.end)); }
     });
 
-    ui.horizontal(|ui| {
-        ui.muted_label("Name");
-        let r = ui.add(egui::TextEdit::singleline(bufs.name).desired_width(200.0));
-        if r.lost_focus() { res.set_name = Some((row.id, bufs.name.clone())); }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::CONTROL_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
             if ui.button(egui::RichText::new(format!("{}  Delete", icon::TRASH)).color(theme::error()))
                 .clicked()
             {
                 res.delete = Some(row.id);
             }
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.muted_label("Name");
+                let r = ui.add(
+                    egui::TextEdit::singleline(bufs.name).desired_width(ui.available_width().max(60.0)),
+                );
+                if r.lost_focus() { res.set_name = Some((row.id, bufs.name.clone())); }
+            });
+        },
+    );
 }

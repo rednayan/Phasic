@@ -65,8 +65,9 @@ pub struct DrawResult {
 }
 
 /// Draw the spectra into an interactive plot with an optional scrollable right-hand
-/// channel legend.  `selected` isolates a single curve (`None` = all channels);
-/// clicking a curve or a legend row reports the clicked channel in `DrawResult::clicked`.
+/// channel legend.  `selected` lists active channel indices (empty = all channels);
+/// clicking a curve or a legend row toggles that channel in `DrawResult::clicked`
+/// (`Some(None)` clears back to All).
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     ui:          &mut egui::Ui,
@@ -77,7 +78,7 @@ pub fn draw(
     fmax:        f64,
     nav:         Option<Nav>,
     csd:         bool,
-    selected:    Option<usize>,
+    selected:    &[usize],
     show_legend: bool,
     specparam:   Option<&SpecParamResult>,
 ) -> DrawResult {
@@ -86,51 +87,66 @@ pub fn draw(
     let sp_ap_id  = ui.id().with("psd_sp_ap");
     let sp_mod_id = ui.id().with("psd_sp_mod");
     let sp_pk_id  = ui.id().with("psd_sp_pk");
+    let filtering = !selected.is_empty();
 
     // ── Optional scrollable right-hand channel legend (never overlaps data) ──
     let mut legend_clicked: Option<Option<usize>> = None;
     if show_legend && !curves.is_empty() {
         egui::SidePanel::right(ui.id().with("psd_legend_panel"))
-            .exact_width(114.0)
+            .exact_width(134.0)
             .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(super::theme::panel())
-                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
-                    .stroke(egui::Stroke::new(1.0, super::theme::border())),
+                    .inner_margin(egui::Margin::symmetric(super::theme::space::MD, super::theme::space::GAP))
+                    .stroke(egui::Stroke::new(super::theme::BORDER_W, super::theme::border())),
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let all_active = selected.is_none();
-                    if ui
-                        .selectable_label(all_active, egui::RichText::new("All").small())
+                    let all_active = !filtering;
+                    if super::theme::chip_toggle(ui, "All", all_active, None)
                         .on_hover_text("Show all channels")
                         .clicked()
                     {
                         legend_clicked = Some(None);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let count_txt = if filtering {
+                            format!("{}/{}", selected.len(), curves.len())
+                        } else {
+                            format!("{} ch", curves.len())
+                        };
                         ui.label(
-                            egui::RichText::new(format!("{} ch", curves.len()))
+                            egui::RichText::new(count_txt)
                                 .small()
                                 .color(super::theme::text_faint()),
                         );
                     });
                 });
+                ui.add_space(super::theme::space::XS);
                 ui.separator();
+                ui.add_space(super::theme::space::XS);
                 egui::ScrollArea::vertical()
                     .id_salt(ui.id().with("psd_legend_scroll"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = super::theme::space::XS;
                         let font = egui::FontId::proportional(super::theme::text::SMALL);
                         for (idx, c) in curves.iter().enumerate() {
-                            let is_sel = selected == Some(idx);
+                            let is_sel = selected.contains(&idx);
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 19.0),
+                                egui::vec2(ui.available_width(), super::theme::CHIP_H),
                                 egui::Sense::click(),
                             );
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if is_sel {
+                                    "Click to remove channel from view"
+                                } else if filtering {
+                                    "Click to add channel to comparison"
+                                } else {
+                                    "Click to focus this channel (then click more to compare)"
+                                });
                             if is_sel {
                                 ui.painter().rect_filled(rect, super::theme::RADIUS_SM, super::theme::accent_weak());
                             } else if resp.hovered() {
@@ -138,20 +154,26 @@ pub fn draw(
                             }
                             let cy = rect.center().y;
                             // Crisp colored line swatch matching the curve color.
+                            let swatch_col = if filtering && !is_sel {
+                                c.color.gamma_multiply(0.35)
+                            } else {
+                                c.color
+                            };
                             ui.painter().line_segment(
                                 [egui::pos2(rect.left() + 4.0, cy), egui::pos2(rect.left() + 14.0, cy)],
-                                egui::Stroke::new(if is_sel { 2.5 } else { 1.8 }, c.color),
+                                egui::Stroke::new(if is_sel { 2.5 } else { 1.8 }, swatch_col),
                             );
                             let col = if is_sel {
                                 super::theme::text_primary()
-                            } else if selected.is_some() {
+                            } else if filtering {
                                 super::theme::text_faint()
                             } else {
                                 super::theme::text_muted()
                             };
+                            let right_pad = if is_sel { 14.0 } else { 2.0 };
                             let clip = egui::Rect::from_min_max(
                                 egui::pos2(rect.left() + 18.0, rect.top()),
-                                egui::pos2(rect.right() - 2.0, rect.bottom()),
+                                egui::pos2((rect.right() - right_pad).max(rect.left() + 18.0), rect.bottom()),
                             );
                             ui.painter().with_clip_rect(clip).text(
                                 egui::pos2(rect.left() + 18.0, cy),
@@ -160,6 +182,15 @@ pub fn draw(
                                 font.clone(),
                                 col,
                             );
+                            if is_sel {
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 4.0, cy),
+                                    egui::Align2::RIGHT_CENTER,
+                                    egui_phosphor::regular::CHECK,
+                                    font.clone(),
+                                    super::theme::accent(),
+                                );
+                            }
                             if resp.clicked() {
                                 legend_clicked = Some(Some(idx));
                             }
@@ -186,7 +217,7 @@ pub fn draw(
     // and, in log mode, the noise floor.
     let mut peak = 0.0f64;
     for (idx, c) in curves.iter().enumerate() {
-        if selected.is_some_and(|s| s != idx) { continue; }
+        if filtering && !selected.contains(&idx) { continue; }
         for (k, &f) in c.psd.freqs.iter().enumerate() {
             if f <= fmax {
                 let v = c.psd.psd[k];
@@ -245,17 +276,32 @@ pub fn draw(
                 ));
             }
 
-            // ── One line per channel (all overlaid, or isolated single channel) ─
+            // ── One line per channel (dimmed when 1/f fit is overlaid so the
+            //    aperiodic baseline, model, and peaks read cleanly on top) ─────
+            let sp_dim = specparam.is_some();
+            let shown_n = if filtering { selected.len() } else { curves.len() };
             for (idx, c) in curves.iter().enumerate() {
-                if selected.is_some_and(|s| s != idx) {
+                if filtering && !selected.contains(&idx) {
                     continue;
                 }
                 let pts = c.psd.freqs.iter().zip(c.psd.psd.iter())
                     .filter(|(f, v)| **f <= fmax && v.is_finite())
                     .map(|(f, v)| [*f, to_disp(*v)]);
                 if let Some(line) = chart::finite_line(pts) {
-                    let width = if selected == Some(idx) { 1.8 } else { 1.2 };
-                    pui.line(line.color(c.color).width(width).name(c.label).id(line_base.with(idx)));
+                    let width = if sp_dim {
+                        if shown_n <= 1 { 1.4 } else { 0.95 }
+                    } else if filtering {
+                        1.8
+                    } else {
+                        1.2
+                    };
+                    let col = if sp_dim {
+                        let a = if shown_n <= 1 { 0.55 } else { 0.28 };
+                        c.color.gamma_multiply(a)
+                    } else {
+                        c.color
+                    };
+                    pui.line(line.color(col).width(width).name(c.label).id(line_base.with(idx)));
                 }
             }
 
@@ -267,7 +313,7 @@ pub fn draw(
                 if let Some(line) = chart::finite_line(ap_pts) {
                     pui.line(
                         line.color(super::theme::warn())
-                            .width(2.0)
+                            .width(2.2)
                             .style(LineStyle::dashed_loose())
                             .name("1/f aperiodic")
                             .id(sp_ap_id),
@@ -280,31 +326,43 @@ pub fn draw(
                 if let Some(line) = chart::finite_line(mod_pts) {
                     pui.line(
                         line.color(super::theme::text_primary())
-                            .width(1.6)
+                            .width(2.0)
                             .name("1/f + peaks")
                             .id(sp_mod_id),
                     );
                 }
 
-                // Mark each detected oscillatory peak at its apex with its CF label.
+                // Mark each detected oscillatory peak at its apex with a clean
+                // lifted label; alternate vertical tiers for closely spaced peaks
+                // so adjacent frequency labels never collide.
+                let label_lift = (y_hi - y_lo).abs() * 0.028;
                 let mut apexes = Vec::with_capacity(sp.peaks.len());
+                let mut prev_cf = f64::NEG_INFINITY;
+                let mut tier = 0u32;
                 for pk in &sp.peaks {
                     if pk.cf_hz > fmax { continue; }
                     let y_log10 = sp.aperiodic.eval_log10(pk.cf_hz) + pk.pw_log10;
                     let y_disp = to_disp(10f64.powf(y_log10));
                     apexes.push([pk.cf_hz, y_disp]);
+                    if pk.cf_hz - prev_cf < 4.5 {
+                        tier = (tier + 1) % 3;
+                    } else {
+                        tier = 0;
+                    }
+                    prev_cf = pk.cf_hz;
+                    let extra = tier as f64 * label_lift * 1.9;
                     pui.text(Text::new(
-                        PlotPoint::new(pk.cf_hz, y_disp),
+                        PlotPoint::new(pk.cf_hz, y_disp + label_lift + extra),
                         egui::RichText::new(format!("{:.1} Hz", pk.cf_hz))
                             .color(super::theme::warn())
-                            .small()
+                            .size(13.0)
                             .strong(),
                     ).anchor(egui::Align2::CENTER_BOTTOM));
                 }
                 if !apexes.is_empty() {
                     pui.points(
                         Points::new(apexes)
-                            .radius(4.0)
+                            .radius(4.5)
                             .color(super::theme::warn())
                             .name("Oscillatory peaks")
                             .id(sp_pk_id),

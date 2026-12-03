@@ -13,11 +13,11 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | Control | Action |
 |---|---|
 | **Inspector toggle** | Show or hide the left panel |
-| **Open File…** | Open a `.bdf`, `.edf` or `.xdf` recording |
-| **Open dataset** | Open a BIDS dataset folder |
+| **Open File…** | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
+| **BIDS** | Open a BIDS dataset folder |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
-| **Connect LSL** | Browse for and connect a live stream |
-| **Live Replay (`▶`)** | Stream the focused offline file through the live engine and open BCI Studio |
+| **LSL** | Browse for and connect a live LSL stream |
+| **Replay** | Stream the focused offline file through the live engine and open BCI Studio |
 | **File information** | Show the file's details in the tools panel |
 | **Channel types** | Label a stream's channels — accelerometer, gyroscope, EEG and so on |
 
@@ -33,7 +33,7 @@ The last three appear only when a recording is loaded (**Live Replay** is shown 
 | **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
 | **+ View** | Open an analysis pane | A file is open |
 | **Undo** / **Redo** | Step through the edit history | There is something to undo or redo |
-| **Export** | Write the recording with edits applied | A file is open |
+| **Export** | Open the Export recording confirmation dialog and save with edits applied | A file is open |
 | **Export session** | Write every stream of a session as one aligned XDF | A multi-stream session is focused **and stopped** |
 | **Theme** | Cycle Auto → Light → Dark | always |
 
@@ -75,5 +75,5 @@ Stop the session first, then export all its streams as one aligned XDF
 
 ## Processing tools are not on the toolbar
 
-Filters, montage, bad channels, ASR, preprocessing and crop regions are reached from the
+Filters, montage, bad channels, ASR, export prep and crop regions are reached from the
 **Processing** section of the [inspector](side-panel.md), not from here.

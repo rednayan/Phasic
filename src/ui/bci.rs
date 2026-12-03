@@ -25,7 +25,7 @@ pub fn draw_polar_dial(
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter_at(rect);
     let center = rect.center();
-    let radius = (size * 0.5 - 18.0).max(20.0);
+    let radius = (size * 0.5 - 40.0).max(20.0);
 
     // Dial background & outer ring.
     p.circle_filled(center, radius, theme::bg());
@@ -86,14 +86,15 @@ pub fn draw_polar_dial(
 /// and target-phase trigger lines.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_echt_trace(
-    ui:        &mut egui::Ui,
-    times:     &[f64],
-    real:      &[f64],
-    amp:       &[f64],
-    triggers:  &[f64],
-    cursor_t:  Option<f64>,
-    nav:       Option<Nav>,
-    unit:      &str,
+    ui:            &mut egui::Ui,
+    times:         &[f64],
+    real:          &[f64],
+    amp:           &[f64],
+    triggers:      &[f64],
+    show_triggers: bool,
+    cursor_t:      Option<f64>,
+    nav:           Option<Nav>,
+    unit:          &str,
 ) -> egui::Response {
     let mut y_max = 1e-6f64;
     for &a in amp {
@@ -107,6 +108,7 @@ pub fn draw_echt_trace(
         .legend_static()
         .x_label("Time (s)")
         .y_label(&y_lbl)
+        .x_steps([1.0, 1.0, 0.2])
         .include_y(-y_pad, y_pad)
         .nav(nav)
         .tooltip(move |name, p| {
@@ -117,10 +119,12 @@ pub fn draw_echt_trace(
             }
         })
         .show(ui, |pui| {
-            // Target-phase trigger vertical markers.
-            let trig_col = theme::warn().gamma_multiply(0.55);
-            for &tt in triggers {
-                pui.vline(VLine::new(tt).color(trig_col).width(1.0));
+            // Softened target-phase trigger vertical markers so the causal wave stays legible.
+            if show_triggers {
+                let trig_col = theme::warn().gamma_multiply(0.32);
+                for &tt in triggers {
+                    pui.vline(VLine::new(tt).color(trig_col).width(1.0));
+                }
             }
             if let Some(ct) = cursor_t {
                 pui.vline(VLine::new(ct).color(theme::text_primary().gamma_multiply(0.45)).width(1.4));
@@ -151,7 +155,7 @@ pub fn draw_confusion_matrix(
     if k == 0 || confusion.len() != k { return; }
 
     egui::Grid::new(ui.id().with("bci_cm"))
-        .spacing([4.0, 4.0])
+        .spacing([theme::space::GAP, theme::space::GAP])
         .show(ui, |ui| {
             ui.label(egui::RichText::new("True \\ Pred").small().color(theme::text_faint()));
             for name in class_names {
@@ -173,8 +177,8 @@ pub fn draw_confusion_matrix(
                     };
                     egui::Frame::none()
                         .fill(bg)
-                        .rounding(3.0)
-                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .rounding(theme::RADIUS_SM)
+                        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
                         .show(ui, |ui| {
                             let pct = (frac * 100.0).round() as usize;
                             ui.label(
@@ -200,10 +204,19 @@ pub fn draw_prob_timeline(
     event_onsets: &[Vec<f64>],
     nav:          Option<Nav>,
 ) -> egui::Response {
+    let span = times.last().copied().unwrap_or(0.0) - times.first().copied().unwrap_or(0.0);
+    let x_steps = if span <= 40.0 {
+        [10.0, 5.0, 1.0]
+    } else if span <= 180.0 {
+        [30.0, 20.0, 10.0]
+    } else {
+        [60.0, 30.0, 10.0]
+    };
     Chart::new("bci_prob_timeline")
         .legend_static()
         .x_label("Recording time (s)")
         .y_label("Class probability (%)")
+        .x_steps(x_steps)
         .include_y(0.0, 100.0)
         .nav(nav)
         .tooltip(|name, p| {
@@ -451,7 +464,7 @@ pub fn draw_calib_slots(
 }
 
 fn class_color(i: usize) -> Color32 {
-    super::spectrum::curve_color(i)
+    theme::categorical(i)
 }
 
 #[allow(dead_code)]

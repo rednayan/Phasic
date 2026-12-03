@@ -13,12 +13,12 @@ Sections appear in a fixed order regardless of the order you opened them:
 | Section | Opened from | Status light |
 |---|---|---|
 | **File info** | Toolbar | — |
-| **Crop regions** | Inspector ▸ Processing | — |
-| **Filters** | Inspector ▸ Processing | On when any filter is enabled |
-| **Montage** | Inspector ▸ Processing | On when a montage is set |
-| **Bad channels** | Inspector ▸ Processing | **Busy** while detecting, On when any are flagged |
 | **ASR cleaning** | Inspector ▸ Processing | **Busy** while computing, On when enabled |
-| **Preprocess** | Inspector ▸ Processing | On when resampling or normalization is set |
+| **Bad channels** | Inspector ▸ Processing | **Busy** while detecting, On when any are flagged |
+| **Montage** | Inspector ▸ Processing | On when a montage is set |
+| **Filters** | Inspector ▸ Processing | On when any filter is enabled |
+| **Export prep** | Inspector ▸ Processing | On when resampling or normalization is set |
+| **Crop regions** | Inspector ▸ Processing | On when crop regions are defined |
 | **Annotations** | Toolbar | — |
 
 Each section is foldable and resizable. The ✕ in the close bar hides the whole panel while

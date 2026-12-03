@@ -6,7 +6,7 @@ description: Independent components, their scalp maps, and artifact rejection.
 # ICA pane
 
 ```
-Tab:        ⧉ file name
+Tab:        ICA · file name
 Opened by:  + View ▸ ICA
 Requires:   a scalp-EEG channel; no feature flag
 Applies to: electrophysiological channels
@@ -15,18 +15,20 @@ Applies to: electrophysiological channels
 Shows the recording decomposed into independent components — a grid of scalp maps — and lets
 you reject the ones that are artifacts.
 
-Selecting a component shows its **time course and spectrum** side by side, headed with the
-percentage of scalp variance it accounts for.
+Components are sorted descending by scalp variance explained, and **IC0** is selected
+automatically on open so its **time course and spectrum** populate immediately.
 
 ## Controls
 
 | Control | Action |
 |---|---|
-| Component map | Click to select |
-| **✕** on a component | Reject it — remove it from the signal |
-| **Clear** | Unreject everything. Disabled when nothing is rejected |
+| **Components** | PCA subspace cap (`15 / 20 / 30 / 40 / All`, defaulting to `20 (PCA)` on `> 15`-ch recordings) |
+| **Rejected** pill & **Clear all** | Shows how many components are rejected; **Clear all** unrejects everything |
+| Component card | Click to select and inspect its activation time course and PSD |
+| **Reject / Rejected** | Remove the component from the signal (or restore it) |
+| **PSD `0–60 Hz \| Full`** | Switch the component spectrum between the `0–60 Hz` EEG band and full Nyquist |
 
-Rejected components are tinted; the selected one is ringed.
+Rejected components are tinted; the selected one is highlighted with an accent frame.
 
 **Rejection is a single undoable edit.** Rejecting a component cleans the signal everywhere
 at once — plot, spectrum, export — and undo restores it.
