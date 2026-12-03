@@ -40,9 +40,13 @@ pub fn draw(
     let rect = ui.available_rect_before_wrap();
     let painter = ui.painter_at(rect);
 
-    let avail = rect.shrink2(egui::vec2(12.0, 16.0));
-    let r = (avail.width().min(avail.height()) * 0.5) * 0.9;
-    let center = egui::pos2(avail.center().x - 14.0, avail.center().y);
+    let avail = rect.shrink2(egui::vec2(14.0, 18.0));
+    // Reserve clean horizontal space on the right for the colour bar + labels so
+    // the right ear and temporal electrodes (T8 / T10) never collide with it.
+    const BAR_RESERVE: f32 = 64.0;
+    let disc_w = (avail.width() - BAR_RESERVE).max(40.0);
+    let r = (disc_w.min(avail.height()) * 0.5) * 0.84;
+    let center = egui::pos2(avail.left() + disc_w * 0.5, avail.center().y);
     let to_screen = |p: [f32; 2]| egui::pos2(center.x + p[0] * r, center.y - p[1] * r);
 
     if markers.is_empty() {
@@ -101,8 +105,8 @@ pub fn draw(
 
     // ── Colour bar (right edge) with domain labels.
     let bar = egui::Rect::from_min_max(
-        egui::pos2(avail.right() - 10.0, center.y - r),
-        egui::pos2(avail.right(),        center.y + r));
+        egui::pos2(avail.right() - 12.0, center.y - r),
+        egui::pos2(avail.right() - 2.0,  center.y + r));
     let steps = 32;
     let h = bar.height();
     for i in 0..steps {
@@ -116,10 +120,10 @@ pub fn draw(
     }
     painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::text_faint()));
     let num = theme::num_font(theme::text::MICRO);
-    painter.text(egui::pos2(bar.left() - 3.0, bar.top()), egui::Align2::RIGHT_TOP,
+    painter.text(egui::pos2(bar.left() - 5.0, bar.top()), egui::Align2::RIGHT_TOP,
         format!("{dom_hi:.0}"), num.clone(), theme::text_muted());
-    painter.text(egui::pos2(bar.left() - 3.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,
-        format!("{dom_lo:.0}{unit}"), num, theme::text_muted());
+    painter.text(egui::pos2(bar.left() - 5.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,
+        format!("{dom_lo:.0} {unit}"), num, theme::text_muted());
 
     if n_unplaced > 0 {
         painter.text(egui::pos2(avail.left(), avail.bottom()), egui::Align2::LEFT_BOTTOM,

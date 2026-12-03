@@ -997,37 +997,32 @@ impl App {
         if cmd.save_session {
             self.do_export_session();
         }
-        // Explicitly toggling any section from the toolbar reveals the tools
-        // panel if it was hidden by its ✕.
-        if cmd.toggle_info || cmd.toggle_annotations || cmd.toggle_crops
-            || cmd.toggle_filters || cmd.toggle_montage || cmd.toggle_badchannels
-            || cmd.toggle_preprocess
-        {
-            self.tools_panel_collapsed = false;
-        }
+        // Explicitly toggling any right-panel tool reveals the tools panel,
+        // promotes the newly opened tool to the top, and collapses all others.
+        use crate::ui::tools_panel::ToolId;
         if cmd.toggle_info {
-            self.show_info = !self.show_info;
+            self.toggle_right_tool(ToolId::Info);
         }
         if cmd.open_channel_types {
             self.show_channel_types = !self.show_channel_types;
         }
         if cmd.toggle_annotations {
-            self.show_annotations = !self.show_annotations;
+            self.toggle_right_tool(ToolId::Annotations);
         }
         if cmd.toggle_crops {
-            self.show_crops = !self.show_crops;
+            self.toggle_right_tool(ToolId::Crops);
         }
         if cmd.toggle_filters {
-            self.show_filters = !self.show_filters;
+            self.toggle_right_tool(ToolId::Filters);
         }
         if cmd.toggle_montage {
-            self.show_montage = !self.show_montage;
+            self.toggle_right_tool(ToolId::Montage);
         }
         if cmd.toggle_badchannels {
-            self.show_badchannels = !self.show_badchannels;
+            self.toggle_right_tool(ToolId::BadChannels);
         }
         if cmd.toggle_preprocess {
-            self.show_preprocess = !self.show_preprocess;
+            self.toggle_right_tool(ToolId::Preprocess);
         }
         // The scalp / µV analyses need a scalp-EEG channel; the toolbar disables the
         // menu items without one, and this guard makes the invariant hold for any other
@@ -1121,7 +1116,33 @@ impl App {
                 d.redo();
             }
         }
+    }
 
+    /// Open or focus a section in the right tools panel: promotes it to the top,
+    /// expands it to full height, and collapses every other section.  Clicking an
+    /// already-active top section closes it.
+    fn toggle_right_tool(&mut self, id: crate::ui::tools_panel::ToolId) {
+        use crate::ui::tools_panel::ToolId;
+        let flag = match id {
+            ToolId::Info        => &mut self.show_info,
+            ToolId::Asr         => &mut self.show_asr,
+            ToolId::BadChannels => &mut self.show_badchannels,
+            ToolId::Montage     => &mut self.show_montage,
+            ToolId::Filters     => &mut self.show_filters,
+            ToolId::Preprocess  => &mut self.show_preprocess,
+            ToolId::Crops       => &mut self.show_crops,
+            ToolId::Annotations => &mut self.show_annotations,
+        };
+        if self.tools_panel_collapsed {
+            self.tools_panel_collapsed = false;
+            *flag = true;
+            self.tool_sections.promote_and_focus(id);
+        } else if *flag && self.tool_sections.is_open(id) {
+            *flag = false;
+        } else {
+            *flag = true;
+            self.tool_sections.promote_and_focus(id);
+        }
     }
 
     // ── Left inspector panel ──────────────────────────────────────────────────
@@ -1197,7 +1218,7 @@ impl App {
             crate::io::Normalize::ZScore => pp.push("z-scored".to_string()),
         }
         let preprocess = ProcessingRow {
-            tool: ProcessingTool::Preprocess, icon: icon::SLIDERS, name: "Preprocess",
+            tool: ProcessingTool::Preprocess, icon: icon::SLIDERS, name: "Export prep",
             active: !pp.is_empty(),
             summary: if pp.is_empty() { "Off".into() } else { pp.join(" · ") },
         };
@@ -1211,7 +1232,8 @@ impl App {
                      else { format!("{n_crop} region{}", if n_crop == 1 { "" } else { "s" }) },
         };
 
-        vec![filters, montage, badchans, asr, preprocess, crops]
+        // True DSP execution order: raw → ASR → Bad channels → Montage → Filters → Export prep → Crops.
+        vec![asr, badchans, montage, filters, preprocess, crops]
     }
 
     fn show_inspector(&mut self, ctx: &egui::Context) {
@@ -1255,16 +1277,51 @@ impl App {
             .unwrap_or_default();
 
         // Owned file rows so no `self` borrow is held during `show`.
-        let file_rows: Vec<(String, &'static str, bool, bool, bool)> = self
+        let file_rows: Vec<(String, &'static str, String, bool, bool, bool)> = self
             .documents
             .iter()
             .map(|d| {
+                let meta = match &d.source {
+                    Some(src) => {
+                        let n_ch = src.channel_names().len();
+                        let fs = src.sfreq();
+                        let fs_str = if (fs - fs.round()).abs() < 0.05 {
+                            format!("{:.0} Hz", fs.round())
+                        } else {
+                            format!("{fs:.1} Hz")
+                        };
+                        let dur = src.duration_s();
+                        let dur_str = if d.is_live() {
+                            "Live".to_string()
+                        } else if dur >= 3600.0 {
+                            let h = (dur / 3600.0).floor() as u64;
+                            let m = ((dur % 3600.0) / 60.0).floor() as u64;
+                            let s = (dur % 60.0).floor() as u64;
+                            format!("{h}:{m:02}:{s:02}")
+                        } else if dur >= 60.0 {
+                            let m = (dur / 60.0).floor() as u64;
+                            let s = (dur % 60.0).floor() as u64;
+                            format!("{m}:{s:02}")
+                        } else {
+                            format!("{dur:.1} s")
+                        };
+                        let n_ev = d.edits.annotations.len();
+                        if n_ev > 0 {
+                            let unit = if n_ev == 1 { "event" } else { "events" };
+                            format!("{n_ch} ch · {fs_str} · {dur_str} · {n_ev} {unit}")
+                        } else {
+                            format!("{n_ch} ch · {fs_str} · {dur_str}")
+                        }
+                    }
+                    None => String::new(),
+                };
                 (
                     d.file_name.clone().unwrap_or_else(|| "(unnamed)".into()),
                     // The source's own answer, not the filename's: a stopped live session is
                     // an XDF called whatever the stream was, and an EDF is read by the BDF
                     // reader but is still an EDF.  Empty until the source lands.
                     d.source.as_ref().map_or("", |s| s.format()),
+                    meta,
                     d.loading.is_some(),
                     d.error.is_some(),
                     d.dirty,
@@ -1314,9 +1371,10 @@ impl App {
         let res = {
             let files: Vec<side_panel::FileEntry> = file_rows
                 .iter()
-                .map(|(name, format, loading, failed, dirty)| side_panel::FileEntry {
+                .map(|(name, format, meta, loading, failed, dirty)| side_panel::FileEntry {
                     name,
                     format,
+                    meta,
                     loading: *loading,
                     failed: *failed,
                     dirty: *dirty,
@@ -1353,23 +1411,21 @@ impl App {
         self.ch_edit_focus = false;
 
         // ── Processing ────────────────────────────────────────────────────────
-        // A row click opens (or closes) that feature's editor dialog.
+        // Clicking any row promotes that tool to the top of the right panel,
+        // expands it to full height, and collapses every other section (or
+        // closes it if it was already the active expanded tool).
         if let Some(tool) = res.toggle_processing {
+            use crate::ui::tools_panel::ToolId;
             use side_panel::ProcessingTool as P;
-            // If the panel was hidden by its ✕, any step click just re-opens it
-            // with the previous selection intact (no toggle on the reveal click).
-            if self.tools_panel_collapsed {
-                self.tools_panel_collapsed = false;
-            } else {
-                match tool {
-                    P::Filters     => self.show_filters     = !self.show_filters,
-                    P::Montage     => self.show_montage     = !self.show_montage,
-                    P::BadChannels => self.show_badchannels = !self.show_badchannels,
-                    P::Asr         => self.show_asr         = !self.show_asr,
-                    P::Preprocess  => self.show_preprocess  = !self.show_preprocess,
-                    P::Crops       => self.show_crops       = !self.show_crops,
-                }
-            }
+            let id = match tool {
+                P::Filters     => ToolId::Filters,
+                P::Montage     => ToolId::Montage,
+                P::BadChannels => ToolId::BadChannels,
+                P::Asr         => ToolId::Asr,
+                P::Preprocess  => ToolId::Preprocess,
+                P::Crops       => ToolId::Crops,
+            };
+            self.toggle_right_tool(id);
         }
 
         // ── Datasets ──────────────────────────────────────────────────────────
@@ -1465,82 +1521,268 @@ impl App {
     fn show_plots(&mut self, ctx: &egui::Context) {
         if self.tree.is_empty() {
             let mut want_open = false;
+            let mut want_dataset = false;
             let mut want_lsl = false;
+            let mut want_recent: Option<usize> = None;
+            let recent_snapshot: Vec<std::path::PathBuf> = self.recent.iter().take(5).cloned().collect();
+
             egui::CentralPanel::default().show(ctx, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                let font_size = crate::ui::theme::text::PLACEHOLDER;
-                let font_id = egui::FontId::proportional(font_size);
-                let faint = crate::ui::theme::text_faint();
-                let hover_col = crate::ui::theme::text_primary();
+                use crate::ui::theme;
+                use egui_phosphor::regular as icon;
 
-                let open_text = format!(
-                    "{}  Open a .bdf, .edf, .xdf, or .vhdr file",
-                    egui_phosphor::regular::FOLDER_OPEN,
-                );
-                let sep_text = "|";
-                let lsl_text = format!(
-                    "{}  LSL visualizer",
-                    egui_phosphor::regular::BROADCAST,
-                );
+                let avail = ui.available_rect_before_wrap();
+                let card_w = (avail.width() - 48.0).clamp(320.0, 520.0);
+                // Estimate total block height so it sits calmly centered (slightly above
+                // geometric center for optical balance on tall displays).
+                let recent_h = if recent_snapshot.is_empty() {
+                    0.0
+                } else {
+                    34.0 + recent_snapshot.len() as f32 * 30.0
+                };
+                let block_h = 68.0 + 3.0 * 64.0 + 2.0 * 10.0 + recent_h;
+                let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
+                let left_x = avail.center().x - card_w * 0.5;
 
-                let g_open = ui.painter().layout_no_wrap(open_text, font_id.clone(), egui::Color32::PLACEHOLDER);
-                let g_sep = ui.painter().layout_no_wrap(sep_text.to_string(), font_id.clone(), egui::Color32::PLACEHOLDER);
-                let g_lsl = ui.painter().layout_no_wrap(lsl_text, font_id, egui::Color32::PLACEHOLDER);
-
-                let gap = 16.0_f32;
-                let total_w = g_open.size().x + gap + g_sep.size().x + gap + g_lsl.size().x;
-                let line_h = g_open.size().y.max(g_sep.size().y).max(g_lsl.size().y);
-                let start_x = rect.center().x - total_w * 0.5;
-                let start_y = rect.center().y - line_h * 0.5;
-
-                let open_rect = egui::Rect::from_min_size(
-                    egui::pos2(start_x, start_y),
-                    egui::vec2(g_open.size().x, line_h),
-                );
-                let sep_pos = egui::pos2(
-                    open_rect.right() + gap,
-                    rect.center().y - g_sep.size().y * 0.5,
-                );
-                let lsl_rect = egui::Rect::from_min_size(
-                    egui::pos2(sep_pos.x + g_sep.size().x + gap, start_y),
-                    egui::vec2(g_lsl.size().x, line_h),
+                let content_rect = egui::Rect::from_min_size(
+                    egui::pos2(left_x, top_y),
+                    egui::vec2(card_w, (avail.bottom() - top_y - 16.0).max(200.0)),
                 );
 
-                let open_resp = ui
-                    .interact(open_rect.expand(4.0), ui.id().with("welcome_open"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open a biosignal recording file");
-                let lsl_resp = ui
-                    .interact(lsl_rect.expand(4.0), ui.id().with("welcome_lsl"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Connect and visualize live LSL streams");
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.set_width(card_w);
 
-                let p = ui.painter();
-                p.galley(
-                    egui::pos2(open_rect.left(), rect.center().y - g_open.size().y * 0.5),
-                    g_open,
-                    if open_resp.hovered() { hover_col } else { faint },
-                );
-                p.galley(sep_pos, g_sep, faint.gamma_multiply(0.6));
-                p.galley(
-                    egui::pos2(lsl_rect.left(), rect.center().y - g_lsl.size().y * 0.5),
-                    g_lsl,
-                    if lsl_resp.hovered() { hover_col } else { faint },
-                );
+                    // ── Header ────────────────────────────────────────────────
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = crate::ui::window_icon::brand_mark_texture(ctx, theme::is_dark()) {
+                            ui.image((tex.id(), egui::vec2(28.0, 28.0)));
+                            ui.add_space(4.0);
+                        }
+                        ui.label(
+                            egui::RichText::new("Phasic")
+                                .size(22.0)
+                                .strong()
+                                .color(theme::text_primary()),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Biosignal & EEG viewer and analysis workbench")
+                            .size(13.0)
+                            .color(theme::text_muted()),
+                    );
+                    ui.add_space(18.0);
 
-                if open_resp.clicked() {
-                    want_open = true;
-                }
-                if lsl_resp.clicked() {
-                    want_lsl = true;
-                }
+                    // Helper for a clean, theme-aware clickable action card.
+                    let action_card = |ui: &mut egui::Ui,
+                                       id_salt: &str,
+                                       glyph: &str,
+                                       title: &str,
+                                       subtitle: &str,
+                                       primary: bool|
+                     -> bool {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(card_w, 58.0),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+
+                        let fill = if hovered {
+                            theme::control_hover()
+                        } else {
+                            theme::panel()
+                        };
+                        let stroke_col = if hovered {
+                            theme::accent()
+                        } else if primary {
+                            theme::border_strong()
+                        } else {
+                            theme::border()
+                        };
+
+                        let p = ui.painter();
+                        p.rect(
+                            rect,
+                            6.0,
+                            fill,
+                            egui::Stroke::new(1.0, stroke_col),
+                        );
+
+                        // Left icon badge
+                        let badge_rect = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 28.0, rect.center().y),
+                            egui::vec2(34.0, 34.0),
+                        );
+                        let (badge_fill, icon_col) = if primary {
+                            (theme::accent(), theme::on_accent())
+                        } else {
+                            (theme::accent_weak(), theme::accent())
+                        };
+                        p.rect_filled(badge_rect, 5.0, badge_fill);
+                        p.text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            egui::FontId::proportional(17.0),
+                            icon_col,
+                        );
+
+                        // Title + subtitle
+                        let text_x = badge_rect.right() + 14.0;
+                        p.text(
+                            egui::pos2(text_x, rect.center().y - 9.0),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            egui::FontId::proportional(13.5),
+                            theme::text_primary(),
+                        );
+                        p.text(
+                            egui::pos2(text_x, rect.center().y + 10.0),
+                            egui::Align2::LEFT_CENTER,
+                            subtitle,
+                            egui::FontId::proportional(11.5),
+                            theme::text_muted(),
+                        );
+
+                        // Subtle right chevron on hover
+                        if hovered {
+                            p.text(
+                                egui::pos2(rect.right() - 16.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                icon::CARET_RIGHT,
+                                egui::FontId::proportional(13.0),
+                                theme::accent(),
+                            );
+                        }
+
+                        let _ = id_salt;
+                        resp.clicked()
+                    };
+
+                    if action_card(
+                        ui,
+                        "welcome_open",
+                        icon::FOLDER_OPEN,
+                        "Open Recording…",
+                        "EDF, BDF, XDF, or BrainVision (.vhdr) — or drag & drop a file anywhere",
+                        true,
+                    ) {
+                        want_open = true;
+                    }
+                    ui.add_space(10.0);
+
+                    if action_card(
+                        ui,
+                        "welcome_bids",
+                        icon::FOLDERS,
+                        "Open BIDS Dataset…",
+                        "Browse subjects, sessions, and runs from a BIDS folder",
+                        false,
+                    ) {
+                        want_dataset = true;
+                    }
+                    ui.add_space(10.0);
+
+                    if action_card(
+                        ui,
+                        "welcome_lsl",
+                        icon::BROADCAST,
+                        "Connect Live Stream (LSL)",
+                        "Stream and record real-time EEG or biosignals via Lab Streaming Layer",
+                        false,
+                    ) {
+                        want_lsl = true;
+                    }
+
+                    // ── Recent files (shown when history exists) ──────────────
+                    if !recent_snapshot.is_empty() {
+                        ui.add_space(20.0);
+                        ui.label(
+                            egui::RichText::new("RECENT")
+                                .size(theme::text::SMALL)
+                                .color(theme::text_faint()),
+                        );
+                        ui.add_space(4.0);
+
+                        for (idx, path) in recent_snapshot.iter().enumerate() {
+                            let (row_rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(card_w, 28.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(path.display().to_string());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    4.0,
+                                    theme::panel(),
+                                );
+                            }
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("?");
+                            let parent = path
+                                .parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            let p = ui.painter();
+                            let left_galley = p.layout_no_wrap(
+                                format!("{}  {fname}", icon::FILE),
+                                egui::FontId::proportional(12.5),
+                                if resp.hovered() {
+                                    theme::accent()
+                                } else {
+                                    theme::text_primary()
+                                },
+                            );
+                            let left_w = left_galley.size().x;
+                            p.galley(
+                                egui::pos2(
+                                    row_rect.left() + 8.0,
+                                    row_rect.center().y - left_galley.size().y * 0.5,
+                                ),
+                                left_galley,
+                                theme::text_primary(),
+                            );
+                            // Right-aligned parent path clipped cleanly so it never collides.
+                            let max_parent_w = (card_w - left_w - 32.0).max(0.0);
+                            if !parent.is_empty() && max_parent_w > 40.0 {
+                                let clip = egui::Rect::from_min_max(
+                                    egui::pos2(row_rect.right() - max_parent_w - 8.0, row_rect.top()),
+                                    egui::pos2(row_rect.right() - 8.0, row_rect.bottom()),
+                                );
+                                p.with_clip_rect(clip).text(
+                                    egui::pos2(row_rect.right() - 8.0, row_rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    parent,
+                                    egui::FontId::proportional(theme::text::SMALL),
+                                    theme::text_faint(),
+                                );
+                            }
+                            if resp.clicked() {
+                                want_recent = Some(idx);
+                            }
+                        }
+                    }
+                });
             });
+
             if want_open {
                 self.open_file();
+            }
+            if want_dataset {
+                self.open_dataset_dialog();
             }
             if want_lsl {
                 self.show_lsl = true;
                 self.resolve_lsl();
+            }
+            if let Some(idx) = want_recent {
+                if let Some(path) = self.recent.get(idx).cloned() {
+                    self.open_paths(vec![path]);
+                }
             }
             return;
         }

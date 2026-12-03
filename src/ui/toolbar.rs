@@ -78,7 +78,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
                     cmd.open_file = true;
                 }
-                if ui.button(icon::FOLDERS)
+                if ui.button(format!("{}  BIDS", icon::FOLDERS))
                     .on_hover_text("Open a BIDS dataset folder")
                     .clicked()
                 {
@@ -101,20 +101,22 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
 
                 // Stream group: connect a live LSL stream or live-replay the focused file.
                 ui.separator();
-                if ui.button(icon::BROADCAST)
+                if ui.button(format!("{}  LSL", icon::BROADCAST))
                     .on_hover_text("Connect a live LSL stream")
                     .clicked()
                 {
                     cmd.open_lsl = true;
                 }
-                let replay_btn = ui.add_enabled(s.can_replay, egui::Button::new(icon::PLAY));
-                let replay_resp = if s.can_replay {
-                    replay_btn.on_hover_text("Live Replay focused recording (streams raw samples causally into BCI mode)")
-                } else {
-                    replay_btn.on_disabled_hover_text("Open a finite recording to start a Live Replay stream")
-                };
-                if replay_resp.clicked() {
-                    cmd.start_replay = true;
+                if s.has_file {
+                    let replay_btn = ui.add_enabled(s.can_replay, egui::Button::new(icon::PLAY));
+                    let replay_resp = if s.can_replay {
+                        replay_btn.on_hover_text("Live Replay focused recording (streams raw samples causally into BCI mode)")
+                    } else {
+                        replay_btn.on_disabled_hover_text("Open a finite recording to start a Live Replay stream")
+                    };
+                    if replay_resp.clicked() {
+                        cmd.start_replay = true;
+                    }
                 }
 
                 // View group: inspect the focused file.

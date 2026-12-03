@@ -82,7 +82,7 @@ impl<'a> Chart<'a> {
             .allow_drag(true)
             .allow_scroll(true);
         if !self.y_label.is_empty() {
-            plot = plot.y_axis_label(self.y_label);
+            plot = plot.y_axis_label(self.y_label).y_axis_min_width(52.0);
         }
         if let Some(interactive) = self.legend {
             let mut legend = Legend::default().position(Corner::RightTop).background_alpha(0.5);

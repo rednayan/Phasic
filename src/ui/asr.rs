@@ -181,23 +181,35 @@ pub fn body(ui: &mut egui::Ui, view: AsrView, bufs: AsrBuffers<'_>) -> AsrResult
         // ── Overlay state + legend ─────────────────────────────────────────────────
         // The header LED already carries Off/On/Busy; only surface the states it
         // can't distinguish — a cleaned buffer being served vs. still computing.
+        let paint_dot = |ui: &mut egui::Ui, col: egui::Color32| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 3.5, col);
+        };
+        let paint_swatch = |ui: &mut egui::Ui, col: egui::Color32| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
+            let cy = rect.center().y;
+            ui.painter().line_segment(
+                [egui::pos2(rect.left() + 1.0, cy), egui::pos2(rect.right() - 1.0, cy)],
+                egui::Stroke::new(2.5, col),
+            );
+        };
         if view.enabled && view.computing {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::warn(), "●");
+                paint_dot(ui, theme::warn());
                 ui.muted_label("Computing ASR…");
             });
         } else if view.enabled && view.active {
             ui.horizontal(|ui| {
-                ui.colored_label(theme::accent(), "●");
+                paint_dot(ui, theme::accent());
                 ui.muted_label("Cleaned — overlay active");
             });
         }
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| {
-            ui.colored_label(theme::ghost(), "▬");
+            paint_swatch(ui, theme::ghost());
             ui.muted_label("original");
             ui.add_space(theme::space::SM);
-            ui.colored_label(theme::asr_clean(), "▬");
+            paint_swatch(ui, theme::asr_clean());
             ui.muted_label("ASR-cleaned");
         });
     });

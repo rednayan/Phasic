@@ -13,7 +13,7 @@ pub mod spectrum;
 pub mod superlet;
 pub mod zapline;
 
-pub use filter::{eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterSpec, FilterState, EEG_PRESET_BAND};
+pub use filter::{band_preset, band_preset_mains, eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterSpec, FilterState, EEG_PRESET_BAND};
 pub use multitaper::{
     multitaper, multitaper_segmented, DpssTapers, MultitaperScratch, MultitaperWeighting,
     DEFAULT_NW, DEFAULT_SPECTRO_NW,

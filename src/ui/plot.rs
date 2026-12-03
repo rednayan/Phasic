@@ -664,6 +664,18 @@ fn draw_plot(
         mt += minor;
     }
 
+    // Unit label at the far right — measured first so nearby ticks skip cleanly
+    // rather than colliding with `"s"` or clipping past the right edge.
+    let unit_galley = painter.layout_no_wrap(
+        "s".to_string(),
+        theme::num_font(theme::text::UNIT),
+        theme::unit_label(),
+    );
+    let unit_w = unit_galley.size().x;
+    let tick_left_min = axis_rect.left() + 3.0;
+    let tick_right_max = axis_rect.right() - unit_w - 12.0;
+    let tick_font = theme::num_font(theme::text::TICK);
+
     let mut tick = (x0 / interval).ceil() * interval;
     while tick <= x1 {
         let px = to_px_x(tick);
@@ -681,21 +693,31 @@ fn draw_plot(
             ],
             egui::Stroke::new(1.0, theme::tick()),
         );
-        painter.text(
-            egui::pos2(px, axis_rect.center().y + 1.0),
-            egui::Align2::CENTER_CENTER,
+        let galley = painter.layout_no_wrap(
             axis_label(true_time(tick)),
-            theme::num_font(theme::text::TICK),
+            tick_font.clone(),
             theme::tick_label(),
         );
+        let lw = galley.size().x;
+        let lh = galley.size().y;
+        // Keep the leftmost tick cleanly inside the axis (never sliced in half at
+        // `plot_rect.left()`), and skip any tick that would collide with `"s"`.
+        let draw_left = (px - lw * 0.5).max(tick_left_min);
+        if draw_left + lw <= tick_right_max {
+            painter.galley(
+                egui::pos2(draw_left, axis_rect.center().y + 1.0 - lh * 0.5),
+                galley,
+                theme::tick_label(),
+            );
+        }
         tick += interval;
     }
-    // Unit label at the far right — the axis is always in seconds.
-    painter.text(
-        egui::pos2(axis_rect.right() - 4.0, axis_rect.center().y + 1.0),
-        egui::Align2::RIGHT_CENTER,
-        "s",
-        theme::num_font(theme::text::UNIT),
+    painter.galley(
+        egui::pos2(
+            axis_rect.right() - 4.0 - unit_w,
+            axis_rect.center().y + 1.0 - unit_galley.size().y * 0.5,
+        ),
+        unit_galley,
         theme::unit_label(),
     );
 
@@ -980,48 +1002,129 @@ fn draw_plot(
         }
     }
 
-    // Annotation markers — vertical line (or shaded span), collision-skipped
-    // labels (the selected one always shows).
+    // Annotation markers — class-colored top header ribbons for duration spans
+    // (keeping the trace canvas clean in both Light and Dark themes) and crisp
+    // onset vertical lines.  Distinct labels get stable categorical colors across
+    // pan/zoom; selecting an annotation highlights its full span.
     let ann_font = egui::FontId::proportional(theme::text::ANNOTATION);
     let (top, bot) = (plot_rect.top(), plot_rect.bottom());
+    let (pl, pr) = (plot_rect.left(), plot_rect.right());
+    let mut ann_labels: Vec<&str> = s
+        .annotations
+        .iter()
+        .map(|m| m.text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    ann_labels.sort_unstable();
+    ann_labels.dedup();
+    let label_color = |text: &str| -> egui::Color32 {
+        if text.is_empty() {
+            theme::annotation()
+        } else {
+            let idx = ann_labels.binary_search(&text).unwrap_or(0);
+            theme::categorical(idx)
+        }
+    };
+
+    const RIBBON_H: f32 = 18.0;
     let mut last_label_right = f32::NEG_INFINITY;
     for m in s.annotations {
         let end_s = m.onset_s + m.duration_s;
         if end_s < x0 || m.onset_s > x1 {
             continue;
         }
+        let col = label_color(m.text);
+        let [cr, cg, cb, _] = col.to_array();
         let px = to_px_x(m.onset_s);
         let width = if m.selected { 2.0 } else { 1.0 };
 
         if m.duration_s > 0.0 {
+            let x_a = px.clamp(pl, pr);
+            let x_b = to_px_x(end_s).clamp(pl, pr);
+            if x_b > x_a {
+                // Selected spans tint the full body softly; unselected spans stay
+                // clean in the trace area and live in the top header ribbon.
+                if m.selected {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x_a, top + RIBBON_H), egui::pos2(x_b, bot)),
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(cr, cg, cb, 26),
+                    );
+                }
+                let ribbon_rect = egui::Rect::from_min_max(
+                    egui::pos2(x_a, top),
+                    egui::pos2(x_b, top + RIBBON_H),
+                );
+                let ribbon_fill = egui::Color32::from_rgba_unmultiplied(
+                    cr, cg, cb, if m.selected { 72 } else { 36 },
+                );
+                painter.rect_filled(ribbon_rect, 0.0, ribbon_fill);
+                // Crisp top accent stripe makes contiguous spans read as clear blocks.
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x_a, top), egui::pos2(x_b, top + 2.5)),
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(
+                        cr, cg, cb, if m.selected { 255 } else { 215 },
+                    ),
+                );
+            }
+            // Subtle end divider (only when inside view).
             let end_px = to_px_x(end_s);
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(px, top), egui::pos2(end_px, bot)),
-                0.0,
-                theme::annotation_fill(),
-            );
+            if end_px >= pl && end_px <= pr {
+                painter.line_segment(
+                    [egui::pos2(end_px, top), egui::pos2(end_px, bot)],
+                    egui::Stroke::new(
+                        if m.selected { 1.5 } else { 0.75 },
+                        egui::Color32::from_rgba_unmultiplied(
+                            cr, cg, cb, if m.selected { 190 } else { 75 },
+                        ),
+                    ),
+                );
+            }
+        }
+
+        // Onset line (only when inside view).
+        if px >= pl && px <= pr {
             painter.line_segment(
-                [egui::pos2(end_px, top), egui::pos2(end_px, bot)],
-                egui::Stroke::new(width, theme::annotation()),
+                [egui::pos2(px, top), egui::pos2(px, bot)],
+                egui::Stroke::new(
+                    width,
+                    egui::Color32::from_rgba_unmultiplied(
+                        cr, cg, cb, if m.selected { 245 } else { 155 },
+                    ),
+                ),
             );
         }
-        painter.line_segment(
-            [egui::pos2(px, top), egui::pos2(px, bot)],
-            egui::Stroke::new(width, theme::annotation()),
-        );
 
         if m.text.is_empty() {
             continue;
         }
-        let label_x = px + 3.0;
+        let anchor_x = if m.duration_s > 0.0 { px.max(pl) } else { px };
+        let label_x = anchor_x + 4.0;
         if !m.selected && label_x <= last_label_right {
             continue;
         }
-        let galley =
-            painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), theme::annotation());
+        let galley = painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), col);
         let lw = galley.size().x;
-        painter.galley(egui::pos2(label_x, top + 2.0), galley, theme::annotation());
-        last_label_right = label_x + lw + 4.0;
+        let lh = galley.size().y;
+        if m.duration_s > 0.0 {
+            let x_b = to_px_x(end_s).clamp(pl, pr);
+            if x_b - anchor_x >= 16.0 {
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(anchor_x, top),
+                    egui::pos2(x_b - 2.0, top + RIBBON_H),
+                );
+                painter.with_clip_rect(clip).galley(
+                    egui::pos2(label_x, top + 2.5 + (RIBBON_H - 2.5 - lh) * 0.5),
+                    galley,
+                    col,
+                );
+                last_label_right = (label_x + lw + 4.0).min(x_b);
+            }
+        } else {
+            painter.galley(egui::pos2(label_x, top + 3.0), galley, col);
+            last_label_right = label_x + lw + 4.0;
+        }
     }
 
     // Crop: dim everything outside the kept regions and mark each region's edges.

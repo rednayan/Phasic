@@ -84,22 +84,26 @@ pub fn body(ui: &mut egui::Ui, view: MontageView<'_>, bufs: MontageBuffers<'_>) 
         };
         ui.add_space(theme::space::XS);
         ui.muted_label("Subtract the mean of:");
-        ui.add_space(theme::space::XS);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, name) in view.channel_names.iter().enumerate() {
-                let mut on = current.contains(&i);
-                if ui.checkbox(&mut on, name).changed() {
-                    let mut refs = current.clone();
-                    if on { refs.push(i); } else { refs.retain(|&r| r != i); }
-                    refs.sort_unstable();
-                    res.set = Some(Some(MontageSpec::Reference { refs }));
-                }
-            }
-        });
         if current.is_empty() {
-            ui.add_space(theme::space::XS);
-            ui.muted_label("Pick one or more reference channels (none = unchanged).");
+            ui.faint_label("Pick one or more reference channels (none = unchanged).");
         }
+        ui.add_space(theme::space::XS);
+        let max_h = (ui.available_height() - 4.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("montage_ref_scroll")
+            .auto_shrink([false, false])
+            .max_height(max_h)
+            .show(ui, |ui| {
+                for (i, name) in view.channel_names.iter().enumerate() {
+                    let mut on = current.contains(&i);
+                    if ui.checkbox(&mut on, name).changed() {
+                        let mut refs = current.clone();
+                        if on { refs.push(i); } else { refs.retain(|&r| r != i); }
+                        refs.sort_unstable();
+                        res.set = Some(Some(MontageSpec::Reference { refs }));
+                    }
+                }
+            });
     }
 
     res
@@ -302,7 +306,7 @@ fn find_electrode(names: &[String], label: &str) -> Option<usize> {
         _ => "",
     };
     names.iter().position(|n| {
-        let n = n.trim();
+        let n = n.trim().trim_end_matches('.');
         n.eq_ignore_ascii_case(label) || (!alias.is_empty() && n.eq_ignore_ascii_case(alias))
     })
 }

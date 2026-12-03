@@ -521,10 +521,13 @@ impl App {
         if let Some(i) = res.toggle {
             doc.commit(|e| e.toggle_filter(i));
         }
-        // EEG preset on (replace the chain with it) / off (clear the chain).
+        // Paradigm filter preset on (replace the chain with it) / off (clear the chain).
         if let Some(p) = res.preset {
             let sfreq = doc.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
-            let specs = match p { Some(m) if sfreq > 0.0 => crate::dsp::eeg_preset(m, sfreq), _ => Vec::new() };
+            let specs = match p {
+                Some((band, m)) if sfreq > 0.0 => crate::dsp::band_preset(band, m, sfreq),
+                _ => Vec::new(),
+            };
             doc.commit(|e| e.set_filters(specs));
             new_sel = Some(None);
         }

@@ -10,9 +10,36 @@ use crate::data::PlotCache;
 use super::theme::{self, StageStatus};
 use super::{annotations, asr, badchannels, crop, filters, info, montage, preprocess, FileInfo};
 
-/// Per-section expanded/collapsed (fold) state, owned by the app.  Independent of
-/// whether a section is *present* (that is the toolbar's `show_*` flags).
-#[derive(Clone, Copy)]
+/// Identifies one section inside the right tools panel for MRU ordering and
+/// single-active-section focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolId {
+    Info,
+    Asr,
+    BadChannels,
+    Montage,
+    Filters,
+    Preprocess,
+    Crops,
+    Annotations,
+}
+
+impl ToolId {
+    const ALL: [ToolId; 8] = [
+        ToolId::Info,
+        ToolId::Asr,
+        ToolId::BadChannels,
+        ToolId::Montage,
+        ToolId::Filters,
+        ToolId::Preprocess,
+        ToolId::Crops,
+        ToolId::Annotations,
+    ];
+}
+
+/// Per-section expanded/collapsed (fold) state and MRU display order, owned by
+/// the app.  Independent of whether a section is *present* (`show_*` flags).
+#[derive(Clone)]
 pub struct ToolSections {
     pub info:        bool,
     pub crops:       bool,
@@ -22,11 +49,61 @@ pub struct ToolSections {
     pub asr:         bool,
     pub preprocess:  bool,
     pub annotations: bool,
+    /// Most-recently-opened section first (`order[0]` renders at the top).
+    pub order:       Vec<ToolId>,
 }
 
 impl Default for ToolSections {
     fn default() -> Self {
-        Self { info: true, crops: true, filters: true, montage: true, badchannels: true, asr: true, preprocess: true, annotations: true }
+        Self {
+            info:        true,
+            crops:       true,
+            filters:     true,
+            montage:     true,
+            badchannels: true,
+            asr:         true,
+            preprocess:  true,
+            annotations: true,
+            order:       ToolId::ALL.to_vec(),
+        }
+    }
+}
+
+impl ToolSections {
+    pub fn is_open(&self, id: ToolId) -> bool {
+        match id {
+            ToolId::Info        => self.info,
+            ToolId::Crops       => self.crops,
+            ToolId::Filters     => self.filters,
+            ToolId::Montage     => self.montage,
+            ToolId::BadChannels => self.badchannels,
+            ToolId::Asr         => self.asr,
+            ToolId::Preprocess  => self.preprocess,
+            ToolId::Annotations => self.annotations,
+        }
+    }
+
+    pub fn set_open(&mut self, id: ToolId, open: bool) {
+        match id {
+            ToolId::Info        => self.info        = open,
+            ToolId::Crops       => self.crops       = open,
+            ToolId::Filters     => self.filters     = open,
+            ToolId::Montage     => self.montage     = open,
+            ToolId::BadChannels => self.badchannels = open,
+            ToolId::Asr         => self.asr         = open,
+            ToolId::Preprocess  => self.preprocess  = open,
+            ToolId::Annotations => self.annotations = open,
+        }
+    }
+
+    /// Move `id` to the top of the right panel, expand it, and collapse every
+    /// other section so the newly focused tool gets full height immediately.
+    pub fn promote_and_focus(&mut self, id: ToolId) {
+        self.order.retain(|&x| x != id);
+        self.order.insert(0, id);
+        for other in ToolId::ALL {
+            self.set_open(other, other == id);
+        }
     }
 }
 
@@ -94,7 +171,9 @@ pub struct PanelResult {
 const HEADER_H:  f32 = 24.0;
 const ROW_H:     f32 = 24.0;
 /// Default height of an expanded, non-last section before the user resizes it.
-const DEFAULT_H: f32 = 240.0;
+/// Sized to fit full tool drawers like ASR Cleaning (with calibration box + legend)
+/// without clipping.
+const DEFAULT_H: f32 = 360.0;
 
 /// Render the right tools panel.  The caller must only call this when at least
 /// one section is present (`show_*`), otherwise an empty panel is reserved.
@@ -105,18 +184,55 @@ pub fn show(
     bufs:  Buffers<'_>,
 ) -> PanelResult {
     let mut res = PanelResult::default();
+    let mut montage_view = Some(input.montage);
+    let mut badchannels_view = Some(input.badchannels);
+    let mut asr_view = Some(input.asr);
+    let mut preprocess_view = Some(input.preprocess);
+    let mut zapline_view = Some(input.zapline);
+    let montage_on = montage_view.as_ref().is_some_and(|m| m.spec.is_some());
+    let bad_status = match badchannels_view.as_ref() {
+        Some(b) if b.metrics.is_none() => StageStatus::Busy,
+        Some(b) if !b.bad.is_empty()   => StageStatus::On,
+        _                              => StageStatus::Off,
+    };
+    let asr_status = match asr_view.as_ref() {
+        Some(a) if a.computing => StageStatus::Busy,
+        Some(a) if a.enabled   => StageStatus::On,
+        _                      => StageStatus::Off,
+    };
+    let filt_status = match zapline_view.as_ref() {
+        Some(z) if z.enabled && z.computing => StageStatus::Busy,
+        Some(z) if z.enabled || input.filter_rows.iter().any(|r| r.enabled) => StageStatus::On,
+        _ => StageStatus::Off,
+    };
+    let prep_status = match preprocess_view.as_ref() {
+        Some(p) if p.resample_hz.is_some() || p.normalize.is_on() => StageStatus::On,
+        _ => StageStatus::Off,
+    };
 
-    // Each present section is a height-resizable `TopBottomPanel`, except the
-    // last one, which fills the remainder as a `CentralPanel` (so the dividers
-    // sit between sections — exactly like the left inspector).  Order is fixed:
-    // info, crops, annotations; `last_*` marks the final present section.
-    let last_info  = input.show_info && !input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_crops = input.show_crops && !input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_filt  = input.show_filters && !input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_mont  = input.show_montage && !input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_bad   = input.show_badchannels && !input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_asr   = input.show_asr && !input.show_preprocess && !input.show_annotations;
-    let last_prep  = input.show_preprocess && !input.show_annotations;
+    let is_shown = |id: ToolId| match id {
+        ToolId::Info        => input.show_info,
+        ToolId::Asr         => input.show_asr,
+        ToolId::BadChannels => input.show_badchannels,
+        ToolId::Montage     => input.show_montage,
+        ToolId::Filters     => input.show_filters,
+        ToolId::Preprocess  => input.show_preprocess,
+        ToolId::Crops       => input.show_crops,
+        ToolId::Annotations => input.show_annotations,
+    };
+
+    // Build visible sections in MRU order (most recently opened at index 0),
+    // appending any shown tool missing from `secs.order` defensively.
+    let mut visible: Vec<ToolId> = secs.order.iter().copied().filter(|&id| is_shown(id)).collect();
+    for id in ToolId::ALL {
+        if is_shown(id) && !visible.contains(&id) {
+            visible.push(id);
+        }
+    }
+
+    // Track which section header (if any) was clicked this frame; applied after
+    // rendering so panel heights stay consistent within the frame.
+    let mut clicked_header: Option<ToolId> = None;
 
     egui::SidePanel::right("tools_panel")
         .resizable(true)
@@ -124,19 +240,11 @@ pub fn show(
         .min_width(260.0)
         .max_width(560.0)
         .show(ctx, |ui| {
-            // Force the content to span the full panel width.  egui stores the
-            // *content* rect as the panel's new width each frame; with stacked
-            // sections the content can fall short of the dragged width, so the
-            // panel would snap back on the next frame.  Pinning min-width to the
-            // panel rect makes the stored width equal the dragged width.
             ui.set_min_width(ui.max_rect().width());
-            // egui paints the panel frame only out to the content width, so any
-            // surplus would show the (black) window backdrop.  Paint the whole
-            // panel rect first; sections draw on top.
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::panel());
+
             // Close bar: a trailing ✕ that hides the whole panel without
-            // touching which sections are selected (mirrors the left panel's
-            // close affordance).  Sits above the stacked sections.
+            // touching which sections are selected.
             egui::TopBottomPanel::top("ts_closebar")
                 .exact_height(HEADER_H)
                 .frame(egui::Frame::none())
@@ -150,121 +258,206 @@ pub fn show(
                         }
                     });
                 });
-            if input.show_info {
-                let toggled = section(ui, "ts_info", icon::INFO, "FILE INFO", secs.info, last_info, None, |ui| {
-                    info::body(ui, input.info, input.info_cache);
+
+            // Place the last expanded section in `CentralPanel` so the active
+            // tool at the top ALWAYS opens to its full height immediately with
+            // zero clipping or manual resizing.  Collapsed sections after it
+            // dock cleanly as 24 px clickable headers at the bottom.
+            let active_idx = visible.iter().rposition(|&id| secs.is_open(id));
+
+            let mut render_one = |ui: &mut egui::Ui, id: ToolId, slot: SectionSlot| {
+                let open = secs.is_open(id);
+                let (sid, glyph, title, status) = match id {
+                    ToolId::Info        => ("ts_info", icon::INFO, "FILE INFO", None),
+                    ToolId::Asr         => ("ts_asr", icon::BROOM, "ASR CLEANING", Some(asr_status)),
+                    ToolId::BadChannels => ("ts_badchannels", icon::WRENCH, "BAD CHANNELS", Some(bad_status)),
+                    ToolId::Montage     => ("ts_montage", icon::ARROWS_MERGE, "MONTAGE", Some(if montage_on { StageStatus::On } else { StageStatus::Off })),
+                    ToolId::Filters     => ("ts_filters", icon::WAVE_SINE, "FILTERS", Some(filt_status)),
+                    ToolId::Preprocess  => ("ts_preprocess", icon::SLIDERS, "EXPORT PREP", Some(prep_status)),
+                    ToolId::Crops       => ("ts_crops", icon::CROP, "CROP REGIONS", None),
+                    ToolId::Annotations => ("ts_ann", icon::TAG, "ANNOTATIONS", None),
+                };
+
+                let toggled = section(ui, sid, glyph, title, open, slot, status, |ui| match id {
+                    ToolId::Info => info::body(ui, input.info, input.info_cache),
+                    ToolId::Asr => {
+                        if let Some(v) = asr_view.take() {
+                            res.asr = asr::body(
+                                ui,
+                                v,
+                                asr::AsrBuffers {
+                                    cutoff: bufs.asr.cutoff,
+                                    calib_len: bufs.asr.calib_len,
+                                    calib_start: bufs.asr.calib_start,
+                                    calib_auto: bufs.asr.calib_auto,
+                                },
+                            );
+                        }
+                    }
+                    ToolId::BadChannels => {
+                        if let Some(v) = badchannels_view.take() {
+                            res.badchannels = badchannels::body(ui, v);
+                        }
+                    }
+                    ToolId::Montage => {
+                        if let Some(v) = montage_view.take() {
+                            res.montage = montage::body(
+                                ui,
+                                v,
+                                montage::MontageBuffers {
+                                    pair_a: bufs.montage.pair_a,
+                                    pair_b: bufs.montage.pair_b,
+                                },
+                            );
+                        }
+                    }
+                    ToolId::Filters => {
+                        if let Some(z) = zapline_view.take() {
+                            res.filter = filters::body(
+                                ui,
+                                input.filter_rows,
+                                input.filter_selected,
+                                input.filter_nyquist,
+                                z,
+                                filters::FilterBuffers {
+                                    cutoff: bufs.filter.cutoff,
+                                    low: bufs.filter.low,
+                                    high: bufs.filter.high,
+                                    freq: bufs.filter.freq,
+                                    q: bufs.filter.q,
+                                    order: bufs.filter.order,
+                                    mains: bufs.filter.mains,
+                                },
+                            );
+                        }
+                    }
+                    ToolId::Preprocess => {
+                        if let Some(v) = preprocess_view.take() {
+                            res.preprocess = preprocess::body(
+                                ui,
+                                v,
+                                preprocess::PreprocessBuffers { rate: bufs.preprocess.rate },
+                            );
+                        }
+                    }
+                    ToolId::Crops => {
+                        res.crop = crop::body(
+                            ui,
+                            input.crop_rows,
+                            input.crop_selected,
+                            input.duration,
+                            input.crop_per_region,
+                            crop::CropBuffers {
+                                name: bufs.crop.name,
+                                start: bufs.crop.start,
+                                end: bufs.crop.end,
+                            },
+                        );
+                    }
+                    ToolId::Annotations => {
+                        res.ann = annotations::body(
+                            ui,
+                            input.ann_rows,
+                            input.ann_selected,
+                            annotations::EditBuffers {
+                                onset: bufs.ann.onset,
+                                label: bufs.ann.label,
+                                duration: bufs.ann.duration,
+                            },
+                        );
+                    }
                 });
-                if toggled { secs.info = !secs.info; }
-            }
-            if input.show_crops {
-                let toggled = section(ui, "ts_crops", icon::CROP, "CROP REGIONS", secs.crops, last_crops, None, |ui| {
-                    res.crop = crop::body(
-                        ui, input.crop_rows, input.crop_selected, input.duration,
-                        input.crop_per_region, bufs.crop,
-                    );
-                });
-                if toggled { secs.crops = !secs.crops; }
-            }
-            if input.show_filters {
-                let st = if input.zapline.enabled && input.zapline.computing { StageStatus::Busy }
-                         else if input.filter_rows.iter().any(|r| r.enabled) || input.zapline.enabled { StageStatus::On }
-                         else { StageStatus::Off };
-                let toggled = section(ui, "ts_filters", icon::WAVE_SINE, "FILTERS", secs.filters, last_filt, Some(st), |ui| {
-                    res.filter = filters::body(
-                        ui, input.filter_rows, input.filter_selected,
-                        input.filter_nyquist, input.zapline, bufs.filter,
-                    );
-                });
-                if toggled { secs.filters = !secs.filters; }
-            }
-            if input.show_montage {
-                let st = if input.montage.spec.is_some() { StageStatus::On } else { StageStatus::Off };
-                let toggled = section(ui, "ts_montage", icon::ARROWS_MERGE, "MONTAGE", secs.montage, last_mont, Some(st), |ui| {
-                    res.montage = montage::body(ui, input.montage, bufs.montage);
-                });
-                if toggled { secs.montage = !secs.montage; }
-            }
-            if input.show_badchannels {
-                let st = if input.badchannels.metrics.is_none() { StageStatus::Busy }
-                         else if !input.badchannels.bad.is_empty() { StageStatus::On }
-                         else { StageStatus::Off };
-                let toggled = section(ui, "ts_badchannels", icon::WRENCH, "BAD CHANNELS", secs.badchannels, last_bad, Some(st), |ui| {
-                    res.badchannels = badchannels::body(ui, input.badchannels);
-                });
-                if toggled { secs.badchannels = !secs.badchannels; }
-            }
-            if input.show_asr {
-                let st = if input.asr.computing { StageStatus::Busy }
-                         else if input.asr.enabled { StageStatus::On }
-                         else { StageStatus::Off };
-                let toggled = section(ui, "ts_asr", icon::BROOM, "ASR CLEANING", secs.asr, last_asr, Some(st), |ui| {
-                    res.asr = asr::body(ui, input.asr, bufs.asr);
-                });
-                if toggled { secs.asr = !secs.asr; }
-            }
-            if input.show_preprocess {
-                let st = if input.preprocess.resample_hz.is_some() || input.preprocess.normalize.is_on() { StageStatus::On } else { StageStatus::Off };
-                let toggled = section(ui, "ts_preprocess", icon::SLIDERS, "PREPROCESS", secs.preprocess, last_prep, Some(st), |ui| {
-                    res.preprocess = preprocess::body(ui, input.preprocess, bufs.preprocess);
-                });
-                if toggled { secs.preprocess = !secs.preprocess; }
-            }
-            if input.show_annotations {
-                // Annotations is always last when present.
-                let toggled = section(ui, "ts_ann", icon::TAG, "ANNOTATIONS", secs.annotations, true, None, |ui| {
-                    res.ann = annotations::body(
-                        ui, input.ann_rows, input.ann_selected, bufs.ann,
-                    );
-                });
-                if toggled { secs.annotations = !secs.annotations; }
+                if toggled {
+                    clicked_header = Some(id);
+                }
+            };
+
+            match active_idx {
+                Some(ai) => {
+                    // 1. Any sections above the active one (top-down).
+                    for &id in &visible[..ai] {
+                        render_one(ui, id, SectionSlot::Top);
+                    }
+                    // 2. Any collapsed sections below the active one (docked
+                    //    cleanly at the bottom in MRU order; egui stacks bottom
+                    //    panels bottom-up so iterate in reverse).
+                    for &id in visible[ai + 1..].iter().rev() {
+                        render_one(ui, id, SectionSlot::Bottom);
+                    }
+                    // 3. The active expanded section fills 100% of remaining space.
+                    render_one(ui, visible[ai], SectionSlot::Center);
+                }
+                None => {
+                    // All sections collapsed: stack their headers neatly at top.
+                    for &id in &visible {
+                        render_one(ui, id, SectionSlot::Top);
+                    }
+                }
             }
         });
+
+    if let Some(id) = clicked_header {
+        if secs.is_open(id) {
+            secs.set_open(id, false);
+        } else {
+            // Opening a collapsed section promotes it to the top and collapses others.
+            secs.promote_and_focus(id);
+        }
+    }
 
     res
 }
 
-/// One foldable, height-resizable section.  Renders as a top `TopBottomPanel`
-/// (draggable bottom divider) unless `is_last`, in which case it fills the
-/// remaining height as a `CentralPanel`.  A collapsed section shrinks to just
-/// its header.  Returns whether the header was clicked (toggle deferred to the
-/// caller so the panel height stays consistent within the frame).
-#[allow(clippy::too_many_arguments)] // a section is genuinely (id, glyph, title, fold, last, status, body)
+#[derive(Clone, Copy)]
+enum SectionSlot {
+    Top,
+    Bottom,
+    Center,
+}
+
+/// One foldable section rendered into a top, bottom, or center slot.
+#[allow(clippy::too_many_arguments)]
 fn section(
-    ui:      &mut egui::Ui,
-    id:      &str,
-    glyph:   &str,
-    title:   &str,
-    open:    bool,
-    is_last: bool,
-    status:  Option<StageStatus>,
-    body:    impl FnOnce(&mut egui::Ui),
+    ui:     &mut egui::Ui,
+    id:     &str,
+    glyph:  &str,
+    title:  &str,
+    open:   bool,
+    slot:   SectionSlot,
+    status: Option<StageStatus>,
+    body:   impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut toggled = false;
     let inner = |ui: &mut egui::Ui| {
         toggled = module_header(ui, glyph, title, open, status);
         if open {
             ui.add_space(theme::space::SM);
-            // The body owns its own scrolling (and any pinned editor), so it is
-            // called directly rather than wrapped in a scroll area here.  It stays
-            // fully interactive even when the stage is Off — that's exactly when
-            // the user reaches for its controls to switch it on; the LED, not a
-            // disabled body, carries the on/off signal.
             body(ui);
         }
     };
 
-    if is_last {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show_inside(ui, inner);
-    } else {
-        let panel = egui::TopBottomPanel::top(egui::Id::new(id));
-        let panel = if open {
-            panel.resizable(true).default_height(DEFAULT_H).min_height(HEADER_H + ROW_H)
-        } else {
-            panel.exact_height(HEADER_H).resizable(false)
-        };
-        panel.frame(egui::Frame::none()).show_inside(ui, inner);
+    match slot {
+        SectionSlot::Center => {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show_inside(ui, inner);
+        }
+        SectionSlot::Top => {
+            let panel = egui::TopBottomPanel::top(egui::Id::new(id));
+            let panel = if open {
+                panel.resizable(true).default_height(DEFAULT_H).min_height(HEADER_H + ROW_H)
+            } else {
+                panel.exact_height(HEADER_H).resizable(false)
+            };
+            panel.frame(egui::Frame::none()).show_inside(ui, inner);
+        }
+        SectionSlot::Bottom => {
+            egui::TopBottomPanel::bottom(egui::Id::new(id))
+                .exact_height(HEADER_H)
+                .resizable(false)
+                .frame(egui::Frame::none())
+                .show_inside(ui, inner);
+        }
     }
 
     toggled

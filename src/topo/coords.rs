@@ -134,7 +134,9 @@ fn normalize(name: &str) -> String {
         s = s[4..].trim_start();
     }
     // A referential label ("Fp1-REF", "C3-A1") keeps only the electrode before '-'.
-    let base = s.split('-').next().unwrap_or(s).trim();
+    // Strip trailing dots used by BCI2000 / PhysioNet EEGMMIDB fixed-width EDF+ headers
+    // ("Fc5.", "Cz..", "Oz..").
+    let base = s.split('-').next().unwrap_or(s).trim().trim_end_matches('.');
     let upper = base.to_ascii_uppercase();
     match upper.as_str() {
         "T3" => "T7".to_string(),
@@ -274,5 +276,14 @@ mod tests {
         let cz_r    = cz.pos2[0].hypot(cz.pos2[1]);
         let front_r = front.pos2[0].hypot(front.pos2[1]);
         assert!(cz_r < front_r, "Cz should sit nearer the disc centre than Fpz");
+    }
+
+    #[test]
+    fn trailing_dots_from_bci2000_edf_resolve() {
+        assert_eq!(canonical("Fc5."), Some("FC5"));
+        assert_eq!(canonical("Cz.."), Some("Cz"));
+        assert_eq!(canonical("Oz.."), Some("Oz"));
+        assert_eq!(canonical("C3.."), Some("C3"));
+        assert!(lookup("Pz..").is_some());
     }
 }

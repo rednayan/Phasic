@@ -11,9 +11,36 @@ use eframe::egui;
 /// not used here; a desktop taskbar/dock downsamples from this 256px raster.
 pub const ICON_SVG: &[u8] = include_bytes!("../../assets/icons/phasic-app-icon.svg");
 
+/// Brand mark SVGs for in-app placement (welcome header, etc.) on light (`Bench`)
+/// and dark (`Console`) grounds.
+pub const MARK_LIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/phasic-mark.svg");
+pub const MARK_DARK_SVG:  &[u8] = include_bytes!("../../assets/icons/phasic-mark-dark.svg");
+
 /// Side length (px) of the rasterised icon.  A multiple of 4 (egui asks for that);
 /// 256 is a good source size for taskbar/dock, which downscale as needed.
 const ICON_PX: u32 = 256;
+
+/// Rasterise an embedded brand mark SVG into an [`egui::TextureHandle`], cached in
+/// `ctx` per ground (`dark: bool`) so it renders once and swaps cleanly on theme toggle.
+pub fn brand_mark_texture(ctx: &egui::Context, dark: bool) -> Option<egui::TextureHandle> {
+    let cache_id = egui::Id::new(("phasic_brand_mark_tex", dark));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(cache_id)) {
+        return Some(tex);
+    }
+    use resvg::{tiny_skia, usvg};
+    let svg = if dark { MARK_DARK_SVG } else { MARK_LIGHT_SVG };
+    let px = 128u32;
+    let tree = usvg::Tree::from_data(svg, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    let size = tree.size();
+    let scale = (px as f32 / size.width()).min(px as f32 / size.height());
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let img = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pixmap.data());
+    let name = if dark { "phasic_mark_dark" } else { "phasic_mark_light" };
+    let tex = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(cache_id, tex.clone()));
+    Some(tex)
+}
 
 /// Rasterise [`ICON_SVG`] into an [`egui::IconData`] for the window/taskbar.
 ///

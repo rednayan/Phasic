@@ -5,7 +5,6 @@
 
 use eframe::egui;
 use egui_phosphor::regular as icon;
-use crate::format::format_time;
 use super::theme::{self, UiExt};
 
 /// One editable marker, as handed to the window for display.
@@ -69,7 +68,36 @@ pub fn body(
             });
     }
 
-    // ── Add row + scrollable marker list, filling the space above ────────────
+    // Build sorted unique event classes (matching `plot.rs`'s categorical color
+    // order so each label's dot matches its top-ribbon color on the plot).
+    let mut class_counts: Vec<(&str, usize)> = Vec::new();
+    for r in rows {
+        if r.text.is_empty() {
+            continue;
+        }
+        if let Some((_, c)) = class_counts.iter_mut().find(|(l, _)| *l == r.text) {
+            *c += 1;
+        } else {
+            class_counts.push((r.text, 1));
+        }
+    }
+    class_counts.sort_by(|a, b| a.0.cmp(b.0));
+
+    let filter_id = ui.id().with("ann_class_filter");
+    let mut class_filter: Option<String> = ui.ctx().data(|d| d.get_temp::<Option<String>>(filter_id)).flatten();
+    if let Some(ref flt) = class_filter {
+        if !class_counts.iter().any(|(l, _)| *l == flt.as_str()) {
+            class_filter = None;
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<String>>(filter_id, None));
+        }
+    }
+
+    let shown_count = match &class_filter {
+        Some(flt) => rows.iter().filter(|r| r.text == flt.as_str()).count(),
+        None => rows.len(),
+    };
+
+    // ── Add row + class filter chips + scrollable marker list ────────────────
     egui::CentralPanel::default()
         .frame(egui::Frame::none())
         .show_inside(ui, |ui| {
@@ -78,16 +106,79 @@ pub fn body(
                     res.add = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.muted_label(format!("{} markers", rows.len()));
+                    let count_str = if class_filter.is_some() {
+                        format!("{shown_count} / {} markers", rows.len())
+                    } else {
+                        format!("{} markers", rows.len())
+                    };
+                    ui.muted_label(count_str);
                 });
             });
+
+            if class_counts.len() >= 2 {
+                ui.add_space(theme::space::XS);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    let all_active = class_filter.is_none();
+                    if ui
+                        .selectable_label(all_active, egui::RichText::new(format!("All ({})", rows.len())).small())
+                        .clicked()
+                    {
+                        class_filter = None;
+                        changed = true;
+                    }
+                    for (cls_idx, &(lbl, count)) in class_counts.iter().enumerate() {
+                        let col = theme::categorical(cls_idx);
+                        let active = class_filter.as_deref() == Some(lbl);
+                        let txt = format!("{lbl} ({count})");
+                        let font = egui::FontId::proportional(theme::text::SMALL);
+                        let galley = ui.painter().layout_no_wrap(
+                            txt,
+                            font,
+                            if active { theme::text_primary() } else { theme::text_muted() },
+                        );
+                        let pad = egui::vec2(6.0, 3.0);
+                        let dot_space = 11.0;
+                        let size = egui::vec2(
+                            galley.size().x + dot_space + pad.x * 2.0,
+                            (galley.size().y + pad.y * 2.0).max(20.0),
+                        );
+                        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if active {
+                            ui.painter().rect_filled(rect, theme::RADIUS_SM, theme::accent_weak());
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, theme::RADIUS_SM, theme::control_hover());
+                        }
+                        let cy = rect.center().y;
+                        ui.painter().circle_filled(
+                            egui::pos2(rect.left() + pad.x + 3.2, cy),
+                            3.2,
+                            col,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(rect.left() + pad.x + dot_space, cy - galley.size().y * 0.5),
+                            galley,
+                            if active { theme::text_primary() } else { theme::text_muted() },
+                        );
+                        if resp.clicked() {
+                            class_filter = if active { None } else { Some(lbl.to_string()) };
+                            changed = true;
+                        }
+                    }
+                });
+                if changed {
+                    ui.ctx().data_mut(|d| d.insert_temp(filter_id, class_filter.clone()));
+                }
+            }
             ui.add_space(theme::space::SM);
 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if rows.is_empty() {
                     ui.muted_label("No annotations — add one, or none in this file.");
                 } else {
-                    table(ui, rows, selected, &mut res);
+                    table(ui, rows, &class_counts, class_filter.as_deref(), selected, &mut res);
                 }
             });
         });
@@ -97,7 +188,14 @@ pub fn body(
 
 /// Full-width marker table; clicking a row selects + jumps.  Rows are painted
 /// manually (rather than via `Grid`) so they span the dialog width.
-fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mut AnnotationsResult) {
+fn table(
+    ui:           &mut egui::Ui,
+    rows:         &[AnnRow<'_>],
+    class_counts: &[(&str, usize)],
+    class_filter: Option<&str>,
+    selected:     Option<u64>,
+    res:          &mut AnnotationsResult,
+) {
     let mono = egui::FontId::monospace(theme::text::SMALL);
     let body = egui::FontId::proportional(theme::text::BODY);
     let head = egui::FontId::proportional(theme::text::SMALL);
@@ -117,7 +215,13 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
         );
     }
 
-    for (idx, row) in rows.iter().enumerate() {
+    let mut vis_idx = 0usize;
+    for row in rows {
+        if let Some(flt) = class_filter {
+            if row.text != flt {
+                continue;
+            }
+        }
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), row_h),
             egui::Sense::click(),
@@ -127,22 +231,33 @@ fn table(ui: &mut egui::Ui, rows: &[AnnRow<'_>], selected: Option<u64>, res: &mu
             ui.painter().rect_filled(rect, 2.0, theme::accent_weak());
         } else if resp.hovered() {
             ui.painter().rect_filled(rect, 2.0, theme::bg());
-        } else if idx % 2 == 1 {
+        } else if vis_idx % 2 == 1 {
             ui.painter().rect_filled(rect, 0.0, theme::panel());
         }
+        vis_idx += 1;
 
         let p  = ui.painter();
         let cy = rect.center().y;
         let left = rect.left();
         p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-            format_time(row.onset_s), mono.clone(), theme::text_primary());
+            format!("{:.2}s", row.onset_s), mono.clone(), theme::text_primary());
         if row.duration_s > 0.0 {
             p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
                 format!("{:.2}s", row.duration_s), mono.clone(), theme::text_muted());
         }
-        // Clip the label to its column so long text doesn't overflow.
+        // Class color dot + clipped label so long text doesn't overflow.
+        let label_left = left + TIME_W + DUR_W;
+        let text_left = if !row.text.is_empty() {
+            let cls_idx = class_counts
+                .binary_search_by(|(l, _)| (*l).cmp(row.text))
+                .unwrap_or(0);
+            p.circle_filled(egui::pos2(label_left + 4.0, cy), 3.2, theme::categorical(cls_idx));
+            label_left + 12.0
+        } else {
+            label_left
+        };
         let label_rect = egui::Rect::from_min_max(
-            egui::pos2(left + TIME_W + DUR_W, rect.top()),
+            egui::pos2(text_left, rect.top()),
             rect.right_bottom(),
         );
         p.with_clip_rect(label_rect).text(

@@ -360,35 +360,43 @@ fn compute_warmup(specs: &[FilterSpec], fs: f64) -> usize {
 /// drift and DC below 0.5 Hz and muscle / high-frequency noise above 40 Hz removed.
 pub const EEG_PRESET_BAND: (f64, f64) = (0.5, 40.0);
 
+/// Build a band-pass + optional mains-notch preset for any `(low_hz, high_hz)` paradigm
+/// band (e.g. EEG `0.5–40 Hz`, Motor Imagery `8–30 Hz`, P300 `0.5–15 Hz`), clamped safely
+/// below Nyquist.
+pub fn band_preset(band: (f64, f64), mains_hz: f64, sfreq: f64) -> Vec<FilterSpec> {
+    let nyq  = sfreq * 0.5;
+    let high = band.1.min(nyq * 0.8);
+    let low  = band.0.min((high * 0.5).max(0.05));
+    let mut v = vec![FilterSpec {
+        kind: FilterKind::BandPass { low_hz: low, high_hz: high, order: 2 },
+        enabled: true,
+    }];
+    if mains_hz > 0.0 && mains_hz < nyq * 0.95 {
+        // Q 10 rather than the manual notch's 30: everything above the upper pass edge is
+        // already attenuated, so the wider notch costs nothing and rings in ~3× faster.
+        v.push(FilterSpec { kind: FilterKind::Notch { freq_hz: mains_hz, q: 10.0 }, enabled: true });
+    }
+    v
+}
+
+/// The mains frequency (50 / 60) if `specs` is exactly [`band_preset`] for `(band, sfreq)`.
+pub fn band_preset_mains(specs: &[FilterSpec], band: (f64, f64), sfreq: f64) -> Option<f64> {
+    [50.0, 60.0].into_iter().find(|&m| specs == band_preset(band, m, sfreq).as_slice())
+}
+
 /// The one-click **EEG preset** for `sfreq`: a 0.5–40 Hz band-pass (Butterworth, order 2 →
 /// effectively 4 zero-phase on a file) plus a notch at the mains frequency `mains_hz`
 /// (50 or 60 Hz).  What most EEG viewers show by default; without it a raw stream is
 /// dominated by mains hum and drift.
-///
-/// Clamped to what the rate can carry: the upper edge stays below 0.8 × Nyquist, and the
-/// notch is dropped when mains is at or above Nyquist (or already outside the pass band
-/// with plenty of margin — then the low-pass removes it anyway).
 pub fn eeg_preset(mains_hz: f64, sfreq: f64) -> Vec<FilterSpec> {
-    let nyq  = sfreq * 0.5;
-    let high = EEG_PRESET_BAND.1.min(nyq * 0.8);
-    let mut v = vec![FilterSpec {
-        kind: FilterKind::BandPass { low_hz: EEG_PRESET_BAND.0, high_hz: high, order: 2 },
-        enabled: true,
-    }];
-    if mains_hz > 0.0 && mains_hz < nyq * 0.95 {
-        // Q 10 rather than the manual notch's 30: everything above the 40 Hz edge is already
-        // gone, so the wider notch costs nothing, and it rings in ~3× faster — the narrow one
-        // left a visible burst of hum for the first ~0.3 s of a stream.
-        v.push(FilterSpec { kind: FilterKind::Notch { freq_hz: mains_hz, q: 10.0 }, enabled: true });
-    }
-    v
+    band_preset(EEG_PRESET_BAND, mains_hz, sfreq)
 }
 
 /// The mains frequency (50 / 60) if `specs` is exactly the [`eeg_preset`] for `sfreq`, so a
 /// UI can show the preset as on (and offer to switch it off).  `None` for anything else —
 /// including the preset after the user has edited it.
 pub fn eeg_preset_mains(specs: &[FilterSpec], sfreq: f64) -> Option<f64> {
-    [50.0, 60.0].into_iter().find(|&m| specs == eeg_preset(m, sfreq).as_slice())
+    band_preset_mains(specs, EEG_PRESET_BAND, sfreq)
 }
 
 #[cfg(test)]

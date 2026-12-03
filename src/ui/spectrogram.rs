@@ -105,15 +105,24 @@ pub fn draw(
 /// A compact vertical colour bar in the plot's top-right corner.
 fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log: bool, csd: bool) {
     use super::theme;
-    if plot_rect.height() < 60.0 || plot_rect.width() < 80.0 {
+    if plot_rect.height() < 76.0 || plot_rect.width() < 90.0 {
         return;
     }
     let painter = ui.painter_at(plot_rect);
-    let h = (plot_rect.height() * 0.45).min(160.0);
+    let h = (plot_rect.height() * 0.42).min(156.0);
     let w = 12.0;
-    let top = plot_rect.top() + 10.0;
+    let top = plot_rect.top() + 26.0;
     let left = plot_rect.right() - w - 42.0;
     let bar = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, h));
+
+    // Soft backdrop card so the colorbar and its labels stay legible over the
+    // spectrogram heatmap and `"dB"` never clips or collides with the max tick.
+    let card = egui::Rect::from_min_max(
+        egui::pos2(bar.left() - 6.0, top - 18.0),
+        egui::pos2(plot_rect.right() - 8.0, bar.bottom() + 8.0),
+    );
+    painter.rect_filled(card, theme::RADIUS_SM, theme::panel().gamma_multiply(0.88));
+    painter.rect_stroke(card, theme::RADIUS_SM, egui::Stroke::new(1.0, theme::border()));
 
     let steps = 48;
     for i in 0..steps {
@@ -129,12 +138,12 @@ fn draw_colorbar(ui: &egui::Ui, plot_rect: egui::Rect, vmin: f32, vmax: f32, log
     let num  = theme::num_font(theme::text::MICRO);
     let font = egui::FontId::proportional(theme::text::MICRO);
     let unit = if log { "dB" } else if csd { "(µV/m²)²/Hz" } else { "µV²/Hz" };
-    painter.text(egui::pos2(bar.right() + 3.0, bar.top()), egui::Align2::LEFT_CENTER,
-        format!("{vmax:.0}"), num.clone(), theme::text_muted());
-    painter.text(egui::pos2(bar.right() + 3.0, bar.bottom()), egui::Align2::LEFT_CENTER,
-        format!("{vmin:.0}"), num, theme::text_muted());
     painter.text(egui::pos2(bar.left(), bar.top() - 4.0), egui::Align2::LEFT_BOTTOM,
-        unit, font, theme::text_faint());
+        unit, font, theme::text_muted());
+    painter.text(egui::pos2(bar.right() + 4.0, bar.top()), egui::Align2::LEFT_TOP,
+        format!("{vmax:.0}"), num.clone(), theme::text_primary());
+    painter.text(egui::pos2(bar.right() + 4.0, bar.bottom()), egui::Align2::LEFT_BOTTOM,
+        format!("{vmin:.0}"), num, theme::text_primary());
 }
 
 #[cfg(test)]

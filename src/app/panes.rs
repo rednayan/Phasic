@@ -348,27 +348,32 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
         let doc = self.documents.iter().find(|d| d.id == pane.doc());
         let name = doc.and_then(|d| d.file_name.as_deref()).unwrap_or("(file)");
+        let multi = self.documents.len() > 1;
+        let analysis_title = |glyph: &str, kind: &str| -> egui::WidgetText {
+            if multi {
+                let stem = std::path::Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(name);
+                format!("{glyph} {kind} · {stem}").into()
+            } else {
+                format!("{glyph} {kind}").into()
+            }
+        };
         match pane {
             Pane::Plot(_) => {
                 let dirty = doc.is_some_and(|d| d.dirty);
-                if dirty { format!("● {name}").into() } else { name.to_owned().into() }
+                if dirty { format!("* {name}").into() } else { name.to_owned().into() }
             }
-            // Distinguish a topomap tab from its file's plot tab.
-            Pane::Topo(_) => format!("◐ {name}").into(),
-            // Distinguish a spectrum tab likewise.
-            Pane::Spectrum(_) => format!("∿ {name}").into(),
-            Pane::Spectrogram(_) => format!("▦ {name}").into(),
-            // Distinguish an ERP tab likewise.
-            Pane::Erp(_) => format!("⎍ {name}").into(),
-            // Distinguish an ICA review tab likewise.
-            Pane::Ica(_) => format!("⧉ {name}").into(),
-            // Distinguish a BCI tab likewise.
-            Pane::Bci(_) => format!("◎ {name}").into(),
-            // Distinguish a recipe tab likewise.
-            Pane::Recipe(_) => format!("⚗ {name}").into(),
-            // Distinguish an inference tab likewise.
+            Pane::Topo(_)        => analysis_title(icon::CIRCLE_HALF,   "Topomap"),
+            Pane::Spectrum(_)    => analysis_title(icon::CHART_LINE,    "Spectrum"),
+            Pane::Spectrogram(_) => analysis_title(icon::WAVEFORM,      "Spectrogram"),
+            Pane::Erp(_)         => analysis_title(icon::PULSE,         "ERP"),
+            Pane::Ica(_)         => analysis_title(icon::CIRCLES_THREE, "ICA"),
+            Pane::Bci(_)         => analysis_title(icon::BRAIN,         "BCI"),
+            Pane::Recipe(_)      => analysis_title(icon::FLASK,         "Recipe"),
             #[cfg(feature = "onnx")]
-            Pane::Infer(_) => format!("◈ {name}").into(),
+            Pane::Infer(_)       => analysis_title(icon::CPU,           "Model"),
         }
     }
 
@@ -429,6 +434,13 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
                     ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
                         SpectrumScope::CurrentView.label());
                 });
+        } else if let Some(inp) = input {
+            let hint = if doc.is_live() {
+                format!("t = {:.2} s · live", inp.time)
+            } else {
+                format!("t = {:.2} s · hover plot to scrub", inp.time)
+            };
+            ui.label(egui::RichText::new(hint).small().color(theme::text_faint()));
         }
         // 2D disc vs 3D head, right-aligned.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -591,8 +603,13 @@ fn render_spectrum(
     doc:   &Document,
     input: Option<&AnalysisInput>,
 ) -> bool {
-    // ── Control bar (data/display options; zoom/pan/fit live in the toolbar) ──
-    ui.horizontal(|ui| {
+    // ── Control bar (wrapped so nothing clips on narrower panes) ──────────────
+    let names = doc.display_channel_names();
+    if view.channel.is_some_and(|i| i >= names.len()) {
+        view.channel = None;
+    }
+    let mut legend_on = view.show_legend.unwrap_or(names.len() <= 12);
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(ui.id().with("spec_scope"))
             .selected_text(view.scope.label())
             .show_ui(ui, |ui| {
@@ -609,7 +626,6 @@ fn render_spectrum(
                         SpectrumScope::CurrentView.label());
                 }
             });
-        ui.separator();
         egui::ComboBox::from_id_salt(ui.id().with("spec_method"))
             .selected_text(view.method.label())
             .show_ui(ui, |ui| {
@@ -619,6 +635,20 @@ fn render_spectrum(
                 ui.selectable_value(&mut view.method, SpectrumMethod::Raw,        SpectrumMethod::Raw.label());
             });
         ui.separator();
+        ui.label(egui::RichText::new("Channel").small().color(theme::text_muted()));
+        let cur_ch = view.channel
+            .and_then(|i| names.get(i).cloned())
+            .unwrap_or_else(|| "All".into());
+        egui::ComboBox::from_id_salt(ui.id().with("spec_ch"))
+            .selected_text(cur_ch)
+            .width(72.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut view.channel, None, "All");
+                for (i, n) in names.iter().enumerate() {
+                    ui.selectable_value(&mut view.channel, Some(i), n);
+                }
+            });
+        ui.separator();
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
         ui.selectable_value(&mut view.log_y, true,  "dB");
         ui.selectable_value(&mut view.log_y, false, "Linear");
@@ -626,15 +656,21 @@ fn render_spectrum(
         ui.checkbox(&mut view.show_bands, "Bands");
         ui.checkbox(&mut view.show_specparam, "1/f Fit")
             .on_hover_text("FOOOF / specparam: separate 1/f aperiodic background from oscillatory peaks");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
-                .selected_text(format!("0–{:.0} Hz", view.fmax))
-                .show_ui(ui, |ui| {
-                    for f in SpectrumView::FMAX_CHOICES {
-                        ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
-                    }
-                });
-        });
+        if ui.checkbox(&mut legend_on, "Legend")
+            .on_hover_text("Show/hide scrollable channel legend beside the plot (auto-hidden for > 12 channels)")
+            .changed()
+        {
+            view.show_legend = Some(legend_on);
+        }
+        ui.separator();
+        egui::ComboBox::from_id_salt(ui.id().with("spec_fmax"))
+            .selected_text(format!("0–{:.0} Hz", view.fmax))
+            .width(74.0)
+            .show_ui(ui, |ui| {
+                for f in SpectrumView::FMAX_CHOICES {
+                    ui.selectable_value(&mut view.fmax, f, format!("0–{f:.0} Hz"));
+                }
+            });
     });
 
     // A one-shot toolbar zoom/pan/fit command, applied to the plot this frame.
@@ -731,7 +767,7 @@ fn render_spectrum(
 fn finish_spectrum(
     ui:     &mut egui::Ui,
     view:   &mut SpectrumView,
-    rect:   egui::Rect,
+    _rect:  egui::Rect,
     curves: &[ui::spectrum::Curve],
     nav:    Option<ui::plotnav::Nav>,
     csd:    bool,
@@ -842,13 +878,26 @@ fn finish_spectrum(
         None
     };
 
-    let resp = ui::spectrum::draw(
-        ui, curves, &bands, view.method, view.log_y, view.fmax, nav, csd, sp_result.as_ref(),
+    if view.channel.is_some_and(|i| i >= curves.len()) {
+        view.channel = None;
+    }
+    let show_legend = view.show_legend.unwrap_or(curves.len() <= 12);
+    let result = ui::spectrum::draw(
+        ui, curves, &bands, view.method, view.log_y, view.fmax, nav, csd,
+        view.channel, show_legend, sp_result.as_ref(),
     );
-    // Floating zoom/pan/fit overlay (frequency axis).
+    if let Some(sel) = result.clicked {
+        view.channel = match sel {
+            Some(i) if view.channel == Some(i) => None,
+            s => s,
+        };
+    }
+    let resp = result.response;
+    // Floating zoom/pan/fit overlay anchored to the plot rect (stays clear of
+    // the scrollable side legend when Legend is enabled).
     let nav_used = analysis_nav_overlay(
-        ui, rect, ui.id().with("specnav"), &mut view.pending_nav, false);
-    resp.clicked() || resp.dragged() || nav_used
+        ui, resp.rect, ui.id().with("specnav"), &mut view.pending_nav, false);
+    resp.clicked() || resp.dragged() || nav_used || result.clicked.is_some()
 }
 
 /// Draw the spectrogram pane: a control bar (channel / power scale / frequency

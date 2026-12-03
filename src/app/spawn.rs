@@ -29,12 +29,13 @@ impl App {
         self.insert_pane(Pane::Plot(PlotView::new(doc_id)));
     }
 
-    /// Open a topomap for `doc_id` as a split to the *right* of the current
-    /// content (not a new tab), focusing an existing one instead of duplicating.
-    /// Focus the existing pane matching `is_match` for this doc, or insert
-    /// `make_pane` as a horizontal split to the *right* of the current content (a
-    /// fresh tab tree when the workspace is empty).  The shared body every
-    /// `add_*_pane` wraps, so "open or focus, never duplicate" lives in one place.
+    /// Focus the existing pane matching `is_match` for this doc, or dock
+    /// `make_pane` cleanly in the right-hand Analysis dock:
+    /// - First analysis pane splits 50/50 horizontally beside the Plot pane(s)
+    ///   inside a `Tabs` container.
+    /// - Subsequent `+ View` analysis panes dock as sibling tabs in that
+    ///   existing Analysis container (keeping both Plot and Analysis spacious
+    ///   instead of crushing into 3–4 skinny vertical columns).
     fn open_or_focus_pane(&mut self, is_match: impl Fn(&Pane) -> bool, make_pane: impl FnOnce() -> Pane) {
         let existing = self.tree.tiles.iter().find_map(|(id, t)| match t {
             Tile::Pane(p) if is_match(p) => Some(*id),
@@ -46,17 +47,59 @@ impl App {
             return;
         }
         let pane_id = self.tree.tiles.insert_pane(make_pane());
-        match self.tree.root {
-            // Wrap the current root and the new pane in a horizontal split.
-            Some(root) => {
-                let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, pane_id]);
-                self.tree.root = Some(new_root);
-            }
-            None => {
-                let root = self.tree.tiles.insert_tab_tile(vec![pane_id]);
-                self.tree.root = Some(root);
+
+        // Look for any existing non-Plot analysis pane so we dock beside it as a tab.
+        let existing_analysis = self.tree.tiles.iter().find_map(|(id, t)| match t {
+            Tile::Pane(p) if !matches!(p, Pane::Plot(_)) && *id != pane_id => Some(*id),
+            _ => None,
+        });
+
+        let mut docked = false;
+        if let Some(anchor_id) = existing_analysis {
+            if let Some(parent_id) = self.tree.tiles.parent_of(anchor_id) {
+                let parent_is_tabs = matches!(
+                    self.tree.tiles.get(parent_id),
+                    Some(Tile::Container(egui_tiles::Container::Tabs(_)))
+                );
+                let parent_is_linear = matches!(
+                    self.tree.tiles.get(parent_id),
+                    Some(Tile::Container(egui_tiles::Container::Linear(_)))
+                );
+                if parent_is_tabs {
+                    if let Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) =
+                        self.tree.tiles.get_mut(parent_id)
+                    {
+                        tabs.children.push(pane_id);
+                        tabs.set_active(pane_id);
+                        docked = true;
+                    }
+                } else if parent_is_linear {
+                    let tab_id = self.tree.tiles.insert_tab_tile(vec![anchor_id, pane_id]);
+                    if let Some(Tile::Container(egui_tiles::Container::Linear(lin))) =
+                        self.tree.tiles.get_mut(parent_id)
+                    {
+                        if let Some(slot) = lin.children.iter_mut().find(|id| **id == anchor_id) {
+                            *slot = tab_id;
+                            docked = true;
+                        }
+                    }
+                }
             }
         }
+
+        if !docked {
+            let right_tabs = self.tree.tiles.insert_tab_tile(vec![pane_id]);
+            match self.tree.root {
+                Some(root) => {
+                    let new_root = self.tree.tiles.insert_horizontal_tile(vec![root, right_tabs]);
+                    self.tree.root = Some(new_root);
+                }
+                None => {
+                    self.tree.root = Some(right_tabs);
+                }
+            }
+        }
+
         self.tree.make_active(|t, _| t == pane_id);
         self.focused = Some(pane_id);
     }

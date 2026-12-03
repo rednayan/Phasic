@@ -69,9 +69,9 @@ pub struct FiltersResult {
     pub delete:      Option<usize>,
     /// Commit new parameters for the selected filter.
     pub set_kind:    Option<(usize, FilterKind)>,
-    /// EEG preset: `Some(Some(mains))` = replace the chain with the preset at that mains
-    /// frequency; `Some(None)` = switch it off (clear the chain).
-    pub preset:      Option<Option<f64>>,
+    /// Paradigm preset: `Some(Some((band, mains)))` = replace the chain with the
+    /// band-pass + mains-notch preset; `Some(None)` = switch it off (clear the chain).
+    pub preset:      Option<Option<((f64, f64), f64)>>,
     /// ZapLine-plus spatial-spectral line-noise cleaning update.
     pub set_zapline: Option<ZapLineSettings>,
 }
@@ -92,25 +92,24 @@ pub fn body(
     let mut res = FiltersResult::default();
     let sel = selected.filter(|&i| i < rows.len());
 
-    // ── One-click EEG preset ──────────────────────────────────────────────────
-    // The usual viewing filters in one go (0.5–40 Hz band-pass + mains notch), as a
-    // toggle: on replaces the chain with the preset, off clears it.  It lands as ordinary
-    // filters in the list below, so it can still be tweaked (which turns it into a custom
-    // chain).  The 50/60 Hz choice is the document's, and re-applies a live preset.
+    // ── One-click EEG paradigm presets ────────────────────────────────────────
+    // Standard band-pass + mains-notch chains as one-click toggles (undoable).
+    // The 50/60 Hz choice is the document's, and updates whichever preset is active.
+    const PARADIGMS: &[(&str, (f64, f64), &str)] = &[
+        ("EEG 0.5–40",  crate::dsp::EEG_PRESET_BAND, "Standard clinical/viewing EEG: 0.5–40 Hz band-pass + mains notch"),
+        ("MI 8–30",     (8.0, 30.0),                 "Motor Imagery / BCI sensorimotor µ+β band: 8–30 Hz + mains notch"),
+        ("P300 0.5–15", (0.5, 15.0),                 "ERP / P300 oddball band: 0.5–15 Hz + mains notch"),
+    ];
     let sfreq = nyquist * 2.0;
     let specs: Vec<crate::dsp::FilterSpec> =
         rows.iter().map(|r| crate::dsp::FilterSpec { kind: r.kind, enabled: r.enabled }).collect();
-    let preset_on = crate::dsp::eeg_preset_mains(&specs, sfreq);
+    let active_preset: Option<(f64, f64)> = PARADIGMS
+        .iter()
+        .find(|&&(_, band, _)| crate::dsp::band_preset_mains(&specs, band, sfreq).is_some())
+        .map(|&(_, band, _)| band);
+
     ui.horizontal(|ui| {
-        let (lo, hi) = crate::dsp::EEG_PRESET_BAND;
-        let label = format!("{}  EEG preset", if preset_on.is_some() { icon::CHECK_CIRCLE } else { icon::CIRCLE });
-        let text = if preset_on.is_some() { egui::RichText::new(label).color(theme::accent()).strong() }
-                   else { egui::RichText::new(label) };
-        let hint = format!("Standard EEG viewing filters: {lo}–{hi} Hz band-pass + {:.0} Hz mains notch. \
-                            Click again to remove.  Replaces the current filters (undoable).", *bufs.mains);
-        if ui.add(egui::Button::new(text).selected(preset_on.is_some())).on_hover_text(hint).clicked() {
-            res.preset = Some(if preset_on.is_some() { None } else { Some(*bufs.mains) });
-        }
+        ui.muted_label("Presets");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             for m in [60.0, 50.0] {
                 if ui.selectable_label(*bufs.mains == m, format!("{m:.0} Hz"))
@@ -118,7 +117,9 @@ pub fn body(
                     .clicked() && *bufs.mains != m
                 {
                     *bufs.mains = m;
-                    if preset_on.is_some() { res.preset = Some(Some(m)); }
+                    if let Some(band) = active_preset {
+                        res.preset = Some(Some((band, m)));
+                    }
                     if zapline.enabled {
                         res.set_zapline = Some(ZapLineSettings {
                             enabled: true, line_hz: m, adaptive: zapline.adaptive,
@@ -128,6 +129,23 @@ pub fn body(
             }
         });
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for &(name, band, desc) in PARADIGMS {
+            let on = active_preset == Some(band);
+            let label = format!("{} {name}", if on { icon::CHECK_CIRCLE } else { icon::CIRCLE });
+            let text = if on {
+                egui::RichText::new(label).color(theme::accent()).strong().small()
+            } else {
+                egui::RichText::new(label).small()
+            };
+            let hint = format!("{desc} ({:.0} Hz). Click again to clear. Undoable.", *bufs.mains);
+            if ui.add(egui::Button::new(text).selected(on)).on_hover_text(hint).clicked() {
+                res.preset = Some(if on { None } else { Some((band, *bufs.mains)) });
+            }
+        }
+    });
+    ui.add_space(theme::space::XS);
 
     // ── ZapLine-plus spatial-spectral mains removal ───────────────────────────
     let zap_line = if zapline.enabled { zapline.line_hz } else { *bufs.mains };

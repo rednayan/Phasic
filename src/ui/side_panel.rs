@@ -17,6 +17,9 @@ pub struct FileEntry<'a> {
     /// Taken from the *source*, not the filename: a stopped live session is an XDF whose name
     /// says nothing, and an EDF is read by the BDF reader but is still an EDF.
     pub format:  &'a str,
+    /// Compact one-line recording summary (e.g. `"64 ch · 160 Hz · 2:05 · 30 events"`),
+    /// shown beneath the active file row so core recording facts are visible at a glance.
+    pub meta:    &'a str,
     pub loading: bool,
     pub failed:  bool,
     pub dirty:   bool,
@@ -450,6 +453,24 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
                     res.file_close = Some(i);
                 }
             });
+            if i == data.active_file && !f.meta.is_empty() {
+                let (mrect, mresp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 16.0),
+                    egui::Sense::hover(),
+                );
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(mrect.left() + 6.0, mrect.top()),
+                    egui::pos2(mrect.right() - 4.0, mrect.bottom()),
+                );
+                ui.painter().with_clip_rect(clip).text(
+                    egui::pos2(mrect.left() + 6.0, mrect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    f.meta,
+                    egui::FontId::proportional(theme::text::SMALL),
+                    theme::text_muted(),
+                );
+                mresp.on_hover_text(f.meta);
+            }
         }
     });
 }
@@ -459,6 +480,8 @@ fn files_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelRe
 /// editor dialog on click.
 fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePanelResult) {
     ui.add_space(theme::space::XS);
+    let body_font = egui::FontId::proportional(theme::text::BODY);
+    let small_font = egui::FontId::proportional(theme::text::SMALL);
     for row in data.processing {
         let (rect, resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), ROW_H),
@@ -468,21 +491,62 @@ fn processing_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePa
             ui.painter().rect_filled(rect, theme::RADIUS, theme::bg());
         }
         let cy = rect.center().y;
-        ui.painter().text(
-            egui::pos2(rect.left() + 6.0, cy),
-            egui::Align2::LEFT_CENTER,
+        let left_col = if row.active { theme::accent() } else { theme::text_primary() };
+        let right_col = if row.active { theme::accent() } else { theme::text_faint() };
+        let left_galley = ui.painter().layout_no_wrap(
             format!("{}  {}", row.icon, row.name),
-            egui::FontId::proportional(theme::text::BODY),
-            if row.active { theme::accent() } else { theme::text_primary() },
+            body_font.clone(),
+            left_col,
         );
-        ui.painter().text(
-            egui::pos2(rect.right() - 6.0, cy),
-            egui::Align2::RIGHT_CENTER,
-            &row.summary,
-            egui::FontId::proportional(theme::text::SMALL),
-            if row.active { theme::accent() } else { theme::text_faint() },
+        let left_w = left_galley.size().x;
+        let left_h = left_galley.size().y;
+        ui.painter().galley(
+            egui::pos2(rect.left() + 6.0, cy - left_h * 0.5),
+            left_galley,
+            left_col,
         );
-        if resp.on_hover_text(format!("Edit {}", row.name.to_lowercase())).clicked() {
+
+        // Elide the right-aligned summary so it never collides with the row name.
+        let avail_r = (rect.width() - left_w - 22.0).max(0.0);
+        if avail_r >= 14.0 && !row.summary.is_empty() {
+            let measure = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.to_owned(), small_font.clone(), right_col)
+                    .size()
+                    .x
+            };
+            let shown = if measure(&row.summary) <= avail_r {
+                row.summary.clone()
+            } else {
+                let mut chars: Vec<char> = row.summary.chars().collect();
+                let mut out = String::new();
+                while !chars.is_empty() {
+                    chars.pop();
+                    let cand: String = chars.iter().copied().chain(['…']).collect();
+                    if measure(&cand) <= avail_r {
+                        out = cand;
+                        break;
+                    }
+                }
+                out
+            };
+            if !shown.is_empty() {
+                ui.painter().text(
+                    egui::pos2(rect.right() - 6.0, cy),
+                    egui::Align2::RIGHT_CENTER,
+                    shown,
+                    small_font.clone(),
+                    right_col,
+                );
+            }
+        }
+
+        let tip = if row.active {
+            format!("{} — {} (click to edit)", row.name, row.summary)
+        } else {
+            format!("Edit {}", row.name.to_lowercase())
+        };
+        if resp.on_hover_text(tip).clicked() {
             res.toggle_processing = Some(row.tool);
         }
     }
@@ -502,8 +566,48 @@ fn channels_body(
         return;
     }
 
+    // Compact channel search filter (for 64–256ch recordings).
+    let filter_id = ui.id().with("side_panel_ch_filter");
+    let mut query: String = ui.ctx().data(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
+    let mut query_changed = false;
+    ui.horizontal(|ui| {
+        let clear_w = if query.is_empty() { 0.0 } else { 22.0 };
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut query)
+                .hint_text(format!("{} Filter channels…", icon::MAGNIFYING_GLASS))
+                .desired_width((ui.available_width() - clear_w - 10.0).max(40.0)),
+        );
+        if resp.changed() {
+            query_changed = true;
+        }
+        if !query.is_empty()
+            && ui
+                .add(egui::Button::new(icon::X).frame(false))
+                .on_hover_text("Clear filter")
+                .clicked()
+        {
+            query.clear();
+            query_changed = true;
+        }
+    });
+    if query_changed {
+        ui.ctx().data_mut(|d| d.insert_temp(filter_id, query.clone()));
+    }
+    ui.add_space(theme::space::XS);
+
+    let needle = query.trim().to_ascii_lowercase();
+    let filtering = !needle.is_empty();
+
     // Bulk visibility controls (disabled when already all-on / all-off).
     let visible_n = data.channels.iter().filter(|c| c.visible).count();
+    let matched_n = if filtering {
+        data.channels
+            .iter()
+            .filter(|c| c.name.to_ascii_lowercase().contains(&needle))
+            .count()
+    } else {
+        data.channels.len()
+    };
     ui.horizontal(|ui| {
         if ui
             .add_enabled(visible_n < data.channels.len(), egui::Button::new("Show all").frame(false))
@@ -519,8 +623,13 @@ fn channels_body(
             res.channel_set_all = Some(false);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let count_txt = if filtering {
+                format!("{matched_n} match{}", if matched_n == 1 { "" } else { "es" })
+            } else {
+                format!("{visible_n}/{}", data.channels.len())
+            };
             ui.label(
-                egui::RichText::new(format!("{visible_n}/{}", data.channels.len()))
+                egui::RichText::new(count_txt)
                     .color(theme::text_faint())
                     .small(),
             );
@@ -529,7 +638,15 @@ fn channels_body(
     ui.add_space(theme::space::XS);
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if filtering && matched_n == 0 {
+            ui.add_space(theme::space::SM);
+            ui.label(egui::RichText::new("No matching channels.").color(theme::text_faint()).small());
+            return;
+        }
         for (i, row) in data.channels.iter().enumerate() {
+            if filtering && !row.name.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
             ui.horizontal(|ui| {
                 // Show/hide.
                 let mut vis = row.visible;
@@ -549,10 +666,10 @@ fn channels_body(
                     return;
                 }
 
-                // Name cell: drag = reorder, single-click = jump, double = rename.
+                // Name cell: drag = reorder (unfiltered), single-click = jump, double = rename.
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), ROW_H),
-                    egui::Sense::click_and_drag(),
+                    if filtering { egui::Sense::click() } else { egui::Sense::click_and_drag() },
                 );
                 // Rows are plain text by default so the list stays lighter than
                 // the data it indexes.  A row currently scrolled into the plot is
@@ -575,7 +692,9 @@ fn channels_body(
                     color,
                 );
 
-                resp.dnd_set_drag_payload(i);
+                if !filtering {
+                    resp.dnd_set_drag_payload(i);
+                }
                 if resp.double_clicked() {
                     res.channel_begin_rename = Some(i);
                 } else if resp.clicked() {
@@ -583,16 +702,18 @@ fn channels_body(
                 }
 
                 // Insertion marker + drop while another row is dragged over this.
-                if let (Some(p), Some(_)) = (
-                    ui.input(|inp| inp.pointer.interact_pos()),
-                    resp.dnd_hover_payload::<usize>(),
-                ) {
-                    let before = p.y < rect.center().y;
-                    let y = if before { rect.top() } else { rect.bottom() };
-                    ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, theme::accent()));
-                    if let Some(from) = resp.dnd_release_payload::<usize>() {
-                        let to = if before { i } else { i + 1 };
-                        res.channel_reorder = Some((*from, to));
+                if !filtering {
+                    if let (Some(p), Some(_)) = (
+                        ui.input(|inp| inp.pointer.interact_pos()),
+                        resp.dnd_hover_payload::<usize>(),
+                    ) {
+                        let before = p.y < rect.center().y;
+                        let y = if before { rect.top() } else { rect.bottom() };
+                        ui.painter().hline(rect.x_range(), y, egui::Stroke::new(2.0, theme::accent()));
+                        if let Some(from) = resp.dnd_release_payload::<usize>() {
+                            let to = if before { i } else { i + 1 };
+                            res.channel_reorder = Some((*from, to));
+                        }
                     }
                 }
             });
