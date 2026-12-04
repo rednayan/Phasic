@@ -38,11 +38,15 @@ pub fn processed_cache(
 ) -> PlotCache {
     use rayon::prelude::*;
 
-    // Zero-phase filter each channel over the full extended buffer (margins
+    // Zero-phase filter each eligible channel over the full extended buffer (margins
     // included so the visible region is already settled), in parallel.  Skipped
-    // for a montage-only decode (no filter).
+    // for a montage-only decode (no filter) or channels masked out by FilterScope.
     if let Some(f) = filter {
-        raw.par_iter_mut().for_each(|ch| f.apply_zero_phase(ch));
+        raw.par_iter_mut().enumerate().for_each(|(ch, buf)| {
+            if f.should_filter(ch) {
+                f.apply_zero_phase(buf);
+            }
+        });
     }
 
     let n_ext     = raw.first().map_or(0, |c| c.len());
@@ -267,5 +271,25 @@ mod filter_tests {
         // bins_total = 20000/40 = 500 ⇒ 2 points (min,max) per bin = 1000.
         assert_eq!(cache.timestamps.len(), 1_000);
         assert_eq!(cache.n_points(), 1_000);
+    }
+
+    /// Masked channels (e.g. clinical PSG `SaO2` when `FilterScope::Eeg` is active)
+    /// must pass through untouched while unmasked EEG channels are filtered.
+    #[test]
+    fn masked_filter_leaves_unmasked_channels_untouched() {
+        let sf = 200.0_f32;
+        let total = 2000usize;
+        let chain = FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 0.5, order: 2 }, enabled: true }],
+            sf,
+        ).with_mask(vec![true, false]);
+        let raw = vec![vec![100.0; total], vec![98.5; total]];
+        let cache = processed_cache(
+            &["F3-M2".into(), "SaO2".into()], raw, 200, 200, Some(&chain),
+            100_000, 0.0, 1.0 / sf as f64, sf, 10.0, None, None,
+        );
+        assert!(cache.data_max_uv[0].abs() < 1.0, "EEG DC should be removed: {}", cache.data_max_uv[0]);
+        assert!((cache.data_min_uv[1] - 98.5).abs() < 1e-4 && (cache.data_max_uv[1] - 98.5).abs() < 1e-4,
+                "SaO2 must stay untouched at 98.5 %, got [{}, {}]", cache.data_min_uv[1], cache.data_max_uv[1]);
     }
 }

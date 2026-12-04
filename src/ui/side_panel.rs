@@ -49,9 +49,13 @@ pub struct RecordingRow<'a> {
 
 /// One detected BIDS dataset in the Datasets section.
 pub struct DatasetView<'a> {
-    pub name:       &'a str,
+    pub name:          &'a str,
+    /// Number of distinct subjects in this dataset.
+    pub subject_count: usize,
+    /// Optional formatted `participants.tsv` summary per subject label (e.g. `"sub-pd13"`).
+    pub subject_meta:  &'a std::collections::HashMap<String, String>,
     /// Recordings, pre-sorted so same-subject rows are contiguous.
-    pub recordings: &'a [RecordingRow<'a>],
+    pub recordings:    &'a [RecordingRow<'a>],
 }
 
 /// A signal-processing feature, identifying which dialog a Processing row opens.
@@ -290,20 +294,44 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
             let id = ui.make_persistent_id(("bids_ds", di));
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
                 .show_header(ui, |ui| {
-                    ui.label(icon::FOLDER);
-                    let resp = ui
-                        .add(egui::Label::new(egui::RichText::new(ds.name).strong()).truncate())
-                        .on_hover_text(ds.name);
-                    resp.context_menu(|ui| {
-                        if ui.button(format!("{}  Run recipe on dataset…", icon::FLASK)).clicked() {
-                            res.run_recipe_on = Some(di);
-                            ui.close_menu();
-                        }
-                        if ui.button(format!("{}  Close dataset", icon::X)).clicked() {
-                            res.dataset_close = Some(di);
-                            ui.close_menu();
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), ROW_H),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui.add(egui::Button::new(icon::X).frame(false))
+                                .on_hover_text("Close dataset")
+                                .clicked()
+                            {
+                                res.dataset_close = Some(di);
+                            }
+                            if ui.add(egui::Button::new(icon::FLASK).frame(false))
+                                .on_hover_text("Run recipe on dataset…")
+                                .clicked()
+                            {
+                                res.run_recipe_on = Some(di);
+                            }
+                            let summary = format!("{} sub · {}", ds.subject_count, ds.recordings.len());
+                            ui.label(egui::RichText::new(summary).small().color(theme::text_faint()));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(icon::FOLDER);
+                                let resp = ui
+                                    .add(egui::Label::new(egui::RichText::new(ds.name).strong()).truncate())
+                                    .on_hover_text(ds.name);
+                                resp.context_menu(|ui| {
+                                    if ui.button(format!("{}  Run recipe on dataset…", icon::FLASK)).clicked() {
+                                        res.run_recipe_on = Some(di);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(format!("{}  Close dataset", icon::X)).clicked() {
+                                        res.dataset_close = Some(di);
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                        },
+                    );
                 })
                 .body(|ui| {
                     let recs = ds.recordings;
@@ -321,22 +349,72 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                         return;
                     }
                     if recs.iter().all(|r| !r.supported) {
-                        note(ui, "No EDF/BDF recordings — this dataset uses BrainVision / EEGLAB, which isn't supported yet.");
+                        note(ui, "No supported EEG recordings found (EDF/BDF/XDF/BrainVision).");
                     }
+                    // Subject search box for multi-subject datasets (> 5 subjects).
+                    let filter_id = ui.make_persistent_id(("bids_filter", di));
+                    let mut filter = if ds.subject_count > 5 {
+                        ui.ctx().data_mut(|d| d.get_temp::<String>(filter_id)).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if ds.subject_count > 5 {
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width() - if filter.is_empty() { 0.0 } else { 22.0 };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut filter)
+                                    .hint_text("Filter subjects…")
+                                    .desired_width(w),
+                            );
+                            if !filter.is_empty()
+                                && ui.add(egui::Button::new(icon::X).frame(false))
+                                    .on_hover_text("Clear filter")
+                                    .clicked()
+                            {
+                                filter.clear();
+                            }
+                        });
+                        ui.ctx().data_mut(|d| d.insert_temp(filter_id, filter.clone()));
+                        ui.add_space(2.0);
+                    }
+                    let q = filter.trim().to_ascii_lowercase();
+                    let collapse_by_default = ds.subject_count > 8;
+                    let mut shown_any = false;
                     // Group contiguous same-subject recordings under a sub-header.
                     let mut i = 0;
                     while i < recs.len() {
                         let sub   = recs[i].sub;
                         let start = i;
                         while i < recs.len() && recs[i].sub == sub { i += 1; }
-                        egui::CollapsingHeader::new(sub)
+                        let meta = ds.subject_meta.get(sub).map(String::as_str);
+                        if !q.is_empty() {
+                            let sub_hit  = sub.to_ascii_lowercase().contains(&q);
+                            let meta_hit = meta.is_some_and(|m| m.to_ascii_lowercase().contains(&q));
+                            let rec_hit  = recs[start..i].iter()
+                                .any(|r| r.label.to_ascii_lowercase().contains(&q));
+                            if !sub_hit && !meta_hit && !rec_hit {
+                                continue;
+                            }
+                        }
+                        shown_any = true;
+                        let has_open = recs[start..i].iter().any(|r| r.open);
+                        let mut hdr = egui::CollapsingHeader::new(sub)
                             .id_salt(("bids_sub", di, start))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for ri in start..i {
-                                    recording_row(ui, di, ri, &recs[ri], res);
-                                }
-                            });
+                            .default_open(!collapse_by_default || has_open);
+                        if !q.is_empty() {
+                            hdr = hdr.open(Some(true));
+                        }
+                        let resp = hdr.show(ui, |ui| {
+                            for ri in start..i {
+                                recording_row(ui, di, ri, &recs[ri], res);
+                            }
+                        });
+                        if let Some(m) = meta {
+                            resp.header_response.on_hover_text(m);
+                        }
+                    }
+                    if !shown_any && !q.is_empty() {
+                        note(ui, "No matching subjects.");
                     }
                 });
         }
@@ -388,7 +466,7 @@ fn recording_row(
             res.open_recording = Some((di, ri));
         }
     } else {
-        resp.on_hover_text("Unsupported format (BrainVision / EEGLAB) — reader coming soon");
+        resp.on_hover_text("Unsupported format — reader not available yet");
     }
 }
 

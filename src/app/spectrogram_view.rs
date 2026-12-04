@@ -58,9 +58,10 @@ pub(crate) struct SpectrogramData {
 /// of these invalidates the cached grid.
 #[derive(Clone, PartialEq)]
 pub(crate) struct SpectrogramKey {
-    pub(crate) channel: usize,
-    pub(crate) method:  SpectrogramMethod,
-    pub(crate) filters: Vec<FilterSpec>,
+    pub(crate) channel:      usize,
+    pub(crate) method:       SpectrogramMethod,
+    pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) filter_scope: crate::dsp::FilterScope,
     pub(crate) montage: Option<MontageSpec>,
     pub(crate) interp:  Option<crate::interp::InterpSpec>,
     /// ICA artifact-rejection spec; rebuilds the grid when the rejected set changes.

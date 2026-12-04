@@ -51,7 +51,8 @@ pub(crate) struct SpectrumData {
 /// so it isn't rebuilt needlessly.
 #[derive(Clone, PartialEq)]
 pub(crate) struct SpectrumKey {
-    pub(crate) filters: Vec<FilterSpec>,
+    pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) filter_scope: crate::dsp::FilterScope,
     pub(crate) montage: Option<MontageSpec>,
     /// Bad-channel interpolation spec; changes the reconstructed samples, so the
     /// PSD must rebuild when it changes.

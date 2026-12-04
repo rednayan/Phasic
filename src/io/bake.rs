@@ -12,7 +12,7 @@
 
 use anyhow::{bail, Result};
 use super::{ExportData, FiniteSource, Normalize};
-use crate::dsp::{FilterChain, FilterSpec};
+use crate::dsp::{FilterChain, FilterScope, FilterSpec};
 use crate::montage::MontageChannel;
 
 /// Bake the full processing chain into an `ExportData`.
@@ -32,7 +32,9 @@ pub fn bake(
     asr_channels: Option<&[Vec<f32>]>,
     interp:       Option<&[MontageChannel]>,
     montage:      Option<&[MontageChannel]>,
+    is_csd:       bool,
     filters:      &[FilterSpec],
+    filter_scope: FilterScope,
     resample_hz:  Option<f32>,
     normalize:    Normalize,
     proj:         Option<&[(usize, String)]>,
@@ -64,8 +66,14 @@ pub fn bake(
     // is channel-preserving so the montage's source indices still line up.  Montage
     // and filter commute; montage first is cheaper.
     if let Some(i) = interp  { data.apply_montage(i); }
-    if let Some(m) = montage { data.apply_montage(m); }
-    let chain = FilterChain::design(filters, source.sfreq());
+    if let Some(m) = montage {
+        data.apply_montage(m);
+        if is_csd {
+            data.stamp_csd_units(m);
+        }
+    }
+    let mask  = filter_scope.mask_kinds(data.channels.iter().map(|c| c.kind));
+    let chain = FilterChain::design(filters, source.sfreq()).with_mask(mask);
     data.apply_filter(&chain);
     // Preprocessing on the full signal (before crop/projection): resample first — its
     // anti-alias low-pass composes with the filter above — then robust-normalize,
@@ -120,7 +128,7 @@ mod tests {
 
     #[test]
     fn identity_bake_returns_source_unchanged() {
-        let out = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, None).unwrap();
+        let out = bake(&src(), None, None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
         assert_eq!(out.channels.len(), 2);
         assert_eq!(out.channels[0].samples, vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(out.channels[1].samples, vec![10.0, 20.0, 30.0, 40.0]);
@@ -129,7 +137,7 @@ mod tests {
     #[test]
     fn asr_overwrites_raw_samples() {
         let clean = vec![vec![0.0; 4], vec![5.0; 4]];
-        let out = bake(&src(), Some(&clean), None, None, &[], None, crate::io::Normalize::Off, None).unwrap();
+        let out = bake(&src(), Some(&clean), None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
         assert_eq!(out.channels[0].samples, vec![0.0; 4]);
         assert_eq!(out.channels[1].samples, vec![5.0; 4]);
     }
@@ -137,7 +145,7 @@ mod tests {
     #[test]
     fn asr_rejects_channel_with_mismatched_length() {
         let clean = vec![vec![9.0, 9.0], vec![5.0; 4]]; // ch0 wrong length → error
-        let err = bake(&src(), Some(&clean), None, None, &[], None, crate::io::Normalize::Off, None)
+        let err = bake(&src(), Some(&clean), None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, None)
             .err().expect("expected ASR length mismatch error").to_string();
         assert!(err.contains("ASR length mismatch"), "unexpected error: {err}");
     }
@@ -145,7 +153,7 @@ mod tests {
     #[test]
     fn montage_remaps_channels() {
         let m = vec![MontageChannel { name: "mean".into(), terms: vec![(0, 0.5), (1, 0.5)] }];
-        let out = bake(&src(), None, None, Some(&m), &[], None, crate::io::Normalize::Off, None).unwrap();
+        let out = bake(&src(), None, None, Some(&m), false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
         assert_eq!(out.channels.len(), 1);
         assert_eq!(out.channels[0].name, "mean");
         assert_eq!(out.channels[0].samples, vec![5.5, 11.0, 16.5, 22.0]);
@@ -153,7 +161,7 @@ mod tests {
 
     #[test]
     fn projection_selects_and_renames() {
-        let out = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, Some(&[(1, "B2".into())])).unwrap();
+        let out = bake(&src(), None, None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, Some(&[(1, "B2".into())])).unwrap();
         assert_eq!(out.channels.len(), 1);
         assert_eq!(out.channels[0].name, "B2");
         assert_eq!(out.channels[0].samples, vec![10.0, 20.0, 30.0, 40.0]);
@@ -168,7 +176,7 @@ mod tests {
             MontageChannel { name: "B".into(), terms: vec![(1, 1.0)] },
         ];
         let montage = vec![MontageChannel { name: "sum".into(), terms: vec![(0, 1.0), (1, 1.0)] }];
-        let out = bake(&src(), None, Some(&interp), Some(&montage), &[], None, crate::io::Normalize::Off, None).unwrap();
+        let out = bake(&src(), None, Some(&interp), Some(&montage), false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
         assert_eq!(out.channels[0].samples, vec![20.0, 40.0, 60.0, 80.0]);
     }
 
@@ -179,7 +187,7 @@ mod tests {
     fn baked_export_tensorizes_through_channel_refs() {
         use crate::infer::{manifest::*, tensorize::Applied, tensorize, Recording};
         use crate::io::ChannelRefs;
-        let data = bake(&src(), None, None, None, &[], None, crate::io::Normalize::Off, None).unwrap();
+        let data = bake(&src(), None, None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
         let refs = data.channel_refs();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].name, "A");

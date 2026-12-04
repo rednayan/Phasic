@@ -13,7 +13,7 @@ pub mod spectrum;
 pub mod superlet;
 pub mod zapline;
 
-pub use filter::{band_preset, band_preset_mains, eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterSpec, FilterState, EEG_PRESET_BAND};
+pub use filter::{band_preset, band_preset_mains, eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterScope, FilterSpec, FilterState, EEG_PRESET_BAND};
 pub use multitaper::{
     multitaper, multitaper_segmented, DpssTapers, MultitaperScratch, MultitaperWeighting,
     DEFAULT_NW, DEFAULT_SPECTRO_NW,
@@ -24,4 +24,4 @@ pub use resample::{resample, resample_poly, resample_with, resampled_len, resamp
 pub use specparam::{AperiodicMode, AperiodicParams, PeakParams, SpecParamConfig, SpecParamResult};
 pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
 pub use superlet::{superlet_column, superlet_transform, SuperletConfig};
-pub use zapline::{zapline_clean, ZapLineConfig, ZapLineReport};
+pub use zapline::{zapline_clean, zapline_clean_with_progress, ZapLineConfig, ZapLineReport};

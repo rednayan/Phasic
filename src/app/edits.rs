@@ -110,6 +110,10 @@ pub(crate) struct ZapLineSpec {
     /// When `true`, use adaptive ZapLine-plus chunking with cosine crossfades to
     /// handle non-stationary noise topography; when `false`, use single-chunk ZapLine.
     pub adaptive: bool,
+    /// Optional fixed number of DSS components to remove (`None` = automatic
+    /// Klug & Kloosterman 2022 outlier + spectral-verified selection).
+    #[serde(default)]
+    pub n_remove: Option<usize>,
 }
 
 impl ZapLineSpec {
@@ -119,7 +123,7 @@ impl ZapLineSpec {
 
 impl Default for ZapLineSpec {
     fn default() -> Self {
-        ZapLineSpec { enabled: false, line_hz: 50.0, adaptive: true }
+        ZapLineSpec { enabled: false, line_hz: 50.0, adaptive: true, n_remove: None }
     }
 }
 
@@ -142,6 +146,10 @@ pub(crate) struct Edits {
     /// Signal filters applied (in order) to raw samples before enveloping /
     /// export.  Empty = no filtering (untouched fast path).
     pub filters:     Vec<FilterSpec>,
+    /// Which channel modalities `filters` apply to when mixed modalities are present
+    /// (default `Eeg`, matching MNE-Python `raw.filter(picks="data")`; automatically
+    /// falls back to all channels if a recording has no EEG channels).
+    pub filter_scope: crate::dsp::FilterScope,
     /// Active montage (re-reference / re-combine channels); `None` = raw
     /// recorded channels.  When set, it owns the displayed channel set.
     pub montage:     Option<MontageSpec>,
@@ -453,6 +461,11 @@ impl Edits {
         if let Some(f) = self.filters.get_mut(i) { f.kind = kind; }
     }
 
+    /// Set which channel modalities the filter chain applies to.
+    pub fn set_filter_scope(&mut self, scope: crate::dsp::FilterScope) {
+        self.filter_scope = scope;
+    }
+
     // ── Bad-channel interpolation ───────────────────────────────────────────
 
     /// Replace the whole bad-channel set (from the review UI's toggles or an
@@ -505,12 +518,13 @@ impl Edits {
         self.preprocess.normalize = mode;
     }
 
-    /// Whether a montage — or active ICA cleaning — owns the display channel set.
-    /// When it does, the hide/reorder/rename projection is folded into the decode
-    /// plan, so applying the projection again would double it: the spectrum/ERP/ICA
-    /// keys drop it and `channel_projection` short-circuits to identity.
+    /// Whether a montage — or active ICA cleaning — replaces the display channel set.
+    /// Only non-empty Bipolar derivations (and ICA back-projection) change channel
+    /// count/names; channel-preserving montages (CAR, Reference, CSD) keep source
+    /// channels 1-to-1 so user hide/reorder/rename projections still apply on top.
     pub fn montage_owns_channels(&self) -> bool {
-        self.montage.is_some() || self.ica.as_ref().is_some_and(|s| !s.is_empty())
+        self.montage.as_ref().is_some_and(|m| m.replaces_channels())
+            || self.ica.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     /// The base hide/reorder/rename projection from `channels` — visible entries in

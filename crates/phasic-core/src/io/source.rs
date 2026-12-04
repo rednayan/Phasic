@@ -631,10 +631,6 @@ impl ExportData {
     /// re-quantised samples never clip); unencoded sources stay that way.
     pub fn apply_montage(&mut self, channels: &[crate::montage::MontageChannel]) {
         let n = self.n_samples;
-        let unit = self.channels.first().map(|c| c.unit.clone()).unwrap_or_default();
-        // A weighted sum of EEG is still EEG — the derived channels inherit their sources'
-        // kind for the same reason they inherit the unit.
-        let kind = self.channels.first().map(|c| c.kind).unwrap_or_default();
         let derived: Vec<ExportChannel> = channels.iter().map(|mc| {
             let mut acc = vec![0.0f64; n];
             for &(si, w) in &mc.terms {
@@ -645,15 +641,38 @@ impl ExportData {
                 }
             }
             let samples: Vec<f32> = acc.into_iter().map(|v| v as f32).collect();
+            // Inherit physical unit and modality from the dominant source term (first term
+            // wins ties, so bipolar `a - b` inherits `a`) so pass-through non-EEG channels
+            // (SaO2 %, ECG mV, Status) keep their own semantics rather than channel 0's.
+            let dom = mc.terms.iter()
+                .fold(None::<(usize, f64)>, |best, &(si, w)| match best {
+                    Some((_, bw)) if w.abs() <= bw.abs() => best,
+                    _ => Some((si, w)),
+                })
+                .and_then(|(si, _)| self.channels.get(si))
+                .or_else(|| self.channels.first());
+            let unit = dom.map(|c| c.unit.clone()).unwrap_or_default();
+            let kind = dom.map(|c| c.kind).unwrap_or_default();
             ExportChannel {
                 name: mc.name.clone(),
-                unit: unit.clone(),
+                unit,
                 kind,
                 samples,
                 bdf:  montage_encoding(mc, &self.channels),
             }
         }).collect();
         self.channels = derived;
+    }
+
+    /// Stamp `"uV/m2"` (ASCII-safe for BDF/EDF 8-byte dimension fields) on channels
+    /// actually transformed by spherical-spline CSD (`mc.terms.len() >= 4`), leaving
+    /// pass-through non-EEG or unpositioned channels in their native physical units.
+    pub fn stamp_csd_units(&mut self, montage: &[crate::montage::MontageChannel]) {
+        for (ch, mc) in self.channels.iter_mut().zip(montage) {
+            if mc.terms.len() >= 4 {
+                ch.unit = "uV/m2".to_string();
+            }
+        }
     }
 
     /// Zero-phase filter every channel in place over the full signal.  Run
@@ -664,7 +683,10 @@ impl ExportData {
         if chain.is_empty() {
             return;
         }
-        self.channels.par_iter_mut().for_each(|ch| {
+        self.channels.par_iter_mut().enumerate().for_each(|(idx, ch)| {
+            if !chain.should_filter(idx) {
+                return;
+            }
             let mut buf: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
             chain.apply_zero_phase(&mut buf);
             for (dst, v) in ch.samples.iter_mut().zip(buf) {
@@ -838,15 +860,10 @@ mod export_filter_tests {
     }
 
     /// **The rule `Document::dry_channels` mirrors.**  A montage names its own channels and
-    /// gives every one of them the *first source channel's* kind.
-    ///
-    /// The inference pane derives the model-visible channel set from the montage plan alone,
-    /// without decoding, so it can state a contract verdict before a run.  That derivation is
-    /// only correct while these two rules hold here; if this test fails, `dry_channels` has
-    /// started describing a channel set the bake would not produce, and the pane will
-    /// confidently promise a run that then does something else.
+    /// gives each one the *dominant source term's* kind (first term wins ties, so `a-b`
+    /// inherits `a`'s kind and `b-a` inherits `b`'s kind).
     #[test]
-    fn montage_names_its_channels_and_inherits_the_first_kind() {
+    fn montage_names_its_channels_and_inherits_dominant_term_kind() {
         use crate::montage::MontageChannel;
         let mut data = ExportData {
             channels: vec![
@@ -865,8 +882,10 @@ mod export_filter_tests {
 
         assert_eq!(data.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
                    vec!["a-b", "b-a"], "names come from the montage plan");
-        assert!(data.channels.iter().all(|c| c.kind == crate::signal::ChannelKind::Ecg),
-                "every derived channel takes the first source channel's kind");
+        assert_eq!(data.channels[0].kind, crate::signal::ChannelKind::Ecg,
+                   "a-b inherits dominant/first term a's kind");
+        assert_eq!(data.channels[1].kind, crate::signal::ChannelKind::Eeg,
+                   "b-a inherits dominant/first term b's kind");
         assert_eq!(data.n_samples, 2, "a montage is channel-only; the length is untouched");
     }
 
@@ -892,6 +911,34 @@ mod export_filter_tests {
         assert!((data.channels[0].samples[0] - (-1.0)).abs() < 1e-6);
         assert!((data.channels[1].samples[0] - 0.0).abs()    < 1e-6);
         assert!((data.channels[2].samples[0] - 1.0).abs()    < 1e-6);
+    }
+
+    #[test]
+    fn apply_montage_preserves_multimodal_units_and_kinds() {
+        use crate::montage::MontageSpec;
+        use crate::signal::ChannelKind;
+        let mut data = ExportData {
+            channels: vec![
+                ExportChannel { name: "F3".into(),   unit: "uV".into(), kind: ChannelKind::Eeg,  samples: vec![10.0, 20.0], bdf: None },
+                ExportChannel { name: "C3".into(),   unit: "uV".into(), kind: ChannelKind::Eeg,  samples: vec![30.0, 40.0], bdf: None },
+                ExportChannel { name: "SaO2".into(), unit: "%".into(),  kind: ChannelKind::Spo2, samples: vec![98.0, 97.0], bdf: None },
+                ExportChannel { name: "ECG".into(),  unit: "mV".into(), kind: ChannelKind::Ecg,  samples: vec![ 1.2,  1.5], bdf: None },
+            ],
+            sfreq: 200.0, samples_per_record: 0, record_duration_s: 0.0, start: None, n_samples: 2,
+        };
+        let nm: Vec<String> = data.channels.iter().map(|c| c.name.clone()).collect();
+        let elig = [true, true, false, false];
+        let m = MontageSpec::Average.compile_refs(&nm, Some(&elig));
+        data.apply_montage(&m);
+
+        assert_eq!(data.channels[0].unit, "uV");
+        assert_eq!(data.channels[0].kind, ChannelKind::Eeg);
+        assert_eq!(data.channels[2].unit, "%");
+        assert_eq!(data.channels[2].kind, ChannelKind::Spo2);
+        assert_eq!(data.channels[2].samples, vec![98.0, 97.0]);
+        assert_eq!(data.channels[3].unit, "mV");
+        assert_eq!(data.channels[3].kind, ChannelKind::Ecg);
+        assert_eq!(data.channels[3].samples, vec![1.2, 1.5]);
     }
 
     /// `resample` updates the rate, sample count, and BDF record granularity,

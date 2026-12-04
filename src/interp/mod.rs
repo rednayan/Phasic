@@ -48,19 +48,36 @@ impl InterpSpec {
         names:     &[String],
         positions: &[Option<[f32; 3]>],
     ) -> Vec<MontageChannel> {
+        self.compile_scoped(names, positions, None)
+    }
+
+    /// Like [`compile`](Self::compile), but restricts both the interpolation basis and
+    /// interpolated targets to `eligible` channels (typically scalp EEG), so positioned
+    /// non-EEG channels (e.g. mastoids `M1/M2` or retyped EOG/ECG) never enter the
+    /// scalp-EEG spherical-spline basis.  `None` (or an all-`false` mask) falls back to
+    /// all positioned channels.
+    pub fn compile_scoped(
+        &self,
+        names:     &[String],
+        positions: &[Option<[f32; 3]>],
+        eligible:  Option<&[bool]>,
+    ) -> Vec<MontageChannel> {
         let n = names.len();
         let bad: std::collections::HashSet<usize> =
             self.bad.iter().copied().filter(|&i| i < n).collect();
+        let any_elig = eligible.is_none_or(|m| m.iter().any(|&b| b));
+        let is_elig = |i: usize| !any_elig || eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false));
 
-        // Good, positioned channels form the interpolation basis.
+        // Good, eligible, positioned channels form the interpolation basis.
         let basis: Vec<(usize, [f64; 3])> = (0..n)
-            .filter(|i| !bad.contains(i))
+            .filter(|&i| !bad.contains(&i) && is_elig(i))
             .filter_map(|i| positions.get(i).and_then(|p| *p)
                 .map(|p| (i, [p[0] as f64, p[1] as f64, p[2] as f64])))
             .collect();
 
-        // Targets = bad channels that actually have a position to interpolate to.
+        // Targets = bad, eligible channels that actually have a position to interpolate to.
         let targets: Vec<(usize, [f64; 3])> = bad.iter().copied()
+            .filter(|&i| is_elig(i))
             .filter_map(|i| positions.get(i).and_then(|p| *p)
                 .map(|p| (i, [p[0] as f64, p[1] as f64, p[2] as f64])))
             .collect();
@@ -210,5 +227,19 @@ mod tests {
         let composed = compose(&outer, &identity_inner);
         assert_eq!(composed[0].terms, vec![(0, 1.0), (1, -1.0)]);
         assert_eq!(composed[0].name, "a-b");
+    }
+
+    #[test]
+    fn compile_scoped_excludes_non_eeg_from_spline_basis() {
+        let nm = names(&["Fp1", "Fp2", "C3", "C4", "Cz", "M1"]);
+        let pos = positions_for(&nm, None);
+        assert!(pos.iter().all(|p| p.is_some()), "all 6 labels including M1 have 3D positions");
+        let elig = [true, true, true, true, true, false]; // M1 is non-EEG
+        let plan = InterpSpec { bad: vec![2, 5] }.compile_scoped(&nm, &pos, Some(&elig));
+        // C3 (idx 2) is interpolated from good EEG only — M1 (idx 5) must NOT appear in its weights.
+        assert!(plan[2].terms.iter().all(|&(src, _)| src != 5 && src != 2),
+            "M1 leaked into C3 spline weights: {:?}", plan[2].terms);
+        // M1 (idx 5) is non-EEG so it passes through untouched (not interpolated).
+        assert_eq!(plan[5].terms, vec![(5, 1.0)]);
     }
 }

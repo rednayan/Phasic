@@ -480,7 +480,7 @@ impl super::App {
         // The effective processing plan (ASR → interp/montage/ICA → filter → resample/
         // normalize → projection), compiled once and shared with session export.
         let super::document::ExportPlan {
-            asr_clean, interp, montage, proj, filters, resample_hz, normalize, ..
+            asr_clean, interp, montage, is_csd, proj, filters, filter_scope, resample_hz, normalize, ..
         } = plan;
         let preprocess = (resample_hz, normalize);
 
@@ -514,7 +514,9 @@ impl super::App {
                 asr_clean.as_ref().map(|c| c.channels.as_slice()),
                 interp.as_deref(),
                 montage.as_deref(),
+                is_csd,
                 &filters,
+                filter_scope,
                 preprocess.0,
                 preprocess.1,
                 proj.as_deref(),
@@ -666,7 +668,9 @@ impl super::App {
                         plan.asr_clean.as_ref().map(|c| c.channels.as_slice()),
                         plan.interp.as_deref(),
                         plan.montage.as_deref(),
+                        plan.is_csd,
                         &plan.filters,
+                        plan.filter_scope,
                         plan.resample_hz,
                         plan.normalize,
                         plan.proj.as_deref(),
@@ -782,6 +786,14 @@ impl Document {
         self.rescale_after = None;
         let Some((rh, spread)) = self.survey_scale() else { return };
         self.ch_spread = spread;
+        if due {
+            // Even if the global median `rh` rounds to the same value, individual
+            // modality groups (e.g. ECG or Resp when switching FilterScope) may have
+            // shifted — always re-derive per-group scales on a debounced re-survey.
+            self.ch_gain.clear();
+            self.group_scales.clear();
+            self.group_ema.clear();
+        }
         if self.row_height != Some(rh) {
             let had = self.row_height.replace(rh).is_some();
             self.scale_gen += 1;
@@ -856,7 +868,11 @@ impl Document {
         let proj = (!self.edits.montage_owns_channels())
             .then(|| self.edits.visible_projection(usize::MAX))
             .flatten();
-        super::SpectrumKey { filters: self.edits.filters.clone(), montage, interp, ica, proj, method }
+        super::SpectrumKey {
+            filters:      self.edits.filters.clone(),
+            filter_scope: self.edits.filter_scope,
+            montage, interp, ica, proj, method,
+        }
     }
 
     /// Ensure a fresh whole-recording PSD is built (or building) for the current
@@ -877,6 +893,7 @@ impl Document {
         // depend on the document's cached chain/montage, which sync one frame later).
         let names = src.channel_names().to_vec();
         let (montage, fast) = self.compile_channel_plan(&names);
+        let filter_mask = self.filter_mask(&names, montage.as_deref());
         let super::SpectrumKey { filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -919,7 +936,7 @@ impl Document {
                     None,
                 ))
                 .flatten();
-            let chain     = crate::dsp::FilterChain::design(&filters, sfreq);
+            let chain     = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice   = montage.as_deref();
 
             // Accumulate per-channel PSD sums across windows, then average.
@@ -1002,18 +1019,25 @@ impl Document {
     /// filters, no montage/interpolation) since badness is per physical electrode.
     /// Like the spectrum, it samples a bounded stretch of the recording rather
     /// than the whole file.  Called only while the bad-channel review UI is open.
-    pub(crate) fn ensure_badchan(&mut self) {
+    pub(crate) fn ensure_badchan(&mut self, ctx: &egui::Context, fallback_mains_hz: f64) {
         let Some(src) = self.source.clone() else { return };
-        let key = super::BadChanKey { filters: self.edits.filters.clone() };
+        let line_hz = self.info.as_ref().and_then(|i| i.power_line_hz)
+            .unwrap_or(fallback_mains_hz);
+        let key = super::BadChanKey {
+            filters:      self.edits.filters.clone(),
+            filter_scope: self.edits.filter_scope,
+            ch_kinds_sig: self.edits.ch_kinds_sig(),
+            line_hz_bits: line_hz.to_bits(),
+        };
         if self.badchan.is_current(&key) { return; }
 
-        let names     = src.channel_names().to_vec();
-        let positions = crate::interp::positions_for(&names, self.electrodes.as_deref());
-        let line_hz   = self.info.as_ref().and_then(|i| i.power_line_hz)
-            .unwrap_or(crate::interp::detect::DEFAULT_LINE_HZ);
-        let filters   = key.filters.clone();
-        let sfreq     = src.sfreq();
-        let dur       = src.duration_s();
+        let names       = src.channel_names().to_vec();
+        let filter_mask = self.filter_mask(&names, None);
+        let eeg_mask    = self.eeg_mask(&names);
+        let positions   = crate::interp::positions_for(&names, self.electrodes.as_deref());
+        let filters     = key.filters.clone();
+        let sfreq       = src.sfreq();
+        let ctx         = ctx.clone();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.badchan.begin(key, rx);
@@ -1023,29 +1047,21 @@ impl Document {
             /// Length of each spread window when the file exceeds the budget.
             const WINDOW_S: f64 = 20.0;
 
-            let chain = crate::dsp::FilterChain::design(&filters, sfreq);
-            let windows = crate::dsp::spread_windows(dur, BUDGET_S, WINDOW_S);
-
-            // Concatenate raw (non-enveloped) decoded samples per source channel;
-            // no montage/interp so metrics reflect each physical electrode.
-            let mut data: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
-            for (t0, t1) in windows {
-                let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
-                if wsamp == 0 { continue; }
-                let target = wsamp * 2 + 16; // bins ≥ raw samples ⇒ raw decode
-                let cache = src.decode_view(t0, t1, target, None, None, Some(&chain), None);
-                for (ci, trace) in cache.traces().enumerate() {
-                    // Widen at the boundary: bad-channel detection computes in f64.
-                    if let Some(buf) = data.get_mut(ci) {
-                        buf.extend(trace.iter().map(|&v| v as f64));
-                    }
-                }
-            }
-
+            let chain = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
+            let (data, window_lens) = crate::interp::detect::sample_filtered_windows(
+                &*src, &chain, BUDGET_S, WINDOW_S,
+            );
             let metrics = crate::interp::detect::detect(&crate::interp::detect::DetectInput {
-                names: &names, data: &data, fs: sfreq as f64, positions: &positions, line_hz,
+                names:       &names,
+                data:        &data,
+                fs:          sfreq as f64,
+                positions:   &positions,
+                line_hz,
+                eligible:    Some(&eeg_mask),
+                window_lens: &window_lens,
             });
             let _ = tx.send(super::BadChanData { metrics });
+            ctx.request_repaint();
         });
     }
 
@@ -1063,13 +1079,14 @@ impl Document {
     pub(crate) fn ensure_spectrogram(&mut self, channel: usize, method: super::SpectrogramMethod) {
         let Some(src) = self.decode_source() else { return };
         // The spectrogram tracks its own estimator (`method`), separate from the spectrum pane's.
-        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
-        let key = super::SpectrogramKey { channel, method, filters, montage, interp, ica, proj };
+        let key = super::SpectrogramKey { channel, method, filters, filter_scope, montage, interp, ica, proj };
         if self.spectrogram.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
+        let filter_mask = self.filter_mask(&names, montage_c.as_deref());
         let super::SpectrogramKey { channel, method, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -1083,7 +1100,7 @@ impl Document {
             const WIN_S: f64 = 2.0;
 
             let fs      = sfreq as f64;
-            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = montage_c.as_deref();
             let win_s   = WIN_S.min(dur);
             let nperseg = crate::dsp::default_nperseg((win_s * fs) as usize);
@@ -1241,7 +1258,7 @@ impl Document {
     ) {
         let Some(src) = self.decode_source() else { return };
         // The spectrogram is always Welch-based, so the key's method is irrelevant here.
-        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         // Onsets of every event whose label matches (annotations are the source
         // of truth, so edits flow through the key).
@@ -1251,12 +1268,13 @@ impl Document {
             .collect();
         let key = super::ErpKey {
             event: event.to_string(), onsets, pre_s, post_s, baseline, autoreject,
-            filters, montage, interp, ica, proj,
+            filters, filter_scope, montage, interp, ica, proj,
         };
         if self.erp.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
+        let filter_mask = self.filter_mask(&names, montage_c.as_deref());
         let electrodes = self.electrodes.clone();
         let super::ErpKey { event, onsets, pre_s, post_s, baseline, autoreject, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
@@ -1268,7 +1286,7 @@ impl Document {
             use crate::dsp::{autoreject as ar, epoch};
             use rayon::prelude::*;
 
-            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = montage_c.as_deref();
             let times   = epoch::grid(pre_s, post_s, sfreq as f64);
             let bl_idx  = baseline.map(|(lo, hi)| epoch::baseline_indices(&times, lo, hi));
@@ -1415,7 +1433,7 @@ impl Document {
         sorted_classes.dedup();
         if sorted_classes.len() < 2 { return; }
 
-        let super::SpectrumKey { filters, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         let events: Vec<(usize, f64)> = self.edits.annotations.iter()
             .filter_map(|a| {
@@ -1426,12 +1444,13 @@ impl Document {
 
         let key = super::BciKey {
             classes: sorted_classes, events, decoder, align, pre_s, post_s, n_folds,
-            filters, montage, interp, ica, proj,
+            filters, filter_scope, montage, interp, ica, proj,
         };
         if self.bci.is_current(&key) { return; }
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
+        let filter_mask = self.filter_mask(&names, montage_c.as_deref());
         let super::BciKey { classes, events, decoder, align, pre_s, post_s, n_folds, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -1471,7 +1490,7 @@ impl Document {
             };
 
             let fs      = sfreq as f64;
-            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = montage_c.as_deref();
             let times   = epoch::grid(pre_s, post_s, fs);
             if times.len() < 8 {
@@ -1730,7 +1749,9 @@ impl Document {
             })
         };
         super::IcaKey {
-            filters: self.edits.filters.clone(), montage, interp, proj, n_components,
+            filters:      self.edits.filters.clone(),
+            filter_scope: self.edits.filter_scope,
+            montage, interp, proj, n_components,
             max_iter: crate::ica::fastica::IcaOpts::default().max_iter,
             seed:     crate::ica::fastica::IcaOpts::default().seed,
         }
@@ -1760,6 +1781,7 @@ impl Document {
         if self.ica.is_current(&key) { return; }
 
         let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+        let filter_mask = self.filter_mask(&names, Some(base.as_slice()));
         let filters = key.filters.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
@@ -1788,7 +1810,7 @@ impl Document {
 
             use rayon::prelude::*;
             let n = base.len();                 // full display width
-            let chain   = crate::dsp::FilterChain::design(&filters, sfreq);
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = Some(base.as_slice());
 
             let decode_window = |t0: f64, t1: f64| -> Vec<Vec<f64>> {
@@ -1948,9 +1970,15 @@ impl Document {
                     src.read_raw(0, total)
                 };
                 let report = if let Some(z) = want_zap {
-                    progress.store(if want_asr.is_some() { 90 } else { 50 },
-                                   std::sync::atomic::Ordering::Relaxed);
-                    let rep = crate::app::batch::zapline_clean_scoped(&mut channels, &eeg, fs, z);
+                    // When ASR ran first, keep progress monotonic at 90..=100%; when ZapLine
+                    // runs standalone, stream live per-chunk progress (10..=98% → 100%).
+                    let zap_prog = if want_asr.is_some() {
+                        progress.store(90, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    } else {
+                        Some(&*progress)
+                    };
+                    let rep = crate::app::batch::zapline_clean_scoped(&mut channels, &eeg, fs, z, zap_prog);
                     progress.store(100, std::sync::atomic::Ordering::Relaxed);
                     rep
                 } else {
@@ -2304,6 +2332,9 @@ impl Document {
             size_bytes: source.file_size(),
             power_line_hz: None,
             reference:     None,
+            task_name:     None,
+            manufacturer:  None,
+            bids_sidecars: Vec::new(),
             warnings:      source.warnings().to_vec(),
         });
         self.source = Some(Arc::from(source));

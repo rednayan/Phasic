@@ -18,7 +18,9 @@
 //!   channel not tracking the shared field is likely bad (needs electrode
 //!   positions; skipped for channels without a location).
 
-use crate::dsp::{self, Psd};
+use rayon::prelude::*;
+use crate::dsp::{self, FilterChain, FilterKind, FilterSpec, Psd};
+use crate::io::SignalSource;
 
 /// Robust spread below this absolute value (µV) is a dead/flat channel.
 const FLAT_STD_UV: f64 = 1e-2;
@@ -26,10 +28,18 @@ const FLAT_STD_UV: f64 = 1e-2;
 const FLAT_REL: f64 = 0.05;
 /// Robust spread above this multiple of the median spread is a noisy outlier.
 const NOISY_FACTOR: f64 = 5.0;
+/// PREP robust deviation z-score threshold (combined with a 2.5× median floor so
+/// tightly-clustered clean arrays don't false-trigger).
+const NOISY_Z_MIN: f64 = 5.0;
 /// Line-band power fraction above this flags mains contamination.
 const LINE_RATIO_MAX: f64 = 0.4;
-/// Max neighbor correlation below this flags an uncorrelated channel.
+/// PREP high-frequency noise (`≥ 45 Hz` excluding mains / `1–45 Hz`) floor & z-score.
+const HF_RATIO_MIN: f64 = 0.5;
+const HF_RATIO_HARD: f64 = 2.5;
+const HF_Z_MIN: f64 = 5.0;
+/// PREP 1-second windowed max neighbor |r| threshold & fraction of bad windows.
 const CORR_MIN: f64 = 0.4;
+const CORR_BAD_FRAC_MAX: f64 = 0.4;
 /// Number of nearest spatial neighbors used for the correlation metric.
 const NEIGHBORS_K: usize = 4;
 /// Default mains frequency (Hz) when none is given by the recording metadata.
@@ -40,6 +50,7 @@ pub const DEFAULT_LINE_HZ: f64 = 50.0;
 pub struct BadFlags {
     pub flat:         bool,
     pub noisy:        bool,
+    pub hf_noise:     bool,
     pub line_noise:   bool,
     pub uncorrelated: bool,
 }
@@ -47,7 +58,7 @@ pub struct BadFlags {
 impl BadFlags {
     /// Any criterion tripped ⇒ suggested bad.
     pub fn any(&self) -> bool {
-        self.flat || self.noisy || self.line_noise || self.uncorrelated
+        self.flat || self.noisy || self.hf_noise || self.line_noise || self.uncorrelated
     }
 
     /// A short human-readable reason (for tooltips / the review list).
@@ -55,6 +66,7 @@ impl BadFlags {
         let mut r = Vec::new();
         if self.flat { r.push("flat"); }
         if self.noisy { r.push("noisy"); }
+        if self.hf_noise { r.push("HF noise"); }
         if self.line_noise { r.push("line noise"); }
         if self.uncorrelated { r.push("uncorrelated"); }
         r.join(", ")
@@ -67,114 +79,374 @@ pub struct ChannelMetrics {
     /// Source channel index.
     pub index:         usize,
     pub name:          String,
-    /// Robust standard deviation (1.4826·MAD), in the signal's units (µV).
+    /// Robust standard deviation (1.4826·MAD) on the 1 Hz-detrended signal (µV).
     pub robust_std:    f64,
-    /// Fraction of total power in the ±1 Hz mains band `[0, 1]`.
+    /// PREP robust deviation z-score `(robust_std - median_std) / iqr_std`.
+    pub z_dev:         f64,
+    /// Fraction of `≥ 1 Hz` PSD power in the ±1 Hz mains band `[0, 1]`.
     pub line_ratio:    f64,
-    /// Max |Pearson correlation| with the nearest spatial neighbors; `NaN` when
-    /// the channel has no known position (criterion not evaluated).
+    /// PREP high-frequency / brain-band amplitude ratio (`≥ 45 Hz` excl. mains / `1–45 Hz`).
+    pub hf_ratio:      f64,
+    /// Median 1-second max |Pearson correlation| with the nearest positioned EEG
+    /// neighbors; `NaN` when unpositioned or not evaluated.
     pub neighbor_corr: f64,
+    /// Fraction of 1-second windows with max neighbor |r| < 0.4; `NaN` when unpositioned.
+    pub low_corr_frac: f64,
+    /// Mains frequency (Hz) used for the line-noise ratio (for hover display).
+    pub line_hz:       f64,
+    /// Whether this channel was evaluated as eligible scalp EEG (`false` for non-EEG).
+    pub evaluated:     bool,
+    /// Whether this channel has a resolved 3D position for spline interpolation.
+    pub has_position:  bool,
     pub flags:         BadFlags,
 }
 
 /// Inputs for a detection pass over the source channels.
 pub struct DetectInput<'a> {
-    pub names:     &'a [String],
-    /// Per-channel samples (source order, already filtered, no montage/interp).
-    pub data:      &'a [Vec<f64>],
-    pub fs:        f64,
+    pub names:       &'a [String],
+    /// Per-channel raw (or user-filtered) samples in source order (no montage/interp).
+    pub data:        &'a [Vec<f64>],
+    pub fs:          f64,
     /// Per-channel unit-sphere positions (`None` = no known location).
-    pub positions: &'a [Option<[f32; 3]>],
-    pub line_hz:   f64,
+    pub positions:   &'a [Option<[f32; 3]>],
+    pub line_hz:     f64,
+    /// Scalp-EEG eligibility mask (`None` or all-`false` evaluates all channels).
+    pub eligible:    Option<&'a [bool]>,
+    /// Contiguous window lengths inside each `data[ch]`; empty `&[]` treats all of
+    /// `data[ch]` as a single contiguous window.
+    pub window_lens: &'a [usize],
 }
 
-/// Compute quality metrics for every channel and flag suggested-bad ones.
+/// Read true raw (non-enveloped) spread windows from `source`, optionally applying
+/// `chain` with proper zero-phase warmup per window, returning `(per_ch_data, window_lens)`.
+/// Shared by `Document::ensure_badchan` and `app::batch::resolve_bad_channels` so both
+/// evaluate identical, envelope-free samples without cross-window stitching artifacts.
+pub fn sample_filtered_windows(
+    source:   &dyn SignalSource,
+    chain:    &FilterChain,
+    budget_s: f64,
+    window_s: f64,
+) -> (Vec<Vec<f64>>, Vec<usize>) {
+    let sfreq = source.sfreq() as f64;
+    let dur   = source.duration_s();
+    let total = source.n_samples();
+    let n_ch  = source.channel_names().len();
+    if sfreq <= 0.0 || total == 0 || n_ch == 0 {
+        return (vec![Vec::new(); n_ch], Vec::new());
+    }
+    let windows = dsp::spread_windows(dur, budget_s, window_s);
+    let warmup = if chain.is_empty() { 0 } else { chain.warmup_samples() };
+    let mut data: Vec<Vec<f64>> = vec![Vec::new(); n_ch];
+    let mut window_lens: Vec<usize> = Vec::with_capacity(windows.len());
+
+    for (t0, t1) in windows {
+        let i0 = ((t0 * sfreq).floor().max(0.0) as usize).min(total);
+        let i1 = ((t1 * sfreq).ceil().max(0.0) as usize).min(total);
+        if i1 <= i0 { continue; }
+        let r0 = i0.saturating_sub(warmup);
+        let r1 = (i1 + warmup).min(total);
+        let raw = source.read_raw(r0, r1);
+        let skip = i0 - r0;
+        let keep = i1 - i0;
+        if chain.is_empty() {
+            for (ci, ch) in raw.iter().enumerate() {
+                if ci < n_ch && ch.len() >= skip + keep {
+                    data[ci].extend(ch[skip..skip + keep].iter().map(|&v| v as f64));
+                }
+            }
+        } else {
+            let filtered: Vec<Vec<f64>> = raw.par_iter().enumerate().map(|(ci, ch)| {
+                let mut buf: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
+                if chain.should_filter(ci) {
+                    chain.apply_zero_phase(&mut buf);
+                }
+                if buf.len() >= skip + keep {
+                    buf[skip..skip + keep].to_vec()
+                } else {
+                    Vec::new()
+                }
+            }).collect();
+            for (ci, seg) in filtered.into_iter().enumerate() {
+                if ci < n_ch { data[ci].extend(seg); }
+            }
+        }
+        window_lens.push(keep);
+    }
+    (data, window_lens)
+}
+
+/// Compute PREP-aligned quality metrics for every channel (parallelized with `rayon`)
+/// and flag suggested-bad scalp EEG channels.
 pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
     let n = input.data.len();
     if n == 0 {
         return Vec::new();
     }
-    let nperseg = dsp::default_nperseg(input.data.iter().map(|c| c.len()).min().unwrap_or(0));
+    let any_elig = input.eligible.is_none_or(|m| m.iter().any(|&b| b));
+    let eval_mask: Vec<bool> = (0..n)
+        .map(|i| !any_elig || input.eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false)))
+        .collect();
 
-    // Per-channel robust spread and line-noise ratio.
-    let robust_std: Vec<f64> = input.data.iter().map(|c| robust_std(c)).collect();
-    let line_ratio: Vec<f64> = input.data.iter().map(|c| {
-        if nperseg < 2 { return 0.0; }
-        let psd = dsp::welch(c, input.fs, nperseg, nperseg / 2);
-        line_ratio(&psd, input.line_hz)
+    // Contiguous window ranges inside each channel's buffer.
+    let min_len = input.data.iter().enumerate()
+        .filter(|(i, _)| eval_mask[*i])
+        .map(|(_, c)| c.len())
+        .min()
+        .unwrap_or(0);
+    let ranges: Vec<(usize, usize)> = if input.window_lens.is_empty() {
+        if min_len > 0 { vec![(0, min_len)] } else { Vec::new() }
+    } else {
+        let mut out = Vec::with_capacity(input.window_lens.len());
+        let mut off = 0usize;
+        for &len in input.window_lens {
+            if len > 0 && off + len <= min_len {
+                out.push((off, off + len));
+            }
+            off += len;
+        }
+        out
+    };
+
+    // 1 Hz zero-phase high-pass detrending (PREP NoisyChannels) on a working copy of
+    // each eligible channel, filtered per contiguous window so no step artifact occurs.
+    let hp_chain = (input.fs > 4.0).then(|| {
+        FilterChain::design(
+            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            input.fs as f32,
+        )
+    });
+    let detrended: Vec<Vec<f64>> = (0..n).into_par_iter().map(|i| {
+        if !eval_mask[i] || ranges.is_empty() {
+            return Vec::new();
+        }
+        let src = &input.data[i];
+        let mut out = Vec::with_capacity(min_len);
+        for &(a, b) in &ranges {
+            let mut seg = src[a..b].to_vec();
+            if let Some(ref hp) = hp_chain {
+                if seg.len() >= 32 {
+                    hp.apply_zero_phase(&mut seg);
+                }
+            }
+            out.extend_from_slice(&seg);
+        }
+        out
     }).collect();
 
-    // Median spread across channels, ignoring exact-zero (absent) channels.
-    let median_std = median(&robust_std.iter().copied().filter(|&s| s > 0.0).collect::<Vec<_>>());
+    // Re-index window ranges inside the compacted `detrended` vectors.
+    let det_ranges: Vec<(usize, usize)> = {
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut off = 0usize;
+        for &(a, b) in &ranges {
+            let len = b - a;
+            out.push((off, off + len));
+            off += len;
+        }
+        out
+    };
+
+    // Per-channel robust spread, line-noise ratio, and PREP high-frequency ratio.
+    let nyq = input.fs * 0.5;
+    let per_ch: Vec<(f64, f64, f64)> = (0..n).into_par_iter().map(|i| {
+        if !eval_mask[i] || detrended[i].is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let rs = robust_std(&detrended[i]);
+        let (lr, hf) = spectral_ratios(&detrended[i], &det_ranges, input.fs, input.line_hz);
+        (rs, lr, hf)
+    }).collect();
+
+    let pos_stds: Vec<f64> = per_ch.iter().enumerate()
+        .filter(|(i, (rs, _, _))| eval_mask[*i] && *rs > 0.0)
+        .map(|(_, (rs, _, _))| *rs)
+        .collect();
+    let median_std = median(&pos_stds);
+    let iqr_std = robust_iqr(&pos_stds);
+
+    let elig_hfs: Vec<f64> = per_ch.iter().enumerate()
+        .filter(|(i, _)| eval_mask[*i])
+        .map(|(_, (_, _, hf))| *hf)
+        .collect();
+    let median_hf = median(&elig_hfs);
+    let iqr_hf = robust_iqr(&elig_hfs);
+
+    // PREP 1-second windowed spatial neighbor correlation (parallel across channels).
+    let corr_stats: Vec<(f64, f64)> = (0..n).into_par_iter().map(|i| {
+        if !eval_mask[i] {
+            return (f64::NAN, f64::NAN);
+        }
+        windowed_neighbor_corr(i, &detrended, &det_ranges, input.fs, input.positions, &eval_mask)
+    }).collect();
 
     (0..n).map(|i| {
-        let rs = robust_std[i];
-        let flat = rs < FLAT_STD_UV || (median_std > 0.0 && rs < FLAT_REL * median_std);
-        let noisy = median_std > 0.0 && rs > NOISY_FACTOR * median_std;
-        let line_noise = line_ratio[i] > LINE_RATIO_MAX;
+        let has_position = input.positions.get(i).and_then(|p| *p).is_some();
+        let evaluated = eval_mask[i];
+        let (rs, lr, hf) = per_ch[i];
+        let (corr, low_frac) = corr_stats[i];
 
-        let corr = neighbor_corr(i, input);
-        let uncorrelated = corr.is_finite() && corr < CORR_MIN;
+        if !evaluated {
+            return ChannelMetrics {
+                index: i,
+                name: input.names.get(i).cloned().unwrap_or_default(),
+                robust_std: 0.0,
+                z_dev: 0.0,
+                line_ratio: 0.0,
+                hf_ratio: 0.0,
+                neighbor_corr: f64::NAN,
+                low_corr_frac: f64::NAN,
+                line_hz: input.line_hz,
+                evaluated: false,
+                has_position,
+                flags: BadFlags::default(),
+            };
+        }
+
+        let flat = rs < FLAT_STD_UV || (median_std > 0.0 && rs < FLAT_REL * median_std);
+        let z_dev = if iqr_std > 1e-6 * median_std.max(1.0) {
+            (rs - median_std) / iqr_std
+        } else {
+            0.0
+        };
+        let noisy = median_std > 0.0
+            && (rs > NOISY_FACTOR * median_std || (z_dev > NOISY_Z_MIN && rs > 2.5 * median_std));
+        let z_hf = if iqr_hf > 1e-6 { (hf - median_hf) / iqr_hf } else { 0.0 };
+        let hf_noise = nyq > 55.0 && hf > HF_RATIO_MIN && (z_hf > HF_Z_MIN || hf > HF_RATIO_HARD);
+        let line_noise = lr > LINE_RATIO_MAX;
+        let uncorrelated = !flat && low_frac.is_finite() && low_frac > CORR_BAD_FRAC_MAX;
 
         ChannelMetrics {
             index: i,
             name: input.names.get(i).cloned().unwrap_or_default(),
             robust_std: rs,
-            line_ratio: line_ratio[i],
+            z_dev,
+            line_ratio: lr,
+            hf_ratio: hf,
             neighbor_corr: corr,
-            // A flat channel is trivially uncorrelated; don't double-report it.
-            flags: BadFlags { flat, noisy, line_noise, uncorrelated: uncorrelated && !flat },
+            low_corr_frac: low_frac,
+            line_hz: input.line_hz,
+            evaluated: true,
+            has_position,
+            flags: BadFlags { flat, noisy, hf_noise, line_noise, uncorrelated },
         }
     }).collect()
 }
 
-/// The suggested-bad source indices from a metrics set.
+/// The suggested-bad source indices from a metrics set (evaluated EEG channels only).
 pub fn suggested_bad(metrics: &[ChannelMetrics]) -> Vec<usize> {
-    metrics.iter().filter(|m| m.flags.any()).map(|m| m.index).collect()
+    metrics.iter().filter(|m| m.evaluated && m.flags.any()).map(|m| m.index).collect()
 }
 
-/// Max |Pearson correlation| of channel `i` with its `NEIGHBORS_K` nearest
-/// positioned neighbors; `NaN` when `i` has no position or no positioned
-/// neighbors exist.
-fn neighbor_corr(i: usize, input: &DetectInput) -> f64 {
-    let Some(pi) = input.positions.get(i).and_then(|p| *p) else { return f64::NAN };
+/// PREP-style 1-second windowed max |Pearson correlation| with the `NEIGHBORS_K`
+/// nearest eligible positioned EEG neighbors.  Returns `(median_max_r, frac_below_0_4)`;
+/// `(NaN, NaN)` when the channel has no 3D position or no positioned EEG neighbors.
+fn windowed_neighbor_corr(
+    i:          usize,
+    detrended:  &[Vec<f64>],
+    det_ranges: &[(usize, usize)],
+    fs:         f64,
+    positions:  &[Option<[f32; 3]>],
+    eval_mask:  &[bool],
+) -> (f64, f64) {
+    let Some(pi) = positions.get(i).and_then(|p| *p) else { return (f64::NAN, f64::NAN) };
     let pi = [pi[0] as f64, pi[1] as f64, pi[2] as f64];
 
-    // Rank other positioned channels by chordal distance.
-    let mut neighbors: Vec<(f64, usize)> = (0..input.data.len())
-        .filter(|&j| j != i)
-        .filter_map(|j| input.positions.get(j).and_then(|p| *p).map(|p| {
+    let mut neighbors: Vec<(f64, usize)> = (0..detrended.len())
+        .filter(|&j| j != i && eval_mask[j] && !detrended[j].is_empty())
+        .filter_map(|j| positions.get(j).and_then(|p| *p).map(|p| {
             let d = (p[0] as f64 - pi[0]).powi(2)
                   + (p[1] as f64 - pi[1]).powi(2)
                   + (p[2] as f64 - pi[2]).powi(2);
             (d, j)
         }))
         .collect();
-    if neighbors.is_empty() {
-        return f64::NAN;
+    if neighbors.is_empty() || det_ranges.is_empty() {
+        return (f64::NAN, f64::NAN);
     }
     neighbors.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let nbrs: Vec<usize> = neighbors.into_iter().take(NEIGHBORS_K).map(|(_, j)| j).collect();
 
-    neighbors.iter().take(NEIGHBORS_K)
-        .map(|&(_, j)| pearson(&input.data[i], &input.data[j]).abs())
-        .fold(0.0f64, f64::max)
+    let win_n = (fs.round() as usize).max(16);
+    let xi = &detrended[i];
+    let mut w_maxs: Vec<f64> = Vec::new();
+    for &(a, b) in det_ranges {
+        let len = b - a;
+        if len < 4 { continue; }
+        if len < win_n {
+            let m = nbrs.iter()
+                .map(|&j| pearson(&xi[a..b], &detrended[j][a..b]).abs())
+                .fold(0.0f64, f64::max);
+            w_maxs.push(m);
+        } else {
+            let mut s0 = a;
+            while s0 + win_n <= b {
+                let s1 = s0 + win_n;
+                let m = nbrs.iter()
+                    .map(|&j| pearson(&xi[s0..s1], &detrended[j][s0..s1]).abs())
+                    .fold(0.0f64, f64::max);
+                w_maxs.push(m);
+                s0 = s1;
+            }
+        }
+    }
+    if w_maxs.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    let bad_n = w_maxs.iter().filter(|&&r| r < CORR_MIN).count();
+    (median(&w_maxs), bad_n as f64 / w_maxs.len() as f64)
 }
 
-/// Fraction of total PSD power within ±1 Hz of the mains frequency.
-fn line_ratio(psd: &Psd, line_hz: f64) -> f64 {
-    if psd.freqs.len() < 2 {
-        return 0.0;
+/// Average Welch PSD across contiguous windows and compute `(line_ratio, hf_ratio)`.
+fn spectral_ratios(sig: &[f64], det_ranges: &[(usize, usize)], fs: f64, line_hz: f64) -> (f64, f64) {
+    let min_win = det_ranges.iter().map(|&(a, b)| b - a).min().unwrap_or(0);
+    let nperseg = dsp::default_nperseg(min_win);
+    if nperseg < 2 || det_ranges.is_empty() {
+        return (0.0, 0.0);
     }
+    let mut freqs = Vec::new();
+    let mut power_acc = Vec::new();
+    let mut count = 0usize;
+    for &(a, b) in det_ranges {
+        if b - a < nperseg { continue; }
+        let psd = dsp::welch(&sig[a..b], fs, nperseg, nperseg / 2);
+        if power_acc.is_empty() {
+            freqs = psd.freqs;
+            power_acc = psd.psd;
+        } else if psd.psd.len() == power_acc.len() {
+            for (acc, &p) in power_acc.iter_mut().zip(&psd.psd) { *acc += p; }
+        }
+        count += 1;
+    }
+    if count == 0 || freqs.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let inv = 1.0 / count as f64;
+    for p in &mut power_acc { *p *= inv; }
+    let psd = Psd { freqs, psd: power_acc };
+
     let nyq = *psd.freqs.last().unwrap();
-    let total = psd.band_power(0.0, nyq);
+    let total_lo = if nyq > 2.0 { 1.0 } else { 0.0 };
+    let total = psd.band_power(total_lo, nyq);
     if total <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    psd.band_power(line_hz - 1.0, line_hz + 1.0) / total
+    let line_pow = if line_hz > 1.0 && line_hz < nyq {
+        psd.band_power(line_hz - 1.0, line_hz + 1.0)
+    } else {
+        0.0
+    };
+    let lr = (line_pow / total).clamp(0.0, 1.0);
+    let hf = if nyq > 55.0 {
+        let lf = psd.band_power(1.0, 45.0);
+        let hf_raw = psd.band_power(45.0, nyq);
+        let hf_clean = (hf_raw - if line_hz >= 44.0 { line_pow } else { 0.0 }).max(0.0);
+        (hf_clean / lf.max(1e-18)).sqrt()
+    } else {
+        0.0
+    };
+    (lr, hf)
 }
 
-/// Robust standard deviation: `1.4826 · median(|x − median(x)|)`, the
-/// normal-consistent MAD estimator (insensitive to the very outliers we hunt).
+/// Robust standard deviation: `1.4826 · median(|x − median(x)|)`.
 fn robust_std(x: &[f64]) -> f64 {
     if x.is_empty() {
         return 0.0;
@@ -182,6 +454,19 @@ fn robust_std(x: &[f64]) -> f64 {
     let med = median(x);
     let dev: Vec<f64> = x.iter().map(|&v| (v - med).abs()).collect();
     1.4826 * median(&dev)
+}
+
+/// Normal-consistent IQR (`0.7413 · (Q75 − Q25)`) for PREP robust z-scores.
+fn robust_iqr(x: &[f64]) -> f64 {
+    if x.len() < 4 {
+        return 0.0;
+    }
+    let mut v = x.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    let q25 = v[n / 4];
+    let q75 = v[(3 * n) / 4];
+    0.7413 * (q75 - q25)
 }
 
 /// Pearson correlation of two equal-length signals; 0 for degenerate input.
@@ -205,15 +490,23 @@ fn pearson(a: &[f64], b: &[f64]) -> f64 {
     num / (da.sqrt() * db.sqrt())
 }
 
-/// Median of a slice (copies + sorts); 0 for empty input.
+/// O(n) median of a slice via `select_nth_unstable_by`; 0 for empty input.
 fn median(x: &[f64]) -> f64 {
     if x.is_empty() {
         return 0.0;
     }
     let mut v = x.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let m = v.len() / 2;
-    if v.len() % 2 == 0 { (v[m - 1] + v[m]) / 2.0 } else { v[m] }
+    let n = v.len();
+    let m = n / 2;
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    let (_, hi, _) = v.select_nth_unstable_by(m, cmp);
+    let hi_val = *hi;
+    if n % 2 == 0 {
+        let lo_val = v[..m].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (lo_val + hi_val) * 0.5
+    } else {
+        hi_val
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +535,7 @@ mod tests {
         let mut data: Vec<Vec<f64>> = (0..nm.len()).map(|k| shared_signal(n, fs, k as f64 * 0.1)).collect();
         data[2] = vec![0.0; n]; // C3 dead-flat
 
-        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0 });
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
         assert!(m[2].flags.flat, "C3 should be flat: {:?}", m[2]);
         assert!(!m[0].flags.flat, "Fp1 should not be flat");
         assert!(suggested_bad(&m).contains(&2));
@@ -258,7 +551,7 @@ mod tests {
         // C4: same signal scaled up 20× → robust std far above the median.
         for v in data[3].iter_mut() { *v *= 20.0; }
 
-        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0 });
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
         assert!(m[3].flags.noisy, "C4 should be noisy: {:?}", m[3]);
     }
 
@@ -274,7 +567,7 @@ mod tests {
             let t = i as f64 / fs;
             *v = (2.0 * std::f64::consts::PI * 50.0 * t).sin() * 200.0;
         }
-        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0 });
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
         assert!(m[2].flags.line_noise, "C3 should trip line noise: ratio={}", m[2].line_ratio);
         assert!(!m[0].flags.line_noise, "Fp1 ratio={}", m[0].line_ratio);
     }
@@ -294,8 +587,8 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             *v = ((seed >> 33) as f64 / (1u64 << 31) as f64 - 1.0) * 20.0;
         }
-        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0 });
-        assert!(m[2].flags.uncorrelated, "C3 should be uncorrelated: corr={}", m[2].neighbor_corr);
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
+        assert!(m[2].flags.uncorrelated, "C3 should be uncorrelated: corr={} frac={}", m[2].neighbor_corr, m[2].low_corr_frac);
         assert!(!m[0].flags.uncorrelated, "Fp1 corr={}", m[0].neighbor_corr);
     }
 
@@ -315,8 +608,62 @@ mod tests {
                 v + ((seed >> 40) as f64 / (1u64 << 23) as f64 - 1.0) * 2.0
             }).collect()
         }).collect();
-        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0 });
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
         assert!(suggested_bad(&m).is_empty(), "clean array flagged: {:?}",
             m.iter().filter(|c| c.flags.any()).map(|c| (&c.name, c.flags)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn ignores_non_eeg_channels_when_scoped() {
+        let fs = 200.0;
+        let n = 2000;
+        let nm = names(&["F3", "F4", "C3", "C4", "O1", "O2", "SaO2", "ABD"]);
+        let pos = super::super::positions_for(&nm, None);
+        let mut data: Vec<Vec<f64>> = (0..6).map(|k| shared_signal(n, fs, k as f64 * 0.03)).collect();
+        data.push(vec![98.0; n]);  // SaO2 constant (flat if unscoped)
+        data.push(shared_signal(n, fs, 0.0).into_iter().map(|v| v * 40.0).collect()); // ABD huge
+        let elig = [true, true, true, true, true, true, false, false];
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 60.0, eligible: Some(&elig), window_lens: &[] });
+        assert!(suggested_bad(&m).is_empty(), "non-EEG should not be flagged: {:?}", suggested_bad(&m));
+        assert!(!m[6].evaluated && !m[7].evaluated);
+        assert!(m[0].evaluated && m[0].robust_std > 10.0);
+    }
+
+    #[test]
+    fn drift_does_not_cause_false_uncorrelated() {
+        let fs = 256.0;
+        let n = 4096;
+        let nm = names(&["Fp1", "Fp2", "F3", "F4", "C3", "C4", "Cz"]);
+        let pos = super::super::positions_for(&nm, None);
+        // Shared 10 Hz EEG + independent large 0.15 Hz slow drifts (like BioSemi DC drift).
+        let data: Vec<Vec<f64>> = (0..nm.len()).map(|k| {
+            (0..n).map(|i| {
+                let t = i as f64 / fs;
+                let eeg = (2.0 * std::f64::consts::PI * 10.0 * t + k as f64 * 0.03).sin() * 15.0;
+                let drift = (2.0 * std::f64::consts::PI * 0.15 * t + k as f64 * 1.1).sin() * 300.0;
+                eeg + drift
+            }).collect()
+        }).collect();
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 60.0, eligible: None, window_lens: &[] });
+        assert!(suggested_bad(&m).is_empty(), "slow drift falsely flagged: {:?}",
+            m.iter().filter(|c| c.flags.any()).map(|c| (&c.name, c.flags, c.neighbor_corr)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn flags_high_frequency_noise_channel() {
+        let fs = 256.0;
+        let n = 4096;
+        let nm = names(&["Fp1", "Fp2", "F3", "F4", "C3", "C4", "Cz"]);
+        let pos = super::super::positions_for(&nm, None);
+        let mut data: Vec<Vec<f64>> = (0..nm.len()).map(|k| shared_signal(n, fs, k as f64 * 0.02)).collect();
+        // Inject strong 80 Hz + 95 Hz HF noise (away from 50 Hz mains) into C3 (idx 4).
+        for (i, v) in data[4].iter_mut().enumerate() {
+            let t = i as f64 / fs;
+            *v += (2.0 * std::f64::consts::PI * 80.0 * t).sin() * 45.0
+                + (2.0 * std::f64::consts::PI * 95.0 * t).sin() * 45.0;
+        }
+        let m = detect(&DetectInput { names: &nm, data: &data, fs, positions: &pos, line_hz: 50.0, eligible: None, window_lens: &[] });
+        assert!(m[4].flags.hf_noise, "C3 should trip HF noise: hf_ratio={}", m[4].hf_ratio);
+        assert!(!m[0].flags.hf_noise, "Fp1 should not trip HF noise: hf_ratio={}", m[0].hf_ratio);
     }
 }

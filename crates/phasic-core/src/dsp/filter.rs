@@ -36,6 +36,50 @@ pub struct FilterSpec {
     pub enabled: bool,
 }
 
+/// Which channel modalities a [`FilterChain`] applies to when mixed modalities
+/// are present (e.g. clinical PSG with EEG + Resp + SpO₂, or BIDS BioSemi with
+/// EEG + Status trigger).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum FilterScope {
+    /// Scalp EEG channels only — matches MNE-Python's `raw.filter(picks="data")`.
+    /// Automatically falls back to all channels if the recording contains no EEG channels.
+    #[default]
+    Eeg,
+    /// Electrical biopotentials (`EEG`, `EOG`, `EMG`, `ECG`) — protects `Resp`, `SpO₂`,
+    /// IMU, and `Misc`/trigger channels. Falls back to all channels if none match.
+    Exg,
+    /// Every channel in the recording.
+    All,
+}
+
+impl FilterScope {
+    /// Build a per-channel filter mask from channel kinds.  Falls back to all-`true`
+    /// when a scoped mode matches zero channels (e.g. a pure IMU or ECG stream).
+    pub fn mask_kinds<I>(self, kinds: I) -> Vec<bool>
+    where
+        I: IntoIterator<Item = crate::signal::ChannelKind>,
+    {
+        use crate::signal::ChannelKind as K;
+        let ks: Vec<K> = kinds.into_iter().collect();
+        if self == Self::All || ks.is_empty() {
+            return vec![true; ks.len()];
+        }
+        let m: Vec<bool> = ks
+            .iter()
+            .map(|&k| match self {
+                Self::Eeg => k == K::Eeg,
+                Self::Exg => matches!(k, K::Eeg | K::Eog | K::Emg | K::Ecg),
+                Self::All => true,
+            })
+            .collect();
+        if m.iter().any(|&b| b) {
+            m
+        } else {
+            vec![true; ks.len()]
+        }
+    }
+}
+
 /// Normalised second-order-section coefficients (`a0` divided out).  Immutable —
 /// the per-pass runtime state lives separately in `BiquadState` so a chain can be
 /// shared (`Arc`) and applied from several threads without interior mutability.
@@ -90,6 +134,9 @@ pub struct FilterChain {
     /// Estimated samples needed for the filter to settle (the read-margin to
     /// discard each side of a display window).
     warmup:   usize,
+    /// Optional per-channel filter mask (`true` = filter this channel, `false` =
+    /// pass through untouched). `None` = filter every channel.
+    mask:     Option<Vec<bool>>,
 }
 
 impl FilterChain {
@@ -111,22 +158,39 @@ impl FilterChain {
                     butterworth(Pass::Low, cutoff_hz, order, fs, &mut sections);
                 }
                 FilterKind::BandPass { low_hz, high_hz, order } => {
-                    // High-pass at the low edge, then low-pass at the high edge.
-                    butterworth(Pass::High, low_hz,  order, fs, &mut sections);
-                    butterworth(Pass::Low,  high_hz, order, fs, &mut sections);
+                    butterworth_bandpass(low_hz, high_hz, order, fs, &mut sections);
                 }
                 FilterKind::Notch { freq_hz, q } => {
                     sections.push(notch_section(freq_hz, q, fs));
                 }
             }
         }
-        FilterChain { sections, warmup: compute_warmup(specs, fs) }
+        let warmup = compute_warmup_from_sections(&sections, fs);
+        FilterChain { sections, warmup, mask: None }
     }
 
-    /// True when the chain has no sections (no enabled filters) — callers use the
-    /// untouched fast path in that case.
+    /// Attach a per-channel filter mask (`true` = filter, `false` = passthrough).
+    /// Drops the mask when every channel is enabled so the common path stays free.
+    pub fn with_mask(mut self, mask: Vec<bool>) -> Self {
+        self.mask = if mask.iter().all(|&b| b) { None } else { Some(mask) };
+        self
+    }
+
+    /// Whether channel `ch` should be filtered by this chain.
+    #[inline]
+    pub fn should_filter(&self, ch: usize) -> bool {
+        self.mask.as_ref().is_none_or(|m| m.get(ch).copied().unwrap_or(true))
+    }
+
+    /// Number of compiled second-order (biquad) sections in this cascade.
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// True when the chain has no sections (no enabled filters) or masks out every
+    /// channel — callers use the untouched fast path in that case.
     pub fn is_empty(&self) -> bool {
-        self.sections.is_empty()
+        self.sections.is_empty() || self.mask.as_ref().is_some_and(|m| m.iter().all(|&b| !b))
     }
 
     /// Samples to read (and then discard) on each side of a display window so the
@@ -306,54 +370,146 @@ fn butterworth(pass: Pass, cutoff: f64, order: u32, fs: f64, out: &mut Vec<Biqua
     }
 }
 
-/// A single RBJ-cookbook notch (band-stop) biquad at `freq` (Hz) with quality
-/// factor `q` (higher = narrower notch).
+/// Complex division `(ar + j·ai) / (br + j·bi)`.
+#[inline]
+fn cdiv((ar, ai): (f64, f64), (br, bi): (f64, f64)) -> (f64, f64) {
+    let d = (br * br + bi * bi).max(1e-30);
+    ((ar * br + ai * bi) / d, (ai * br - ar * bi) / d)
+}
+
+/// Principal complex square root of `re + j·im`.
+#[inline]
+fn csqrt(re: f64, im: f64) -> (f64, f64) {
+    let r = re.hypot(im);
+    let x = ((r + re).max(0.0) * 0.5).sqrt();
+    let y = ((r - re).max(0.0) * 0.5).sqrt().copysign(im);
+    (x, y)
+}
+
+/// Append the second-order sections of an exact bilinear-transformed Butterworth
+/// band-pass between `low_hz` and `high_hz` (matching `scipy.signal.butter(order,
+/// [low, high], btype="bandpass", output="sos")`).  Produces `order` biquad sections
+/// (`2 * order` poles), preserving unity passband gain even on narrow physiological
+/// bands (e.g. 8–12 Hz alpha or 12–15 Hz sleep spindles).
+fn butterworth_bandpass(low_hz: f64, high_hz: f64, order: u32, fs: f64, out: &mut Vec<BiquadCoeffs>) {
+    let nyq  = fs * 0.5;
+    let f_lo = low_hz.clamp(1e-4, nyq * 0.998);
+    let f_hi = high_hz.clamp(f_lo + 1e-4, nyq * 0.999);
+    let order = (order.max(2) + 1) & !1;
+
+    // Pre-warp band edges (SciPy fs=2 bilinear convention).
+    let w1    = 2.0 * (PI * f_lo / fs).tan();
+    let w2    = 2.0 * (PI * f_hi / fs).tan();
+    let bw    = w2 - w1;
+    let w0_sq = w1 * w2;
+
+    // Map each analog low-pass Butterworth pole p_k through LP → BP and bilinear z = (2+s)/(2-s).
+    let mut z_poles: Vec<(f64, f64)> = Vec::with_capacity((2 * order) as usize);
+    for k in 0..order {
+        let ang = PI * (2 * k + order + 1) as f64 / (2.0 * order as f64);
+        let p = (ang.cos(), ang.sin());
+        let half = (p.0 * bw * 0.5, p.1 * bw * 0.5);
+        let disc = csqrt(half.0 * half.0 - half.1 * half.1 - w0_sq, 2.0 * half.0 * half.1);
+        for s in [(half.0 + disc.0, half.1 + disc.1), (half.0 - disc.0, half.1 - disc.1)] {
+            z_poles.push(cdiv((2.0 + s.0, s.1), (2.0 - s.0, -s.1)));
+        }
+    }
+
+    // Pair conjugate poles (descending radius, outer poles first) and any real poles.
+    let mut pos: Vec<(f64, f64)> = z_poles.iter().copied().filter(|&(_, im)| im > 1e-12).collect();
+    pos.sort_by(|a, b| {
+        let ra = a.0.hypot(a.1);
+        let rb = b.0.hypot(b.1);
+        rb.total_cmp(&ra).then_with(|| b.1.total_cmp(&a.1))
+    });
+    let mut reals: Vec<f64> = z_poles.iter().filter(|&&(_, im)| im.abs() <= 1e-12).map(|&(re, _)| re).collect();
+    reals.sort_by(|a, b| a.total_cmp(b));
+
+    let mut local: Vec<BiquadCoeffs> = Vec::with_capacity(order as usize);
+    for (re, im) in pos {
+        local.push(BiquadCoeffs { b0: 1.0, b1: 0.0, b2: -1.0, a1: -2.0 * re, a2: re * re + im * im });
+    }
+    for pair in reals.chunks_exact(2) {
+        let (r1, r2) = (pair[0], pair[1]);
+        local.push(BiquadCoeffs { b0: 1.0, b1: 0.0, b2: -1.0, a1: -(r1 + r2), a2: r1 * r2 });
+    }
+    if local.is_empty() {
+        return;
+    }
+
+    // Normalise cascade gain to 1.0 at the warped geometric centre frequency and
+    // distribute the factor evenly across sections for optimal internal scaling.
+    let f_mid = (fs / PI) * (w0_sq.sqrt() * 0.5).atan();
+    let w = 2.0 * PI * f_mid / fs;
+    let (s1, c1) = w.sin_cos();
+    let (s2, c2) = (2.0 * w).sin_cos();
+    let (mut hr, mut hi) = (1.0f64, 0.0f64);
+    for c in &local {
+        let nr = c.b0 + c.b1 * c1 + c.b2 * c2;
+        let ni = -c.b1 * s1 - c.b2 * s2;
+        let dr = 1.0 + c.a1 * c1 + c.a2 * c2;
+        let di = -c.a1 * s1 - c.a2 * s2;
+        let (sr, si) = cdiv((nr, ni), (dr, di));
+        (hr, hi) = (hr * sr - hi * si, hr * si + hi * sr);
+    }
+    let g_total = hr.hypot(hi).max(1e-30);
+    let per_sec = g_total.powf(-1.0 / local.len() as f64);
+    for c in &mut local {
+        c.b0 *= per_sec;
+        c.b1 *= per_sec;
+        c.b2 *= per_sec;
+    }
+    out.extend(local);
+}
+
+/// An exact digital IIR notch (band-stop) biquad at `freq` (Hz) with quality
+/// factor `q` (higher = narrower notch), bit-exact with `scipy.signal.iirnotch`
+/// (exact `-3 dB` single-pass bandwidth `freq / q`).
 fn notch_section(freq: f64, q: f64, fs: f64) -> BiquadCoeffs {
     let nyq = fs * 0.5;
     let f0  = freq.clamp(1e-4, nyq * 0.999);
     let q   = q.max(0.1);
 
-    let w0 = 2.0 * PI * f0 / fs;
-    let (sin_w0, cos_w0) = w0.sin_cos();
-    let alpha = sin_w0 / (2.0 * q);
-
-    let b0 = 1.0;
-    let b1 = -2.0 * cos_w0;
-    let b2 = 1.0;
-    let a0 = 1.0 + alpha;
-    let a1 = -2.0 * cos_w0;
-    let a2 = 1.0 - alpha;
+    let w0     = f0 / nyq;                       // normalised [0, 1]
+    let bw     = (w0 / q) * PI;
+    let beta   = (bw * 0.5).tan();               // half-power (-3 dB) gb = 1/sqrt(2)
+    let gain   = 1.0 / (1.0 + beta);
+    let cos_w0 = (w0 * PI).cos();
 
     BiquadCoeffs {
-        b0: b0 / a0,
-        b1: b1 / a0,
-        b2: b2 / a0,
-        a1: a1 / a0,
-        a2: a2 / a0,
+        b0: gain,
+        b1: -2.0 * gain * cos_w0,
+        b2: gain,
+        a1: -2.0 * gain * cos_w0,
+        a2: 2.0 * gain - 1.0,
     }
 }
 
-/// Estimate the settling margin (samples) for the chain — the longest of any
-/// filter's settling time.  High-pass / band-pass settling is set by the low
-/// cut-off (τ = 1/(2π f), ~10 τ for a bidirectional filtfilt); a notch rings for
-/// ~Q/(π f) so we allow ~10·Q/(2π f).  Low-pass settling is negligible.  Capped
-/// at 10 s.
-fn compute_warmup(specs: &[FilterSpec], fs: f64) -> usize {
-    let mut secs = 0.0_f64;
-    for s in specs {
-        if !s.enabled {
-            continue;
-        }
-        let t = match s.kind {
-            FilterKind::HighPass { cutoff_hz, .. } => 10.0 / (2.0 * PI * cutoff_hz.max(1e-4)),
-            FilterKind::BandPass { low_hz, .. }    => 10.0 / (2.0 * PI * low_hz.max(1e-4)),
-            FilterKind::LowPass  { cutoff_hz, .. } => 10.0 / (2.0 * PI * cutoff_hz.max(1e-4)),
-            FilterKind::Notch    { freq_hz, q }    => 10.0 * q.max(0.1) / (2.0 * PI * freq_hz.max(1e-4)),
-        };
-        secs = secs.max(t);
+/// Exact impulse-response settling margin (samples) derived from the compiled
+/// sections' maximum pole radius `r_max`: solves `r_max^n <= 1e-4` (-80 dB decay).
+/// Automatically accounts for Butterworth order, pole Q, and notch Q.  Capped at
+/// 30 s so extreme 0.01 Hz cut-offs stay interactive while ERP 0.1 Hz filters get
+/// full settling.
+fn compute_warmup_from_sections(sections: &[BiquadCoeffs], fs: f64) -> usize {
+    if sections.is_empty() || fs <= 0.0 {
+        return 0;
     }
-    let n = (secs * fs).ceil() as usize;
-    n.min((fs * 10.0) as usize)
+    let target_ln = (1e-4_f64).ln();
+    let mut max_n = 0usize;
+    for c in sections {
+        let disc = c.a1 * c.a1 - 4.0 * c.a2;
+        let r = if disc < 0.0 {
+            c.a2.max(0.0).sqrt()
+        } else {
+            let sd = disc.sqrt();
+            ((-c.a1 + sd) * 0.5).abs().max(((-c.a1 - sd) * 0.5).abs())
+        };
+        if r > 1e-6 && r < 1.0 - 1e-12 {
+            let n = (target_ln / r.ln()).ceil() as usize;
+            max_n = max_n.max(n);
+        }
+    }
+    max_n.min((fs * 30.0) as usize)
 }
 
 /// Pass band (Hz) of the one-click EEG display preset — the common clinical/viewer default:
@@ -608,5 +764,81 @@ mod tests {
         let hi_q = FilterChain::design(
             &[spec(FilterKind::Notch { freq_hz: 50.0, q: 50.0 })], fs as f32).warmup_samples();
         assert!(hi_q > lo_q, "higher Q rings longer: {hi_q} vs {lo_q}");
+    }
+
+    /// Exact bilinear Butterworth bandpass maintains 0 dB center gain and -6.02 dB
+    /// zero-phase edges even on narrow physiological bands (alpha, sleep spindles),
+    /// matching `scipy.signal.butter(order, [lo, hi], 'bandpass', output='sos')`.
+    #[test]
+    fn bandpass_matches_scipy_butter_narrow_and_wide() {
+        let fs = 512.0;
+        for (lo, hi, order) in [(8.0, 12.0, 2), (8.0, 12.0, 4), (12.0, 15.0, 4), (0.5, 40.0, 2)] {
+            let chain = FilterChain::design(
+                &[spec(FilterKind::BandPass { low_hz: lo, high_hz: hi, order })], fs as f32);
+            let w1 = 2.0 * (PI * lo / fs).tan();
+            let w2 = 2.0 * (PI * hi / fs).tan();
+            let f_mid = (fs / PI) * ((w1 * w2).sqrt() * 0.5).atan();
+            let mag2 = |f: f64| {
+                let (re, im) = chain.frequency_response(f, fs);
+                re * re + im * im
+            };
+            assert!((mag2(f_mid) - 1.0).abs() < 1e-6, "BP {lo}-{hi} ord {order} mid gain = {}", mag2(f_mid));
+            assert!((mag2(lo) - 0.5).abs() < 1e-4, "BP {lo}-{hi} ord {order} lo gain = {}", mag2(lo));
+            assert!((mag2(hi) - 0.5).abs() < 1e-4, "BP {lo}-{hi} ord {order} hi gain = {}", mag2(hi));
+        }
+    }
+
+    /// Exact Orfanidis / `scipy.signal.iirnotch` conformance: deep null at `f0`,
+    /// bit-exact coefficients, and `-3 dB` single-pass bandwidth `f0 / q`.
+    #[test]
+    fn notch_matches_scipy_iirnotch_exact() {
+        let fs = 512.0;
+        let chain = FilterChain::design(
+            &[spec(FilterKind::Notch { freq_hz: 50.0, q: 30.0 })], fs as f32);
+        let c = chain.sections[0];
+        // Exact scipy.signal.iirnotch(50.0, 30.0, fs=512.0) analytical values.
+        let w0 = 50.0 / 256.0;
+        let beta = ((w0 / 30.0) * PI * 0.5).tan();
+        let gain = 1.0 / (1.0 + beta);
+        let cos_w0 = (w0 * PI).cos();
+        assert!((c.b0 - gain).abs() < 1e-15);
+        assert!((c.b1 + 2.0 * gain * cos_w0).abs() < 1e-15);
+        assert!((c.a2 - (2.0 * gain - 1.0)).abs() < 1e-15);
+
+        let (re0, im0) = chain.frequency_response(50.0, fs);
+        assert!(re0.hypot(im0) < 1e-12, "null at 50 Hz: {}", re0.hypot(im0));
+        let half_bw = 50.0 / (2.0 * 30.0);
+        let (re_lo, im_lo) = chain.frequency_response(50.0 - half_bw, fs);
+        let (re_hi, im_hi) = chain.frequency_response(50.0 + half_bw, fs);
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((re_lo.hypot(im_lo) - inv_sqrt2).abs() < 5e-3, "lower -3 dB: {}", re_lo.hypot(im_lo));
+        assert!((re_hi.hypot(im_hi) - inv_sqrt2).abs() < 5e-3, "upper -3 dB: {}", re_hi.hypot(im_hi));
+    }
+
+    /// Pole-radius warmup accounts for Butterworth order / pole Q (bounded at 30 s).
+    #[test]
+    fn warmup_scales_with_filter_order_and_pole_q() {
+        let fs = 512.0;
+        let w2 = FilterChain::design(&[hp(0.5, 2)], fs as f32).warmup_samples();
+        let w4 = FilterChain::design(&[hp(0.5, 4)], fs as f32).warmup_samples();
+        let w8 = FilterChain::design(&[hp(0.5, 8)], fs as f32).warmup_samples();
+        assert!(w4 > w2, "ord 4 rings longer than ord 2: {w4} vs {w2}");
+        assert!(w8 > w4, "ord 8 rings longer than ord 4: {w8} vs {w4}");
+        let w_erp = FilterChain::design(&[hp(0.1, 4)], fs as f32).warmup_samples();
+        assert!(w_erp >= (fs * 20.0) as usize && w_erp <= (fs * 30.0) as usize,
+                "ERP 0.1 Hz ord 4 warmup should use >20s (capped 30s), got {w_erp}");
+    }
+
+    #[test]
+    fn filter_scope_masks_modalities_and_falls_back_when_no_eeg() {
+        use crate::signal::ChannelKind as K;
+        let psg = [K::Eeg, K::Eog, K::Emg, K::Resp, K::Spo2, K::Ecg, K::Misc];
+        assert_eq!(FilterScope::Eeg.mask_kinds(psg), vec![true, false, false, false, false, false, false]);
+        assert_eq!(FilterScope::Exg.mask_kinds(psg), vec![true, true, true, false, false, true, false]);
+        assert_eq!(FilterScope::All.mask_kinds(psg), vec![true; 7]);
+        // Pure IMU stream (0 EEG, 0 ExG) gracefully falls back to filtering all channels.
+        let imu = [K::Accel, K::Gyro, K::Mag];
+        assert_eq!(FilterScope::Eeg.mask_kinds(imu), vec![true, true, true]);
+        assert_eq!(FilterScope::Exg.mask_kinds(imu), vec![true, true, true]);
     }
 }

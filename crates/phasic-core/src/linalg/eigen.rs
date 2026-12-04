@@ -30,6 +30,9 @@ pub fn jacobi_eigen(a_in: &Matrix) -> (Vec<f64>, Matrix) {
 
     let scale = a.frobenius_norm();
     let eps = 1e-13 * scale.max(f64::MIN_POSITIVE);
+    // Skip already-converged off-diagonal entries well below the stopping threshold
+    // so late sweeps don't burn O(n) column rotations on round-off noise.
+    let pair_tol = (eps * 1e-3).max(1e-300);
 
     for _ in 0..100 {
         let mut off2 = 0.0;
@@ -44,7 +47,7 @@ pub fn jacobi_eigen(a_in: &Matrix) -> (Vec<f64>, Matrix) {
         for p in 0..n {
             for q in (p + 1)..n {
                 let apq = a.get(p, q);
-                if apq.abs() < 1e-300 { continue; }
+                if apq.abs() <= pair_tol { continue; }
                 let app = a.get(p, p);
                 let aqq = a.get(q, q);
                 let theta = (aqq - app) / (2.0 * apq);

@@ -459,7 +459,7 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
 
     // A bipolar montage's channels are edges between two electrodes, not single
     // scalp points, so a topomap is ill-defined — say so rather than mislead.
-    if matches!(doc.edits.montage, Some(crate::montage::MontageSpec::Bipolar { .. })) {
+    if doc.edits.montage.as_ref().is_some_and(|m| m.replaces_channels()) {
         note(ui, rect, "Topomap is unavailable for a bipolar montage");
         return resp.clicked();
     }
@@ -3056,24 +3056,13 @@ fn render_pane(
     if doc.ch_gain.is_empty() {
         if let Some(c) = view.cache.as_deref() {
             // A file decodes at its surveyed fixed scale, which measures no spreads — use the
-            // survey's own per-channel spreads then (`Document::survey_scale`).
-            let ranges: &[f64] = if !c.ch_range.is_empty() { &c.ch_range }
+            // survey's own per-channel spreads then (`Document::survey_scale`).  Guard on
+            // `any(|r| r > 0.0)` as well so an all-zero vector can never flatten group scales.
+            let ranges: &[f64] = if c.ch_range.iter().any(|&r| r > 0.0) { &c.ch_range }
                                  else if doc.ch_spread.len() == c.n_channels { &doc.ch_spread }
                                  else { &[] };
             if !ranges.is_empty() {
-                let base: Vec<crate::signal::ChannelMeta> = doc.source.as_ref()
-                    .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
-                    .unwrap_or_else(|| c.channel_names.iter()
-                        .map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
-                // Layer any manual per-channel overrides on top of what the stream told us.
-                let mut meta = doc.edits.effective_meta(&base);
-                if doc.is_csd_active() {
-                    for m in &mut meta {
-                        if m.kind == crate::signal::ChannelKind::Eeg {
-                            m.unit = "µV/m²".to_string();
-                        }
-                    }
-                }
+                let meta = doc.display_meta(&c.channel_names);
                 let (gains, scales) =
                     crate::signal::group_gains(&meta, ranges, c.row_height_uv);
                 doc.ch_gain      = gains;
@@ -3234,6 +3223,32 @@ fn render_pane(
                     tip.push_str("\nAbout the electrode / signal, not the LSL connection.");
                     Some((col, tip))
                 }).collect()
+            } else if !doc.is_live()
+                && !doc.edits.montage.as_ref().is_some_and(|m| m.replaces_channels())
+                && doc.edits.interp.as_ref().is_some_and(|s| !s.is_empty())
+            {
+                let bad_set: std::collections::HashSet<usize> = doc.edits.interp.as_ref()
+                    .map(|s| s.bad.iter().copied().collect())
+                    .unwrap_or_default();
+                let src_names = doc.source.as_ref().map(|s| s.channel_names()).unwrap_or(&[]);
+                let eeg_mask = doc.eeg_mask(src_names);
+                let any_eeg = eeg_mask.iter().any(|&b| b);
+                let pos = crate::interp::positions_for(src_names, doc.electrodes.as_deref());
+                let is_elig = |i: usize| !any_eeg || eeg_mask.get(i).copied().unwrap_or(false);
+                let n_good_pos = (0..src_names.len())
+                    .filter(|&i| !bad_set.contains(&i) && is_elig(i) && pos.get(i).copied().flatten().is_some())
+                    .count();
+                vis_src.iter().zip(&vis_names).map(|(&s, name)| {
+                    if !bad_set.contains(&s) {
+                        return None;
+                    }
+                    let interp_ok = is_elig(s) && pos.get(s).copied().flatten().is_some() && n_good_pos >= 3;
+                    if interp_ok {
+                        Some((theme::warn(), format!("{name}: reconstructed via spherical-spline interpolation")))
+                    } else {
+                        Some((theme::error(), format!("{name}: flagged bad (no 3D position — not interpolated)")))
+                    }
+                }).collect()
             } else {
                 Vec::new()
             };
@@ -3289,6 +3304,13 @@ fn render_pane(
             = Default::default();
         let pred_curve = pred_track.map(|class| ui::plot::PredCurve { points: &pred_points, class });
 
+        let has_asr = doc.asr_for.is_some() || doc.asr_live.is_some();
+        let has_zap = doc.zapline_for.is_some();
+        let ghost_label = match (has_asr, has_zap) {
+            (true, true)  => "ASR + ZapLine",
+            (false, true) => "ZapLine cleaned",
+            _             => "ASR cleaned",
+        };
         let plot_state = view.cache.as_deref().zip(layout.as_ref()).map(|(cache, l)| {
             ui::plot::PlotState {
                 cache,
@@ -3296,6 +3318,7 @@ fn render_pane(
                 prediction_curve: pred_curve,
                 prediction_label: &pred_label,
                 ghost:         view.ghost.as_deref(),
+                ghost_label,
                 // Shade the ASR calibration window: for a live pane the bracket being
                 // recorded (or the reference the live model was learned from); for a file
                 // the fixed offline calibration slice while the cleaned overlay is active.

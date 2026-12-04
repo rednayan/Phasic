@@ -113,6 +113,7 @@ pub struct PanelInput<'a> {
     pub show_info:        bool,
     pub info:             Option<&'a FileInfo>,
     pub info_cache:       Option<&'a PlotCache>,
+    pub info_meta:        &'a [crate::signal::ChannelMeta],
 
     pub show_crops:       bool,
     pub crop_rows:        &'a [crop::CropRow<'a>],
@@ -123,7 +124,7 @@ pub struct PanelInput<'a> {
     pub show_filters:     bool,
     pub filter_rows:      &'a [filters::FilterRow],
     pub filter_selected:  Option<usize>,
-    pub filter_nyquist:   f64,
+    pub filter_info:      filters::FilterPanelInfo,
     pub zapline:          filters::ZapLineView,
 
     pub show_montage:     bool,
@@ -147,8 +148,9 @@ pub struct PanelInput<'a> {
 pub struct Buffers<'a> {
     pub crop:       crop::CropBuffers<'a>,
     pub filter:     filters::FilterBuffers<'a>,
-    pub montage:    montage::MontageBuffers<'a>,
-    pub asr:        asr::AsrBuffers<'a>,
+    pub montage:     montage::MontageBuffers<'a>,
+    pub badchannels: badchannels::BadChannelsBuffers<'a>,
+    pub asr:         asr::AsrBuffers<'a>,
     pub preprocess: preprocess::PreprocessBuffers<'a>,
     pub ann:        annotations::EditBuffers<'a>,
 }
@@ -281,7 +283,7 @@ pub fn show(
                 };
 
                 let toggled = section(ui, sid, glyph, title, open, slot, status, |ui| match id {
-                    ToolId::Info => info::body(ui, input.info, input.info_cache),
+                    ToolId::Info => info::body(ui, input.info, input.info_cache, input.info_meta),
                     ToolId::Asr => {
                         if let Some(v) = asr_view.take() {
                             res.asr = asr::body(
@@ -298,7 +300,14 @@ pub fn show(
                     }
                     ToolId::BadChannels => {
                         if let Some(v) = badchannels_view.take() {
-                            res.badchannels = badchannels::body(ui, v);
+                            res.badchannels = badchannels::body(
+                                ui,
+                                v,
+                                badchannels::BadChannelsBuffers {
+                                    filter: bufs.badchannels.filter,
+                                    flagged_only: bufs.badchannels.flagged_only,
+                                },
+                            );
                         }
                     }
                     ToolId::Montage => {
@@ -309,6 +318,7 @@ pub fn show(
                                 montage::MontageBuffers {
                                     pair_a: bufs.montage.pair_a,
                                     pair_b: bufs.montage.pair_b,
+                                    ref_filter: bufs.montage.ref_filter,
                                 },
                             );
                         }
@@ -319,7 +329,7 @@ pub fn show(
                                 ui,
                                 input.filter_rows,
                                 input.filter_selected,
-                                input.filter_nyquist,
+                                input.filter_info,
                                 z,
                                 filters::FilterBuffers {
                                     cutoff: bufs.filter.cutoff,

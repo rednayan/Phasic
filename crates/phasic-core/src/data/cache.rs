@@ -185,7 +185,9 @@ pub fn assemble_cache(
         // Empty = all valid.  Only a live source with dropouts fills this in (it sets
         // the field after assembly); every file source is contiguous by construction.
         valid: Vec::new(),
-        ch_range: ranges,
+        // Empty when `fixed_row_height` was supplied (no spreads measured), so callers
+        // fall back to `Document::ch_spread` instead of treating all-zeros as real spreads.
+        ch_range: if need_range { ranges } else { Vec::new() },
         samples,
         n_points,
         channel_names: channel_names.to_vec(),
@@ -307,5 +309,18 @@ mod value_at_tests {
         assert_eq!(c.n_points(), 0);
         assert_eq!(c.trace(0).unwrap(), &[] as &[f32]);
         assert_eq!(c.traces().count(), 2);
+    }
+
+    #[test]
+    fn fixed_row_height_leaves_ch_range_empty() {
+        let names = vec!["EEG".into(), "SaO2".into()];
+        let ts = vec![0.0, 0.25, 0.5, 0.75];
+        let samples = vec![-20.0, 20.0, -10.0, 10.0, 95.0, 98.0, 96.0, 99.0];
+        let fixed = assemble_cache(&names, ts.clone(), samples.clone(), 4, 4.0, 1.0, Some(100.0));
+        assert!(fixed.ch_range.is_empty(), "fixed-scale decode must not emit all-zero ch_range");
+
+        let auto = assemble_cache(&names, ts, samples, 4, 4.0, 1.0, None);
+        assert_eq!(auto.ch_range.len(), 2);
+        assert!(auto.ch_range[0] > 0.0 && auto.ch_range[1] > 0.0);
     }
 }

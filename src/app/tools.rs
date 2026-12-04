@@ -68,6 +68,15 @@ impl App {
                 .and_then(|d| d.overview.clone())
                 .or(view_cache)
         };
+        let info_meta: Vec<crate::signal::ChannelMeta> = self.focused_doc()
+            .map(|d| {
+                let names: Vec<String> = info_cache.as_deref()
+                    .map(|c| c.channel_names.clone())
+                    .or_else(|| d.source.as_ref().map(|s| s.channel_names().to_vec()))
+                    .unwrap_or_default();
+                d.source_meta(&names)
+            })
+            .unwrap_or_default();
         // Prefer the focused plot view's cache, but fall back to the focused
         // document's overview / source: a viewport-less pane (ICA, ASR, spectrum…)
         // has no view cache, and a 0-length `duration` would invert the tools
@@ -122,10 +131,26 @@ impl App {
             })
             .unwrap_or_default();
         let filter_selected = self.filter_selected.filter(|&i| i < filter_rows.len());
-        let filter_nyquist = self
+        let filter_info = self
             .focused_doc()
-            .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
-            .unwrap_or(0.0);
+            .map(|d| {
+                let nyquist = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64 * 0.5);
+                let (eeg_count, exg_count, total_count) = d.source.as_ref().map_or((0, 0, 0), |s| {
+                    let meta = d.source_meta(s.channel_names());
+                    let eeg = meta.iter().filter(|m| m.kind == crate::signal::ChannelKind::Eeg).count();
+                    let exg = meta.iter().filter(|m| m.kind.is_electrophys()).count();
+                    (eeg, exg, meta.len())
+                });
+                crate::ui::filters::FilterPanelInfo {
+                    nyquist,
+                    is_live: d.is_live(),
+                    scope: d.edits.filter_scope,
+                    eeg_count,
+                    exg_count,
+                    total_count,
+                }
+            })
+            .unwrap_or_default();
 
         // Montage snapshot: the active spec + the *source* channel names its
         // references index into (not the cache's, which may be montage names).
@@ -139,6 +164,11 @@ impl App {
             .focused_doc()
             .map(|d| d.csd_positioned_count())
             .unwrap_or(0);
+        let montage_channel_is_eeg: Vec<bool> = self
+            .focused_doc()
+            .map(|d| d.car_ref_mask(&montage_names))
+            .unwrap_or_default();
+        let montage_eeg_count: usize = montage_channel_is_eeg.iter().filter(|&&b| b).count();
 
         // Bad-channel snapshot: the cached detection metrics (Arc-cloned so it
         // outlives the render borrow) + the source indices currently flagged bad.
@@ -148,11 +178,22 @@ impl App {
             .focused_doc()
             .and_then(|d| d.edits.interp.as_ref().map(|s| s.bad.clone()))
             .unwrap_or_default();
+        let badchan_positions_ok: Vec<bool> = self
+            .focused_doc()
+            .map(|d| {
+                crate::interp::positions_for(&montage_names, d.electrodes.as_deref())
+                    .into_iter().map(|p| p.is_some()).collect()
+            })
+            .unwrap_or_default();
+        let badchan_is_eeg: Vec<bool> = self
+            .focused_doc()
+            .map(|d| d.eeg_mask(&montage_names))
+            .unwrap_or_default();
 
         // ASR + ZapLine snapshot: committed specs + whether a clean buffer is ready / building.
         let asr_spec = self.focused_doc().map(|d| d.edits.asr.unwrap_or_default()).unwrap_or_default();
         let zap_spec = self.focused_doc().map(|d| d.edits.zapline.unwrap_or_default()).unwrap_or_default();
-        let (asr_computing, asr_active, zap_eeg_count, zap_summary, zap_is_live) = self
+        let (asr_computing, asr_active, zap_eeg_count, zap_report_summary, zap_alt_mains, zap_is_live) = self
             .focused_doc()
             .map(|d| {
                 let eeg_n = d.source.as_ref()
@@ -160,11 +201,12 @@ impl App {
                     .unwrap_or(0);
                 let summary = d.zapline_report.as_ref().map(|r| {
                     let max_comp = r.removed_components.iter().copied().max().unwrap_or(0);
-                    (max_comp, r.n_chunks)
+                    (max_comp, r.n_chunks, r.detected_hz, r.snr_before_db, r.snr_after_db)
                 });
-                (d.asr_rx.is_some(), d.asr_source.is_some(), eeg_n, summary, d.is_live())
+                let alt = d.zapline_report.as_ref().and_then(|r| r.alt_mains);
+                (d.asr_rx.is_some(), d.asr_source.is_some(), eeg_n, summary, alt, d.is_live())
             })
-            .unwrap_or((false, false, 0, None, false));
+            .unwrap_or((false, false, 0, None, None, false));
 
         // Preprocess snapshot: the source rate + the committed resample/normalize.
         let (pp_source_hz, pp_resample, pp_normalize) = self
@@ -215,6 +257,9 @@ impl App {
                 mains_hz,
                 montage_pair_a,
                 montage_pair_b,
+                montage_ref_filter,
+                badchan_filter,
+                badchan_flagged_only,
                 asr_cutoff_buf,
                 asr_calib_len_buf,
                 asr_calib_start_buf,
@@ -231,6 +276,7 @@ impl App {
                     show_info,
                     info: info.as_ref(),
                     info_cache: info_cache.as_deref(),
+                    info_meta: &info_meta,
                     show_crops,
                     crop_rows: &crop_rows,
                     crop_selected,
@@ -239,27 +285,33 @@ impl App {
                     show_filters,
                     filter_rows: &filter_rows,
                     filter_selected,
-                    filter_nyquist,
+                    filter_info,
                     zapline: crate::ui::filters::ZapLineView {
-                        enabled:   zap_spec.enabled,
-                        line_hz:   zap_spec.line_hz,
-                        adaptive:  zap_spec.adaptive,
-                        eeg_count: zap_eeg_count,
-                        computing: asr_computing,
-                        summary:   zap_summary,
-                        is_live:   zap_is_live,
+                        enabled:        zap_spec.enabled,
+                        line_hz:        zap_spec.line_hz,
+                        adaptive:       zap_spec.adaptive,
+                        n_remove:       zap_spec.n_remove,
+                        eeg_count:      zap_eeg_count,
+                        computing:      asr_computing,
+                        report_summary: zap_report_summary,
+                        alt_mains:      zap_alt_mains,
+                        is_live:        zap_is_live,
                     },
                     show_montage,
                     montage: crate::ui::montage::MontageView {
                         spec: montage_spec.as_ref(),
                         channel_names: &montage_names,
                         csd_positioned: montage_csd_positioned,
+                        eeg_count: montage_eeg_count,
+                        channel_is_eeg: &montage_channel_is_eeg,
                     },
                     show_badchannels,
                     badchannels: crate::ui::badchannels::BadChannelsView {
                         metrics: badchan_data.as_deref().map(|d| d.metrics.as_slice()),
                         bad: &bad_channels,
                         channel_names: &montage_names,
+                        positions_available: &badchan_positions_ok,
+                        channel_is_eeg: &badchan_is_eeg,
                     },
                     show_asr,
                     asr: crate::ui::asr::AsrView {
@@ -301,6 +353,11 @@ impl App {
                     montage: crate::ui::montage::MontageBuffers {
                         pair_a: montage_pair_a,
                         pair_b: montage_pair_b,
+                        ref_filter: montage_ref_filter,
+                    },
+                    badchannels: crate::ui::badchannels::BadChannelsBuffers {
+                        filter: badchan_filter,
+                        flagged_only: badchan_flagged_only,
                     },
                     asr: crate::ui::asr::AsrBuffers {
                         cutoff:      asr_cutoff_buf,
@@ -473,17 +530,19 @@ impl App {
         }
     }
 
-    /// Reseed the filter editor buffers when the selected filter changes.
+    /// Reseed the filter editor buffers when the focused document, selected filter
+    /// index, or committed filter parameters change (e.g. Undo/Redo or tab switch),
+    /// without overwriting an active slider drag.
     fn sync_filter_buffers(&mut self) {
-        if self.filter_selected == self.filter_buf_for {
+        let cur = self.focused_doc().and_then(|d| {
+            self.filter_selected
+                .and_then(|i| d.edits.filters.get(i).map(|f| (d.id, i, f.kind)))
+        });
+        if cur == self.filter_buf_for {
             return;
         }
-        self.filter_buf_for = self.filter_selected;
-        let kind = self.filter_selected.and_then(|i| {
-            self.focused_doc()
-                .and_then(|d| d.edits.filters.get(i).map(|f| f.kind))
-        });
-        match kind {
+        self.filter_buf_for = cur;
+        match cur.map(|(_, _, k)| k) {
             Some(crate::dsp::FilterKind::HighPass { cutoff_hz, order })
             | Some(crate::dsp::FilterKind::LowPass { cutoff_hz, order }) => {
                 self.filter_cutoff_buf = cutoff_hz;
@@ -518,6 +577,7 @@ impl App {
             return;
         };
         let mut new_sel: Option<Option<usize>> = None;
+        let mut new_buf_for: Option<(super::DocId, usize, crate::dsp::FilterKind)> = None;
 
         if let Some(kind) = res.add {
             doc.commit(|e| e.add_filter(kind));
@@ -538,22 +598,78 @@ impl App {
         }
         if let Some((i, kind)) = res.set_kind {
             if doc.edits.filters.get(i).is_some_and(|f| f.kind != kind) {
+                let doc_id = doc.id;
                 doc.commit(|e| e.set_filter_kind(i, kind));
+                new_buf_for = Some((doc_id, i, kind));
             }
         }
         if let Some(i) = res.delete {
             doc.commit(|e| e.delete_filter(i));
             new_sel = Some(None);
         }
+        if let Some(scope) = res.set_scope {
+            if doc.edits.filter_scope != scope {
+                doc.commit(|e| e.set_filter_scope(scope));
+            }
+        }
+        if let Some((f0, q)) = res.add_harmonics {
+            let nyq = doc.source.as_ref().map_or(0.0, |s| s.sfreq() as f64 * 0.5);
+            let mut to_add = Vec::new();
+            for k in 2..=6 {
+                let fk = f0 * k as f64;
+                if fk >= nyq * 0.95 {
+                    break;
+                }
+                let exists = doc.edits.filters.iter().any(|f| {
+                    matches!(f.kind, crate::dsp::FilterKind::Notch { freq_hz, .. } if (freq_hz - fk).abs() < 0.5)
+                });
+                if !exists {
+                    to_add.push(crate::dsp::FilterKind::Notch { freq_hz: fk, q });
+                }
+            }
+            if !to_add.is_empty() {
+                doc.commit(|e| {
+                    for kind in to_add {
+                        e.add_filter(kind);
+                    }
+                });
+            }
+        }
+        let mut synced_mains: Option<f64> = None;
         if let Some(z) = res.set_zapline {
             let next = crate::app::edits::ZapLineSpec {
                 enabled:  z.enabled,
                 line_hz:  z.line_hz,
                 adaptive: z.adaptive,
+                n_remove: z.n_remove,
             };
             if doc.edits.zapline != Some(next) {
                 doc.commit(|e| e.set_zapline(next));
             }
+            if z.enabled && ((z.line_hz - 50.0).abs() < 1.0 || (z.line_hz - 60.0).abs() < 1.0) {
+                synced_mains = Some(z.line_hz);
+            }
+        }
+        if let Some(line_hz) = res.disable_overlapping_notches {
+            let indices: Vec<usize> = doc.edits.filters.iter().enumerate()
+                .filter_map(|(i, f)| {
+                    (f.enabled && matches!(f.kind, crate::dsp::FilterKind::Notch { freq_hz, .. } if (freq_hz - line_hz).abs() <= 2.0))
+                        .then_some(i)
+                })
+                .collect();
+            if !indices.is_empty() {
+                doc.commit(|e| {
+                    for i in indices {
+                        e.toggle_filter(i);
+                    }
+                });
+            }
+        }
+        if let Some(m) = synced_mains {
+            self.mains_hz = m;
+        }
+        if let Some(bf) = new_buf_for {
+            self.filter_buf_for = Some(bf);
         }
         if let Some(ns) = new_sel {
             self.filter_selected = ns;

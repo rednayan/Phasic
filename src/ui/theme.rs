@@ -869,6 +869,87 @@ pub fn tick_slider(
     committed
 }
 
+/// Logarithmic fraction `[0, 1]` of `value` within positive `range`.
+fn slider_frac_log(value: f64, range: &std::ops::RangeInclusive<f64>) -> f32 {
+    let lo = (*range.start()).max(1e-4);
+    let hi = (*range.end()).max(lo * 1.001);
+    let v  = value.clamp(lo, hi);
+    (((v / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0)) as f32
+}
+
+/// Value at logarithmic fraction `t` within positive `range`.
+fn slider_value_log(t: f32, range: &std::ops::RangeInclusive<f64>) -> f64 {
+    let lo = (*range.start()).max(1e-4);
+    let hi = (*range.end()).max(lo * 1.001);
+    lo * (hi / lo).powf(t.clamp(0.0, 1.0) as f64)
+}
+
+/// Logarithmic-scale variant of [`tick_slider`]: gives equal visual travel per
+/// decade (`0.01 → 0.1 → 1 → 10 → 100 Hz`), with adaptive `DragValue` speed so
+/// both `0.10 Hz` ERP cut-offs and `100 Hz` gamma cut-offs adjust smoothly.
+pub fn tick_slider_log(
+    ui:      &mut egui::Ui,
+    caption: &str,
+    value:   &mut f64,
+    range:   std::ops::RangeInclusive<f64>,
+    unit:    &str,
+) -> bool {
+    let mut committed = false;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [CAP_W, CONTROL_H],
+            egui::Label::new(egui::RichText::new(caption).color(text_muted()).size(text::BODY)).truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let speed = (*value * 0.02).clamp(0.01, 1.0);
+            let dv = ui.scope(|ui| {
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                ui.add(
+                    egui::DragValue::new(value)
+                        .range(range.clone())
+                        .speed(speed)
+                        .max_decimals(2)
+                        .suffix(unit),
+                )
+            }).inner;
+            committed |= dv.drag_stopped() || dv.lost_focus();
+
+            let w = ui.available_width().max(48.0);
+            let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click_and_drag());
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let nv = slider_value_log(t, &range);
+                // Round to 2 decimals for clean readout while dragging.
+                let nv = (nv * 100.0).round() / 100.0;
+                if (nv - *value).abs() > f64::EPSILON { *value = nv; resp.mark_changed(); }
+            }
+            let p = ui.painter();
+            let mid = rect.center().y;
+            let round = egui::Rounding::same(2.0);
+            let track = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(rect.right(), mid + 2.0));
+            p.rect_filled(track, round, control());
+            p.rect_stroke(track, round, egui::Stroke::new(BORDER_W, border()));
+
+            const TICKS: usize = 8;
+            for i in 0..=TICKS {
+                let x = rect.left() + rect.width() * (i as f32 / TICKS as f32);
+                p.line_segment([egui::pos2(x, mid - 3.0), egui::pos2(x, mid + 3.0)], egui::Stroke::new(1.0, border_strong()));
+            }
+            let t = slider_frac_log(*value, &range);
+            let hx = rect.left() + rect.width() * t;
+            let fill = egui::Rect::from_min_max(egui::pos2(rect.left(), mid - 2.0), egui::pos2(hx, mid + 2.0));
+            p.rect_filled(fill, round, accent().gamma_multiply(0.45));
+
+            let knob = egui::pos2(hx, mid);
+            let ring = if resp.hovered() || resp.dragged() { accent_hover() } else { accent() };
+            p.circle_filled(knob, 5.5, control());
+            p.circle_stroke(knob, 5.5, egui::Stroke::new(2.0, ring));
+            committed |= resp.drag_stopped() || resp.clicked();
+        });
+    });
+    committed
+}
+
 /// A segmented switch: adjacent buttons with rounded outer corners and crisp
 /// inner joints, matching [`CONTROL_H`] height pixel-for-pixel.  Returns the
 /// clicked index (if any) this frame.

@@ -246,10 +246,14 @@ pub struct App {
     pub(crate) preprocess_rate_buf: f64,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
     pub(crate) filter_selected: Option<usize>,
-    pub(crate) filter_buf_for: Option<usize>,
-    /// Bipolar "add pair" combo selections (source channel indices).
+    pub(crate) filter_buf_for: Option<(DocId, usize, crate::dsp::FilterKind)>,
+    /// Bipolar "add pair" combo selections (source channel indices) & Ref search text.
     pub(crate) montage_pair_a: usize,
     pub(crate) montage_pair_b: usize,
+    pub(crate) montage_ref_filter: String,
+    /// Bad-channel QC search & "flagged only" filter state.
+    pub(crate) badchan_filter: String,
+    pub(crate) badchan_flagged_only: bool,
     pub(crate) filter_cutoff_buf: f64,
     pub(crate) filter_low_buf: f64,
     pub(crate) filter_high_buf: f64,
@@ -411,6 +415,9 @@ impl Default for App {
             preprocess_rate_buf: 128.0,
             montage_pair_a: 0,
             montage_pair_b: 1,
+            montage_ref_filter: String::new(),
+            badchan_filter: String::new(),
+            badchan_flagged_only: false,
             filter_selected: None,
             filter_buf_for: None,
             filter_cutoff_buf: 1.0,
@@ -620,8 +627,19 @@ impl App {
         // rebuilt, or toggled off) — their plot views must re-decode.
         let mut asr_dirty: Vec<DocId> = Vec::new();
         let mut asr_errors: Vec<String> = Vec::new();
+        let mut synced_mains: Option<f64> = None;
         for doc in &mut self.documents {
+            let was_loading = doc.loading.is_some();
             doc.poll_loader(ctx);
+            if was_loading && doc.loading.is_none() {
+                if let Some(hz) = doc.info.as_ref().and_then(|i| i.power_line_hz) {
+                    if (hz - 50.0).abs() < 1.0 {
+                        synced_mains = Some(50.0);
+                    } else if (hz - 60.0).abs() < 1.0 {
+                        synced_mains = Some(60.0);
+                    }
+                }
+            }
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
             doc.poll_spectrum(ctx);
@@ -649,7 +667,7 @@ impl App {
                 doc.ensure_spectrogram(ch, method);
             }
             if want_badchan == Some(doc.id) || pending_bc == Some(doc.id) {
-                doc.ensure_badchan();
+                doc.ensure_badchan(ctx, self.mains_hz);
             }
             // Deferred recipe apply: once detection for this file's *current*
             // filters has landed (a rebuild clears `badchan` until then), commit the
@@ -674,6 +692,7 @@ impl App {
             }
         }
         if clear_pending_bc { self.pending_badchan_apply = None; }
+        if let Some(m) = synced_mains { self.mains_hz = m; }
         // Surface an off-thread live-ASR fit failure (degenerate reference) as a notice.
         if let Some(e) = asr_errors.into_iter().next() {
             self.notice = Some((format!("ASR: {e}"), std::time::Instant::now()));
@@ -1191,9 +1210,9 @@ impl App {
             None => (false, "Off".to_string()),
             Some(crate::montage::MontageSpec::Average) => (true, "CAR".into()),
             Some(crate::montage::MontageSpec::Reference { refs }) =>
-                (true, format!("Re-ref ({})", refs.len())),
+                (!refs.is_empty(), format!("Re-ref ({})", refs.len())),
             Some(crate::montage::MontageSpec::Bipolar { pairs }) =>
-                (true, format!("Bipolar ({})", pairs.len())),
+                (!pairs.is_empty(), format!("Bipolar ({})", pairs.len())),
             Some(crate::montage::MontageSpec::Csd { .. }) =>
                 (true, "CSD".into()),
         };
@@ -1361,29 +1380,58 @@ impl App {
             .collect();
 
         // Dataset browser rows (owned, so no `self` borrow is held during `show`).
-        // `(dataset_name, [(subject_label, rest_label, ext, supported, open)])`.
-        let ds_owned: Vec<(String, Vec<(String, String, String, bool, bool)>)> = self
+        // `(dataset_name, subject_count, subject_meta, [(subject_label, rest_label, ext, supported, open)])`.
+        let ds_owned: Vec<(
+            String,
+            usize,
+            std::collections::HashMap<String, String>,
+            Vec<(String, String, String, bool, bool)>,
+        )> = self
             .datasets
             .iter()
             .map(|ds| {
-                let recs = ds
+                let mut subjects = std::collections::HashSet::new();
+                let recs: Vec<_> = ds
                     .recordings
                     .iter()
                     .map(|r| {
                         let sub = r.entities.sub.as_deref()
                             .map(|s| format!("sub-{s}"))
                             .unwrap_or_else(|| "(no subject)".into());
+                        subjects.insert(sub.clone());
                         let open = self.documents.iter()
                             .any(|d| d.is_whole_file(&r.path));
                         (sub, rest_label(&r.entities), r.ext().to_string(), r.is_supported(), open)
                     })
                     .collect();
-                (ds.name.clone(), recs)
+                let subject_meta: std::collections::HashMap<String, String> = ds
+                    .participants_meta
+                    .iter()
+                    .filter_map(|(sub, cols)| {
+                        let mut pairs: Vec<(&str, &str)> = cols
+                            .iter()
+                            .filter(|(_, v)| !v.is_empty() && !v.eq_ignore_ascii_case("n/a"))
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        pairs.sort_by(|a, b| a.0.cmp(b.0));
+                        if pairs.is_empty() {
+                            None
+                        } else {
+                            let summary = pairs
+                                .into_iter()
+                                .map(|(k, v)| format!("{k}: {v}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            Some((sub.clone(), summary))
+                        }
+                    })
+                    .collect();
+                (ds.name.clone(), subjects.len(), subject_meta, recs)
             })
             .collect();
         let rec_views: Vec<Vec<side_panel::RecordingRow>> = ds_owned
             .iter()
-            .map(|(_, recs)| {
+            .map(|(_, _, _, recs)| {
                 recs.iter()
                     .map(|(sub, label, ext, supported, open)| side_panel::RecordingRow {
                         sub,
@@ -1414,7 +1462,12 @@ impl App {
             let datasets: Vec<side_panel::DatasetView> = ds_owned
                 .iter()
                 .zip(&rec_views)
-                .map(|((name, _), rows)| side_panel::DatasetView { name, recordings: rows })
+                .map(|((name, subject_count, subject_meta, _), rows)| side_panel::DatasetView {
+                    name,
+                    subject_count: *subject_count,
+                    subject_meta,
+                    recordings: rows,
+                })
                 .collect();
             let channels: Vec<side_panel::ChannelRow> = chan_rows
                 .iter()
@@ -2321,17 +2374,18 @@ impl App {
         // Snapshot what the focused document currently resolves to, so the borrow of
         // `self` is released before we mutate on a click.
         let Some(doc) = self.focused_doc() else { self.show_channel_types = false; return; };
-        let base: Vec<crate::signal::ChannelMeta> = doc.source.as_ref()
-            .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
-            .unwrap_or_else(|| doc.source.as_ref()
-                .map(|s| s.channel_names().iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect())
-                .unwrap_or_default());
+        let doc_id = doc.id;
+        let names: Vec<String> = doc.source.as_ref()
+            .map(|s| s.channel_names().to_vec())
+            .unwrap_or_default();
+        let base: Vec<crate::signal::ChannelMeta> = doc.base_channel_meta(&names);
+        let eff = doc.edits.effective_meta(&base);
         // Rows: (src, name, resolved-kind, resolved-unit, is-overridden).
         let rows: Vec<(usize, String, K, String, bool)> = base.iter().enumerate().map(|(i, m)| {
             let ov = doc.edits.channel_kind(i);
-            let eff = doc.edits.effective_meta(&base);
             (i, m.name.clone(), eff[i].kind, eff[i].unit.clone(), ov.is_some())
         }).collect();
+        let any_overridden = rows.iter().any(|(_, _, _, _, ov)| *ov);
 
         const KINDS: &[(K, &str)] = &[
             (K::Eeg, "EEG"), (K::Eog, "EOG"), (K::Ecg, "ECG"), (K::Emg, "EMG"),
@@ -2342,28 +2396,105 @@ impl App {
             (K::Misc, "Other"),
         ];
         let kind_name = |k: K| KINDS.iter().find(|(kk, _)| *kk == k).map_or("Other", |(_, n)| *n);
+        let modality_strip = {
+            let mut parts: Vec<String> = Vec::new();
+            for (k, label) in KINDS {
+                let n = rows.iter().filter(|(_, _, rk, _, _)| rk == k).count();
+                if n > 0 {
+                    parts.push(format!("{n} {label}"));
+                }
+            }
+            parts.join(" · ")
+        };
+
+        let filter_id = egui::Id::new(("ch_types_filter", doc_id));
+        let bulk_id   = egui::Id::new(("ch_types_bulk_kind", doc_id));
+        let mut filter: String = ctx.data_mut(|d| d.get_temp(filter_id)).unwrap_or_default();
+        let mut bulk_kind: K   = ctx.data_mut(|d| d.get_temp(bulk_id)).unwrap_or(K::Eeg);
 
         let mut open = true;
-        let mut set:   Vec<(usize, K)>       = Vec::new();   // channel → new kind
-        let mut unit:  Vec<(usize, String)>  = Vec::new();   // channel → new unit
-        let mut clear: Vec<usize>            = Vec::new();   // channel → drop override
+        let mut set:        Vec<(usize, K)>      = Vec::new();   // channel → new kind
+        let mut bulk_apply: Option<(Vec<usize>, K)> = None;      // batch assign in one undo step
+        let mut unit:       Vec<(usize, String)> = Vec::new();   // channel → new unit
+        let mut clear:      Vec<usize>           = Vec::new();   // channel → drop override
+        let mut clear_all = false;
 
         egui::Window::new(format!("{}  Channel types", egui_phosphor::regular::SLIDERS_HORIZONTAL))
             .collapsible(false)
             .resizable(true)
-            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(460.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(
                     "Assign what each channel is.  Leave the unit blank to use the kind's \
                      default; type the real unit (e.g. mg) to record it at full precision.")
                     .small().color(theme::text_muted()));
+                if !modality_strip.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&modality_strip).small().color(theme::text_primary()));
+                }
+                ui.add_space(theme::space::SM);
+
+                // Search filter row.
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter)
+                            .hint_text("Filter channels…")
+                            .desired_width(200.0),
+                    );
+                    if !filter.is_empty()
+                        && ui.add(egui::Button::new(egui_phosphor::regular::X).frame(false))
+                            .on_hover_text("Clear filter")
+                            .clicked()
+                    {
+                        filter.clear();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(any_overridden, egui::Button::new("Reset all")).clicked() {
+                            clear_all = true;
+                        }
+                    });
+                });
+
+                let q = filter.trim().to_ascii_lowercase();
+                let visible_rows: Vec<&(usize, String, K, String, bool)> = rows
+                    .iter()
+                    .filter(|(_, name, kind, u, _)| {
+                        q.is_empty()
+                            || name.to_ascii_lowercase().contains(&q)
+                            || kind_name(*kind).to_ascii_lowercase().contains(&q)
+                            || u.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+
+                // Bulk-assign row for currently shown channels.
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Set {} shown to:", visible_rows.len()))
+                            .small()
+                            .color(theme::text_muted()),
+                    );
+                    egui::ComboBox::from_id_salt(("chkind_bulk", doc_id))
+                        .selected_text(kind_name(bulk_kind))
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for (k, label) in KINDS {
+                                ui.selectable_value(&mut bulk_kind, *k, *label);
+                            }
+                        });
+                    if ui.add_enabled(!visible_rows.is_empty(), egui::Button::new("Apply")).clicked() {
+                        let srcs = visible_rows.iter().map(|(src, ..)| *src).collect();
+                        bulk_apply = Some((srcs, bulk_kind));
+                    }
+                });
                 ui.add_space(theme::space::SM);
 
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     egui::Grid::new("ch_types_grid").num_columns(4).spacing([8.0, 4.0])
                         .striped(true).show(ui, |ui| {
-                        for (src, name, kind, u, overridden) in &rows {
+                        for (src, name, kind, u, overridden) in &visible_rows {
                             ui.label(egui::RichText::new(name).color(
                                 if *overridden { theme::accent() } else { theme::text_primary() }));
 
@@ -2395,8 +2526,30 @@ impl App {
                 });
             });
 
+        ctx.data_mut(|d| {
+            d.insert_temp(filter_id, filter);
+            d.insert_temp(bulk_id, bulk_kind);
+        });
+
         // Apply after the UI, so the `self`/doc borrow above is done.
         if let Some(doc) = self.focused_doc_mut() {
+            if clear_all {
+                doc.commit(|e| {
+                    for (src, _, _, _, ov) in &rows {
+                        if *ov {
+                            e.clear_channel_kind(*src);
+                        }
+                    }
+                });
+            }
+            if let Some((srcs, k)) = bulk_apply {
+                doc.commit(|e| {
+                    for src in srcs {
+                        let unit = e.channel_kind(src).map(|o| o.unit.clone()).unwrap_or_default();
+                        e.set_channel_kind(src, k, unit);
+                    }
+                });
+            }
             for (src, k) in set {
                 doc.commit(|e| {
                     // Keep any unit the user already typed when only the kind changes.

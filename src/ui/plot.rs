@@ -61,10 +61,14 @@ pub struct BciOverlaySpan {
 /// widget is shown, so the `&PlotCache` borrow is scoped to that block.
 pub struct PlotState<'a> {
     pub cache: &'a PlotCache,
-    /// Dimmed original (ASR-off) cache drawn under `cache` for comparison; `None`
-    /// when ASR is inactive.  Same window / scale / channel order as `cache`, so
-    /// its traces index by the same `vis_src` and use the same amp/offset mapping.
+    /// Dimmed original (pre-cleaning) cache drawn under `cache` for comparison; `None`
+    /// when neither ASR nor ZapLine-plus is active.  Same window / scale / channel order
+    /// as `cache`, so its traces index by the same `vis_src` and use the same amp/offset
+    /// mapping.
     pub ghost: Option<&'a PlotCache>,
+    /// Legend label for the cleaned trace when `ghost` is `Some` (e.g. `"ASR cleaned"`,
+    /// `"ZapLine cleaned"`, or `"ASR + ZapLine"`).
+    pub ghost_label: &'a str,
     /// ASR calibration window `(start_s, end_s)` to shade behind the traces; `None`
     /// when ASR is inactive.
     pub calib_window: Option<(f64, f64)>,
@@ -220,7 +224,40 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
 
     let full = ui.available_rect_before_wrap();
     let hscroll_on = s.zoomed_in;
-    let mid_left = full.left() + LABEL_W;
+    // Dynamically widen the channel-label gutter to fit longer clinical bipolar names
+    // (e.g. `Chin1-Chin2`, `Fp1-F7`) without clipping on the left edge.
+    let n_vis_est = s.vis_offset.len().max(1);
+    let row_px_est = (full.height() - AXIS_H).max(1.0) / n_vis_est as f32;
+    let est_font_px = if row_px_est >= 34.0 {
+        theme::text::CHANNEL
+    } else if row_px_est >= 22.0 {
+        11.0
+    } else {
+        (row_px_est * 0.68).clamp(8.5, 10.0)
+    };
+    let max_name_w: f32 = if s.vis_names.is_empty() {
+        0.0
+    } else {
+        let font = egui::FontId::proportional(est_font_px);
+        ui.fonts(|f| {
+            s.vis_names.iter().fold(0.0_f32, |m, n| {
+                m.max(f.layout_no_wrap(n.clone(), font.clone(), theme::text_primary()).size().x)
+            })
+        })
+    };
+    let scale_w: f32 = if s.scale_label.is_empty() {
+        0.0
+    } else {
+        ui.fonts(|f| {
+            f.layout_no_wrap(
+                s.scale_label.to_string(),
+                theme::num_font(theme::text::SMALL),
+                theme::text_muted(),
+            ).size().x
+        })
+    };
+    let label_w = (max_name_w.max(scale_w) + 22.0).clamp(LABEL_W, 136.0);
+    let mid_left = full.left() + label_w;
     let mid_right = full.right() - SCROLL_W;
     let plot_bottom = full.bottom() - if hscroll_on { HSCROLL_H } else { 0.0 };
 
@@ -1265,22 +1302,43 @@ fn draw_plot(
         );
     }
 
-    // Legend for the ASR original/cleaned overlay — top-right, so it's obvious which
-    // colour is the raw signal and which is the cleaned one (they coincide except where an
-    // artifact was actually removed, so without this they look like one trace).
+    // Legend for the cleaned-vs-original overlay (ASR / ZapLine-plus) — framed in a
+    // translucent top-right card so it stands out legibly above the traces.
     if s.ghost.is_some() {
-        let font = egui::FontId::proportional(theme::text::TICK);
-        let x_r  = plot_rect.right() - 8.0;
-        let mut y = plot_rect.top() + 5.0;
-        for (label, color) in [("ASR cleaned", theme::asr_clean()), ("Original", theme::ghost())] {
-            let galley = painter.layout_no_wrap(label.to_string(), font.clone(), theme::text_primary());
-            let tw = galley.size().x;
-            let sw = x_r - tw - 6.0;                          // swatch right edge
+        let font = egui::FontId::proportional(theme::text::BODY);
+        let items = [
+            (painter.layout_no_wrap(s.ghost_label.to_string(), font.clone(), theme::text_primary()), theme::asr_clean()),
+            (painter.layout_no_wrap("Original".to_string(), font, theme::text_primary()), theme::ghost()),
+        ];
+        let max_tw = items.iter().map(|(g, _)| g.size().x).fold(0.0_f32, f32::max);
+        let row_h  = items.iter().map(|(g, _)| g.size().y).fold(0.0_f32, f32::max);
+        let pad_x      = theme::space::PAD_X;
+        let pad_y      = theme::space::GAP;
+        let swatch_w   = 22.0_f32;
+        let swatch_gap = theme::space::MD;
+        let row_gap    = theme::space::SM;
+        let card_w = pad_x * 2.0 + swatch_w + swatch_gap + max_tw;
+        let card_h = pad_y * 2.0 + row_h * 2.0 + row_gap;
+        let card = egui::Rect::from_min_size(
+            egui::pos2(plot_rect.right() - 10.0 - card_w, plot_rect.top() + 10.0),
+            egui::vec2(card_w, card_h),
+        );
+        painter.rect_filled(card, theme::RADIUS, theme::panel().gamma_multiply(0.92));
+        painter.rect_stroke(card, theme::RADIUS, egui::Stroke::new(theme::BORDER_W, theme::border()));
+
+        let sw_x0 = card.left() + pad_x;
+        let sw_x1 = sw_x0 + swatch_w;
+        let tx_x  = sw_x1 + swatch_gap;
+        let mut y = card.top() + pad_y;
+        for (galley, color) in items {
+            let cy = y + row_h * 0.5;
             painter.line_segment(
-                [egui::pos2(sw - 16.0, y + 6.0), egui::pos2(sw, y + 6.0)],
-                egui::Stroke::new(2.5, color));
-            painter.galley(egui::pos2(x_r - tw, y), galley, theme::text_primary());
-            y += 15.0;
+                [egui::pos2(sw_x0, cy), egui::pos2(sw_x1, cy)],
+                egui::Stroke::new(3.0, color),
+            );
+            let ty = y + (row_h - galley.size().y) * 0.5;
+            painter.galley(egui::pos2(tx_x, ty), galley, theme::text_primary());
+            y += row_h + row_gap;
         }
     }
 

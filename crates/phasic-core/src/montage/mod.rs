@@ -76,6 +76,14 @@ impl MontageSpec {
         matches!(self, MontageSpec::Csd { .. })
     }
 
+    /// True when this montage replaces the channel set (different count/names from
+    /// the source, i.e. a non-empty Bipolar derivation).  Channel-preserving montages
+    /// (`Average`, `Reference`, `Csd`, or an empty `Bipolar`) keep all source channels
+    /// 1-to-1 so user hide/reorder/rename projections continue to work on top.
+    pub fn replaces_channels(&self) -> bool {
+        matches!(self, MontageSpec::Bipolar { pairs } if !pairs.is_empty())
+    }
+
     /// Compile this spec against the source channel `names` into concrete derived
     /// channels.  Out-of-range indices are ignored.  Weights for the same source
     /// channel are merged and (near-)zero terms dropped, so a self-referenced
@@ -143,20 +151,36 @@ impl MontageSpec {
             }
             MontageSpec::Reference { refs } => {
                 let valid: Vec<usize> = refs.iter().copied().filter(|&r| r < n).collect();
+                // Scope reference subtraction to eligible (scalp EEG) channels so ECG/SaO2/
+                // Resp/Status are never contaminated; if the file has no eligible EEG channels
+                // at all, fall back to all channels so manual referencing still works.
+                let any_elig = ref_eligible.is_none_or(|m| m.iter().any(|&b| b));
+                let eligible = |i: usize| !any_elig || ref_eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false));
                 (0..n).map(|i| {
-                    let mut acc = vec![0.0; n];
-                    acc[i] += 1.0;
-                    if !valid.is_empty() {
+                    let terms = if !valid.is_empty() && eligible(i) {
+                        let mut acc = vec![0.0; n];
+                        acc[i] += 1.0;
                         let w = 1.0 / valid.len() as f64;
                         for &r in &valid { acc[r] -= w; }
-                    }
-                    MontageChannel { name: names[i].clone(), terms: nonzero_terms(&acc) }
+                        nonzero_terms(&acc)
+                    } else {
+                        vec![(i, 1.0)]
+                    };
+                    MontageChannel { name: names[i].clone(), terms }
                 }).collect()
             }
             MontageSpec::Bipolar { pairs } => {
-                pairs.iter()
-                    .filter(|(a, b)| *a < n && *b < n)
-                    .map(|&(a, b)| MontageChannel {
+                let valid: Vec<(usize, usize)> = pairs.iter().copied()
+                    .filter(|&(a, b)| a < n && b < n)
+                    .collect();
+                if valid.is_empty() {
+                    return (0..n).map(|i| MontageChannel {
+                        name:  names[i].clone(),
+                        terms: vec![(i, 1.0)],
+                    }).collect();
+                }
+                valid.into_iter()
+                    .map(|(a, b)| MontageChannel {
                         name:  format!("{}-{}", names[a], names[b]),
                         terms: vec![(a, 1.0), (b, -1.0)],
                     })
@@ -259,11 +283,17 @@ impl MontageSpec {
                     .collect();
                 Some(CommonRef { bases: (0..n).collect(), refs, subtract })
             }
-            MontageSpec::Reference { refs } => Some(CommonRef {
-                bases: (0..n).collect(),
-                refs:  refs.iter().copied().filter(|&r| r < n).collect(),
-                subtract: Vec::new(),   // Reference re-refs every channel (user-chosen refs)
-            }),
+            MontageSpec::Reference { refs } => {
+                let any_elig = ref_eligible.is_none_or(|m| m.iter().any(|&b| b));
+                let subtract: Vec<bool> = (0..n)
+                    .map(|i| !any_elig || ref_eligible.is_none_or(|m| m.get(i).copied().unwrap_or(false)))
+                    .collect();
+                Some(CommonRef {
+                    bases: (0..n).collect(),
+                    refs:  refs.iter().copied().filter(|&r| r < n).collect(),
+                    subtract,
+                })
+            }
             MontageSpec::Bipolar { .. } | MontageSpec::Csd { .. } => None,
         }
     }
@@ -586,5 +616,40 @@ mod tests {
         // Minimal JSON object fills all defaults cleanly.
         let from_empty: MontageSpec = serde_json::from_str(r#"{"Csd":{}}"#).unwrap();
         assert!(from_empty == spec);
+    }
+
+    #[test]
+    fn scoped_reference_only_rereferences_eeg_and_allows_non_eeg_ref_source() {
+        // EEG a, b + non-EEG mastoid M1 (chosen as ref) + non-EEG ECG.
+        let nm = names(&["Fp1", "Fp2", "M1", "ECG"]);
+        let elig = [true, true, false, false];
+        let source = vec![
+            vec![12.0, 20.0],   // Fp1 (EEG)
+            vec![16.0, 24.0],   // Fp2 (EEG)
+            vec![ 2.0,  4.0],   // M1 (mastoid ref source)
+            vec![800.0, 900.0], // ECG (must stay untouched)
+        ];
+        let spec = MontageSpec::Reference { refs: vec![2] };
+        let generic = apply(&spec.compile_refs(&nm, Some(&elig)), &source);
+        let fast = apply_common(&spec.common_ref_refs(nm.len(), Some(&elig)).unwrap(), &source);
+        for (gc, fc) in generic.iter().zip(&fast) {
+            assert_eq!(gc, fc);
+        }
+        assert_eq!(generic[0], vec![10.0, 16.0]);   // Fp1 - M1
+        assert_eq!(generic[1], vec![14.0, 20.0]);   // Fp2 - M1
+        assert_eq!(generic[2], vec![ 2.0,  4.0]);   // M1 passes through
+        assert_eq!(generic[3], vec![800.0, 900.0]); // ECG untouched
+    }
+
+    #[test]
+    fn empty_bipolar_is_identity() {
+        let nm = names(&["Fp1", "F3", "C3"]);
+        let source = vec![vec![1.0], vec![2.0], vec![3.0]];
+        let spec = MontageSpec::Bipolar { pairs: Vec::new() };
+        assert!(!spec.replaces_channels());
+        let chans = spec.compile(&nm);
+        assert_eq!(chans.len(), 3);
+        let out = apply(&chans, &source);
+        assert_eq!(out, source);
     }
 }

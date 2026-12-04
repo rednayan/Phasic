@@ -138,33 +138,50 @@ fn process_inner(
     if let Some(events) = &sc.events { edits.seed_annotations(events); }
     recipe.apply_to(&mut edits);
 
-    // 3. Electrode positions (measured sidecar → 10-20 fallback) + line frequency.
+    // 3. Electrode positions (measured sidecar → 10-20 fallback), scalp-EEG mask & line frequency.
     let electrodes = (!sc.electrodes.is_empty())
         .then(|| crate::topo::place_measured(&sc.electrodes));
     let line_hz = sc.eeg.power_line_frequency.unwrap_or(detect::DEFAULT_LINE_HZ);
-
-    // 4. Bad channels: re-detect on THIS file (intent, not stored indices).
-    if recipe.wants_auto_badchan() {
-        let bad = resolve_bad_channels(&*source, &edits.filters, &names, electrodes.as_ref(), line_hz);
-        edits.set_bad_channels(bad);
-    }
-
-    // 5. Compile the channel-derivation plans (mirrors do_export's non-ICA branch).
     let positions = crate::interp::positions_for(&names, electrodes.as_ref());
     let car_mask: Vec<bool> = {
         let base = source.channel_meta()
             .map(<[_]>::to_vec)
             .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
-        edits.effective_meta(&base).iter()
+        // Honour BIDS `_channels.tsv` types when present (matching Document::apply_sidecars).
+        let with_bids: Vec<crate::signal::ChannelMeta> = if sc.channels.is_empty() {
+            base
+        } else {
+            names.iter().enumerate().map(|(i, name)| {
+                let fallback = base.get(i).cloned()
+                    .unwrap_or_else(|| crate::signal::ChannelMeta::eeg(name));
+                if let Some(c) = sc.channels.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    let unit_in = if !c.units.is_empty() { c.units.as_str() } else { fallback.unit.as_str() };
+                    crate::signal::ChannelMeta::resolve(name, "", &c.kind, unit_in)
+                } else {
+                    fallback
+                }
+            }).collect()
+        };
+        edits.effective_meta(&with_bids).iter()
             .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
             .collect()
     };
+
+    // 4. Bad channels: re-detect on THIS file (intent, not stored indices), scoped to scalp EEG.
+    if recipe.wants_auto_badchan() {
+        let bad = resolve_bad_channels(&*source, &edits.filters, edits.filter_scope, &names, electrodes.as_ref(), &car_mask, line_hz);
+        edits.set_bad_channels(bad);
+    }
+
+    // 5. Compile the channel-derivation plans (mirrors do_export's non-ICA branch).
     let montage_plan = edits.montage.as_ref()
         .map(|spec| spec.compile_full(&names, Some(&car_mask), Some(&positions)));
+    let is_csd = edits.montage.as_ref().is_some_and(|m| m.is_csd())
+        && car_mask.iter().zip(&positions).filter(|(&ok, p)| ok && p.is_some()).count() >= 4;
     let interp_plan = edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
-        spec.compile(&names, &positions)
+        spec.compile_scoped(&names, &positions, Some(&car_mask))
     });
-    let proj: Option<Vec<(usize, String)>> = if montage_plan.is_some() {
+    let proj: Option<Vec<(usize, String)>> = if edits.montage.as_ref().is_some_and(|m| m.replaces_channels()) {
         None
     } else {
         edits.visible_projection(usize::MAX)
@@ -179,7 +196,9 @@ fn process_inner(
         cleaned.as_deref(),
         interp_plan.as_deref(),
         montage_plan.as_deref(),
+        is_csd,
         &edits.filters,
+        edits.filter_scope,
         edits.preprocess.resample_hz,
         edits.preprocess.normalize,
         proj.as_deref(),
@@ -195,33 +214,27 @@ fn process_inner(
 /// Re-run bad-channel detection on the source, replicating `Document::ensure_badchan`'s
 /// windowed sampling (so batch flags the same channels the review panel would).
 fn resolve_bad_channels(
-    source:     &dyn SignalSource,
-    filters:    &[crate::dsp::FilterSpec],
-    names:      &[String],
-    electrodes: Option<&std::collections::HashMap<String, crate::topo::Electrode>>,
-    line_hz:    f64,
+    source:       &dyn SignalSource,
+    filters:      &[crate::dsp::FilterSpec],
+    filter_scope: crate::dsp::FilterScope,
+    names:        &[String],
+    electrodes:   Option<&std::collections::HashMap<String, crate::topo::Electrode>>,
+    eeg_mask:     &[bool],
+    line_hz:      f64,
 ) -> Vec<usize> {
     const BUDGET_S: f64 = 60.0;   // total seconds analyzed
     const WINDOW_S: f64 = 20.0;   // each spread window
     let sfreq = source.sfreq();
-    let dur   = source.duration_s();
     let positions = crate::interp::positions_for(names, electrodes);
-    let chain = crate::dsp::FilterChain::design(filters, sfreq);
+    let mask = source.channel_meta()
+        .map(|meta| filter_scope.mask_kinds(meta.iter().map(|m| m.kind)))
+        .unwrap_or_else(|| vec![true; names.len()]);
+    let chain = crate::dsp::FilterChain::design(filters, sfreq).with_mask(mask);
 
-    let windows = crate::dsp::spread_windows(dur, BUDGET_S, WINDOW_S);
-
-    let mut data: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
-    for (t0, t1) in windows {
-        let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
-        let target = wsamp * 2 + 16;   // ≥ raw count ⇒ a raw (non-enveloped) decode
-        let cache  = source.decode_view(t0, t1, target, None, None, Some(&chain), None);
-        for (ci, trace) in cache.traces().enumerate() {
-            // Widen at the boundary: bad-channel detection computes in f64.
-            if ci < data.len() { data[ci].extend(trace.iter().map(|&v| v as f64)); }
-        }
-    }
+    let (data, window_lens) = detect::sample_filtered_windows(source, &chain, BUDGET_S, WINDOW_S);
     let metrics = detect::detect(&DetectInput {
         names, data: &data, fs: sfreq as f64, positions: &positions, line_hz,
+        eligible: Some(eeg_mask), window_lens: &window_lens,
     });
     detect::suggested_bad(&metrics)
 }
@@ -249,7 +262,7 @@ fn resolve_cleaned(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<
         source.read_raw(0, total)
     };
     if let Some(z) = zap_spec {
-        let _ = zapline_clean_scoped(&mut channels, &eeg, fs, z);
+        let _ = zapline_clean_scoped(&mut channels, &eeg, fs, z, None);
     }
     Some(channels)
 }
@@ -263,6 +276,7 @@ pub(crate) fn zapline_clean_scoped(
     eeg:      &[usize],
     fs:       f64,
     spec:     super::edits::ZapLineSpec,
+    progress: Option<&std::sync::atomic::AtomicU32>,
 ) -> Option<crate::dsp::ZapLineReport> {
     if !spec.enabled || eeg.len() < 3 || channels.is_empty() || fs <= 2.0 * spec.line_hz {
         return None;
@@ -275,11 +289,12 @@ pub(crate) fn zapline_clean_scoped(
         .map(|&c| channels[c].iter().map(|&v| v as f64).collect())
         .collect();
     let cfg = crate::dsp::ZapLineConfig {
-        line_hz: spec.line_hz,
-        chunk_s: if spec.adaptive { Some(30.0) } else { None },
+        line_hz:  spec.line_hz,
+        n_remove: spec.n_remove,
+        chunk_s:  if spec.adaptive { Some(30.0) } else { None },
         ..crate::dsp::ZapLineConfig::default()
     };
-    let (cleaned, report) = crate::dsp::zapline_clean(&eeg_f64, fs, &cfg);
+    let (cleaned, report) = crate::dsp::zapline_clean_with_progress(&eeg_f64, fs, &cfg, progress);
     for (&c, clean_row) in rows.iter().zip(cleaned.iter()) {
         for (dst, &src) in channels[c].iter_mut().zip(clean_row.iter()) {
             *dst = src as f32;

@@ -137,11 +137,17 @@ impl Recording {
     /// a missing or malformed sidecar simply yields an empty/`None` field.
     pub fn load_sidecars(&self) -> Sidecars {
         let s = &self.sidecars;
+        let mut loaded_files = Vec::new();
+        if !s.eeg_json.is_empty()  { loaded_files.push("_eeg.json".to_string()); }
+        if s.channels.is_some()    { loaded_files.push("_channels.tsv".to_string()); }
+        if s.events.is_some()      { loaded_files.push("_events.tsv".to_string()); }
+        if s.electrodes.is_some()  { loaded_files.push("_electrodes.tsv".to_string()); }
         Sidecars {
             channels:   s.channels.as_deref().map(sidecar::parse_channels).unwrap_or_default(),
             events:     s.events.as_deref().map(sidecar::parse_events),
             electrodes: s.electrodes.as_deref().map(sidecar::parse_electrodes).unwrap_or_default(),
             eeg:        sidecar::parse_eeg_json(&s.eeg_json),
+            loaded_files,
         }
     }
 }
@@ -152,17 +158,32 @@ impl Recording {
 /// `events.tsv` (so the embedded annotation channel is used instead).
 #[derive(Clone, Debug, Default)]
 pub struct Sidecars {
-    pub channels:   Vec<sidecar::ChannelMeta>,
-    pub events:     Option<Vec<crate::io::Annotation>>,
-    pub electrodes: Vec<(String, [f64; 3])>,
-    pub eeg:        sidecar::EegJson,
+    pub channels:     Vec<sidecar::ChannelMeta>,
+    pub events:       Option<Vec<crate::io::Annotation>>,
+    pub electrodes:   Vec<(String, [f64; 3])>,
+    pub eeg:          sidecar::EegJson,
+    /// Human-readable tags of sidecars loaded (`"_eeg.json"`, `"_channels.tsv"`, …).
+    pub loaded_files: Vec<String>,
 }
 
-/// Look beside a standalone recording file (e.g. `sub-03_task-P300_eeg.edf`) for
-/// matching sibling BIDS sidecars (`_events.tsv`, `_channels.tsv`, `_electrodes.tsv`,
-/// `_eeg.json`) so opening a BIDS recording via *Open File…* still loads its clean
-/// event/channel metadata automatically.
+/// Look up BIDS sidecars for a standalone recording file (opened via *Open File…*
+/// or CLI).  If the file sits inside a BIDS dataset (`dataset_description.json`
+/// in an ancestor), resolves the full BIDS Inheritance Principle chain; otherwise
+/// falls back to immediate sibling files (`_events.tsv`, `_channels.tsv`, …).
 pub fn discover_sibling_sidecars(path: &Path) -> Option<Sidecars> {
+    if let Some(ds) = detect(path) {
+        let canon = std::fs::canonicalize(path).ok();
+        if let Some(rec) = ds.recordings.iter().find(|r| {
+            r.path == path
+                || canon.as_ref().is_some_and(|c| std::fs::canonicalize(&r.path).ok().as_ref() == Some(c))
+        }) {
+            let sc = rec.load_sidecars();
+            if !sc.loaded_files.is_empty() {
+                return Some(sc);
+            }
+        }
+    }
+
     let dir  = path.parent()?;
     let stem = path.file_stem()?.to_str()?;
     let prefix = stem
@@ -176,11 +197,12 @@ pub fn discover_sibling_sidecars(path: &Path) -> Option<Sidecars> {
     let electrodes_p = dir.join(format!("{prefix}_electrodes.tsv"));
     let eeg_json_p   = dir.join(format!("{prefix}_eeg.json"));
 
-    let has_any = events_p.is_file()
-        || channels_p.is_file()
-        || electrodes_p.is_file()
-        || eeg_json_p.is_file();
-    if !has_any {
+    let mut loaded_files = Vec::new();
+    if eeg_json_p.is_file()   { loaded_files.push("_eeg.json".to_string()); }
+    if channels_p.is_file()   { loaded_files.push("_channels.tsv".to_string()); }
+    if events_p.is_file()     { loaded_files.push("_events.tsv".to_string()); }
+    if electrodes_p.is_file() { loaded_files.push("_electrodes.tsv".to_string()); }
+    if loaded_files.is_empty() {
         return None;
     }
     let json_list: Vec<PathBuf> = if eeg_json_p.is_file() { vec![eeg_json_p] } else { Vec::new() };
@@ -189,19 +211,22 @@ pub fn discover_sibling_sidecars(path: &Path) -> Option<Sidecars> {
         events:     if events_p.is_file() { Some(sidecar::parse_events(&events_p)) } else { None },
         electrodes: if electrodes_p.is_file() { sidecar::parse_electrodes(&electrodes_p) } else { Vec::new() },
         eeg:        sidecar::parse_eeg_json(&json_list),
+        loaded_files,
     })
 }
 
 /// A detected BIDS dataset and its recordings.
 #[derive(Clone, Debug)]
 pub struct Dataset {
-    pub root:         PathBuf,
-    /// Dataset display name — the root directory name for now; Phase 3 will read
-    /// `Name` from `dataset_description.json`.
-    pub name:         String,
-    pub description:  PathBuf,
-    pub participants: Option<PathBuf>,
-    pub recordings:   Vec<Recording>,
+    pub root:              PathBuf,
+    /// Dataset display name (from `dataset_description.json` `Name`, else folder name).
+    pub name:              String,
+    pub bids_version:      Option<String>,
+    pub description:       PathBuf,
+    pub participants:      Option<PathBuf>,
+    /// Parsed `participants.tsv` keyed by `participant_id` (e.g. `"sub-pd13"`).
+    pub participants_meta: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    pub recordings:        Vec<Recording>,
 }
 
 /// Detect the BIDS dataset that `path` belongs to.  `path` may be the dataset
@@ -261,7 +286,8 @@ fn build(root: PathBuf) -> Dataset {
 
     // Prefer the dataset's declared `Name`; fall back to the root directory name.
     let description = root.join("dataset_description.json");
-    let name = sidecar::parse_dataset_description(&description).name
+    let desc = sidecar::parse_dataset_description(&description);
+    let name = desc.name
         .filter(|n| !n.trim().is_empty())
         .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_string))
         .unwrap_or_else(|| "BIDS dataset".to_string());
@@ -269,10 +295,16 @@ fn build(root: PathBuf) -> Dataset {
         let p = root.join("participants.tsv");
         p.is_file().then_some(p)
     };
+    let participants_meta = participants
+        .as_deref()
+        .map(sidecar::parse_participants)
+        .unwrap_or_default();
     Dataset {
         description,
         participants,
+        participants_meta,
         name,
+        bids_version: desc.bids_version,
         recordings,
         root,
     }

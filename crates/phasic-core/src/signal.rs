@@ -175,6 +175,14 @@ impl ChannelKind {
             ("ax", ChannelKind::Accel), ("ay", ChannelKind::Accel), ("az", ChannelKind::Accel),
             ("gx", ChannelKind::Gyro),  ("gy", ChannelKind::Gyro),  ("gz", ChannelKind::Gyro),
             ("mx", ChannelKind::Mag),   ("my", ChannelKind::Mag),   ("mz", ChannelKind::Mag),
+            // Standard AASM clinical PSG abbreviations (exact-matched so short tokens like
+            // "e1"/"abd" never false-match arbitrary EEG labels).
+            ("e1", ChannelKind::Eog),    ("e2", ChannelKind::Eog),
+            ("e1-m1", ChannelKind::Eog), ("e1-m2", ChannelKind::Eog),
+            ("e2-m1", ChannelKind::Eog), ("e2-m2", ChannelKind::Eog),
+            ("loc", ChannelKind::Eog),   ("roc", ChannelKind::Eog),
+            ("abd", ChannelKind::Resp),  ("chest", ChannelKind::Resp),
+            ("status", ChannelKind::Misc), ("trig", ChannelKind::Misc),
         ];
         if let Some(&(_, k)) = SHORT.iter().find(|(s, _)| *s == h) {
             return Some(k);
@@ -200,9 +208,10 @@ impl ChannelKind {
             ("eog",    ChannelKind::Eog),
             ("ecg",    ChannelKind::Ecg),   ("ekg",   ChannelKind::Ecg),
             ("emg",    ChannelKind::Emg),
-            // Leg/limb movement in PSG is a tibialis EMG trace, so it is electrophysiology
+            // Leg/limb & submental chin movement in PSG are EMG traces — electrophysiology
             // (Emg), not a modality of its own — matched before the generic biosignals.
             ("tibial", ChannelKind::Emg),   ("leg",   ChannelKind::Emg),
+            ("chin",   ChannelKind::Emg),   ("subment", ChannelKind::Emg),
             ("ppg",    ChannelKind::Ppg),
             ("eda",    ChannelKind::Eda),   ("gsr",   ChannelKind::Eda),
             // Pulse oximetry — before "resp" so an "SpO2" label is never mis-caught.
@@ -215,9 +224,11 @@ impl ChannelKind {
             // "thermistor" measures airflow, not temperature — so it maps to Resp.
             ("resp",   ChannelKind::Resp),  ("airflow", ChannelKind::Resp),
             ("nasal",  ChannelKind::Resp),  ("thorax",  ChannelKind::Resp),
-            ("abdomen", ChannelKind::Resp), ("cannula", ChannelKind::Resp),
-            ("thermistor", ChannelKind::Resp),
+            ("chest",  ChannelKind::Resp),  ("effort",  ChannelKind::Resp),
+            ("abdom",  ChannelKind::Resp),  ("cannula", ChannelKind::Resp),
+            ("thermistor", ChannelKind::Resp), ("pleth", ChannelKind::Resp),
             ("audio",  ChannelKind::Audio), ("mic",   ChannelKind::Audio),
+            ("status", ChannelKind::Misc),  ("trigger", ChannelKind::Misc),
         ];
         PATTERNS.iter().find(|(p, _)| h.contains(p)).map(|&(_, k)| k)
     }
@@ -233,6 +244,7 @@ pub fn canonical_unit(unit: &str) -> String {
     let t = unit.trim();
     match t.to_ascii_lowercase().as_str() {
         "uv" | "µv" | "microvolt" | "microvolts" => "µV".to_string(),
+        "uv/m2" | "µv/m²" | "µv/m2" | "uv/m²"    => "µV/m²".to_string(),
         "dps" | "deg/s" | "degrees/s" | "°/s"    => "°/s".to_string(),
         "ut" | "µt" | "microtesla"               => "µT".to_string(),
         // A dimensionless quantity (a quaternion component): print as a bare number.
@@ -332,8 +344,15 @@ impl ChannelMeta {
         // property of the samples, so whatever raw unit a stream declares for its audio
         // (`au`, `1`, even volts) is ignored for display.  Every other kind honours a
         // declared unit (`uV` → `µV`, `1` → dimensionless), else takes the kind default.
+        let is_trigger = {
+            let n = name.trim().to_ascii_lowercase();
+            let t = ch_type.trim().to_ascii_lowercase();
+            n == "status" || n == "trig" || n.contains("trigger") || t == "trig" || t == "status"
+        };
         let unit = if kind == ChannelKind::Audio {
             kind.default_unit().to_string()        // "dBFS"
+        } else if is_trigger && !unit_declared {
+            String::new()                          // unitless digital trigger codes
         } else if unit_declared {
             canonical_unit(declared_unit)
         } else {
@@ -539,6 +558,14 @@ pub fn format_scale(value: f64, unit: &str) -> String {
         if value >= 1_000_000.0 {
             let v = value / 1_000_000.0;
             return if v >= 10.0 { format!("{v:.0} V/m²/div") } else { format!("{v:.2} V/m²/div") };
+        }
+        if value >= 1_000.0 {
+            let v = value / 1_000.0;
+            return if v >= 10.0 || v.fract() == 0.0 {
+                format!("{v:.0} mV/m²/div")
+            } else {
+                format!("{v:.1} mV/m²/div")
+            };
         }
         return if value >= 10.0 || value.fract() == 0.0 {
             format!("{value:.0} µV/m²/div")
@@ -983,6 +1010,19 @@ mod tests {
 
         // An unrecognised, non-µV channel must NOT be guessed as EEG.
         assert_eq!(ChannelMeta::resolve_file("Sensor7", "").kind, ChannelKind::Misc);
+
+        // Standard AASM clinical PSG names (PhysioNet 2018 tr03-0005.edf) & BioSemi Status.
+        assert_eq!(ChannelMeta::resolve_file("F3-M2", "uV").kind, ChannelKind::Eeg);
+        assert_eq!(ChannelMeta::resolve_file("E1-M2", "uV").kind, ChannelKind::Eog);
+        assert_eq!(ChannelMeta::resolve_file("Chin1-Chin2", "uV").kind, ChannelKind::Emg);
+        assert_eq!(ChannelMeta::resolve_file("ABD", "uV").kind, ChannelKind::Resp);
+        assert_eq!(ChannelMeta::resolve_file("CHEST", "uV").kind, ChannelKind::Resp);
+        assert_eq!(ChannelMeta::resolve_file("AIRFLOW", "uV").kind, ChannelKind::Resp);
+        assert_eq!(ChannelMeta::resolve_file("SaO2", "%").kind, ChannelKind::Spo2);
+        assert_eq!(ChannelMeta::resolve_file("ECG", "mV").kind, ChannelKind::Ecg);
+        let status = ChannelMeta::resolve_file("Status", "");
+        assert_eq!(status.kind, ChannelKind::Misc);
+        assert_eq!(status.unit, "");
     }
 
     /// The scale bar reads in the channel's own unit; µV keeps its V promotion.
@@ -992,7 +1032,10 @@ mod tests {
         assert_eq!(format_scale(2_000_000.0, "µV"), "2 V/div");
         assert_eq!(format_scale(0.5, "µV"),         "0.50 µV/div");
         assert_eq!(format_scale(500.0, "µV/m²"),       "500 µV/m²/div");
+        assert_eq!(format_scale(2_500.0, "µV/m²"),     "2.5 mV/m²/div");
+        assert_eq!(format_scale(20_000.0, "µV/m²"),    "20 mV/m²/div");
         assert_eq!(format_scale(2_500_000.0, "µV/m²"), "2.50 V/m²/div");
+        assert_eq!(canonical_unit("uV/m2"),            "µV/m²");
         assert_eq!(format_scale(2.0, "g"),          "2.0 g/div");
         assert_eq!(format_scale(0.25, "g"),         "0.25 g/div");
         assert_eq!(format_scale(500.0, "°/s"),      "500 °/s/div");

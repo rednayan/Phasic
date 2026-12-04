@@ -45,6 +45,9 @@ pub(crate) struct Recipe {
     pub montage:      Option<MontageSpec>,
     /// Ordered filter chain — each `FilterSpec` carries its own `enabled`.
     pub filters:      Vec<FilterSpec>,
+    /// Modality scope for `filters` (`#[serde(default)]` keeps older recipes compatible).
+    #[serde(default)]
+    pub filter_scope: crate::dsp::FilterScope,
     /// ASR cleaning (its `enabled` gates it); portable — recalibrates per file.
     pub asr:          AsrSpec,
     /// ZapLine-plus spatial-spectral mains removal (its `enabled` gates it).
@@ -63,6 +66,7 @@ impl Default for Recipe {
             bad_channels: BadChannelStep::default(),
             montage:      None,
             filters:      Vec::new(),
+            filter_scope: crate::dsp::FilterScope::default(),
             asr:          AsrSpec::default(),
             zapline:      ZapLineSpec::default(),
             preprocess:   Preprocess::default(),
@@ -82,6 +86,7 @@ impl Recipe {
             bad_channels: BadChannelStep { enabled: edits.interp.is_some() },
             montage:      edits.montage.clone(),
             filters:      edits.filters.clone(),
+            filter_scope: edits.filter_scope,
             asr:          edits.asr.unwrap_or_default(),
             zapline:      edits.zapline.unwrap_or_default(),
             preprocess:   edits.preprocess,
@@ -93,7 +98,8 @@ impl Recipe {
     /// those need the file's samples, so the caller resolves them via detection — see
     /// [`wants_auto_badchan`](Self::wants_auto_badchan).
     pub fn apply_to(&self, edits: &mut Edits) {
-        edits.filters    = self.filters.clone();
+        edits.filters      = self.filters.clone();
+        edits.filter_scope = self.filter_scope;
         edits.montage    = self.montage.clone();
         edits.asr        = if self.asr.is_empty() { None } else { Some(self.asr) };
         edits.zapline    = if self.zapline.is_empty() { None } else { Some(self.zapline) };
@@ -332,21 +338,22 @@ mod tests {
     #[test]
     fn zapline_survives_recipe_round_trip_and_legacy_json_defaults_off() {
         let mut e = Edits::default();
-        e.set_zapline(ZapLineSpec { enabled: true, line_hz: 60.0, adaptive: true });
+        e.set_zapline(ZapLineSpec { enabled: true, line_hz: 60.0, adaptive: true, n_remove: Some(2) });
         let r = Recipe::from_edits(&e);
-        assert!(r.zapline.enabled && (r.zapline.line_hz - 60.0).abs() < 1e-9 && r.zapline.adaptive);
+        assert!(r.zapline.enabled && (r.zapline.line_hz - 60.0).abs() < 1e-9 && r.zapline.adaptive && r.zapline.n_remove == Some(2));
 
         let json = serde_json::to_string(&r).unwrap();
         let back: Recipe = serde_json::from_str(&json).unwrap();
         let mut target = Edits::default();
         back.apply_to(&mut target);
-        assert!(target.zapline == Some(ZapLineSpec { enabled: true, line_hz: 60.0, adaptive: true }));
+        assert!(target.zapline == Some(ZapLineSpec { enabled: true, line_hz: 60.0, adaptive: true, n_remove: Some(2) }));
 
         // Legacy v1 recipe JSON without a `zapline` field must deserialize with ZapLine disabled.
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
         v.as_object_mut().unwrap().remove("zapline");
         let legacy: Recipe = serde_json::from_value(v).unwrap();
         assert!(!legacy.zapline.enabled);
+        assert_eq!(legacy.zapline.n_remove, None);
     }
 
     #[test]

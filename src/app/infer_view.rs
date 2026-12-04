@@ -2420,7 +2420,7 @@ fn run_blocking(
     let stamp   = |p: &Progress| p.elapsed_ms.store(ms(), Relaxed);
 
     let super::document::ExportPlan {
-        source, asr_clean, interp, montage, proj, filters, resample_hz, normalize,
+        source, asr_clean, interp, montage, is_csd, proj, filters, filter_scope, resample_hz, normalize,
     } = plan;
 
     progress.set_phase(Phase::Bake, ms());
@@ -2428,8 +2428,8 @@ fn run_blocking(
     let data = crate::io::bake::bake(
         &*source,
         asr_clean.as_ref().map(|c| c.channels.as_slice()),
-        interp.as_deref(), montage.as_deref(),
-        &filters, resample_hz, normalize, proj.as_deref(),
+        interp.as_deref(), montage.as_deref(), is_csd,
+        &filters, filter_scope, resample_hz, normalize, proj.as_deref(),
     ).map_err(|e| format!("bake failed: {e}"))?;
 
     use crate::io::ChannelRefs;

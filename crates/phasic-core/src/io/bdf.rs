@@ -796,8 +796,10 @@ impl crate::io::SignalSource for BdfReader {
         let bps = m.bps;
         m.keep.par_iter().enumerate().map(|(ch, &si)| {
             let base   = m.sample_starts[si];
-            let gain   = m.gains[si];
-            let offset = m.phys_offsets[si];
+            // Apply physical → display-space unit scale (mV → ×1000, V → ×1e6, non-voltage → ×1),
+            // matching `decode_view_fast`, `BrainVision`, `XDF`, and `LSL`.
+            let gain   = m.gains[si] * m.scales[si];
+            let offset = m.phys_offsets[si] * m.scales[si];
             let nsr    = m.src_nsr[ch];
             let mut out = Vec::with_capacity((rec1 - rec0) * m.n_per);
             let bytes: &[u8] = &self.mmap;
@@ -1395,5 +1397,45 @@ mod edf_tests {
         let meta = parse_header(&mut Cursor::new(&tiny_edf())).expect("parse uniform EDF");
         assert!(meta.uniform_rate, "equal rates ⇒ uniform");
         assert_eq!(meta.src_nsr, vec![2, 2]);
+    }
+
+    /// `read_raw` must apply the same `mV`/`V` → `µV` display-space scale as
+    /// `decode_view_fast` so channels recorded in millivolts (e.g. clinical PSG ECG)
+    /// do not drop 1,000× when filters, montages, or analyses run.
+    #[test]
+    fn read_raw_scales_millivolts_to_microvolts_matching_fast_decode() {
+        use crate::io::SignalSource;
+        let ns = 2usize;
+        let mut buf = Vec::new();
+        field(&mut buf, "0", 8);
+        field(&mut buf, "patient", 80);
+        field(&mut buf, "recording", 80);
+        field(&mut buf, "01.01.20", 8);
+        field(&mut buf, "12.00.00", 8);
+        field(&mut buf, &format!("{}", 256 * (ns + 1)), 8);
+        field(&mut buf, "EDF+C", 44);
+        field(&mut buf, "1", 8);
+        field(&mut buf, "1", 8);
+        field(&mut buf, &format!("{ns}"), 4);
+        field(&mut buf, "Fp1", 16); field(&mut buf, "ECG", 16);
+        for _ in 0..ns { field(&mut buf, "", 80); }
+        field(&mut buf, "uV", 8);    field(&mut buf, "mV", 8);
+        field(&mut buf, "-1000", 8); field(&mut buf, "-1", 8);
+        field(&mut buf, "1000", 8);  field(&mut buf, "1", 8);
+        field(&mut buf, "-32768", 8); field(&mut buf, "-32768", 8);
+        field(&mut buf, "32767", 8);  field(&mut buf, "32767", 8);
+        for _ in 0..ns { field(&mut buf, "", 80); }
+        field(&mut buf, "2", 8); field(&mut buf, "2", 8);
+        for _ in 0..ns { field(&mut buf, "", 32); }
+        for v in [0i16, 32767] { buf.extend_from_slice(&v.to_le_bytes()); } // Fp1: 0, +1000 uV
+        for v in [0i16, 32767] { buf.extend_from_slice(&v.to_le_bytes()); } // ECG: 0, +1 mV = +1000 uV
+
+        let reader = BdfReader::from_bytes(buf).expect("open mV EDF");
+        let raw = reader.read_raw(0, 2);
+        let fast = reader.decode_view_fast(0.0, 1.0, 10_000, None);
+        assert!((raw[0][1] - 1000.0).abs() < 0.2, "uV ch1: {}", raw[0][1]);
+        assert!((raw[1][1] - 1000.0).abs() < 0.2, "mV ECG must decode to ~1000 uV, got {}", raw[1][1]);
+        assert!((raw[1][1] as f64 - fast.data_max_uv[1]).abs() < 1e-2,
+                "read_raw ({}) must match decode_view_fast ({})", raw[1][1], fast.data_max_uv[1]);
     }
 }

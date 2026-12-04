@@ -153,7 +153,10 @@ impl SweepScope {
         // seamless block-to-block (proved by `dsp::tests::streaming_filter_carries_state`).  Only
         // the raw path is filtered here; a montage still routes through the per-frame decode.
         if let Some(chain) = filter {
-            raw.par_iter_mut().zip(self.states.par_iter_mut()).for_each(|(row, st)| {
+            raw.par_iter_mut().zip(self.states.par_iter_mut()).enumerate().for_each(|(ch, (row, st))| {
+                if !chain.should_filter(ch) {
+                    return;
+                }
                 let mut buf: Vec<f64> = row.iter().map(|&v| v as f64).collect();
                 st.process(chain, &mut buf);
                 for (dst, &v) in row.iter_mut().zip(&buf) { *dst = v as f32; }

@@ -15,27 +15,36 @@ use serde_json::Value;
 // ── channels.tsv ────────────────────────────────────────────────────────────
 
 /// One row of `channels.tsv`: the authoritative channel name, its type
-/// (`EEG`/`EOG`/`ECG`/…, uppercased per spec), and units (`uV`, `V`, …).
+/// (`EEG`/`EOG`/`ECG`/…, uppercased per spec), units (`uV`, `V`, …), and
+/// whether the BIDS `status` column flags it `"bad"`.
 /// `kind`/`units` are empty when the column is absent or `n/a`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelMeta {
     pub name:  String,
     pub kind:  String,
     pub units: String,
+    pub bad:   bool,
 }
 
 /// Parse `channels.tsv` in file order (which matches the signal order in the
 /// recording).  Rows without a `name` are skipped.
 pub fn parse_channels(path: &Path) -> Vec<ChannelMeta> {
     let Some(tsv) = Tsv::read(path) else { return Vec::new() };
-    let (name_i, type_i, unit_i) = (tsv.col("name"), tsv.col("type"), tsv.col("units"));
+    let (name_i, type_i, unit_i, status_i) = (
+        tsv.col("name"),
+        tsv.col("type"),
+        tsv.col("units"),
+        tsv.col("status"),
+    );
     tsv.rows.iter().filter_map(|row| {
         let name = cell(row, name_i)?;
         if name.is_empty() { return None; }
+        let bad = cell(row, status_i).is_some_and(|s| s.eq_ignore_ascii_case("bad"));
         Some(ChannelMeta {
             name,
             kind:  cell(row, type_i).unwrap_or_default(),
             units: cell(row, unit_i).unwrap_or_default(),
+            bad,
         })
     }).collect()
 }
@@ -126,6 +135,7 @@ pub struct EegJson {
     pub power_line_frequency: Option<f64>,
     pub eeg_reference:        Option<String>,
     pub task_name:            Option<String>,
+    pub manufacturer:         Option<String>,
 }
 
 /// Parse and deep-merge a chain of `_eeg.json` files ordered least→most specific
@@ -138,6 +148,7 @@ pub fn parse_eeg_json(paths: &[std::path::PathBuf]) -> EegJson {
         if let Some(x) = num_field(&v, "PowerLineFrequency")  { out.power_line_frequency = Some(x); }
         if let Some(x) = str_field(&v, "EEGReference")        { out.eeg_reference        = Some(x); }
         if let Some(x) = str_field(&v, "TaskName")            { out.task_name            = Some(x); }
+        if let Some(x) = str_field(&v, "Manufacturer")        { out.manufacturer         = Some(x); }
     }
     out
 }
@@ -204,7 +215,12 @@ fn read_json(path: &Path) -> Option<Value> {
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(Value::as_str).map(str::to_string)
+    let s = v.get(key)?.as_str()?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("n/a") {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 fn num_field(v: &Value, key: &str) -> Option<f64> {
@@ -225,13 +241,15 @@ mod tests {
     #[test]
     fn channels_names_types_units_and_na() {
         let p = tmp("channels.tsv",
-            "name\ttype\tunits\nFp1\tEEG\tuV\nEOG1\tEOG\tuV\nTRIG\tTRIG\tn/a\n");
+            "name\ttype\tunits\tstatus\nFp1\tEEG\tuV\tgood\nEOG1\tEOG\tuV\tbad\nTRIG\tTRIG\tn/a\tgood\n");
         let ch = parse_channels(&p);
         std::fs::remove_file(&p).ok();
         assert_eq!(ch.len(), 3);
-        assert_eq!(ch[0], ChannelMeta { name: "Fp1".into(), kind: "EEG".into(), units: "uV".into() });
+        assert_eq!(ch[0], ChannelMeta { name: "Fp1".into(), kind: "EEG".into(), units: "uV".into(), bad: false });
         assert_eq!(ch[1].kind, "EOG");
+        assert!(ch[1].bad, "status=bad must be flagged");
         assert_eq!(ch[2].units, "", "n/a units become empty");
+        assert!(!ch[2].bad);
     }
 
     #[test]
@@ -278,14 +296,17 @@ mod tests {
     fn eeg_json_merges_nearest_wins_and_na_powerline() {
         // Root: sfreq + powerline; nearest overrides sfreq and adds reference.
         let root = tmp("root_eeg.json",
-            r#"{"SamplingFrequency": 500, "PowerLineFrequency": 60}"#);
+            r#"{"SamplingFrequency": 500, "PowerLineFrequency": 60, "Manufacturer": "Biosemi", "EEGReference": "n/a"}"#);
         let near = tmp("near_eeg.json",
             r#"{"SamplingFrequency": 256, "EEGReference": "Cz", "PowerLineFrequency": "n/a"}"#);
         let merged = parse_eeg_json(&[root.clone(), near.clone()]);
+        let root_only = parse_eeg_json(&[root.clone()]);
         std::fs::remove_file(&root).ok();
         std::fs::remove_file(&near).ok();
+        assert_eq!(root_only.eeg_reference, None, "n/a string must be filtered to None");
         assert_eq!(merged.sampling_frequency, Some(256.0), "nearest wins");
         assert_eq!(merged.eeg_reference.as_deref(), Some("Cz"));
+        assert_eq!(merged.manufacturer.as_deref(), Some("Biosemi"));
         // "n/a" string is not a number → the field stays whatever the last
         // NUMERIC value set it to (the root's 60).
         assert_eq!(merged.power_line_frequency, Some(60.0));

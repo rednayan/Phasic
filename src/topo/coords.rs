@@ -103,21 +103,108 @@ pub fn match_key(name: &str) -> String {
     normalize(name)
 }
 
+/// Fit a least-squares sphere `(center)` to 3D electrode points by solving the
+/// linearised normal equations `[2 qx, 2 qy, 2 qz, 1] · [cx, cy, cz, d]^T = ‖q‖²`
+/// (matching MNE-Python's `_fit_sphere`).  Returns `None` when fewer than 4 points
+/// are given or the cloud is degenerate/nearly coplanar (caller falls back to centroid).
+fn fit_sphere_center(pts: &[[f64; 3]]) -> Option<[f64; 3]> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let mut m = [0.0f64; 3];
+    for p in pts {
+        for k in 0..3 { m[k] += p[k]; }
+    }
+    for k in 0..3 { m[k] /= n; }
+
+    let mut max_r = 0.0f64;
+    let mut ata = [[0.0f64; 4]; 4];
+    let mut atb = [0.0f64; 4];
+    for p in pts {
+        let q = [p[0] - m[0], p[1] - m[1], p[2] - m[2]];
+        let r2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+        max_r = max_r.max(r2.sqrt());
+        let row = [2.0 * q[0], 2.0 * q[1], 2.0 * q[2], 1.0];
+        for i in 0..4 {
+            atb[i] += row[i] * r2;
+            for j in 0..4 {
+                ata[i][j] += row[i] * row[j];
+            }
+        }
+    }
+    if max_r < 1e-9 {
+        return None;
+    }
+    let max_diag = (0..4).map(|i| ata[i][i].abs()).fold(0.0f64, f64::max);
+    if max_diag <= 0.0 {
+        return None;
+    }
+
+    // 4×4 Gaussian elimination with partial pivoting.
+    let mut aug = [[0.0f64; 5]; 4];
+    for i in 0..4 {
+        for j in 0..4 { aug[i][j] = ata[i][j]; }
+        aug[i][4] = atb[i];
+    }
+    for col in 0..4 {
+        let mut piv = col;
+        let mut best = aug[col][col].abs();
+        for r in (col + 1)..4 {
+            let v = aug[r][col].abs();
+            if v > best { best = v; piv = r; }
+        }
+        if !best.is_finite() || best < 1e-12 * max_diag {
+            return None;
+        }
+        if piv != col {
+            aug.swap(col, piv);
+        }
+        let diag = aug[col][col];
+        for r in (col + 1)..4 {
+            let f = aug[r][col] / diag;
+            for c in col..5 {
+                aug[r][c] -= f * aug[col][c];
+            }
+        }
+    }
+    let mut sol = [0.0f64; 4];
+    for r in (0..4).rev() {
+        let mut s = aug[r][4];
+        for c in (r + 1)..4 { s -= aug[r][c] * sol[c]; }
+        sol[r] = s / aug[r][r];
+        if !sol[r].is_finite() {
+            return None;
+        }
+    }
+    let (cx, cy, cz, d) = (sol[0], sol[1], sol[2], sol[3]);
+    let c_norm = (cx * cx + cy * cy + cz * cz).sqrt();
+    let r_sq = d + cx * cx + cy * cy + cz * cz;
+    if r_sq <= 0.0 || c_norm > 5.0 * max_r {
+        return None;
+    }
+    Some([m[0] + cx, m[1] + cy, m[2] + cz])
+}
+
 /// Resolve measured electrode positions (e.g. BIDS `electrodes.tsv`) into a
-/// `match_key → Electrode` map.  Positions are recentred on their centroid (so
-/// the head origin is the electrode cloud's centre) and projected onto the unit
-/// sphere, making the result independent of the file's units and absolute
-/// origin.  Used to override the idealised 10-20 table per dataset.
+/// `match_key → Electrode` map.  Fits a least-squares sphere (matching MNE's
+/// `_fit_sphere`, avoiding the upward centroid bias of an upper-hemisphere cap;
+/// falls back to the arithmetic centroid for `< 4` or degenerate points) and
+/// projects each electrode onto the unit sphere.
 pub fn place_measured(electrodes: &[(String, [f64; 3])]) -> std::collections::HashMap<String, Electrode> {
     if electrodes.is_empty() {
         return std::collections::HashMap::new();
     }
-    let n = electrodes.len() as f64;
-    let mut c = [0.0f64; 3];
-    for (_, p) in electrodes {
-        for k in 0..3 { c[k] += p[k]; }
-    }
-    for k in 0..3 { c[k] /= n; }
+    let pts: Vec<[f64; 3]> = electrodes.iter().map(|(_, p)| *p).collect();
+    let c = fit_sphere_center(&pts).unwrap_or_else(|| {
+        let n = pts.len() as f64;
+        let mut mean = [0.0f64; 3];
+        for p in &pts {
+            for k in 0..3 { mean[k] += p[k]; }
+        }
+        for k in 0..3 { mean[k] /= n; }
+        mean
+    });
     electrodes.iter()
         .map(|(name, p)| (match_key(name), Electrode::from_xyz([p[0] - c[0], p[1] - c[1], p[2] - c[2]])))
         .collect()
@@ -147,37 +234,69 @@ fn normalize(name: &str) -> String {
     }
 }
 
-/// Idealised 10-20 / 10-10 electrode angles: `(label, ecc_deg, az_deg)`.
-/// Azimuth: 0 = front, +90 = right, ±180 = back, −90 = left.  Right-hemisphere
-/// entries mirror their left counterparts (`az` sign flipped).
+/// Standard symmetric spherical 10-20 / 10-10 electrode angles: `(label, ecc_deg, az_deg)`.
+/// Based on the EasyCap M1 / BioSemi / Oostenveld-Praamstra spherical 10-10 layout
+/// (`Cz = 0°`, concentric rings at `23° / 46° / 69° / 92° / 115°`) extended to cover
+/// all 94 `standard_1020` positions plus `Nz` (with `T3/T4/T5/T6` aliased in `normalize`).
+/// Azimuth: 0 = front, +90 = right, ±180 = back, −90 = left.
 #[rustfmt::skip]
 const TABLE: &[(&str, f32, f32)] = &[
-    // ── Midline (sagittal) ──
-    ("Nz", 90.0, 0.0),   ("Fpz", 72.0, 0.0),  ("AFz", 54.0, 0.0),  ("Fz", 36.0, 0.0),
-    ("FCz", 18.0, 0.0),  ("Cz", 0.0, 0.0),    ("CPz", 18.0, 180.0),("Pz", 36.0, 180.0),
-    ("POz", 54.0, 180.0),("Oz", 72.0, 180.0), ("Iz", 90.0, 180.0),
+    // ── Vertex & sagittal midline ──
+    ("Cz",   0.0,   0.0),
+    ("FCz", 23.0,   0.0), ("CPz", 23.0, 180.0),
+    ("Fz",  46.0,   0.0), ("Pz",  46.0, 180.0),
+    ("AFz", 69.0,   0.0), ("POz", 69.0, 180.0),
+    ("Fpz", 92.0,   0.0), ("Oz",  92.0, 180.0),
+    ("Nz", 115.0,   0.0), ("Iz", 115.0, 180.0),
     // ── Frontopolar / anterior-frontal ──
-    ("Fp1", 81.0, -18.0),("Fp2", 81.0, 18.0),
-    ("AF7", 81.0, -54.0),("AF3", 69.0, -32.0),("AF4", 69.0, 32.0), ("AF8", 81.0, 54.0),
+    ("Fp1",  92.0,  -18.0), ("Fp2",  92.0,   18.0),
+    ("AF1",  70.0,  -12.0), ("AF2",  70.0,   12.0),
+    ("AF3",  74.0,  -25.0), ("AF4",  74.0,   25.0),
+    ("AF5",  83.0,  -31.0), ("AF6",  83.0,   31.0),
+    ("AF7",  92.0,  -36.0), ("AF8",  92.0,   36.0),
+    ("AF9", 115.0,  -36.0), ("AF10",115.0,   36.0),
     // ── Frontal ──
-    ("F7", 72.0, -72.0), ("F5", 66.0, -56.0), ("F3", 55.0, -40.0), ("F1", 44.0, -24.0),
-    ("F2", 44.0, 24.0),  ("F4", 55.0, 40.0),  ("F6", 66.0, 56.0),  ("F8", 72.0, 72.0),
+    ("F1",  50.0,  -22.0), ("F2",  50.0,   22.0),
+    ("F3",  60.0,  -39.0), ("F4",  60.0,   39.0),
+    ("F5",  75.0,  -49.0), ("F6",  75.0,   49.0),
+    ("F7",  92.0,  -54.0), ("F8",  92.0,   54.0),
+    ("F9", 115.0,  -54.0), ("F10",115.0,   54.0),
     // ── Fronto-central ──
-    ("FT7", 72.0, -81.0),("FC5", 60.0, -73.0),("FC3", 48.0, -60.0),("FC1", 33.0, -43.0),
-    ("FC2", 33.0, 43.0), ("FC4", 48.0, 60.0), ("FC6", 60.0, 73.0), ("FT8", 72.0, 81.0),
+    ("FC1",  32.0,  -45.0), ("FC2",  32.0,   45.0),
+    ("FC3",  53.0,  -57.0), ("FC4",  53.0,   57.0),
+    ("FC5",  72.0,  -69.0), ("FC6",  72.0,   69.0),
+    ("FT7",  92.0,  -72.0), ("FT8",  92.0,   72.0),
+    ("FT9", 115.0,  -72.0), ("FT10",115.0,   72.0),
     // ── Central (coronal) ──
-    ("T9", 104.0, -90.0),("T7", 90.0, -90.0), ("C5", 72.0, -90.0), ("C3", 54.0, -90.0), ("C1", 36.0, -90.0),
-    ("C2", 36.0, 90.0),  ("C4", 54.0, 90.0),  ("C6", 72.0, 90.0),  ("T8", 90.0, 90.0),  ("T10", 104.0, 90.0),
+    ("C1",  23.0,  -90.0), ("C2",  23.0,   90.0),
+    ("C3",  46.0,  -90.0), ("C4",  46.0,   90.0),
+    ("C5",  69.0,  -90.0), ("C6",  69.0,   90.0),
+    ("T7",  92.0,  -90.0), ("T8",  92.0,   90.0),
+    ("T9", 115.0,  -90.0), ("T10",115.0,   90.0),
     // ── Centro-parietal ──
-    ("TP7", 72.0, -99.0),("CP5", 60.0, -107.0),("CP3", 48.0, -120.0),("CP1", 33.0, -137.0),
-    ("CP2", 33.0, 137.0),("CP4", 48.0, 120.0),("CP6", 60.0, 107.0),("TP8", 72.0, 99.0),
+    ("CP1",  32.0, -135.0), ("CP2",  32.0,  135.0),
+    ("CP3",  52.0, -123.0), ("CP4",  52.0,  123.0),
+    ("CP5",  72.0, -111.0), ("CP6",  72.0,  111.0),
+    ("TP7",  92.0, -108.0), ("TP8",  92.0,  108.0),
+    ("TP9", 115.0, -108.0), ("TP10",115.0,  108.0),
     // ── Parietal ──
-    ("P7", 72.0, -108.0),("P5", 64.0, -124.0),("P3", 55.0, -140.0),("P1", 45.0, -156.0),
-    ("P2", 45.0, 156.0), ("P4", 55.0, 140.0), ("P6", 64.0, 124.0), ("P8", 72.0, 108.0),
+    ("P1",  50.0, -158.0), ("P2",  50.0,  158.0),
+    ("P3",  60.0, -141.0), ("P4",  60.0,  141.0),
+    ("P5",  75.0, -131.0), ("P6",  75.0,  131.0),
+    ("P7",  92.0, -126.0), ("P8",  92.0,  126.0),
+    ("P9", 115.0, -126.0), ("P10",115.0,  126.0),
     // ── Parieto-occipital ──
-    ("PO7", 81.0, -126.0),("PO3", 69.0, -148.0),("PO4", 69.0, 148.0),("PO8", 81.0, 126.0),
+    ("PO1",  70.0, -168.0), ("PO2",  70.0,  168.0),
+    ("PO3",  74.0, -155.0), ("PO4",  74.0,  155.0),
+    ("PO5",  83.0, -149.0), ("PO6",  83.0,  149.0),
+    ("PO7",  92.0, -144.0), ("PO8",  92.0,  144.0),
+    ("PO9", 115.0, -144.0), ("PO10",115.0,  144.0),
     // ── Occipital ──
-    ("O1", 81.0, -162.0),("O2", 81.0, 162.0),
+    ("O1",   92.0, -162.0), ("O2",   92.0,  162.0),
+    ("O9",  115.0, -162.0), ("O10", 115.0,  162.0),
+    // ── Auricular / mastoids ──
+    ("A1",  126.0,  -96.0), ("A2",  126.0,   96.0),
+    ("M1",  125.5, -108.0), ("M2",  125.5,  108.0),
 ];
 
 #[cfg(test)]
@@ -285,5 +404,44 @@ mod tests {
         assert_eq!(canonical("Oz.."), Some("Oz"));
         assert_eq!(canonical("C3.."), Some("C3"));
         assert!(lookup("Pz..").is_some());
+    }
+
+    #[test]
+    fn sphere_fit_recovers_hemisphere_origin() {
+        let origin = [0.01, -0.02, -0.01];
+        let r = 0.095;
+        let mut els = Vec::new();
+        // 32 points on the upper hemisphere (ecc in 0..=90 deg): centroid is strongly
+        // biased in +z, whereas the 4×4 LSQ sphere fit recovers `origin` exactly.
+        els.push(("Cz".to_string(), [origin[0], origin[1], origin[2] + r]));
+        for ring in 1..=3 {
+            let ecc = (ring as f64) * 30.0_f64.to_radians();
+            let count = if ring == 3 { 12 } else { 10 };
+            for k in 0..count {
+                let az = 2.0 * std::f64::consts::PI * (k as f64) / (count as f64);
+                let p = [
+                    origin[0] + r * ecc.sin() * az.sin(),
+                    origin[1] + r * ecc.sin() * az.cos(),
+                    origin[2] + r * ecc.cos(),
+                ];
+                let lbl = if ring == 3 && k == 0 { "Fpz".to_string() } else { format!("E{ring}_{k}") };
+                els.push((lbl, p));
+            }
+        }
+        let pts: Vec<[f64; 3]> = els.iter().map(|(_, p)| *p).collect();
+        let fit = fit_sphere_center(&pts).expect("sphere fit should succeed");
+        for k in 0..3 {
+            assert!((fit[k] - origin[k]).abs() < 1e-9, "origin[{k}]: got {} vs {}", fit[k], origin[k]);
+        }
+        let map = place_measured(&els);
+        let fpz = map.get(&match_key("Fpz")).expect("Fpz present");
+        assert!(fpz.pos3[2].abs() < 1e-6, "equator electrode must stay at z=0, got {}", fpz.pos3[2]);
+    }
+
+    #[test]
+    fn extended_10_10_includes_biosemi_and_mastoids() {
+        for lbl in ["P9", "P10", "M1", "M2", "A1", "A2", "FT9", "FT10", "TP9", "TP10", "PO9", "PO10"] {
+            assert!(lookup(lbl).is_some(), "expected standard 10-10 electrode {lbl} to resolve");
+        }
     }
 }

@@ -42,9 +42,9 @@ use std::f64::consts::PI;
 
 /// Spline order `m` for bad-channel interpolation — 4 is the Perrin/MNE default.
 const INTERP_SPLINE_ORDER: u32 = 4;
-/// Legendre terms for potential interpolation (`g₄` decays as `n⁻⁷`; 20 terms
-/// are already converged past `1e-9`).
-const INTERP_LEGENDRE_TERMS: usize = 20;
+/// Legendre terms for potential interpolation (matches MNE `_calc_g` = 50 terms,
+/// bringing spherical-spline interpolation parity to ~1.5e-9 µV).
+const INTERP_LEGENDRE_TERMS: usize = 50;
 /// Conditioning ridge for potential interpolation (matches MNE).
 const INTERP_RIDGE: f64 = 1e-5;
 

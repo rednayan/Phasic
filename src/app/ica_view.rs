@@ -39,6 +39,7 @@ pub(crate) struct IcaData {
 #[derive(Clone, PartialEq)]
 pub(crate) struct IcaKey {
     pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) filter_scope: crate::dsp::FilterScope,
     pub(crate) montage:      Option<MontageSpec>,
     pub(crate) interp:       Option<crate::interp::InterpSpec>,
     pub(crate) proj:         Option<Vec<(usize, String)>>,

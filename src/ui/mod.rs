@@ -66,6 +66,12 @@ pub struct FileInfo {
     pub power_line_hz: Option<f64>,
     /// EEG reference from a BIDS `_eeg.json`, if known.
     pub reference:     Option<String>,
+    /// Task name from a BIDS `_eeg.json`, if known.
+    pub task_name:     Option<String>,
+    /// Amplifier / system manufacturer from a BIDS `_eeg.json`, if known.
+    pub manufacturer:  Option<String>,
+    /// BIDS sidecar tags loaded alongside this recording (e.g. `"_eeg.json"`).
+    pub bids_sidecars: Vec<String>,
     /// Non-fatal things the reader had to accept about this file — see
     /// [`phasic_core::io::SignalSource::warnings`]. Copied at load rather than queried through
     /// the source, so the panel does not need one to render.

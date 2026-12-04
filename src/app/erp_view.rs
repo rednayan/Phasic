@@ -51,7 +51,8 @@ pub(crate) struct ErpKey {
     pub(crate) baseline:   Option<(f64, f64)>,
     /// Whether local Autoreject (Jas et al. 2017) is enabled on epochs.
     pub(crate) autoreject: bool,
-    pub(crate) filters:    Vec<FilterSpec>,
+    pub(crate) filters:      Vec<FilterSpec>,
+    pub(crate) filter_scope: crate::dsp::FilterScope,
     pub(crate) montage:    Option<MontageSpec>,
     pub(crate) interp:     Option<crate::interp::InterpSpec>,
     /// ICA artifact-rejection spec; cleaning changes the average, so it rebuilds

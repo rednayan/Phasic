@@ -79,12 +79,21 @@ pub fn run() -> eframe::Result<()> {
             // Apply the ground the persisted mode resolves to (consulting the OS
             // for `Auto`); `App::update` keeps it in sync if either changes.
             ui::theme::apply(&cc.egui_ctx, app.theme_mode.is_dark(&cc.egui_ctx));
-            // Recordings named on the command line open at startup — what a desktop
-            // association (double-clicking a `.edf`) and a scripted launch both expect.
-            let files: Vec<std::path::PathBuf> = std::env::args_os().skip(1)
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_file())
-                .collect();
+            // Recordings and BIDS dataset folders named on the command line open at
+            // startup — what a desktop association (double-clicking a `.edf`) and a
+            // scripted launch both expect.
+            let mut dirs:  Vec<std::path::PathBuf> = Vec::new();
+            let mut files: Vec<std::path::PathBuf> = Vec::new();
+            for p in std::env::args_os().skip(1).map(std::path::PathBuf::from) {
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.is_file() {
+                    files.push(p);
+                }
+            }
+            for dir in dirs {
+                app.open_dataset(&dir);
+            }
             if !files.is_empty() {
                 app.open_paths(files);
             }
