@@ -4449,13 +4449,18 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
     ui.painter().circle_filled(rect.center(), 3.8, color);
 }
 
-/// Compact elapsed time readout for the live bar (`4.2 s` under a minute, `1:05` above).
+/// Compact elapsed time readout for the live bar (`4.2 s` under a minute, `1:05` under an hour,
+/// `7:08:55` for multi-hour recordings).
 fn format_elapsed(secs: f64) -> String {
     if secs < 60.0 {
         format!("{secs:.1} s")
     } else {
         let total = secs as u64;
-        format!("{}:{:02}", total / 60, total % 60)
+        if total >= 3600 {
+            format!("{}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+        } else {
+            format!("{}:{:02}", total / 60, total % 60)
+        }
     }
 }
 
@@ -4514,23 +4519,25 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
     let secs = if sfreq > 0.0 { n as f64 / sfreq as f64 } else { 0.0 };
 
     // ── Measured throughput ───────────────────────────────────────────────────
-    // The *delivered* rate, not the stream's nominal one: sample the growth of
-    // `n_samples` against the wall clock and EMA-smooth it (chunks arrive in bursts, so
-    // the instantaneous rate is far too noisy to read).  A reading that sags below
-    // nominal — or a rising "lost" count — is the clearest sign of a struggling link.
+    // The *delivered* rate, not the stream's nominal one: sample the growth of delivered
+    // samples (`n_samples - lost_samples`, excluding zero-filled gap filler) against the
+    // wall clock and EMA-smooth it (chunks arrive in bursts, so the instantaneous rate is
+    // far too noisy to read).  A reading that sags below nominal — or a rising "lost"
+    // count — is the clearest sign of a struggling link.
+    let delivered = n.saturating_sub(lost);
     let now = ui.input(|i| i.time);
     if let Some((pn, pt)) = doc.live_rate_prev {
         let dt = now - pt;
         if dt >= RATE_SAMPLE_S {
-            let inst = (n.saturating_sub(pn)) as f64 / dt;
+            let inst = (delivered.saturating_sub(pn)) as f64 / dt;
             doc.live_rate = Some(match doc.live_rate {
                 Some(r) => r + (inst - r) * (1.0 - (-dt / RATE_TAU_S).exp()),
                 None    => inst,
             });
-            doc.live_rate_prev = Some((n, now));
+            doc.live_rate_prev = Some((delivered, now));
         }
     } else {
-        doc.live_rate_prev = Some((n, now));
+        doc.live_rate_prev = Some((delivered, now));
     }
 
     let is_replay = doc.replay.is_some();
@@ -4580,7 +4587,12 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 ctrl.request_seek(target_samp);
                 hit = true;
             }
-            ui.label(egui::RichText::new(format!("{cur_s:.1} / {tot_s:.1} s"))
+            let prog_txt = if tot_s >= 60.0 {
+                format!("{} / {}", format_elapsed(cur_s), format_elapsed(tot_s))
+            } else {
+                format!("{cur_s:.1} / {tot_s:.1} s")
+            };
+            ui.label(egui::RichText::new(prog_txt)
                 .small().num().color(theme::text_muted()));
         } else {
             ui.horizontal(|ui| {
@@ -4706,7 +4718,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             if high_z_count > 0 {
                 counts.push(("high Z", high_z_count));
             }
-            ui.separator();
+            theme::bar_divider(ui);
             let (txt, col) = if counts.is_empty() {
                 (format!("{}  Electrodes {}", icon::WAVE_SINE, icon::CHECK), theme::text_muted())
             } else {
@@ -4718,7 +4730,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 "Electrodes — hardware impedance reported via meta/1.".to_string()
             } else if detail.is_empty() {
                 "Electrodes — passive signal quality (last 2 s, raw before display filters): \
-                 no electrophysiology channel looks flat, saturated or heavy in 50/60 Hz hum.".to_string()
+                 no scalp-EEG channel looks flat, saturated or heavy in 50/60 Hz hum.".to_string()
             } else {
                 format!("Electrodes — passive signal quality, per channel (last 2 s, raw — before \
                          display filters).\nThis is about electrode contact and the amplifier, \
@@ -4732,7 +4744,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
 
         // ── Live metadata (`meta/1`) ─────────────────────────────────────────────
         if !doc.live_metadata.is_empty() {
-            ui.separator();
+            theme::bar_divider(ui);
             let count = doc.live_metadata.len();
             let mut preview = String::from("In-band live metadata (meta/1)\n");
             for (i, (k, entry)) in doc.live_metadata.iter().enumerate() {
@@ -4936,7 +4948,12 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
                 let head  = doc.source.as_ref().map_or(0, |s| s.n_samples());
                 let start = doc.asr_calib_start.unwrap_or(head);
                 let secs  = head.saturating_sub(start) as f64 / fs;
-                (format!("calibrating… {secs:.0}s"), theme::warn())
+                let msg = if secs < 15.0 {
+                    format!("calibrating… {secs:.0}s (rec ≥15s)")
+                } else {
+                    format!("calibrating… {secs:.0}s")
+                };
+                (msg, theme::warn())
             } else if let Some(la) = &doc.asr_live {
                 if la.fitting {
                     // The model fit runs off-thread; the cleaned trace is briefly absent.
@@ -4956,7 +4973,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
             .filter(|(_, m)| m.kind == crate::signal::ChannelKind::Audio)
             .map(|(i, _)| i).collect();
         if !audio_ch.is_empty() {
-            ui.separator();
+            theme::bar_divider(ui);
             // Current peak over the recent window (the enveloped cache already carries
             // per-bin min/max, so the max |sample| across audio channels is the peak).
             let peak = view.cache.as_deref().map_or(0.0, |c| audio_ch.iter()

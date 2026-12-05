@@ -24,12 +24,12 @@
 //!
 //! No IO, no XDF types, no UI — just slices in, values out.
 //!
-//! ## Known limitation
+//! ## Robust clock-offset regression
 //!
-//! pyxdf fits clock offsets with a Huber/ADMM *robust* regression; this uses plain least
-//! squares. Clock **resets** are handled ([`clock_ranges`]) and obvious placeholder rows
-//! are dropped, so what remains unguarded is a range containing wild but non-placeholder
-//! outliers, which would tilt its line. Revisit if such a file shows up.
+//! [`apply_clock_offsets`] fits each clock range with Huber IRLS (`robust_linear_fit`),
+//! matching pyxdf's robust regression so isolated network-delay spikes do not tilt a
+//! stream's clock mapping, while [`clock_ranges`] splits across clock resets and drops
+//! placeholder rows.
 
 use std::ops::Range;
 

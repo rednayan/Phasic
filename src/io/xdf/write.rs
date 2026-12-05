@@ -515,6 +515,34 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    #[test]
+    fn late_declared_marker_stream_round_trips_through_reader() {
+        // Manual annotations created during a live recording are declared as a dedicated
+        // `PhasicMarkers` stream at `stop_recording`, after signal chunks have already been
+        // written.  XDF chunks are self-framing, so a late StreamHeader + Samples must read
+        // back with exact session-aligned marker onsets.
+        let p = tmp("late_markers");
+        {
+            let mut s = XdfSpooler::create(&p).unwrap();
+            s.add_stream(1, "EEG", "EEG", 100.0, &eeg_meta(&["Fp1"])).unwrap();
+            let ts: Vec<f64> = (0..100).map(|i| 10.0 + i as f64 * 0.01).collect();
+            s.push(1, &ramp(1, 100, 0), &ts).unwrap();
+
+            s.add_marker_stream(99, "PhasicMarkers").unwrap();
+            s.push_marker(99, 10.25, "blink").unwrap();
+            s.push_marker(99, 10.75, "artifact").unwrap();
+            s.finish_all().unwrap();
+        }
+        let f = xdf::read(&p, &[]).unwrap();
+        assert_eq!(f.streams.len(), 1);
+        assert_eq!(f.markers.len(), 2);
+        assert_eq!(f.markers[0].text, "blink");
+        assert!((f.markers[0].onset_s - 0.25).abs() < 1e-6, "got {}", f.markers[0].onset_s);
+        assert_eq!(f.markers[1].text, "artifact");
+        assert!((f.markers[1].onset_s - 0.75).abs() < 1e-6, "got {}", f.markers[1].onset_s);
+        let _ = std::fs::remove_file(&p);
+    }
+
     // ── the prefix snapshot ───────────────────────────────────────────────────
 
     #[test]

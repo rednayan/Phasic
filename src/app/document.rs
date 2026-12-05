@@ -372,6 +372,9 @@ pub(crate) struct LiveAsr {
     /// be hot-swapped via [`AsrCmd::Refit`]; this cannot, so a mismatch tears the worker down and
     /// asks for a fresh bracket.
     pub(crate) for_kinds: u64,
+    /// Bad-channel indices excluded from the scalp-EEG subset when the worker was spawned;
+    /// toggling bad/interpolated channels changes the fitted channel set just like retyping.
+    pub(crate) for_bad:  Vec<usize>,
     pub(crate) cmd:      std::sync::mpsc::Sender<AsrCmd>,
     pub(crate) outcome:  std::sync::mpsc::Receiver<Result<(), String>>,
     /// The cleaned source, held here until the worker's first push rather than installed as
@@ -559,16 +562,16 @@ impl Document {
         if !self.is_live() { return; }
         if self.live_quality_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
         let Some(src) = self.source.clone() else { return };
-        // Gate passive EEG-µV quality metrics to electrophysiology channels only so Audio,
-        // Orientation, IMU, and other modalities never get flagged as disconnected electrodes.
-        let electrophys: Vec<bool> = if !self.ch_meta.is_empty() {
-            self.ch_meta.iter().map(|m| m.kind.is_electrophys()).collect()
+        // Gate passive EEG-µV quality metrics to scalp-EEG channels only so ECG, EMG, EOG,
+        // Audio, Orientation, IMU, and other modalities never get judged by EEG µV thresholds.
+        let is_eeg: Vec<bool> = if !self.ch_meta.is_empty() {
+            self.ch_meta.iter().map(|m| m.kind == crate::signal::ChannelKind::Eeg).collect()
         } else if let Some(meta) = src.channel_meta() {
-            meta.iter().map(|m| m.kind.is_electrophys()).collect()
+            meta.iter().map(|m| m.kind == crate::signal::ChannelKind::Eeg).collect()
         } else {
             Vec::new()
         };
-        if !electrophys.iter().any(|&e| e) {
+        if !is_eeg.iter().any(|&e| e) {
             self.live_quality.clear();
             self.live_quality_t = Some(now);
             return;
@@ -578,24 +581,32 @@ impl Document {
         let n = src.n_samples();
         let w = ((WINDOW_S * fs) as usize).max(1);
         if n < (fs as usize).max(1) { return; }   // need ≳ 1 s before a verdict is meaningful
-        let i0  = n.saturating_sub(w);
-        let raw = src.read_raw(i0, n);             // per source channel, f32
+        let i0    = n.saturating_sub(w);
+        let raw   = src.read_raw(i0, n);           // per source channel, f32
+        let valid = src.sample_valid(i0, n);
         let fresh: Vec<Option<crate::dsp::quality::Quality>> = raw.par_iter().enumerate().map(|(i, ch)| {
-            if !electrophys.get(i).copied().unwrap_or(false) {
+            if !is_eeg.get(i).copied().unwrap_or(false) {
                 return None;
             }
             let buf: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
-            Some(crate::dsp::quality::channel_quality(&buf, fs))
+            crate::dsp::quality::channel_quality_valid(&buf, valid.as_deref(), fs)
         }).collect();
         // Smooth metrics across updates so channels sitting near a threshold don't flicker
-        // every 0.4 s, while real disconnects still cross within ~1 s.
+        // every 0.4 s, while real disconnects still cross within ~1 s.  A transient window
+        // with >50% packet loss (`cur == None`) preserves the previous EEG verdict rather
+        // than wiping electrode status mid-drop.
         const SMOOTH_ALPHA: f64 = 0.35;
         if self.live_quality.len() == fresh.len() {
-            for (prev, cur) in self.live_quality.iter_mut().zip(fresh) {
-                *prev = match (*prev, cur) {
-                    (Some(p), Some(c)) => Some(crate::dsp::quality::Quality::smooth(p, c, SMOOTH_ALPHA)),
-                    (_, c) => c,
-                };
+            for (i, (prev, cur)) in self.live_quality.iter_mut().zip(fresh).enumerate() {
+                if !is_eeg.get(i).copied().unwrap_or(false) {
+                    *prev = None;
+                } else {
+                    *prev = match (*prev, cur) {
+                        (Some(p), Some(c)) => Some(crate::dsp::quality::Quality::smooth(p, c, SMOOTH_ALPHA)),
+                        (Some(p), None)    => Some(p),
+                        (None, c)          => c,
+                    };
+                }
             }
         } else {
             self.live_quality = fresh;
@@ -604,35 +615,40 @@ impl Document {
     }
 
     /// Refresh the recent-window per-channel PSD for a live band-power topomap, on a throttle.
-    /// A ~4 s window gives enough frequency resolution for the low bands; computed on the **raw**
-    /// source (a per-electrode spectrum, below any montage/filter).  Called only while a live
-    /// Band-mode topomap is on screen (`app.rs` gates it), so the Welch cost isn't paid otherwise.
+    /// A ~4 s window gives enough frequency resolution for the low bands; decoded through the
+    /// active live processing (`decode_source()` + channel-preserving montage/interp + filter)
+    /// so the live band map reflects Live ASR, CAR/CSD, bad-channel interpolation, and filters.
+    /// Called only while a live Band-mode topomap is on screen (`app.rs` gates it).
     pub(crate) fn update_live_psd(&mut self, now: f64) {
         const WINDOW_S:   f64 = 4.0;
         const INTERVAL_S: f64 = 0.5;
         if !self.is_live() { return; }
         if self.live_psd_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
-        let Some(src) = self.source.clone() else { return };
+        let Some(src) = self.decode_source() else { return };
         let fs = src.sfreq() as f64;
         if fs <= 0.0 { return; }
-        let n = src.n_samples();
-        if n < (fs as usize).max(8) { return; }        // too short for a spectrum yet
-        let w   = ((WINDOW_S * fs) as usize).max(8);
-        let i0  = n.saturating_sub(w);
-        let raw: Vec<Vec<f64>> = src.read_raw(i0, n).into_iter()
-            .map(|ch| ch.into_iter().map(|v| v as f64).collect())
+        let dur   = src.duration_s();
+        let t0    = (dur - WINDOW_S).max(0.0);
+        let wsamp = ((dur - t0) * fs) as usize;
+        if wsamp < (fs as usize).max(8) { return; }    // too short for a spectrum yet
+        let keep_ch = !self.edits.montage.as_ref().is_some_and(|m| m.replaces_channels());
+        let montage = if keep_ch { self.montage.as_deref().map(Vec::as_slice) } else { None };
+        let fast    = if keep_ch { self.montage_fast.as_ref() } else { None };
+        let cache   = src.decode_view(t0, dur, 1usize << 28, None, montage, self.chain.as_deref(), fast);
+        let raw: Vec<Vec<f64>> = (0..cache.n_channels)
+            .map(|ci| cache.trace(ci).map(crate::data::stats::to_f64).unwrap_or_default())
             .collect();
         self.live_psd   = crate::dsp::spectrum::psd_set(&raw, fs);
         self.live_psd_t = Some(now);
     }
 
     /// Refresh the rolling recent-window spectrum for a live spectrum pane, on a throttle.
-    /// Unlike [`update_live_psd`](Self::update_live_psd) (raw electrodes, for the band map), this
-    /// decodes the recent window through the **current processing** (montage + filter, projected to
-    /// the displayed channels) so the spectrum mirrors the plot — you can watch a notch filter kill
-    /// the line peak live.  Honors the pane's [`SpectrumMethod`](crate::dsp::SpectrumMethod);
-    /// switching it rebuilds immediately (past the throttle).  Called only while a live spectrum
-    /// pane in `LiveRolling` scope is on screen (`app.rs` gates it).
+    /// Decodes the recent window through the **current processing** (Live ASR + montage + filter,
+    /// projected to the displayed channels) so the spectrum mirrors the plot — you can watch a
+    /// notch filter or Live ASR clean the spectrum live.  Honors the pane's
+    /// [`SpectrumMethod`](crate::dsp::SpectrumMethod); switching it rebuilds immediately (past
+    /// the throttle).  Called only while a live spectrum pane in `LiveRolling` scope is on
+    /// screen (`app.rs` gates it).
     pub(crate) fn update_live_spectrum(&mut self, now: f64, method: crate::dsp::SpectrumMethod) {
         use rayon::prelude::*;
         const WINDOW_S:   f64 = 4.0;    // enough resolution for the low EEG bands
@@ -641,7 +657,7 @@ impl Document {
         // Throttle, but rebuild at once when the estimator changed so the toggle feels instant.
         if self.live_spectrum_method == method
             && self.live_spectrum_t.is_some_and(|t| now - t < INTERVAL_S) { return; }
-        let Some(src) = self.source.clone() else { return };
+        let Some(src) = self.decode_source() else { return };
         let fs = src.sfreq() as f64;
         if fs <= 0.0 { return; }
         let dur   = src.duration_s();

@@ -193,18 +193,36 @@ pub(crate) fn spawn_replay_worker(
                 if let Some(c) = &ctx { c.request_repaint(); }
             }
 
-            // Drift-free pacing scaled by current playback speed.
-            let speed = control.speed();
+            // Drift-free pacing scaled by current playback speed.  Sleep in short slices
+            // until `next_tick` so slow speeds (0.25× / 0.5×) pace accurately while Pause,
+            // Stop, Seek, and Speed changes stay responsive within ≤ 15 ms.
+            let mut speed = control.speed();
             let step_dur = Duration::from_secs_f64((n_read as f64 / fs) / speed);
             next_tick += step_dur;
-            let now = Instant::now();
-            if next_tick > now {
-                let rem = next_tick - now;
-                // Cap single sleep so Pause/Stop/Speed changes stay snappy.
-                std::thread::sleep(rem.min(Duration::from_millis(30)));
-            } else if now - next_tick > Duration::from_millis(200) {
-                // Re-anchor after a system stall rather than bursting stale history.
-                next_tick = now;
+            loop {
+                let now = Instant::now();
+                if next_tick <= now {
+                    if now - next_tick > Duration::from_millis(200) {
+                        // Re-anchor after a system stall rather than bursting stale history.
+                        next_tick = now;
+                    }
+                    break;
+                }
+                if control.is_stopped()
+                    || control.is_paused()
+                    || control.seek_to.load(Ordering::Relaxed) != usize::MAX
+                {
+                    next_tick = now;
+                    break;
+                }
+                let cur_speed = control.speed();
+                if (cur_speed - speed).abs() > 1e-6 {
+                    let rem_s = (next_tick - now).as_secs_f64() * (speed / cur_speed);
+                    next_tick = now + Duration::from_secs_f64(rem_s);
+                    speed = cur_speed;
+                    continue;
+                }
+                std::thread::sleep((next_tick - now).min(Duration::from_millis(15)));
             }
         }
     });
@@ -245,13 +263,14 @@ impl App {
         let src_name = src_doc.file_name.clone().unwrap_or_else(|| "recording".into());
 
         // Copy compatible causal settings (skipping acausal ZapLine, crops, offline ICA).
-        let carried_filters  = src_doc.edits.filters.clone();
-        let carried_montage  = src_doc.edits.montage.clone();
-        let carried_interp   = src_doc.edits.interp.clone();
-        let carried_ch_kinds = src_doc.edits.ch_kinds.clone();
-        let carried_channels = src_doc.edits.channels.clone();
-        let carried_asr      = src_doc.edits.asr;
-        let had_acausal      = src_doc.edits.zapline.is_some_and(|z| z.enabled)
+        let carried_filters      = src_doc.edits.filters.clone();
+        let carried_filter_scope = src_doc.edits.filter_scope;
+        let carried_montage      = src_doc.edits.montage.clone();
+        let carried_interp       = src_doc.edits.interp.clone();
+        let carried_ch_kinds     = src_doc.edits.ch_kinds.clone();
+        let carried_channels     = src_doc.edits.channels.clone();
+        let carried_asr          = src_doc.edits.asr;
+        let had_acausal          = src_doc.edits.zapline.is_some_and(|z| z.enabled)
             || src_doc.edits.ica.is_some()
             || !src_doc.edits.crops.is_empty();
         let has_eeg = meta.iter().any(|m| m.kind == crate::signal::ChannelKind::Eeg);
@@ -263,16 +282,21 @@ impl App {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         let mut doc = Document::live(id, live_src, format!("Replay · {src_name}"));
-        doc.ch_meta          = meta;
-        doc.electrodes       = electrodes;
-        doc.replay           = Some(control.clone());
-        doc.edits.filters    = carried_filters;
-        doc.edits.montage    = carried_montage;
-        doc.edits.interp     = carried_interp;
-        doc.edits.ch_kinds   = carried_ch_kinds;
-        doc.edits.channels   = carried_channels;
-        doc.edits.asr        = carried_asr;
+        doc.ch_meta            = meta;
+        doc.electrodes         = electrodes;
+        doc.replay             = Some(control.clone());
+        doc.edits.filters      = carried_filters;
+        doc.edits.filter_scope = carried_filter_scope;
+        doc.edits.montage      = carried_montage;
+        doc.edits.interp       = carried_interp;
+        doc.edits.ch_kinds     = carried_ch_kinds;
+        doc.edits.channels     = carried_channels;
+        doc.edits.asr          = carried_asr;
         self.documents.push(doc);
+
+        // Close any open LSL browser modal so it doesn't float over the newly launched replay.
+        self.show_lsl = false;
+        self.lsl_connect_error = None;
 
         let (mtx, mrx) = mpsc::channel();
         spawn_replay_worker(raw_src, ring, anns, control.clone(), mtx, Some(ctx.clone()));
@@ -412,5 +436,39 @@ mod tests {
         assert!((got[0].0 - 0.05).abs() < 1e-6);
         assert_eq!(got[1].1, "standard");
         assert!((got[1].0 - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn replay_worker_honors_slow_speed_pacing() {
+        let sf = 200.0f32;
+        let n = 16; // 0.08 s (4 chunks of 20 ms); at 0.25× speed target wall time is ~320 ms.
+        let src: Arc<dyn FiniteSource> = Arc::new(MemTestSrc {
+            names: vec!["Cz".into()],
+            ch: vec![vec![1.0; n]],
+            sf,
+        });
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["Cz".into()], sf, 5.0)));
+        let ctrl = Arc::new(ReplayControl::new(n, sf));
+        ctrl.set_speed(0.25);
+        ctrl.toggle_loop(); // stop at EOF
+        let (tx, _rx) = mpsc::channel();
+        let start = Instant::now();
+        spawn_replay_worker(src, ring.clone(), Vec::new(), ctrl.clone(), tx, None);
+
+        while !ctrl.is_paused() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let elapsed = start.elapsed();
+        ctrl.request_stop();
+
+        assert_eq!(ring.lock().unwrap().total(), n);
+        assert!(
+            elapsed >= Duration::from_millis(220),
+            "0.25× replay of 0.08 s finished too fast: {elapsed:?}",
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "0.25× replay stalled: {elapsed:?}",
+        );
     }
 }

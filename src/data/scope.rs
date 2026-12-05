@@ -49,13 +49,18 @@ pub struct SweepScope {
     /// serves *filtered* samples seamlessly — an online (forward-only) filter, distinct from the
     /// zero-phase filtfilt the file/decode path uses.  Empty when no filter is active; rebuilt
     /// on any geometry change (which restarts the transient at the page's left edge).
-    states:   Vec<FilterState>,
+    states:     Vec<FilterState>,
+    /// Per-channel last valid sample value carried into the causal filter so zero-filled
+    /// dropped-sample gaps hold the prior level instead of slamming a high-pass/band-pass
+    /// filter with a full DC-offset step.
+    last_valid: Vec<f64>,
 }
 
 impl SweepScope {
     pub fn new() -> Self {
         Self { r: 0, p: 0, n_ch: 0, sfreq: 0.0, window_s: 0.0, next_bin: 0,
-               lo: Vec::new(), hi: Vec::new(), valid: Vec::new(), states: Vec::new() }
+               lo: Vec::new(), hi: Vec::new(), valid: Vec::new(), states: Vec::new(),
+               last_valid: Vec::new() }
     }
 
     /// Bin width and page length for a window/point budget.  `R` is chosen so a page of
@@ -121,10 +126,12 @@ impl SweepScope {
                 Some(c) => (0..n_ch).map(|_| c.stream_state()).collect(),
                 None    => Vec::new(),
             };
+            self.last_valid = vec![f64::NAN; n_ch];
         }
         // A filter toggled on without a geometry change still needs states to exist.
         if filter.is_some() && self.states.len() != n_ch {
             self.states = (0..n_ch).map(|_| filter.unwrap().stream_state()).collect();
+            self.last_valid = vec![f64::NAN; n_ch];
         }
 
         // Only *complete* bins are committed: a partial trailing bin would have to be
@@ -153,14 +160,41 @@ impl SweepScope {
         // seamless block-to-block (proved by `dsp::tests::streaming_filter_carries_state`).  Only
         // the raw path is filtered here; a montage still routes through the per-frame decode.
         if let Some(chain) = filter {
-            raw.par_iter_mut().zip(self.states.par_iter_mut()).enumerate().for_each(|(ch, (row, st))| {
-                if !chain.should_filter(ch) {
-                    return;
-                }
-                let mut buf: Vec<f64> = row.iter().map(|&v| v as f64).collect();
-                st.process(chain, &mut buf);
-                for (dst, &v) in row.iter_mut().zip(&buf) { *dst = v as f32; }
-            });
+            if self.last_valid.len() != n_ch {
+                self.last_valid = vec![f64::NAN; n_ch];
+            }
+            let valid_slice = valid.as_deref();
+            raw.par_iter_mut()
+                .zip(self.states.par_iter_mut())
+                .zip(self.last_valid.par_iter_mut())
+                .enumerate()
+                .for_each(|(ch, ((row, st), last_v))| {
+                    if !chain.should_filter(ch) {
+                        return;
+                    }
+                    let mut buf: Vec<f64> = row.iter().map(|&v| v as f64).collect();
+                    if let Some(v) = valid_slice {
+                        let mut hold = *last_v;
+                        if !hold.is_finite() {
+                            hold = buf.iter().enumerate()
+                                .find(|&(k, &x)| v.get(k).copied().unwrap_or(true) && x.is_finite())
+                                .map(|(_, &x)| x)
+                                .unwrap_or(0.0);
+                        }
+                        for (k, sample) in buf.iter_mut().enumerate() {
+                            if v.get(k).copied().unwrap_or(true) && sample.is_finite() {
+                                hold = *sample;
+                            } else {
+                                *sample = hold;
+                            }
+                        }
+                        *last_v = hold;
+                    } else if let Some(&tail) = buf.last().filter(|x| x.is_finite()) {
+                        *last_v = tail;
+                    }
+                    st.process(chain, &mut buf);
+                    for (dst, &v) in row.iter_mut().zip(&buf) { *dst = v as f32; }
+                });
         }
 
         for b in first..complete {
@@ -432,5 +466,55 @@ mod tests {
         let c = sc.materialize(&["a".into()], 3.0, Some(100.0));
         // Two points per bin; bin 1's pair is invalid, its neighbours are fine.
         assert_eq!(c.valid, vec![true, true, false, false, true, true]);
+    }
+
+    /// Zero-filled dropped-sample gaps must hold the last valid sample before entering the
+    /// causal IIR filter so a large DC offset (e.g. +15 mV BioSemi) does not slam the
+    /// band-pass filter and ring across subsequent valid bins, while the gap bin itself
+    /// remains marked invalid so the plot still breaks the trace.
+    #[test]
+    fn causal_filter_does_not_ring_across_packet_gap_under_dc_offset() {
+        use std::f64::consts::PI;
+        use crate::dsp::{FilterChain, FilterKind, FilterSpec};
+
+        let fs = 250.0f32;
+        let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], fs, 20.0)));
+        let src  = LiveSource::new(ring.clone());
+        let bp = FilterChain::design(
+            &[FilterSpec {
+                kind: FilterKind::BandPass { low_hz: 0.5, high_hz: 40.0, order: 4 },
+                enabled: true,
+            }],
+            fs,
+        );
+
+        let chunk1: Vec<f32> = (0..500)
+            .map(|i| (15_000.0 + 15.0 * (2.0 * PI * 10.0 * i as f64 / fs as f64).sin()) as f32)
+            .collect();
+        ring.lock().unwrap().push(&[chunk1]);
+
+        let mut sc = SweepScope::new();
+        assert!(sc.update(&src, 4.0, 200, Some(&bp)));
+
+        // 20 ms packet drop (5 zero-filled samples) followed by another 2 s of valid data.
+        ring.lock().unwrap().push_gap(5);
+        let chunk2: Vec<f32> = (505..1005)
+            .map(|i| (15_000.0 + 15.0 * (2.0 * PI * 10.0 * i as f64 / fs as f64).sin()) as f32)
+            .collect();
+        ring.lock().unwrap().push(&[chunk2]);
+        assert!(sc.update(&src, 4.0, 200, Some(&bp)));
+
+        let c = sc.materialize(&["a".into()], 1005.0 / fs as f64, Some(100.0));
+        assert!(!c.valid.is_empty(), "gap must produce validity flags");
+        let last_invalid = c.valid.iter().rposition(|&ok| !ok)
+            .expect("gap bin must be marked invalid");
+        let trace = c.trace(0).expect("channel 0 trace");
+        let max_after_gap = trace[last_invalid + 1..]
+            .iter()
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            max_after_gap < 100.0,
+            "post-gap causal filter should not ring under +15 mV DC offset, got peak {max_after_gap} uV",
+        );
     }
 }

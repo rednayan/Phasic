@@ -184,12 +184,14 @@ pub fn channel_quality(samples: &[f64], fs: f64) -> Quality {
         0.0
     };
 
-    // Mains interference: single-bin power (Goertzel) at each line frequency, as both an
-    // absolute RMS amplitude and a fraction of total power (variance).  Needs at least ~2
-    // cycles of the lowest line to be meaningful.
-    let (line_ratio, line_rms) = if var > 1e-12 && n as f64 >= 2.0 * fs / LINE_HZ[0] {
+    // Mains interference: single-bin power (Hann-windowed Goertzel) at each line frequency
+    // strictly below Nyquist, as both an absolute RMS amplitude and a fraction of total power
+    // (variance).  Needs at least ~2 cycles of the line frequency to be meaningful.
+    let (line_ratio, line_rms) = if var > 1e-12 && fs > 0.0 {
         let strongest = LINE_HZ.iter()
-            .map(|&f| goertzel_power(samples, mean, f, fs))
+            .copied()
+            .filter(|&f| f < 0.5 * fs - 1.0 && (n as f64) >= 2.0 * fs / f)
+            .map(|f| goertzel_power(samples, mean, f, fs))
             .fold(0.0f64, f64::max);
         ((strongest / var).clamp(0.0, 1.0), strongest.max(0.0).sqrt())
     } else {
@@ -199,23 +201,46 @@ pub fn channel_quality(samples: &[f64], fs: f64) -> Quality {
     Quality { std, clip_frac, line_ratio, line_rms }
 }
 
-/// Per-sample power at frequency `f` via the Goertzel single-bin DFT, mean removed.  Scaled so a
-/// pure tone at `f` returns its own variance (`A²/2`), making the ratio to total variance ~1 for
-/// a signal that is all line — the normalisation `channel_quality`'s `line_ratio` relies on.
+/// Like [`channel_quality`], but excludes invalid / zero-filled packet-drop samples when
+/// `valid` is provided.  Returns `None` when fewer than half the window (or fewer than 2
+/// samples) is valid — too much packet loss to make an electrode-contact verdict.
+pub fn channel_quality_valid(samples: &[f64], valid: Option<&[bool]>, fs: f64) -> Option<Quality> {
+    let Some(v) = valid else {
+        return (!samples.is_empty()).then(|| channel_quality(samples, fs));
+    };
+    let clean: Vec<f64> = samples.iter().enumerate()
+        .filter(|&(i, &x)| v.get(i).copied().unwrap_or(true) && x.is_finite())
+        .map(|(_, &x)| x)
+        .collect();
+    if clean.len() < (samples.len() / 2).max(2) {
+        return None;
+    }
+    Some(channel_quality(&clean, fs))
+}
+
+/// Per-sample power at frequency `f` via a Hann-windowed Goertzel single-bin DFT, mean removed.
+/// Normalised by the coherent gain `sum(w)` so a pure tone at `f` returns its own variance
+/// (`A²/2`), while slow DC drift ramps suffer orders of magnitude less sidelobe leakage than a
+/// rectangular window.
 fn goertzel_power(x: &[f64], mean: f64, f: f64, fs: f64) -> f64 {
     let n = x.len();
-    if n == 0 { return 0.0; }
-    let w     = 2.0 * PI * f / fs;
-    let coeff = 2.0 * w.cos();
+    if n < 2 { return 0.0; }
+    let w       = 2.0 * PI * f / fs;
+    let coeff   = 2.0 * w.cos();
+    let inv_nm1 = 1.0 / (n - 1) as f64;
     let (mut s1, mut s2) = (0.0f64, 0.0f64);
-    for &v in x {
-        let s0 = (v - mean) + coeff * s1 - s2;
+    let mut sum_w = 0.0f64;
+    for (k, &v) in x.iter().enumerate() {
+        let wk = 0.5 * (1.0 - (2.0 * PI * k as f64 * inv_nm1).cos());
+        sum_w += wk;
+        let s0 = (v - mean) * wk + coeff * s1 - s2;
         s2 = s1;
         s1 = s0;
     }
-    // |X(f)|² from the two trailing states, then normalise to per-sample tone variance.
+    if sum_w <= 0.0 { return 0.0; }
+    // |X(f)|² from the two trailing states, normalised by coherent gain to tone variance.
     let mag2 = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-    2.0 * mag2 / (n as f64 * n as f64)
+    2.0 * mag2 / (sum_w * sum_w)
 }
 
 #[cfg(test)]
@@ -335,5 +360,71 @@ mod tests {
         assert_eq!(impedance_status(4.2), QualityStatus::Good);
         assert_eq!(impedance_status(18.0), QualityStatus::Fair);
         assert_eq!(impedance_status(65.0), QualityStatus::Bad);
+    }
+
+    /// Low sample rates must not alias in-band brain rhythms onto 50/60 Hz mains bins.
+    #[test]
+    fn nyquist_guard_prevents_low_sfreq_aliasing() {
+        // At 100 Hz, 40 Hz aliases to 60 Hz if Goertzel is evaluated past Nyquist.
+        // Mix a small incommensurate rhythm so discrete sampling doesn't repeat exact peaks.
+        let fs1 = 100.0;
+        let x1: Vec<f64> = (0..200).map(|i| {
+            let t = i as f64 / fs1;
+            40.0 * (2.0 * PI * 40.0 * t).sin() + 12.0 * (2.0 * PI * 7.3 * t).sin()
+        }).collect();
+        let q1 = channel_quality(&x1, fs1);
+        assert_eq!(q1.line_rms, 0.0);
+        assert_eq!(q1.status(), QualityStatus::Good);
+
+        // At 64 Hz, 14 Hz aliases to 50 Hz if Goertzel is evaluated past Nyquist.
+        let fs2 = 64.0;
+        let x2: Vec<f64> = (0..128).map(|i| {
+            let t = i as f64 / fs2;
+            40.0 * (2.0 * PI * 14.0 * t).sin() + 12.0 * (2.0 * PI * 5.3 * t).sin()
+        }).collect();
+        let q2 = channel_quality(&x2, fs2);
+        assert_eq!(q2.line_rms, 0.0);
+        assert_eq!(q2.status(), QualityStatus::Good);
+    }
+
+    /// Hann-windowed Goertzel rejects sidelobe leakage from a steep DC drift ramp.
+    #[test]
+    fn hann_goertzel_rejects_large_dc_drift_ramp() {
+        let fs = 512.0;
+        let n = 1024;
+        let x: Vec<f64> = (0..n).map(|i| 5000.0 * (i as f64) / (n - 1) as f64).collect();
+        let q = channel_quality(&x, fs);
+        assert!(q.line_rms < 0.1, "expected < 0.1 uV leakage on DC ramp, got {}", q.line_rms);
+        assert!(!q.noisy(), "DC drift ramp must not trigger mains hum");
+    }
+
+    /// Zero-filled packet gaps must not make a high-DC-offset EEG channel read as railed,
+    /// and a heavily dropped window returns `None` rather than a bogus electrode verdict.
+    #[test]
+    fn channel_quality_valid_ignores_zero_filled_packet_gaps() {
+        let fs = 250.0;
+        let n = 500;
+        let mut x: Vec<f64> = (0..n)
+            .map(|i| 15_000.0 + 25.0 * (2.0 * PI * 10.0 * i as f64 / fs).sin())
+            .collect();
+        let mut valid = vec![true; n];
+        for i in 100..175 {
+            x[i] = 0.0;
+            valid[i] = false;
+        }
+        let q = channel_quality_valid(&x, Some(&valid), fs)
+            .expect("15% packet drop still has enough valid samples");
+        assert!(!q.railed(), "zero-filled gap must not trigger railed, clip_frac = {}", q.clip_frac);
+        assert_eq!(q.status(), QualityStatus::Good);
+
+        for i in 0..350 {
+            x[i] = 0.0;
+            valid[i] = false;
+        }
+        assert_eq!(
+            channel_quality_valid(&x, Some(&valid), fs),
+            None,
+            "70% packet loss must suppress electrode verdict",
+        );
     }
 }

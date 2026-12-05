@@ -81,6 +81,15 @@ pub(crate) struct LiveSession {
     /// The session clock's `t = 0` on the shared LSL local clock: the anchor stream's
     /// first-sample timestamp.  `None` until the anchor delivers its first chunk.
     pub(crate) origin_local: Option<f64>,
+    /// Per-document local duration (`s`) at the moment `start_recording` was pressed,
+    /// used to filter manual annotations created during the active recording window.
+    pub(crate) rec_start_local_s: std::collections::HashMap<DocId, f64>,
+    /// `(doc_id, ann_id)` pairs that already existed before `start_recording`, so they
+    /// are excluded when spooling manual annotations on `stop_recording`.
+    pub(crate) rec_pre_ann_ids: std::collections::HashSet<(DocId, u64)>,
+    /// `(doc_id, ann_id)` pairs delivered by network LSL marker streams during the active
+    /// recording (already spooled by the LSL worker on their own marker stream IDs).
+    pub(crate) rec_net_ann_ids: std::collections::HashSet<(DocId, u64)>,
 }
 
 impl LiveSession {
@@ -152,10 +161,15 @@ impl App {
         // so a busy marker stream doesn't flood the undo stack.
         for (si, onset, text) in markers {
             let doc_ids: Vec<DocId> = self.live_sessions[si].streams.iter().map(|st| st.doc).collect();
+            let is_rec = self.live_sessions[si].rec_started.is_some();
             for id in doc_ids {
                 if let Some(doc) = self.documents.iter_mut().find(|d| d.id == id) {
                     let local = onset - doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+                    let ann_id = doc.edits.next_id;
                     doc.edits.add_annotation(local.max(0.0), text.clone());
+                    if is_rec {
+                        self.live_sessions[si].rec_net_ann_ids.insert((id, ann_id));
+                    }
                 }
             }
         }
@@ -456,14 +470,15 @@ impl App {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         let mut doc = Document::live(id, source, desc.name.clone());
-        // Start an EEG stream with the standard viewing filters on (0.5–40 Hz + mains notch)
-        // — a raw stream is usually dominated by mains hum and drift, and that's what other
-        // EEG viewers show first.  Only when *every* channel is electrophysiological: the
-        // chain applies to all channels, and a band-pass would wreck an accelerometer or a
-        // temperature sharing the stream.  The starting state, not an edit — the live bar's
-        // Filter toggle (undoable) switches it off.  Display/export only: the XDF spool
+        doc.ch_meta = meta.clone();
+        // Start any stream carrying scalp-EEG channels with the standard viewing filters on
+        // (0.5–40 Hz + mains notch) — a raw stream is usually dominated by mains hum and
+        // drift, and that's what other EEG viewers show first.  Safe on mixed EEG+EXG/IMU
+        // headsets because `FilterScope::Eeg` (the default) filters only scalp-EEG rows and
+        // leaves auxiliary channels untouched.  The starting state, not an edit — the live
+        // bar's Filter toggle (undoable) switches it off.  Display/export only: the XDF spool
         // records the raw samples regardless.
-        if sfreq > 0.0 && !meta.is_empty() && meta.iter().all(|m| m.kind.is_electrophys()) {
+        if sfreq > 0.0 && meta.iter().any(|m| m.kind == crate::signal::ChannelKind::Eeg) {
             doc.edits.filters = crate::dsp::eeg_preset(self.mains_hz, sfreq as f64);
         }
         self.documents.push(doc);
@@ -482,6 +497,9 @@ impl App {
                     marker_streams: sess_markers,
                     rec_started: None,
                     next_stream_id: next_id,   // past the anchor + its marker streams
+                    rec_start_local_s: std::collections::HashMap::new(),
+                    rec_pre_ann_ids:   std::collections::HashSet::new(),
+                    rec_net_ann_ids:   std::collections::HashSet::new(),
                 });
                 sid
             }
@@ -540,6 +558,22 @@ impl App {
 
     /// Start recording all connected streams and selected markers of `sid` to a temp `.xdf`.
     pub(crate) fn start_recording(&mut self, sid: SessionId) {
+        let Some(doc_ids): Option<Vec<DocId>> = self.live_sessions.iter()
+            .find(|s| s.id == sid && s.rec_started.is_none())
+            .map(|s| s.streams.iter().map(|st| st.doc).collect())
+        else {
+            return;
+        };
+        let mut start_local_s = std::collections::HashMap::new();
+        let mut pre_ann_ids = std::collections::HashSet::new();
+        for &doc_id in &doc_ids {
+            if let Some(doc) = self.documents.iter().find(|d| d.id == doc_id) {
+                start_local_s.insert(doc_id, doc.source.as_ref().map_or(0.0, |s| s.duration_s()));
+                for a in &doc.edits.annotations {
+                    pre_ann_ids.insert((doc_id, a.id));
+                }
+            }
+        }
         let Some(sess) = self.live_sessions.iter_mut().find(|s| s.id == sid) else { return };
         if sess.rec_started.is_some() { return; }
         let path = session_spool_path(sid);
@@ -566,6 +600,9 @@ impl App {
         }
         *sess.spool.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sp);
         sess.rec_started = Some(std::time::Instant::now());
+        sess.rec_start_local_s = start_local_s;
+        sess.rec_pre_ann_ids = pre_ann_ids;
+        sess.rec_net_ann_ids.clear();
         self.live_notice("Recording started");
     }
 
@@ -578,9 +615,49 @@ impl App {
             .take()
         else {
             sess.rec_started = None;
+            sess.rec_start_local_s.clear();
+            sess.rec_pre_ann_ids.clear();
+            sess.rec_net_ann_ids.clear();
             return;
         };
         sess.rec_started = None;
+        let origin = sess.origin_local;
+        let rec_start = std::mem::take(&mut sess.rec_start_local_s);
+        let pre_ids = std::mem::take(&mut sess.rec_pre_ann_ids);
+        let net_ids = std::mem::take(&mut sess.rec_net_ann_ids);
+        let stream_docs: Vec<DocId> = sess.streams.iter().map(|st| st.doc).collect();
+
+        // Spool any manual annotations created during the recording window into a dedicated
+        // `PhasicMarkers` XDF marker stream aligned to the session's LSL local clock.
+        let mut manual_markers: Vec<(f64, String)> = Vec::new();
+        if let Some(origin_local) = origin {
+            for doc_id in stream_docs {
+                if let Some(doc) = self.documents.iter().find(|d| d.id == doc_id) {
+                    let start_s = rec_start.get(&doc_id).copied().unwrap_or(0.0);
+                    let t_orig = doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+                    for a in &doc.edits.annotations {
+                        if !pre_ids.contains(&(doc_id, a.id))
+                            && !net_ids.contains(&(doc_id, a.id))
+                            && a.onset_s >= start_s
+                        {
+                            manual_markers.push((origin_local + t_orig + a.onset_s, a.text.clone()));
+                        }
+                    }
+                }
+            }
+            manual_markers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        if !manual_markers.is_empty() {
+            let manual_id = sess.next_stream_id;
+            sess.next_stream_id += 1;
+            if let Err(e) = sp.add_marker_stream(manual_id, "PhasicMarkers") {
+                self.live_notice(&format!("record markers: {e:#}"));
+            } else {
+                for (ts, text) in &manual_markers {
+                    let _ = sp.push_marker(manual_id, *ts, text);
+                }
+            }
+        }
         let temp_path = sp.path().to_path_buf();
         if let Err(e) = sp.finish_all() {
             self.live_notice(&format!("finalize recording: {e:#}"));
@@ -1021,6 +1098,9 @@ impl App {
             self.lsl_connect_queue = connect_batch;
             self.pump_connect_queue();
         }
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
         if !open {
             self.show_lsl = false;
             self.lsl_connect_error = None;
@@ -1088,6 +1168,18 @@ fn lsl_security_disclosure(
         });
 }
 
+/// Format an LSL nominal or decimated sample rate cleanly without rounding sub-1 Hz or
+/// fractional rates (e.g. `256 Hz`, `204.8 Hz`, `0.50 Hz`).
+fn fmt_hz(hz: f32) -> String {
+    if hz >= 1.0 && (hz - hz.round()).abs() < 0.05 {
+        format!("{hz:.0} Hz")
+    } else if hz >= 10.0 {
+        format!("{hz:.1} Hz")
+    } else {
+        format!("{hz:.2} Hz")
+    }
+}
+
 /// One resolved LSL stream, drawn as a themed card: name + metadata on the left, and on
 /// the right a `select/1` options toggle (rate decimation + channel subset) and a
 /// **select** checkbox (or a `Connected` badge if already streaming).  Returns `true` if
@@ -1126,17 +1218,28 @@ fn lsl_stream_card(
                     ui.label(egui::RichText::new(&s.name)
                         .size(theme::text::BODY).strong().color(theme::text_primary()));
                     let mut meta = if s.sfreq > 0.0 {
-                        format!("{}  ·  {:.0} Hz  ·  {} ch", s.stream_type, s.sfreq, s.n_channels())
+                        format!("{}  ·  {}  ·  {} ch", s.stream_type, fmt_hz(s.sfreq), s.n_channels())
                     } else {
                         format!("{}  ·  irregular", s.stream_type)
                     };
                     if active && !is_connected {
                         let eff_hz = s.sfreq / select.factor() as f32;
                         let ch_n = if select.channels.is_empty() { s.n_channels() } else { select.channels.len() };
-                        meta.push_str(&format!("  →  {eff_hz:.0} Hz · {ch_n} ch"));
+                        meta.push_str(&format!("  →  {} · {ch_n} ch", fmt_hz(eff_hz)));
                     }
-                    ui.label(egui::RichText::new(meta).small()
+                    if !s.source_id.is_empty() {
+                        let short: String = if s.source_id.chars().count() > 16 {
+                            format!("{}…", s.source_id.chars().take(15).collect::<String>())
+                        } else {
+                            s.source_id.clone()
+                        };
+                        meta.push_str(&format!("  ·  {short}"));
+                    }
+                    let meta_lbl = ui.label(egui::RichText::new(meta).small()
                         .color(if active && !is_connected { theme::accent() } else { theme::text_muted() }));
+                    if !s.source_id.is_empty() {
+                        meta_lbl.on_hover_text(format!("Source ID: {}", s.source_id));
+                    }
                 }).response;
                 if s.is_signal() && !is_connected {
                     let hit = ui.interact(

@@ -2426,6 +2426,7 @@ impl Document {
             for_spec: spec, calib: (start, total),
             delay:   crate::asr::live_delay_for(fs, crate::asr::AsrParams::default(), n_eeg),
             for_kinds: self.edits.ch_kinds_sig(),
+            for_bad:   bad.to_vec(),
             fitting: true, cmd: cmd_tx, outcome: out_rx, pending_source: Some(pending) });
         self.asr_calib_start = None;
         self.invalidate_asr_dependents();
@@ -2452,10 +2453,14 @@ impl Document {
             return false;
         }
         let spec = want.unwrap();   // enabled
-        // Channel kinds changed while cleaning → the scalp-EEG subset the model was fitted over
-        // may no longer be the same set, and its dimension is baked into the fit, so unlike a
-        // cutoff tweak this cannot be hot-swapped.  Drop to raw and let the user re-bracket.
-        if self.asr_live.as_ref().is_some_and(|la| la.for_kinds != self.edits.ch_kinds_sig()) {
+        // Channel kinds or bad-channel exclusions changed while cleaning → the scalp-EEG subset
+        // the model was fitted over may no longer be the same set, and its dimension is baked
+        // into the fit, so unlike a cutoff tweak this cannot be hot-swapped.  Drop to raw and
+        // let the user re-bracket.
+        let cur_bad: &[usize] = self.edits.interp.as_ref().map(|s| s.bad.as_slice()).unwrap_or(&[]);
+        if self.asr_live.as_ref().is_some_and(|la| {
+            la.for_kinds != self.edits.ch_kinds_sig() || la.for_bad.as_slice() != cur_bad
+        }) {
             self.asr_live   = None;
             self.asr_source = None;
             self.invalidate_asr_dependents();
@@ -2798,16 +2803,18 @@ fn spawn_live_asr(
     // exact allocations it had before this scoping existed.
     let all_eeg = eeg.len() == src.channel_names().len();
     std::thread::spawn(move || {
-        // Fit on the reference window `[a, b)` — the O(n³)+ work, off the render thread.
-        // Only the `eeg` rows reach `calibrate`, so the burst covariance is a model of brain
-        // artifact rather than of whichever channel happens to have the largest swing.
+        // Snapshot the reference window `[a, b)` once into an owned buffer (capped to the
+        // trailing 120 s) so subsequent `AsrCmd::Refit` cutoff / metric hot-swaps never fail
+        // after the 300 s `LiveRing` rolls over.  Only the `eeg` rows reach `calibrate`, so
+        // the burst covariance models brain artifact rather than non-EEG channels.
+        let max_cal = (120.0 * fs).round().max(fs) as usize;
+        let cal_a = calib.1.saturating_sub(max_cal).max(calib.0);
+        let all_cal = src.read_raw(cal_a, calib.1);
+        let cal_buf: Vec<Vec<f64>> = eeg.iter()
+            .map(|&c| all_cal[c].iter().map(|&v| v as f64).collect())
+            .collect();
         let fit = |cutoff: f64, metric: crate::asr::AsrMetric| -> Option<crate::asr::AsrState> {
-            let (a, b) = calib;
-            let all = src.read_raw(a, b);
-            let cal: Vec<Vec<f64>> = eeg.iter()
-                .map(|&c| all[c].iter().map(|&v| v as f64).collect())
-                .collect();
-            crate::asr::calibrate_with_metric(&cal, fs, cutoff, metric)
+            crate::asr::calibrate_with_metric(&cal_buf, fs, cutoff, metric)
         };
         let mut proc = match fit(cutoff, metric) {
             Some(state) => {
@@ -2830,7 +2837,7 @@ fn spawn_live_asr(
                     Some(state) => { proc.refit(state); let _ = outcome.send(Ok(())); ctx.request_repaint(); }
                     None => {
                         let _ = outcome.send(Err(
-                            "re-fit failed — the reference window aged out".into()));
+                            "re-fit failed — the reference window is too flat".into()));
                         ctx.request_repaint();
                         return;
                     }
