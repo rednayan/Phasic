@@ -22,6 +22,6 @@ pub use normalize::Normalize;
 pub use resample::{resample, resample_poly, resample_with, resampled_len, resampled_len_with,
                    ResampleMethod};
 pub use specparam::{AperiodicMode, AperiodicParams, PeakParams, SpecParamConfig, SpecParamResult};
-pub use spectrum::{default_nperseg, magnitude_spectrum, welch, Psd, SpectrumMethod};
-pub use superlet::{superlet_column, superlet_transform, SuperletConfig};
+pub use spectrum::{default_nperseg, default_nperseg_for_fs, magnitude_spectrum, welch, Psd, SpectrumMethod};
+pub use superlet::{superlet_column, superlet_transform, SuperletBank, SuperletConfig};
 pub use zapline::{zapline_clean, zapline_clean_with_progress, ZapLineConfig, ZapLineReport};

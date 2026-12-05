@@ -437,6 +437,8 @@ fn main() -> anyhow::Result<()> {
             fs,
             positions: &positions,
             line_hz: 60.0,
+            eligible: Some(&is_eeg),
+            window_lens: &[],
         });
         let bad_found = suggested_bad(&det_metrics);
         let injected = [c3, f4, p3];

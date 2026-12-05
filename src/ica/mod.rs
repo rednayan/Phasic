@@ -23,9 +23,31 @@
 //! high-pass filter anyway.
 
 pub mod fastica;
+pub mod infomax;
+pub mod classify;
 
 use std::sync::Arc;
 use crate::montage::MontageChannel;
+
+/// ICA decomposition solver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IcaMethod {
+    /// Symmetric `logcosh` FastICA (Hyvärinen & Oja 2000).
+    #[default]
+    FastIca,
+    /// Extended Infomax with natural gradient & kurtosis sign switching
+    /// (Bell & Sejnowski 1995; Lee, Girolami & Sejnowski 1999; MNE/EEGLAB `runica`).
+    ExtInfomax,
+}
+
+impl IcaMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastIca    => "FastICA",
+            Self::ExtInfomax => "Ext. Infomax",
+        }
+    }
+}
 
 /// A fitted decomposition: the unmixing `U` (`S = U·(X−mean)`), the mixing matrix
 /// `A = U⁻¹` (column `i` is component `i`'s scalp projection — its topomap), the
@@ -99,6 +121,19 @@ impl IcaSpec {
     /// data), so callers can skip ICA entirely.
     pub fn is_empty(&self) -> bool {
         self.rejected.is_empty()
+    }
+
+    /// True when `rejected` is non-empty AND this model's display channel list
+    /// still matches `display_names` (so `compile` will apply real cleaning
+    /// rather than falling back to identity).
+    pub fn is_active_for(&self, display_names: &[String]) -> bool {
+        if self.rejected.is_empty() { return false; }
+        let fit_display: &[String] = if self.model.display.is_empty() {
+            &self.model.names
+        } else {
+            &self.model.display
+        };
+        display_names == fit_display
     }
 
     /// Compile into a full display-width linear plan (same count/order/names as the
@@ -289,5 +324,14 @@ mod tests {
         let plan = spec.compile(&names(&["A", "B", "C"]));
         assert_eq!(plan.len(), 3);
         assert_eq!(plan.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn ica_spec_is_active_for_detects_stale_display_names() {
+        let spec = IcaSpec { model: model_3ch(), rejected: vec![0] };
+        assert!(spec.is_active_for(&names(&["A", "B", "C"])));
+        assert!(!spec.is_active_for(&names(&["A", "B", "X"])));
+        let empty = IcaSpec { model: model_3ch(), rejected: vec![] };
+        assert!(!empty.is_active_for(&names(&["A", "B", "C"])));
     }
 }

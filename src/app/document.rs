@@ -212,19 +212,29 @@ pub(crate) struct Document {
     /// for spectrum panes in "Whole recording" scope.  `None` until first built or
     /// while a rebuild is in flight.
     pub(crate) spectrum:    super::bg_cache::BgCache<super::SpectrumKey, super::SpectrumData>,
+    pub(crate) spectrum_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Dedicated whole-recording Welch PSD cache for Band/RMS topomaps so a
+    /// Spectrum pane in `Raw FFT` or `Multitaper` mode never collides with Topomap.
+    pub(crate) topo_psd:    super::bg_cache::BgCache<super::SpectrumKey, super::SpectrumData>,
+    pub(crate) topo_psd_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Cached single-channel spectrogram grid, built in the background for a
     /// spectrogram pane.  The key includes the selected channel.
     pub(crate) spectrogram: super::bg_cache::BgCache<super::SpectrogramKey, super::SpectrogramData>,
+    pub(crate) spectrogram_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Cached bad-channel detection metrics (per source channel), built in the
     /// background for the bad-channel review UI.  Keyed on the filter chain.
     pub(crate) badchan:     super::bg_cache::BgCache<super::BadChanKey, super::BadChanData>,
     /// Cached event-related potential (averaged over epochs of one event type),
     /// built in the background for an ERP pane.  Keyed on event + window + processing.
     pub(crate) erp:         super::bg_cache::BgCache<super::ErpKey, super::ErpData>,
+    /// Cooperative cancel token for the in-flight ERP / Autoreject worker thread.
+    pub(crate) erp_cancel:  Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Cached ICA decomposition (unmixing/mixing + per-component maps, activation
     /// previews, and spectra), built in the background for an ICA review pane.  Keyed
     /// on processing + fit parameters — *not* the rejected set (rejection needs no refit).
     pub(crate) ica:         super::bg_cache::BgCache<super::IcaKey, super::IcaData>,
+    /// Cooperative cancel token for the in-flight ICA worker thread.
+    pub(crate) ica_cancel:  Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Cached Riemannian BCI cross-validation + decoded class probability timeline,
     /// built in the background for a BCI pane in Decoder mode.
     pub(crate) bci:         super::bg_cache::BgCache<super::BciKey, super::BciData>,
@@ -243,10 +253,16 @@ pub(crate) struct Document {
     pub(crate) zapline_for: Option<super::edits::ZapLineSpec>,
     /// Channel-kind signature when the materialized clean pass ran (re-runs if EEG set changes).
     pub(crate) clean_kinds_for: u64,
+    /// Flagged bad-channel indices when the materialized clean pass ran (excluded from ASR/ZapLine).
+    pub(crate) clean_bad_for: Vec<usize>,
+    /// Diagnostic report from the most recent ASR pass (channel counts, % modified, % var retained).
+    pub(crate) asr_report: Option<crate::asr::AsrReport>,
     /// Diagnostic report from the most recent ZapLine-plus pass (components removed, chunks).
     pub(crate) zapline_report: Option<crate::dsp::ZapLineReport>,
     /// In-flight background ASR + ZapLine pass.
-    pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<(Arc<crate::asr::AsrClean>, Option<crate::dsp::ZapLineReport>)>>,
+    pub(crate) asr_rx:     Option<std::sync::mpsc::Receiver<(Arc<crate::asr::AsrClean>, Option<crate::asr::AsrReport>, Option<crate::dsp::ZapLineReport>)>>,
+    /// Cooperative cancel token for the in-flight ASR + ZapLine worker thread.
+    pub(crate) asr_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Progress (0–100) of the in-flight ASR pass, updated from the worker thread.
     pub(crate) asr_progress: Arc<std::sync::atomic::AtomicU32>,
     /// Online ASR state for a **live** stream (whole-recording ASR can't apply to an
@@ -451,18 +467,27 @@ impl Document {
             electrodes:       None,
             pending_sidecars: None,
             spectrum:         Default::default(),
+            spectrum_cancel:  None,
+            topo_psd:         Default::default(),
+            topo_psd_cancel:  None,
             spectrogram:      Default::default(),
+            spectrogram_cancel: None,
             badchan:          Default::default(),
             erp:              Default::default(),
+            erp_cancel:       None,
             ica:              Default::default(),
+            ica_cancel:       None,
             bci:              Default::default(),
             asr_clean:        None,
             asr_source:       None,
             asr_for:          None,
             zapline_for:      None,
             clean_kinds_for:  0,
+            clean_bad_for:    Vec::new(),
+            asr_report:       None,
             zapline_report:   None,
             asr_rx:           None,
+            asr_cancel:       None,
             asr_progress:     Arc::new(std::sync::atomic::AtomicU32::new(0)),
             asr_live:         None,
             asr_calib_start:  None,
@@ -624,12 +649,12 @@ impl Document {
         let wsamp = ((dur - t0) * fs) as usize;
         if wsamp < 8 { return; }                       // too short for a spectrum yet
         // Force a raw (non-enveloped) decode of the recent window: bins ≥ raw samples.
-        let target = wsamp * 2 + 16;
+        let target = 1usize << 28;
         let cache  = src.decode_view(t0, dur, target, None,
             self.montage.as_deref().map(Vec::as_slice), self.chain.as_deref(), self.montage_fast.as_ref());
 
         let raw     = method == crate::dsp::SpectrumMethod::Raw;
-        let nperseg = crate::dsp::default_nperseg(cache.n_points());
+        let nperseg = crate::dsp::default_nperseg_for_fs(cache.n_points(), fs, 4.0);
         if !raw && nperseg == 0 { return; }            // window shorter than a Welch/MT segment
         let mt_tapers = (method == crate::dsp::SpectrumMethod::Multitaper && nperseg >= 8)
             .then(|| crate::dsp::DpssTapers::new(
@@ -693,9 +718,25 @@ impl Document {
         let (montage, interp, proj) = if let Some(ica) = self.edits.ica.as_ref().filter(|s| !s.is_empty()) {
             let base = self.compile_display_base(source.channel_names());
             let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-            let ica_plan = ica.compile(&disp);
-            let composite = crate::interp::compose(&ica_plan, &base);
-            (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
+            if ica.is_active_for(&disp) {
+                let ica_plan = ica.compile(&disp);
+                let composite = crate::interp::compose(&ica_plan, &base);
+                (Some(composite), None::<Vec<crate::montage::MontageChannel>>, None::<Vec<(usize, String)>>)
+            } else {
+                let montage = self.edits.montage.as_ref()
+                    .map(|spec| self.compile_montage_spec(spec, source.channel_names()));
+                let eeg_mask = self.eeg_mask(source.channel_names());
+                let interp = self.edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+                    let positions = crate::interp::positions_for(source.channel_names(), self.electrodes.as_deref());
+                    spec.compile_scoped(source.channel_names(), &positions, Some(&eeg_mask))
+                });
+                let proj = if self.edits.montage.as_ref().is_some_and(|m| m.replaces_channels()) {
+                    None
+                } else {
+                    self.edits.visible_projection(usize::MAX)
+                };
+                (montage, interp, proj)
+            }
         } else {
             // Montage: when active it owns the channel set, so the hide/reorder/rename
             // projection is skipped.  Scalp-only CAR / CSD (Phase 3) matches the decode path.
@@ -1143,25 +1184,72 @@ impl Document {
             .collect()
     }
 
-    /// Which of the `base` display channels ICA should decompose — the electrophysiology
-    /// (EEG/EOG/ECG/EMG), so a mixed PSG file's SpO2 / respiration / position channels are
-    /// left out of the decomposition (and passed through the cleaning).  A display channel
-    /// counts as electrophys when its dominant source term is.  Returns display-channel
-    /// indices; all of them for an all-electrophys document (the common EEG file).
+    /// Per-display-channel mask of whether each displayed channel is scalp EEG
+    /// (by its dominant source term).  Used to scope Spectrum / `1/f Fit` and
+    /// Topomap displays on mixed-modality recordings (PSG / BioSemi EXG).
+    pub(crate) fn display_eeg_mask(&self) -> Vec<bool> {
+        let Some(src) = self.source.as_ref() else { return Vec::new() };
+        let names = src.channel_names();
+        let meta = self.source_meta(names);
+        let base = self.compile_display_base(names);
+        base.iter().map(|mc| {
+            mc.terms.iter()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
+                .and_then(|&(s, _)| meta.get(s))
+                .is_some_and(|m| m.kind == crate::signal::ChannelKind::Eeg)
+        }).collect()
+    }
+
+    /// Which of the `base` display channels ICA should decompose — strictly scalp
+    /// `ChannelKind::Eeg` channels (MNE/EEGLAB canonical scoping), so external EOG,
+    /// ECG, EMG, SpO2, and respiration channels are never mixed into scalp components
+    /// (EOG/ECG are used as external reference channels for artifact classification
+    /// instead).  Falls back to all `is_electrophys()` channels only if the recording
+    /// has fewer than 2 scalp EEG channels.
     pub(crate) fn ica_fit_cols(
         &self,
         base:  &[crate::montage::MontageChannel],
         names: &[String],
     ) -> Vec<usize> {
-        let src_ep: Vec<bool> = self.source_meta(names).iter()
-            .map(|m| m.kind.is_electrophys()).collect();
-        base.iter().enumerate().filter_map(|(i, mc)| {
-            let ep = mc.terms.iter()
+        let meta = self.source_meta(names);
+        let dominant_kind = |mc: &crate::montage::MontageChannel| -> Option<crate::signal::ChannelKind> {
+            mc.terms.iter()
                 .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|&(src, _)| src_ep.get(src).copied().unwrap_or(false))
-                .unwrap_or(false);
-            ep.then_some(i)
-        }).collect()
+                .and_then(|&(src, _)| meta.get(src).map(|m| m.kind))
+        };
+        let eeg_cols: Vec<usize> = base.iter().enumerate()
+            .filter_map(|(i, mc)| (dominant_kind(mc) == Some(crate::signal::ChannelKind::Eeg)).then_some(i))
+            .collect();
+        if eeg_cols.len() >= 2 {
+            return eeg_cols;
+        }
+        base.iter().enumerate()
+            .filter_map(|(i, mc)| dominant_kind(mc).is_some_and(|k| k.is_electrophys()).then_some(i))
+            .collect()
+    }
+
+    /// Display-channel indices of external EOG and ECG reference channels (used by
+    /// canonical biophysical IC artifact classification without entering the mixing
+    /// matrix).
+    pub(crate) fn ica_aux_ref_cols(
+        &self,
+        base:  &[crate::montage::MontageChannel],
+        names: &[String],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let meta = self.source_meta(names);
+        let mut eog = Vec::new();
+        let mut ecg = Vec::new();
+        for (i, mc) in base.iter().enumerate() {
+            let kind = mc.terms.iter()
+                .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap_or(std::cmp::Ordering::Equal))
+                .and_then(|&(src, _)| meta.get(src).map(|m| m.kind));
+            match kind {
+                Some(crate::signal::ChannelKind::Eog) => eog.push(i),
+                Some(crate::signal::ChannelKind::Ecg) => ecg.push(i),
+                _ => {}
+            }
+        }
+        (eog, ecg)
     }
 
     pub(crate) fn compile_channel_plan(
@@ -1191,8 +1279,10 @@ impl Document {
         if let Some(ica) = self.edits.ica.as_ref().filter(|s| !s.is_empty()) {
             let base = self.compile_display_base(names);
             let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
-            let ica_plan = ica.compile(&disp_names);
-            return (Some(crate::interp::compose(&ica_plan, &base)), None);
+            if ica.is_active_for(&disp_names) {
+                let ica_plan = ica.compile(&disp_names);
+                return (Some(crate::interp::compose(&ica_plan, &base)), None);
+            }
         }
 
         // The O(N) common-reference fast path is only valid for a bare

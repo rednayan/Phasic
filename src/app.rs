@@ -34,7 +34,7 @@ pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
 pub(crate) use bci_view::{BciData, BciKey, BciTab, BciView};
 pub(crate) use document::Document;
-pub(crate) use erp_view::{ErpData, ErpKey, ErpView};
+pub(crate) use erp_view::{ArStats, CompareMode, ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
 pub(crate) use live::{LiveSession, XdfPick, XdfScan};
 #[cfg(feature = "onnx")]
@@ -408,7 +408,7 @@ impl Default for App {
             show_badchannels: false,
             show_preprocess: false,
             show_asr: false,
-            asr_cutoff_buf: 5.0,
+            asr_cutoff_buf: 20.0,
             asr_calib_len_buf: 30.0,
             asr_calib_start_buf: 0.0,
             asr_calib_auto_buf: true,
@@ -584,10 +584,11 @@ impl App {
         // for the parameterised ones (spectrogram channel, ERP event/window).
         use crate::app::panes::DataNeed;
         let mut want_spectrum:    std::collections::HashMap<DocId, crate::dsp::SpectrumMethod> = std::collections::HashMap::new();
-        let mut want_ica:         std::collections::HashMap<DocId, Option<usize>> = std::collections::HashMap::new();
-        let mut want_spectrogram: std::collections::HashMap<DocId, (usize, crate::app::SpectrogramMethod)> =
+        let mut want_topo_psd:    std::collections::HashSet<DocId> = std::collections::HashSet::new();
+        let mut want_ica:         std::collections::HashMap<DocId, (Option<usize>, crate::ica::IcaMethod)> = std::collections::HashMap::new();
+        let mut want_spectrogram: std::collections::HashMap<DocId, (usize, crate::app::SpectrogramMethod, f64)> =
             std::collections::HashMap::new();
-        let mut want_erp: std::collections::HashMap<DocId, (String, f64, f64, Option<(f64, f64)>, bool)> =
+        let mut want_erp: std::collections::HashMap<DocId, (String, Option<String>, f64, f64, Option<(f64, f64)>, bool)> =
             std::collections::HashMap::new();
         let mut want_bci: std::collections::HashMap<
             DocId,
@@ -605,10 +606,11 @@ impl App {
             if let Some(d) = p.live_band_doc() { want_live_band.insert(d); }
             if let Some((d, m)) = p.live_spectrum_doc() { want_live_spectrum.insert(d, m); }
             match p.data_need() {
-                Some(DataNeed::Spectrum(d, method))  => { want_spectrum.insert(d, method); }
-                Some(DataNeed::Ica(d, n_comp))       => { want_ica.insert(d, n_comp); }
-                Some(DataNeed::Spectrogram(d, ch, m)) => { want_spectrogram.insert(d, (ch, m)); }
-                Some(DataNeed::Erp(d, e, pre, post, bl, ar)) => { want_erp.insert(d, (e, pre, post, bl, ar)); }
+                Some(DataNeed::Spectrum(d, method))     => { want_spectrum.insert(d, method); }
+                Some(DataNeed::TopoPsd(d))              => { want_topo_psd.insert(d); }
+                Some(DataNeed::Ica(d, n_comp, method))  => { want_ica.insert(d, (n_comp, method)); }
+                Some(DataNeed::Spectrogram(d, ch, m, w)) => { want_spectrogram.insert(d, (ch, m, w)); }
+                Some(DataNeed::Erp(d, e, cmp, pre, post, bl, ar)) => { want_erp.insert(d, (e, cmp, pre, post, bl, ar)); }
                 Some(DataNeed::Bci(d, cls, dec, aln, pre, post, nf)) => {
                     want_bci.insert(d, (cls, dec, aln, pre, post, nf));
                 }
@@ -643,6 +645,7 @@ impl App {
             doc.poll_overview(ctx);
             doc.poll_annotations(ctx);
             doc.poll_spectrum(ctx);
+            doc.poll_topo_psd(ctx);
             doc.poll_spectrogram(ctx);
             doc.poll_badchan(ctx);
             doc.poll_erp(ctx);
@@ -651,7 +654,7 @@ impl App {
             // ASR is the working signal (not pane-gated): keep the cleaned buffer in
             // sync every frame, and invalidate on landing / rebuild / toggle-off.
             let mut asr_changed = doc.poll_asr(ctx);
-            asr_changed |= doc.ensure_asr();
+            asr_changed |= doc.ensure_asr(ctx);
             // Live cleaned source is installed lazily (once the worker's first push lands), so
             // the plot keeps moving on raw through the off-thread fit; the install is a source
             // swap and invalidates views like any other.
@@ -661,10 +664,13 @@ impl App {
             if let Some(e) = doc.poll_live_asr(ctx) { asr_errors.push(e); asr_changed = true; }
             if asr_changed { asr_dirty.push(doc.id); }
             if let Some(&method) = want_spectrum.get(&doc.id) {
-                doc.ensure_spectrum(method);
+                doc.ensure_spectrum(ctx, method);
             }
-            if let Some(&(ch, method)) = want_spectrogram.get(&doc.id) {
-                doc.ensure_spectrogram(ch, method);
+            if want_topo_psd.contains(&doc.id) {
+                doc.ensure_topo_psd(ctx);
+            }
+            if let Some(&(ch, method, win_s)) = want_spectrogram.get(&doc.id) {
+                doc.ensure_spectrogram(ctx, ch, method, win_s);
             }
             if want_badchan == Some(doc.id) || pending_bc == Some(doc.id) {
                 doc.ensure_badchan(ctx, self.mains_hz);
@@ -681,11 +687,11 @@ impl App {
                     clear_pending_bc = true;
                 }
             }
-            if let Some((event, pre, post, bl, ar)) = want_erp.get(&doc.id) {
-                doc.ensure_erp(event, *pre, *post, *bl, *ar);
+            if let Some((event, cmp, pre, post, bl, ar)) = want_erp.get(&doc.id) {
+                doc.ensure_erp(ctx, event, cmp.as_deref(), *pre, *post, *bl, *ar);
             }
-            if let Some(&n_comp) = want_ica.get(&doc.id) {
-                doc.ensure_ica(ctx, n_comp);
+            if let Some(&(n_comp, method)) = want_ica.get(&doc.id) {
+                doc.ensure_ica(ctx, n_comp, method, self.mains_hz);
             }
             if let Some((cls, dec, aln, pre, post, nf)) = want_bci.get(&doc.id) {
                 doc.ensure_bci(ctx, cls, *dec, *aln, *pre, *post, *nf);
@@ -2230,7 +2236,14 @@ impl App {
             stages.push(if n_flt == 1 { "1 filter".into() } else { format!("{n_flt} filters") });
         }
         if let Some(ica) = doc.edits.ica.as_ref().filter(|s| !s.is_empty()) {
-            stages.push(format!("ICA ({} rej)", ica.rejected.len()));
+            let active = doc.source.as_ref().is_some_and(|src| {
+                let base = doc.compile_display_base(src.channel_names());
+                let disp: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+                ica.is_active_for(&disp)
+            });
+            if active {
+                stages.push(format!("ICA ({} rej)", ica.rejected.len()));
+            }
         }
         let pipeline_str = if stages.is_empty() {
             "Raw (no active processing)".to_string()

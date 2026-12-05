@@ -190,23 +190,46 @@ impl App {
             .map(|d| d.eeg_mask(&montage_names))
             .unwrap_or_default();
 
-        // ASR + ZapLine snapshot: committed specs + whether a clean buffer is ready / building.
+        // ASR + ZapLine snapshot: committed specs + decoupled active/computing state + reports.
         let asr_spec = self.focused_doc().map(|d| d.edits.asr.unwrap_or_default()).unwrap_or_default();
         let zap_spec = self.focused_doc().map(|d| d.edits.zapline.unwrap_or_default()).unwrap_or_default();
-        let (asr_computing, asr_active, zap_eeg_count, zap_report_summary, zap_alt_mains, zap_is_live) = self
+        let (
+            asr_computing,
+            asr_active,
+            asr_progress_pct,
+            asr_report,
+            asr_good_eeg,
+            asr_bad_excl,
+            zap_computing,
+            zap_eeg_count,
+            zap_report_summary,
+            zap_alt_mains,
+            is_live,
+        ) = self
             .focused_doc()
             .map(|d| {
-                let eeg_n = d.source.as_ref()
-                    .map(|s| d.eeg_channel_indices(s.channel_names()).len())
-                    .unwrap_or(0);
+                let all_eeg = d.source.as_ref()
+                    .map(|s| d.eeg_channel_indices(s.channel_names()))
+                    .unwrap_or_default();
+                let bad_slice: &[usize] = d.edits.interp.as_ref()
+                    .map(|s| s.bad.as_slice()).unwrap_or(&[]);
+                let good_n = all_eeg.iter().filter(|i| !bad_slice.contains(i)).count();
+                let bad_excl = all_eeg.len().saturating_sub(good_n);
                 let summary = d.zapline_report.as_ref().map(|r| {
                     let max_comp = r.removed_components.iter().copied().max().unwrap_or(0);
                     (max_comp, r.n_chunks, r.detected_hz, r.snr_before_db, r.snr_after_db)
                 });
                 let alt = d.zapline_report.as_ref().and_then(|r| r.alt_mains);
-                (d.asr_rx.is_some(), d.asr_source.is_some(), eeg_n, summary, alt, d.is_live())
+                let asr_busy = d.asr_rx.is_some() && d.asr_for.is_some();
+                let asr_act  = d.asr_source.is_some() && d.asr_for.is_some();
+                let zap_busy = d.asr_rx.is_some() && d.zapline_for.is_some();
+                let pct = d.asr_progress.load(std::sync::atomic::Ordering::Relaxed);
+                (
+                    asr_busy, asr_act, pct, d.asr_report.clone(), good_n, bad_excl,
+                    zap_busy, good_n, summary, alt, d.is_live(),
+                )
             })
-            .unwrap_or((false, false, 0, None, None, false));
+            .unwrap_or((false, false, 0, None, 0, 0, false, 0, None, None, false));
 
         // Preprocess snapshot: the source rate + the committed resample/normalize.
         let (pp_source_hz, pp_resample, pp_normalize) = self
@@ -292,10 +315,10 @@ impl App {
                         adaptive:       zap_spec.adaptive,
                         n_remove:       zap_spec.n_remove,
                         eeg_count:      zap_eeg_count,
-                        computing:      asr_computing,
+                        computing:      zap_computing,
                         report_summary: zap_report_summary,
                         alt_mains:      zap_alt_mains,
-                        is_live:        zap_is_live,
+                        is_live,
                     },
                     show_montage,
                     montage: crate::ui::montage::MontageView {
@@ -321,8 +344,13 @@ impl App {
                         calib_start_s: asr_spec.calib_start_s,
                         metric:        asr_spec.metric,
                         duration_s:    duration,
+                        eeg_count:     asr_good_eeg,
+                        bad_excluded:  asr_bad_excl,
+                        is_live,
                         computing:     asr_computing,
+                        progress_pct:  asr_progress_pct,
                         active:        asr_active,
+                        report:        asr_report,
                     },
                     show_preprocess,
                     preprocess: crate::ui::preprocess::PreprocessView {

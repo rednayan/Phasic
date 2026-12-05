@@ -12,7 +12,7 @@ use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use crate::ui::theme::RichTextExt;
-use super::{Band, BciTab, BciView, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{Band, BciTab, BciView, CompareMode, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
 #[cfg(feature = "onnx")]
 use super::InferView;
 use crate::recipe::Recipe;
@@ -151,15 +151,15 @@ impl Pane {
         match self {
             Pane::Spectrum(v) if v.scope == SpectrumScope::WholeRecording =>
                 Some(DataNeed::Spectrum(v.doc, v.method)),
-            // A topomap in an aggregate mode + whole-recording scope reads the same PSD;
-            // band/RMS power needs Welch's power density, never the raw magnitude.
+            // A topomap in an aggregate mode + whole-recording scope reads its own
+            // dedicated Welch PSD cache so it never collides with a Spectrum pane.
             Pane::Topo(v) if v.scope == SpectrumScope::WholeRecording
                 && matches!(v.scalar, ScalarMode::Rms | ScalarMode::Band) =>
-                Some(DataNeed::Spectrum(v.doc, crate::dsp::SpectrumMethod::Welch)),
-            Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel, v.method)),
+                Some(DataNeed::TopoPsd(v.doc)),
+            Pane::Spectrogram(v) => Some(DataNeed::Spectrogram(v.doc, v.channel, v.method, v.win_s)),
             Pane::Erp(v) => v.event.clone().map(|e|
-                DataNeed::Erp(v.doc, e, v.pre_s, v.post_s, v.baseline, v.autoreject)),
-            Pane::Ica(v) => Some(DataNeed::Ica(v.doc, v.n_components)),
+                DataNeed::Erp(v.doc, e, v.compare_event.clone(), v.pre_s, v.post_s, v.baseline, v.autoreject)),
+            Pane::Ica(v) => Some(DataNeed::Ica(v.doc, v.n_components, v.method)),
             Pane::Bci(v) if v.tab == BciTab::Decoder && v.selected_classes.len() >= 2 =>
                 Some(DataNeed::Bci(
                     v.doc, v.selected_classes.clone(), v.decoder, v.align, v.pre_s, v.post_s, v.n_folds,
@@ -197,9 +197,10 @@ impl Pane {
 /// scheduler in `app.rs` and dispatched to the owning document's `ensure_*`.
 pub(crate) enum DataNeed {
     Spectrum(DocId, crate::dsp::SpectrumMethod),
-    Spectrogram(DocId, usize, super::SpectrogramMethod),
-    Erp(DocId, String, f64, f64, Option<(f64, f64)>, bool),
-    Ica(DocId, Option<usize>),
+    TopoPsd(DocId),
+    Spectrogram(DocId, usize, super::SpectrogramMethod, f64),
+    Erp(DocId, String, Option<String>, f64, f64, Option<(f64, f64)>, bool),
+    Ica(DocId, Option<usize>, crate::ica::IcaMethod),
     Bci(DocId, Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
 }
 
@@ -408,7 +409,10 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
 /// scalp map with contours + electrode selection.  Returns whether the map body
 /// was clicked (so the tile focuses).
 fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Option<&AnalysisInput>) -> bool {
-    // ── Control bar: scalar mode, band/scope, and 2D/3D segmented switch ──────
+    let eeg_mask = doc.display_eeg_mask();
+    let has_eeg = eeg_mask.iter().any(|&e| e);
+
+    // ── Control bar: scalar mode, band/scale/scope, labels, and 2D/3D switch ──
     theme::pane_bar_wrapped(ui, |ui| {
         ui.label(egui::RichText::new("Show").small().color(theme::text_muted()));
         egui::ComboBox::from_id_salt(ui.id().with("topo_mode"))
@@ -426,6 +430,14 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
                         ui.selectable_value(&mut view.band, b, b.label());
                     }
                 });
+            egui::ComboBox::from_id_salt(ui.id().with("topo_bscale"))
+                .selected_text(view.band_scale.label())
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for sc in super::topo_view::BandScale::ALL {
+                        ui.selectable_value(&mut view.band_scale, sc, sc.label());
+                    }
+                });
         }
         // Scope (whole recording vs current window) — only meaningful for the
         // aggregate modes; an instantaneous voltage is always a cursor snapshot.
@@ -438,14 +450,26 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
                     ui.selectable_value(&mut view.scope, SpectrumScope::CurrentView,
                         SpectrumScope::CurrentView.label());
                 });
-        } else if let Some(inp) = input {
-            theme::bar_divider(ui);
-            let hint = if doc.is_live() {
-                format!("t = {:.2} s · live", inp.time)
-            } else {
-                format!("t = {:.2} s · hover plot to scrub", inp.time)
-            };
-            ui.label(egui::RichText::new(hint).small().color(theme::text_faint()));
+        } else {
+            ui.checkbox(&mut view.ac_detrend, "Detrend")
+                .on_hover_text("Subtract each channel's window mean to remove raw DC offsets (e.g. unfiltered BioSemi BDF)");
+            if let Some(inp) = input {
+                theme::bar_divider(ui);
+                let hint = if doc.is_live() {
+                    format!("t = {:.2} s · live", inp.time)
+                } else {
+                    format!("t = {:.2} s · hover plot to scrub", inp.time)
+                };
+                ui.label(egui::RichText::new(hint).small().color(theme::text_faint()));
+            }
+        }
+        theme::bar_divider(ui);
+        let mut lbl_on = view.show_labels.unwrap_or(true);
+        if ui.checkbox(&mut lbl_on, "Labels")
+            .on_hover_text("Show/hide electrode names on the map (hovered & selected electrodes are always labelled)")
+            .changed()
+        {
+            view.show_labels = Some(lbl_on);
         }
         theme::bar_divider(ui);
         let cur_dim = if view.dim == Dim::D2 { 0 } else { 1 };
@@ -473,49 +497,54 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
     };
     let label_of = |name: &str| crate::topo::canonical(name).unwrap_or(name).to_string();
 
-    // A **live** band-power map reads the recent-window PSDs kept on the document
-    // (`update_live_psd`), not the frozen whole-recording aggregate nor the min/max-enveloped
-    // current-view cache — so it tracks the stream in real time regardless of the scope toggle.
+    let band_val = |psd: &Psd, band: Band, scale: super::topo_view::BandScale| -> f32 {
+        let (lo, hi) = band.range();
+        let p = psd.band_power(lo, hi).max(0.0);
+        match scale {
+            super::topo_view::BandScale::AmplitudeUv => p.sqrt() as f32,
+            super::topo_view::BandScale::PowerDb     => (10.0 * p.max(1e-12).log10()) as f32,
+            super::topo_view::BandScale::RelativePct => {
+                let tot = psd.band_power(1.0, 45.0).max(1e-12);
+                ((100.0 * p / tot).clamp(0.0, 100.0)) as f32
+            }
+        }
+    };
+
     let live_band = doc.is_live() && view.scalar == ScalarMode::Band;
-    // Aggregate modes over the whole recording read the cached PSD (stable, and
-    // consistent with the spectrum pane); everything else reads the current window.
     let whole = matches!(view.scalar, ScalarMode::Rms | ScalarMode::Band)
         && view.scope == SpectrumScope::WholeRecording;
 
-    // One placed electrode per positioned channel, carrying the chosen scalar.
+    // One placed electrode per positioned scalp-EEG channel, carrying the chosen scalar.
     let (placed, unplaced): (Vec<(usize, crate::topo::Electrode, f32, String)>, usize) = if live_band {
         if doc.live_psd.is_empty() {
             ui::loading::Busy::new("Measuring live band power").centered(ui, rect);
             return resp.clicked();
         }
         let names = doc.source.as_ref().map(|s| s.channel_names().to_vec()).unwrap_or_default();
-        let (lo, hi) = view.band.range();
+        let src_eeg = doc.eeg_mask(&names);
+        let src_has_eeg = src_eeg.iter().any(|&e| e);
         let mut placed = Vec::new();
         let mut unplaced = 0usize;
         for (i, psd) in doc.live_psd.iter().enumerate() {
+            if src_has_eeg && !src_eeg.get(i).copied().unwrap_or(false) { continue; }
             let Some(name) = names.get(i) else { continue };
             let Some(e) = resolve(name) else { unplaced += 1; continue };
-            // Amplitude (µV), matching the whole-recording map: sqrt of the band's power.
-            let value = psd.band_power(lo, hi).max(0.0).sqrt() as f32;
+            let value = band_val(psd, view.band, view.band_scale);
             placed.push((i, e, value, label_of(name)));
         }
         (placed, unplaced)
     } else if whole {
-        let Some(spec) = doc.spectrum.value.as_ref() else {
+        let Some(spec) = doc.topo_psd.value.as_ref() else {
             ui::loading::Busy::new("Computing whole-recording map").centered(ui, rect);
             return resp.clicked();
         };
         let mut placed = Vec::new();
         let mut unplaced = 0usize;
         for (i, (name, psd)) in spec.channels.iter().enumerate() {
+            if has_eeg && !eeg_mask.get(i).copied().unwrap_or(false) { continue; }
             let Some(e) = resolve(name) else { unplaced += 1; continue };
-            // Amplitude (µV) so it shares the current-window scale: sqrt of the
-            // integrated power (whole band for RMS via Parseval, else the band).
             let value = match view.scalar {
-                ScalarMode::Band => {
-                    let (lo, hi) = view.band.range();
-                    psd.band_power(lo, hi).max(0.0).sqrt() as f32
-                }
+                ScalarMode::Band => band_val(psd, view.band, view.band_scale),
                 _ => psd.band_power(0.0, f64::INFINITY).max(0.0).sqrt() as f32,
             };
             placed.push((i, e, value, label_of(name)));
@@ -527,8 +556,6 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             return resp.clicked();
         };
         let cache = &input.cache;
-        // Band power needs true samples; a min/max-enveloped (zoomed-out) cache
-        // can't give them, so ask the user to zoom in rather than show a wrong map.
         if view.scalar == ScalarMode::Band && enveloped(cache) {
             note(ui, rect, "Zoom in on the plot to compute band power");
             return resp.clicked();
@@ -536,29 +563,79 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
         let mut placed = Vec::new();
         let mut unplaced = 0usize;
         for (i, name) in cache.channel_names.iter().enumerate() {
+            if has_eeg && eeg_mask.len() == cache.channel_names.len() && !eeg_mask[i] { continue; }
             let Some(e) = resolve(name) else { unplaced += 1; continue };
             let value = match view.scalar {
-                ScalarMode::Instant => cache.value_at(i, input.time).unwrap_or(0.0) as f32,
-                ScalarMode::Rms     => rms(cache.trace(i).unwrap_or(&[])),
-                ScalarMode::Band    => band_power(cache.trace(i).unwrap_or(&[]), cache.sfreq, view.band),
+                ScalarMode::Instant => {
+                    let v = cache.value_at(i, input.time).unwrap_or(0.0);
+                    if view.ac_detrend {
+                        let tr = cache.trace(i).unwrap_or(&[]);
+                        let mean = if tr.is_empty() {
+                            0.0
+                        } else {
+                            tr.iter().map(|&x| x as f64).sum::<f64>() / tr.len() as f64
+                        };
+                        (v - mean) as f32
+                    } else {
+                        v as f32
+                    }
+                }
+                ScalarMode::Rms  => rms(cache.trace(i).unwrap_or(&[])),
+                ScalarMode::Band => {
+                    let tr = cache.trace(i).unwrap_or(&[]);
+                    let nperseg = dsp::default_nperseg_for_fs(tr.len(), cache.sfreq as f64, 4.0);
+                    if nperseg == 0 {
+                        0.0
+                    } else {
+                        let psd = dsp::welch(&crate::data::stats::to_f64(tr), cache.sfreq as f64, nperseg, nperseg / 2);
+                        band_val(&psd, view.band, view.band_scale)
+                    }
+                }
             };
             placed.push((i, e, value, label_of(name)));
         }
         (placed, unplaced)
     };
 
+    // Auto-hide dense-cap labels (> 32 electrodes) until the user toggles Labels.
+    if view.show_labels.is_none() && !placed.is_empty() {
+        view.show_labels = Some(placed.len() <= 32);
+    }
+    let show_labels = view.show_labels.unwrap_or(true);
+
     let signed = view.scalar.signed();
-    let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
+    let free_min = view.scalar == ScalarMode::Band && view.band_scale == super::topo_view::BandScale::PowerDb;
+    let csd = doc.is_csd_active();
+    let unit = match view.scalar {
+        ScalarMode::Band => match view.band_scale {
+            super::topo_view::BandScale::AmplitudeUv => if csd { "µV/m²" } else { "µV" },
+            super::topo_view::BandScale::PowerDb     => if csd { "dB (µV/m²)²" } else { "dB µV²" },
+            super::topo_view::BandScale::RelativePct => "%",
+        },
+        _ => if csd { "µV/m²" } else { "µV" },
+    };
+
+    // High-DC advisory banner in Instant mode when unfiltered BioSemi offsets dwarf AC.
+    let high_dc = view.scalar == ScalarMode::Instant && !view.ac_detrend && !placed.is_empty() && {
+        let mut mags: Vec<f32> = placed.iter().map(|(_, _, v, _)| v.abs()).collect();
+        let mid = mags.len() / 2;
+        let (_, &mut med, _) = mags.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        med > 1000.0
+    };
+
     let hit = match view.dim {
         Dim::D2 => {
             let markers: Vec<ui::topomap::Marker> = placed.iter()
                 .map(|(ch, e, v, l)| ui::topomap::Marker { ch: *ch, pos: e.pos2, value: *v, label: l.clone() })
                 .collect();
+            let hover_pos = resp.hover_pos();
             let click_pos = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
-            ui::topomap::draw(ui, &markers, unplaced, signed, view.selected, click_pos, unit)
+            ui::topomap::draw(
+                ui, &markers, unplaced, signed, free_min, show_labels,
+                view.selected, hover_pos, click_pos, unit,
+            )
         }
         Dim::D3 => {
-            // Auto-rotate: advance the azimuth and keep repainting.
             if view.spin {
                 view.cam.az += 0.012;
                 ui.ctx().request_repaint();
@@ -566,9 +643,21 @@ fn render_topo(ui: &mut egui::Ui, view: &mut TopoView, doc: &Document, input: Op
             let markers: Vec<ui::topo3d::Marker3> = placed.iter()
                 .map(|(ch, e, v, l)| ui::topo3d::Marker3 { ch: *ch, pos3: e.pos3, value: *v, label: l.clone() })
                 .collect();
-            ui::topo3d::show(ui, rect, &resp, &markers, signed, view.selected, &mut view.cam, unit)
+            ui::topo3d::show(
+                ui, rect, &resp, &markers, signed, free_min, show_labels,
+                view.selected, &mut view.cam, unit,
+            )
         }
     };
+    if high_dc {
+        ui.painter_at(rect).text(
+            egui::pos2(rect.center().x, rect.top() + 10.0),
+            egui::Align2::CENTER_TOP,
+            "High DC offset (> 1 mV) · enable Detrend or apply a High-Pass filter",
+            egui::FontId::proportional(theme::text::SMALL),
+            theme::warn(),
+        );
+    }
     // Click an electrode to select it (readout); click empty space clears it.
     if resp.clicked() {
         view.selected = hit;
@@ -611,6 +700,10 @@ fn render_spectrum(
     // ── Control bar (framed strip, responsive 1-row wide / 2-row split so
     //    nothing ever clips or overflows the pane boundary) ──────────────────
     let names = doc.display_channel_names();
+    let eeg_mask = doc.display_eeg_mask();
+    let has_eeg = eeg_mask.iter().any(|&e| e);
+    let has_non_eeg = eeg_mask.iter().any(|&e| !e);
+    let mixed_modalities = has_eeg && has_non_eeg;
     view.selected_channels.retain(|&i| i < names.len());
     theme::pane_bar(ui, |ui| {
         let wide = ui.available_width() >= 960.0;
@@ -640,12 +733,22 @@ fn render_spectrum(
             theme::bar_divider(ui);
             ui.label(egui::RichText::new("Channels").small().color(theme::text_muted()));
             let cur_ch = match view.selected_channels.as_slice() {
+                [] if mixed_modalities && view.eeg_only => "EEG".to_string(),
                 [] => "All".to_string(),
                 [i] => names.get(*i).cloned().unwrap_or_else(|| "1 ch".into()),
                 many => format!("{} ch", many.len()),
             };
             ui.menu_button(format!("{cur_ch}  {}", icon::CARET_DOWN), |ui| {
-                if ui.selectable_label(view.selected_channels.is_empty(), "All").clicked() {
+                if mixed_modalities {
+                    if ui.selectable_label(view.selected_channels.is_empty() && view.eeg_only, "EEG only").clicked() {
+                        view.selected_channels.clear();
+                        view.eeg_only = true;
+                    }
+                    if ui.selectable_label(view.selected_channels.is_empty() && !view.eeg_only, "All channels").clicked() {
+                        view.selected_channels.clear();
+                        view.eeg_only = false;
+                    }
+                } else if ui.selectable_label(view.selected_channels.is_empty(), "All").clicked() {
                     view.selected_channels.clear();
                 }
                 ui.separator();
@@ -681,6 +784,11 @@ fn render_spectrum(
                 view.log_y = i == 0;
             }
             theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Freq").small().color(theme::text_muted()));
+            if let Some(i) = theme::segmented(ui, &["Lin", "Log"], if view.log_x { 1 } else { 0 }) {
+                view.log_x = i == 1;
+            }
+            theme::bar_divider(ui);
             ui.checkbox(&mut view.show_bands, "Bands");
             ui.checkbox(&mut view.show_specparam, "1/f Fit")
                 .on_hover_text("FOOOF / specparam: separate 1/f aperiodic background from oscillatory peaks");
@@ -713,7 +821,7 @@ fn render_spectrum(
     match view.scope {
         // ── Whole recording: the cached, background-built PSD ─────────────────
         SpectrumScope::WholeRecording => {
-            let Some(spec) = doc.spectrum.value.as_ref() else {
+            let Some(spec) = doc.spectrum.value.as_ref().filter(|s| s.method == view.method) else {
                 return ui::loading::Busy::new("Computing whole-recording spectrum").centered_focus(ui, rect);
             };
             if spec.channels.is_empty() {
@@ -724,7 +832,7 @@ fn render_spectrum(
                     ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
+            finish_spectrum(ui, view, rect, &curves, &eeg_mask, nav, doc.is_csd_active())
         }
         // ── Current view: PSD of just the visible window (needs true samples) ──
         SpectrumScope::CurrentView => {
@@ -737,7 +845,7 @@ fn render_spectrum(
             }
             let fs = cache.sfreq as f64;
             let raw = view.method == dsp::SpectrumMethod::Raw;
-            let nperseg = dsp::default_nperseg(cache.n_points());
+            let nperseg = dsp::default_nperseg_for_fs(cache.n_points(), fs, 4.0);
             // Welch needs a valid segment; raw just FFTs the whole window (≥ 8 samples).
             if if raw { cache.n_points() < 8 } else { nperseg == 0 } {
                 return note_focus(ui, rect, "Window too short for a spectrum — zoom in a little");
@@ -773,7 +881,7 @@ fn render_spectrum(
                     ch: *src, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
+            finish_spectrum(ui, view, rect, &curves, &eeg_mask, nav, doc.is_csd_active())
         }
         // ── Live rolling: the recent-window spectrum refreshed on the document ──
         SpectrumScope::LiveRolling => {
@@ -788,7 +896,7 @@ fn render_spectrum(
                     ch: i, label: name, color: ui::spectrum::curve_color(i), psd,
                 })
                 .collect();
-            finish_spectrum(ui, view, rect, &curves, nav, doc.is_csd_active())
+            finish_spectrum(ui, view, rect, &curves, &eeg_mask, nav, doc.is_csd_active())
         }
     }
 }
@@ -798,12 +906,13 @@ fn render_spectrum(
 /// interacted with (so the tile focuses) — `egui_plot` owns the mouse
 /// zoom/pan/legend/hover gestures itself.
 fn finish_spectrum(
-    ui:     &mut egui::Ui,
-    view:   &mut SpectrumView,
-    _rect:  egui::Rect,
-    curves: &[ui::spectrum::Curve],
-    nav:    Option<ui::plotnav::Nav>,
-    csd:    bool,
+    ui:       &mut egui::Ui,
+    view:     &mut SpectrumView,
+    _rect:    egui::Rect,
+    curves:   &[ui::spectrum::Curve],
+    eeg_mask: &[bool],
+    nav:      Option<ui::plotnav::Nav>,
+    csd:      bool,
 ) -> bool {
     let bands: Vec<ui::spectrum::BandSpan> = if view.show_bands {
         Band::ALL.iter().enumerate().map(|(i, b)| {
@@ -815,6 +924,14 @@ fn finish_spectrum(
     };
 
     view.selected_channels.retain(|&i| i < curves.len());
+    let has_eeg = eeg_mask.len() == curves.len() && eeg_mask.iter().any(|&e| e);
+    let has_non_eeg = eeg_mask.len() == curves.len() && eeg_mask.iter().any(|&e| !e);
+    let eeg_scope_active = has_eeg && has_non_eeg && view.eeg_only && view.selected_channels.is_empty();
+    let effective_selected: Vec<usize> = if eeg_scope_active {
+        eeg_mask.iter().enumerate().filter_map(|(i, &e)| e.then_some(i)).collect()
+    } else {
+        view.selected_channels.clone()
+    };
 
     // ── Optional FOOOF / specparam 1/f parameterization card + overlay ───────
     let sp_result: Option<dsp::SpecParamResult> = if view.show_specparam {
@@ -830,7 +947,7 @@ fn finish_spectrum(
             (view.ap_mode as u8).hash(&mut h);
             view.fit_channel.hash(&mut h);
             if view.fit_channel.is_none() {
-                view.selected_channels.hash(&mut h);
+                effective_selected.hash(&mut h);
             }
             view.fmax.to_bits().hash(&mut h);
             (view.method as u8).hash(&mut h);
@@ -842,10 +959,10 @@ fn finish_spectrum(
                     Psd { freqs: c.psd.freqs.clone(), psd: c.psd.psd.clone() }
                 }),
                 None => {
-                    let refs: Vec<&Psd> = if view.selected_channels.is_empty() {
+                    let refs: Vec<&Psd> = if effective_selected.is_empty() {
                         curves.iter().map(|c| c.psd).collect()
                     } else {
-                        view.selected_channels.iter().filter_map(|&i| curves.get(i).map(|c| c.psd)).collect()
+                        effective_selected.iter().filter_map(|&i| curves.get(i).map(|c| c.psd)).collect()
                     };
                     let mean = if refs.len() == 1 {
                         Some(Psd { freqs: refs[0].freqs.clone(), psd: refs[0].psd.clone() })
@@ -878,10 +995,14 @@ fn finish_spectrum(
             let card_sz = theme::text::SMALL;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
-                let auto_lbl = match view.selected_channels.as_slice() {
-                    []  => "Mean (all)".to_string(),
-                    [i] => curves.get(*i).map(|c| c.label.to_string()).unwrap_or_else(|| "Selected".into()),
-                    sel => format!("Selected ({} ch)", sel.len()),
+                let auto_lbl = if eeg_scope_active {
+                    format!("Mean (EEG · {})", effective_selected.len())
+                } else {
+                    match view.selected_channels.as_slice() {
+                        []  => "Mean (all)".to_string(),
+                        [i] => curves.get(*i).map(|c| c.label.to_string()).unwrap_or_else(|| "Selected".into()),
+                        sel => format!("Selected ({} ch)", sel.len()),
+                    }
                 };
                 let target_lbl = match view.fit_channel.and_then(|i| curves.get(i)) {
                     Some(c) => c.label.to_string(),
@@ -938,6 +1059,9 @@ fn finish_spectrum(
                     ui.label(egui::RichText::new("·").size(card_sz).color(theme::text_faint()));
                     stat(ui, "R²", format!("{:.3}", sp.r_squared),
                         "Model goodness of fit (1.000 = exact fit)");
+                    ui.label(egui::RichText::new("·").size(card_sz).color(theme::text_faint()));
+                    stat(ui, "MAE", format!("{:.3}", sp.mae),
+                        "Mean absolute error in log10 power units");
 
                     // Inline mini-key for the two fitted curves.
                     theme::bar_divider(ui);
@@ -980,8 +1104,8 @@ fn finish_spectrum(
                             let pw = format!("+{:.1} dB", pk.pw_db());
                             theme::chip_kv(ui, &cf, theme::warn(), &pw, theme::text_muted())
                                 .on_hover_text(format!(
-                                    "Oscillatory peak\nCenter: {:.2} Hz\nPower above 1/f: +{:.2} dB\nBandwidth (FWHM): {:.2} Hz",
-                                    pk.cf_hz, pk.pw_db(), pk.bw_hz
+                                    "Oscillatory peak\nCenter: {:.2} Hz\nPower above 1/f: +{:.2} dB\nBandwidth (2σ): {:.2} Hz (FWHM: {:.2} Hz)",
+                                    pk.cf_hz, pk.pw_db(), pk.bw_hz, pk.bw_hz * 1.17741
                                 ));
                         }
                     }
@@ -994,12 +1118,17 @@ fn finish_spectrum(
     };
 
     let result = ui::spectrum::draw(
-        ui, curves, &bands, view.method, view.log_y, view.fmax, nav, csd,
-        &view.selected_channels, view.show_legend, sp_result.as_ref(),
+        ui, curves, &bands, view.method, view.log_y, view.log_x, view.fmax, nav, csd,
+        &effective_selected, view.show_legend, sp_result.as_ref(),
     );
     if let Some(action) = result.clicked {
         match action {
-            None => view.selected_channels.clear(),
+            None => {
+                view.selected_channels.clear();
+                if eeg_scope_active {
+                    view.eeg_only = false;
+                }
+            }
             Some(i) => {
                 if let Some(pos) = view.selected_channels.iter().position(|&x| x == i) {
                     view.selected_channels.remove(pos);
@@ -1025,6 +1154,9 @@ fn finish_spectrum(
 /// and draw it interactively.  Returns whether the body was interacted with.
 fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Document) -> bool {
     let names = doc.display_channel_names();
+    if !names.is_empty() && view.channel >= names.len() {
+        view.channel = 0;
+    }
 
     // ── Control bar ───────────────────────────────────────────────────────────
     theme::pane_bar_wrapped(ui, |ui| {
@@ -1046,6 +1178,17 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
                 ui.selectable_value(&mut view.method, SpectrogramMethod::Superlet,   SpectrogramMethod::Superlet.label());
                 ui.selectable_value(&mut view.method, SpectrogramMethod::Welch,      SpectrogramMethod::Welch.label());
             });
+        if view.method != super::SpectrogramMethod::Superlet {
+            ui.label(egui::RichText::new("Win").small().color(theme::text_muted()));
+            egui::ComboBox::from_id_salt(ui.id().with("spectro_win"))
+                .selected_text(format!("{:.0} s", view.win_s))
+                .width(58.0)
+                .show_ui(ui, |ui| {
+                    for w in SpectrogramView::WIN_CHOICES {
+                        ui.selectable_value(&mut view.win_s, w, format!("{w:.0} s"));
+                    }
+                });
+        }
         theme::bar_divider(ui);
         ui.label(egui::RichText::new("Power").small().color(theme::text_muted()));
         if let Some(i) = theme::segmented(ui, &["dB", "Linear"], if view.log { 0 } else { 1 }) {
@@ -1065,11 +1208,12 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
     let nav = view.pending_nav.take();
     let rect = ui.available_rect_before_wrap();
 
-    // Data must exist and match the selected channel + method (a switch triggers
-    // a background rebuild; show progress until it lands).
-    let Some(data) = doc.spectrogram.value.as_ref()
-        .filter(|d| d.channel == view.channel && d.method == view.method)
-    else {
+    // Data must exist and match the selected channel + method + window.
+    let Some(data) = doc.spectrogram.value.as_ref().filter(|d| {
+        d.channel == view.channel
+            && d.method == view.method
+            && (d.method == super::SpectrogramMethod::Superlet || (d.win_s - view.win_s.min(d.duration_s)).abs() < 0.05)
+    }) else {
         return ui::loading::Busy::new("Computing spectrogram").centered_focus(ui, rect);
     };
     if data.n_time == 0 || data.n_freq == 0 {
@@ -1084,20 +1228,25 @@ fn render_spectrogram(ui: &mut egui::Ui, view: &mut SpectrogramView, doc: &Docum
         view.fmax.to_bits(),
     );
     if view.tex_for != Some(sig) {
-        let (img, vmin, vmax) = ui::spectrogram::build_image(
+        let (img, vmin, vmax, f_lo, f_hi) = ui::spectrogram::build_image(
             &data.power, data.n_time, data.n_freq, &data.freqs, view.fmax, view.log);
         view.texture = Some(ui.ctx().load_texture(
             "spectrogram", img, egui::TextureOptions::LINEAR));
         view.tex_for = Some(sig);
         view.tex_range = (vmin, vmax);
+        view.tex_freq_range = (f_lo, f_hi);
     }
 
     let Some(tex) = view.texture.as_ref() else {
         return note_focus(ui, rect, "Preparing spectrogram…");
     };
     let (vmin, vmax) = view.tex_range;
+    let (f_lo, f_hi) = view.tex_freq_range;
+    let is_superlet = data.method == super::SpectrogramMethod::Superlet;
     let resp = ui::spectrogram::draw(
-        ui, tex, data.duration_s, view.fmax, vmin, vmax, view.log, nav, doc.is_csd_active());
+        ui, tex, &data.power, data.n_time, data.n_freq, &data.freqs,
+        data.duration_s, f_lo, f_hi, vmin, vmax, view.log, nav, doc.is_csd_active(), is_superlet,
+    );
     // Floating zoom/pan/fit overlay (time axis).
     let nav_used = analysis_nav_overlay(
         ui, rect, ui.id().with("spectronav"), &mut view.pending_nav, true);
@@ -1126,17 +1275,41 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     if view.event.is_none() {
         view.event = labels.first().map(|(l, _)| l.clone());
     }
+    // Keep comparison event valid and distinct from the primary event.
+    if let Some(ref cmp) = view.compare_event {
+        let valid = labels.iter().any(|(l, _)| l == cmp) && view.event.as_deref() != Some(cmp.as_str());
+        if !valid {
+            view.compare_event = None;
+        }
+    }
+
     let names = doc.display_channel_names();
-    view.selected_channels.retain(|&i| i < names.len());
+    let eeg_mask = doc.display_eeg_mask();
+    let has_eeg = eeg_mask.iter().any(|&e| e);
+    let has_non_eeg = eeg_mask.iter().any(|&e| !e);
+    let mixed_modalities = has_eeg && has_non_eeg;
+    let eeg_only_snap = view.eeg_only;
+    let active_ch_snap = |i: usize| -> bool {
+        !(mixed_modalities && eeg_only_snap) || eeg_mask.get(i).copied().unwrap_or(true)
+    };
+    view.selected_channels.retain(|&i| i < names.len() && active_ch_snap(i));
 
-    // Ready ERP data matching the selected event + autoreject mode (looked up
-    // up front so the epoch summary pill sits cleanly inside the control bar
-    // instead of floating over the Y-axis ticks).
+    // Ready ERP data matching ALL active parameters (prevents stale data while
+    // dragging window/baseline or switching comparison event).
     let selected = view.event.clone().unwrap_or_default();
-    let ready_data = doc.erp.value.as_ref()
-        .filter(|d| d.event == selected && d.autoreject == view.autoreject);
+    let ready_data = doc.erp.value.as_ref().filter(|d| {
+        d.event == selected
+            && d.compare_event == view.compare_event
+            && (d.pre_s - view.pre_s).abs() < 1e-6
+            && (d.post_s - view.post_s).abs() < 1e-6
+            && d.baseline == view.baseline
+            && d.autoreject == view.autoreject
+    });
 
-    // ── Control bar (event / channels / options + epoch window, baseline & stats)
+    let is_bipolar = doc.edits.montage.as_ref().is_some_and(|m| m.replaces_channels());
+
+    // ── Control bar (Row 1: event / compare / channels / autoreject / epochs;
+    //    Row 2: epoch window / baseline / display options)
     theme::pane_bar(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
@@ -1144,14 +1317,52 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
             let cur = view.event.clone().unwrap_or_else(|| "—".into());
             egui::ComboBox::from_id_salt(ui.id().with("erp_event"))
                 .selected_text(cur)
+                .width(92.0)
                 .show_ui(ui, |ui| {
                     for (l, c) in &labels {
                         let sel = view.event.as_deref() == Some(l.as_str());
                         if ui.selectable_label(sel, format!("{l}  ({c})")).clicked() {
                             view.event = Some(l.clone());
+                            if view.compare_event.as_deref() == Some(l.as_str()) {
+                                view.compare_event = None;
+                            }
                         }
                     }
                 });
+
+            if labels.len() >= 2 {
+                ui.label(egui::RichText::new("vs").small().color(theme::text_faint()));
+                let cur_cmp = view.compare_event.clone().unwrap_or_else(|| "None".into());
+                egui::ComboBox::from_id_salt(ui.id().with("erp_compare"))
+                    .selected_text(cur_cmp)
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(view.compare_event.is_none(), "None").clicked() {
+                            view.compare_event = None;
+                        }
+                        for (l, c) in &labels {
+                            if view.event.as_deref() == Some(l.as_str()) { continue; }
+                            let sel = view.compare_event.as_deref() == Some(l.as_str());
+                            if ui.selectable_label(sel, format!("{l}  ({c})")).clicked() {
+                                view.compare_event = Some(l.clone());
+                            }
+                        }
+                    });
+                if view.compare_event.is_some() {
+                    let cur_mode = if view.compare_mode == CompareMode::Overlay { 0 } else { 1 };
+                    if let Some(m) = theme::segmented_tips(
+                        ui,
+                        &[
+                            ("Overlay", "Plot Condition A (solid) and Condition B (dashed) together"),
+                            ("A − B",   "Plot difference wave (A − B) with combined ±SEM = √(SEM_A² + SEM_B²)"),
+                        ],
+                        cur_mode,
+                    ) {
+                        view.compare_mode = if m == 0 { CompareMode::Overlay } else { CompareMode::Difference };
+                    }
+                }
+            }
+
             theme::bar_divider(ui);
             ui.label(egui::RichText::new("Channels").small().color(theme::text_muted()));
             let cur_ch = match view.selected_channels.as_slice() {
@@ -1166,6 +1377,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for (i, n) in names.iter().enumerate() {
+                        if !active_ch_snap(i) { continue; }
                         let mut on = view.selected_channels.contains(&i);
                         if ui.checkbox(&mut on, n).changed() {
                             if on {
@@ -1180,15 +1392,85 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
                     }
                 });
             });
+            if mixed_modalities {
+                if theme::chip_toggle(ui, "EEG", view.eeg_only, None)
+                    .on_hover_text("Scope ERP butterfly, GFP, and topomap to scalp EEG channels (excluding EOG/ECG/EAR/EMG)")
+                    .clicked()
+                {
+                    view.eeg_only = !view.eeg_only;
+                }
+            }
+
             theme::bar_divider(ui);
             ui.checkbox(&mut view.autoreject, "Autoreject")
-                .on_hover_text("Cross-validated epoch rejection & local Perrin spherical-spline sensor repair (Jas et al. 2017)");
-            ui.checkbox(&mut view.show_gfp, "GFP")
-                .on_hover_text("Global Field Power: spatial spread across channels");
-            ui.checkbox(&mut view.show_sem, "±SEM")
-                .on_hover_text("Shade ±1 Standard Error of the Mean around selected channels (up to 6 channels)");
-            ui.checkbox(&mut view.show_legend, "Legend")
-                .on_hover_text("Show/hide scrollable channel legend beside the plot");
+                .on_hover_text("Cross-validated EEG epoch rejection & local Perrin spherical-spline sensor repair (Jas et al. 2017)");
+
+            if let Some(data) = ready_data {
+                theme::bar_divider(ui);
+                let mut detail = vec![format!("{}: {} averaged", data.event, data.erp.n_epochs)];
+                let mut val_parts = vec![format!("{}", data.erp.n_epochs)];
+                if data.n_repaired > 0 {
+                    val_parts.push(format!("{} rep", data.n_repaired));
+                    detail.push(format!("  {} locally repaired by Autoreject", data.n_repaired));
+                }
+                if data.n_ar_dropped > 0 {
+                    val_parts.push(format!("{} rej", data.n_ar_dropped));
+                    detail.push(format!("  {} rejected by Autoreject", data.n_ar_dropped));
+                }
+                if data.n_dropped > 0 {
+                    val_parts.push(format!("{} OOB", data.n_dropped));
+                    detail.push(format!("  {} out-of-bounds", data.n_dropped));
+                }
+                if let Some(ref st) = data.ar_stats {
+                    if st.skipped_too_few {
+                        detail.push("  Autoreject skipped (< 4 epochs)".into());
+                    } else {
+                        let tau_str = st.median_tau_uv
+                            .map(|t| format!(" · median τ = {t:.0} µV"))
+                            .unwrap_or_default();
+                        detail.push(format!(
+                            "  Autoreject: ρ* = {} ch/ep · κ* = {:.0}%{tau_str} · {} ch·ep repaired",
+                            st.rho, st.kappa * 100.0, st.repaired_channels,
+                        ));
+                    }
+                }
+                if let (Some(cmp_ev), Some(erp_b)) = (data.compare_event.as_deref(), data.erp_b.as_ref()) {
+                    val_parts.push(format!("vs {}", erp_b.n_epochs));
+                    detail.push(format!("{cmp_ev}: {} averaged ({} rep · {} rej · {} OOB)",
+                        erp_b.n_epochs, data.n_repaired_b, data.n_ar_dropped_b, data.n_dropped_b));
+                    if let Some(ref st) = data.ar_stats_b {
+                        if st.skipped_too_few {
+                            detail.push("  Autoreject skipped (< 4 epochs)".into());
+                        } else {
+                            let tau_str = st.median_tau_uv
+                                .map(|t| format!(" · median τ = {t:.0} µV"))
+                                .unwrap_or_default();
+                            detail.push(format!(
+                                "  Autoreject: ρ* = {} ch/ep · κ* = {:.0}%{tau_str} · {} ch·ep repaired",
+                                st.rho, st.kappa * 100.0, st.repaired_channels,
+                            ));
+                        }
+                    }
+                }
+                theme::chip_kv(
+                    ui,
+                    "Epochs",
+                    theme::text_muted(),
+                    &val_parts.join(" · "),
+                    theme::text_primary(),
+                )
+                .on_hover_text(detail.join("\n"));
+
+                if data.ar_stats.as_ref().is_some_and(|s| s.skipped_too_few)
+                    || data.ar_stats_b.as_ref().is_some_and(|s| s.skipped_too_few)
+                {
+                    ui.label(
+                        egui::RichText::new("AR needs ≥4 epochs")
+                            .small()
+                            .color(theme::warn()),
+                    );
+                }
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -1210,7 +1492,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
             theme::bar_divider(ui);
             let mut bl_on = view.baseline.is_some();
             if ui.checkbox(&mut bl_on, "Baseline")
-                .on_hover_text("Subtract each epoch's mean over this baseline span before averaging")
+                .on_hover_text("Subtract each epoch's mean over this baseline span before Autoreject and averaging")
                 .changed()
             {
                 if bl_on {
@@ -1239,39 +1521,28 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
                 view.last_baseline = (lo, hi);
             }
 
-            if let Some(data) = ready_data {
-                theme::bar_divider(ui);
-                let mut detail = vec![format!("{} averaged", data.erp.n_epochs)];
-                let mut val_parts = vec![format!("{}", data.erp.n_epochs)];
-                if data.n_repaired > 0 {
-                    val_parts.push(format!("{} rep", data.n_repaired));
-                    detail.push(format!("{} locally repaired by Autoreject", data.n_repaired));
-                }
-                if data.n_ar_dropped > 0 {
-                    val_parts.push(format!("{} rej", data.n_ar_dropped));
-                    detail.push(format!("{} rejected by Autoreject", data.n_ar_dropped));
-                }
-                if data.n_dropped > 0 {
-                    val_parts.push(format!("{} OOB", data.n_dropped));
-                    detail.push(format!("{} out-of-bounds (window extends past recording edge)", data.n_dropped));
-                }
-                theme::chip_kv(
-                    ui,
-                    "Epochs",
-                    theme::text_muted(),
-                    &val_parts.join(" · "),
-                    theme::text_primary(),
-                )
-                .on_hover_text(detail.join("\n"));
+            theme::bar_divider(ui);
+            ui.checkbox(&mut view.show_gfp, "GFP")
+                .on_hover_text("Global Field Power: spatial standard deviation across active channels");
+            ui.checkbox(&mut view.show_sem, "±SEM")
+                .on_hover_text("Shade ±1 Standard Error of the Mean around selected channels (up to 6 channels)");
+            if !is_bipolar {
+                ui.checkbox(&mut view.show_topomap, "Topomap")
+                    .on_hover_text("Live latency scalp topomap (tracks hover or post-stimulus GFP peak; Shift+click to pin)");
             }
+            ui.checkbox(&mut view.neg_up, "−Up")
+                .on_hover_text("Plot negative voltages upward (classic cognitive/clinical ERP convention)");
+            ui.checkbox(&mut view.show_legend, "Legend")
+                .on_hover_text("Show/hide scrollable channel legend beside the plot");
         });
     });
 
     let nav = view.pending_nav.take();
     let rect = ui.available_rect_before_wrap();
 
-    // Data must exist and match the selected event + autoreject mode (a just-switched
-    // event or autoreject toggle triggers a background rebuild; show progress until it lands).
+    // Data must exist and match all active parameters (a just-switched event,
+    // comparison, window, baseline, or autoreject toggle triggers a background
+    // rebuild; show progress until it lands).
     let Some(data) = ready_data else {
         let busy_lbl = if view.autoreject { "Running Autoreject + ERP" } else { "Computing ERP" };
         return ui::loading::Busy::new(busy_lbl).centered_focus(ui, rect);
@@ -1281,33 +1552,156 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
             &format!("No “{selected}” epochs fit the recording"));
     }
 
-    // Butterfly of channel means (or multi-channel comparison when selected);
-    // passes `stderr` so ±SEM bands can render on selected channels.
-    let erp = &data.erp;
-    view.selected_channels.retain(|&i| i < erp.channels.len());
-    let traces: Vec<ui::erp::Trace> = erp.channels.iter().enumerate().map(|(i, c)| {
-        ui::erp::Trace { ch: i, label: &c.name, times: &erp.times, mean: &c.mean, stderr: &c.stderr }
-    }).collect();
-    let gfp_vec;
+    // Active channel mask (respects `EEG` toggle on mixed-modality files).
+    let n_ch = data.erp.channels.len();
+    let eeg_only_now = view.eeg_only;
+    let active_mask: Vec<bool> = (0..n_ch)
+        .map(|i| !(mixed_modalities && eeg_only_now) || eeg_mask.get(i).copied().unwrap_or(true))
+        .collect();
+    view.selected_channels.retain(|&i| i < n_ch && active_mask[i]);
+
+    // Determine primary ERP (either A or Difference A − B) and optional Overlay B.
+    let diff_erp_opt = match (data.erp_b.as_ref(), view.compare_mode) {
+        (Some(erp_b), CompareMode::Difference) if erp_b.n_epochs > 0 => data.erp.difference(erp_b),
+        _ => None,
+    };
+    let primary_erp = diff_erp_opt.as_ref().unwrap_or(&data.erp);
+    let traces: Vec<ui::erp::Trace> = primary_erp.channels.iter().enumerate()
+        .filter(|&(i, _)| active_mask.get(i).copied().unwrap_or(true))
+        .map(|(i, c)| ui::erp::Trace {
+            ch: i, label: &c.name, times: &primary_erp.times, mean: &c.mean, stderr: &c.stderr,
+        })
+        .collect();
+
+    let gfp_vec = primary_erp.gfp_masked(&active_mask);
     let gfp = if view.show_gfp {
-        gfp_vec = erp.gfp();
-        Some((erp.times.as_slice(), gfp_vec.as_slice()))
+        Some((primary_erp.times.as_slice(), gfp_vec.as_slice()))
     } else {
         None
     };
 
+    // Optional Condition B overlay traces + GFP (when in Overlay mode).
+    let overlay_traces_vec: Vec<ui::erp::Trace>;
+    let overlay_gfp_vec: Vec<f64>;
+    let overlay_struct: Option<ui::erp::Overlay>;
+    if view.compare_mode == CompareMode::Overlay {
+        if let (Some(cmp_label), Some(erp_b)) = (data.compare_event.as_deref(), data.erp_b.as_ref()) {
+            if erp_b.n_epochs > 0 {
+                overlay_traces_vec = erp_b.channels.iter().enumerate()
+                    .filter(|&(i, _)| active_mask.get(i).copied().unwrap_or(true))
+                    .map(|(i, c)| ui::erp::Trace {
+                        ch: i, label: &c.name, times: &erp_b.times, mean: &c.mean, stderr: &c.stderr,
+                    })
+                    .collect();
+                overlay_gfp_vec = if view.show_gfp {
+                    erp_b.gfp_masked(&active_mask)
+                } else {
+                    Vec::new()
+                };
+                overlay_struct = Some(ui::erp::Overlay {
+                    traces:  &overlay_traces_vec,
+                    gfp:     if view.show_gfp { Some((erp_b.times.as_slice(), overlay_gfp_vec.as_slice())) } else { None },
+                    label_a: &data.event,
+                    label_b: cmp_label,
+                });
+            } else {
+                overlay_struct = None;
+            }
+        } else {
+            overlay_struct = None;
+        }
+    } else {
+        overlay_struct = None;
+    }
+
+    // Build optional interactive latency scalp topomap (defaults to post-stimulus
+    // GFP peak latency, tracks hover live, Shift+click pins/unpins).
     let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
+    let topo_title = match (data.compare_event.as_deref(), view.compare_mode) {
+        (Some(b), CompareMode::Difference) => format!("{} − {b}", data.event),
+        (Some(_), CompareMode::Overlay)    => data.event.clone(),
+        _                                  => String::new(),
+    };
+    let topo_slice: Option<ui::erp::TopoSlice> = if view.show_topomap && !is_bipolar && !primary_erp.times.is_empty() {
+        let resolve = |name: &str| {
+            doc.electrodes.as_ref()
+                .and_then(|m| m.get(&crate::topo::match_key(name)).copied())
+                .or_else(|| crate::topo::lookup(name))
+        };
+        let t_min = *primary_erp.times.first().unwrap_or(&-0.2);
+        let t_max = *primary_erp.times.last().unwrap_or(&0.8);
+        // Default latency: post-stimulus GFP peak (or global GFP peak if window is pre-only).
+        let gfp_peak_t = {
+            let post_best = primary_erp.times.iter().zip(gfp_vec.iter())
+                .filter(|&(&t, _)| t >= 0.0)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(&t, _)| t);
+            post_best.unwrap_or_else(|| {
+                primary_erp.times.iter().zip(gfp_vec.iter())
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or(0.0, |(&t, _)| t)
+            })
+        };
+        let active_t = view.pinned_time.or(view.hover_time).unwrap_or(gfp_peak_t).clamp(t_min, t_max);
+        let ti = {
+            let pos = primary_erp.times.partition_point(|&t| t < active_t);
+            if pos == 0 {
+                0
+            } else if pos >= primary_erp.times.len() {
+                primary_erp.times.len() - 1
+            } else if (primary_erp.times[pos] - active_t).abs() < (active_t - primary_erp.times[pos - 1]).abs() {
+                pos
+            } else {
+                pos - 1
+            }
+        };
+        let mut markers: Vec<(usize, [f32; 2], f32, String)> = Vec::new();
+        for (i, ch) in primary_erp.channels.iter().enumerate() {
+            if has_eeg && !eeg_mask.get(i).copied().unwrap_or(false) { continue; }
+            let Some(e) = resolve(&ch.name) else { continue };
+            let val = ch.mean.get(ti).copied().unwrap_or(0.0) as f32;
+            if val.is_finite() {
+                let lbl = crate::topo::canonical(&ch.name).unwrap_or(&ch.name).to_string();
+                markers.push((i, e.pos2, val, lbl));
+            }
+        }
+        if markers.len() >= 3 {
+            let peak_text = markers.iter()
+                .max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+                .map(|(_, _, v, lbl)| format!("Peak {lbl} {v:+.1} {unit}"))
+                .unwrap_or_default();
+            Some(ui::erp::TopoSlice {
+                markers,
+                time_s: primary_erp.times[ti],
+                pinned: view.pinned_time.is_some(),
+                title:  &topo_title,
+                peak_text,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let result = ui::erp::draw(
         ui,
         &traces,
+        overlay_struct.as_ref(),
         &view.selected_channels,
         view.show_legend,
         view.show_sem,
+        view.neg_up,
         view.baseline,
         gfp,
+        topo_slice.as_ref(),
         nav,
         unit,
     );
+    view.hover_time = result.hovered_time;
+    if let Some(pin) = result.pin_time {
+        view.pinned_time = pin;
+    }
     // Clicking a trace or side-legend row toggles that channel in/out of the
     // comparison set; clicking empty space or "All" clears back to butterfly.
     if let Some(action) = result.clicked {
@@ -1329,7 +1723,7 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
     // the scrollable side legend when Legend is enabled).
     let nav_used = analysis_nav_overlay(
         ui, resp.rect, ui.id().with("erpnav"), &mut view.pending_nav, true);
-    resp.clicked() || resp.dragged() || nav_used || result.clicked.is_some()
+    resp.clicked() || resp.dragged() || nav_used || result.clicked.is_some() || result.pin_time.is_some()
 }
 
 /// Draw the BCI pane: switches between **Phase Tracker (ecHT)** (BCI-7) and
@@ -2472,9 +2866,81 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
     let mut interacted = false;
     let mut changed = false;
 
+    let class_color = |cls: crate::ica::classify::IcClass| -> egui::Color32 {
+        use crate::ica::classify::IcClass;
+        match cls {
+            IcClass::Eye | IcClass::Heart => theme::error(),
+            IcClass::Muscle | IcClass::Line | IcClass::ChannelNoise => theme::warn(),
+            IcClass::Brain => theme::text_faint(),
+        }
+    };
+    let draw_class_badge = |ui: &mut egui::Ui, score: Option<&crate::ica::classify::IcScore>| {
+        if let Some(sc) = score {
+            if sc.class.is_artifact() {
+                let col = class_color(sc.class);
+                let resp = egui::Frame::none()
+                    .fill(col.gamma_multiply(0.14))
+                    .stroke(egui::Stroke::new(theme::BORDER_W, col.gamma_multiply(0.55)))
+                    .rounding(theme::RADIUS_SM)
+                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(sc.class.label()).small().strong().color(col));
+                    })
+                    .response;
+                if !sc.reason.is_empty() {
+                    let _ = resp.on_hover_text(&sc.reason);
+                }
+            } else {
+                let resp = ui.label(egui::RichText::new("Brain").small().color(theme::text_faint()));
+                if !sc.reason.is_empty() {
+                    let _ = resp.on_hover_text(&sc.reason);
+                }
+            }
+        }
+    };
+
+    // Keyboard review shortcuts when pointer is over the ICA pane and no text field is active.
+    if !ui.ctx().wants_keyboard_input() && ui.rect_contains_pointer(rect0) {
+        if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            view.selected = Some(view.selected.map_or(0, |c| (c + 1).min(n - 1)));
+            interacted = true;
+        } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            view.selected = Some(view.selected.map_or(0, |c| c.saturating_sub(1)));
+            interacted = true;
+        } else if ui.input(|i| i.key_pressed(egui::Key::R)) {
+            if let Some(c) = view.selected.filter(|&c| c < n) {
+                if rejected.contains(&c) { rejected.retain(|&x| x != c); } else { rejected.push(c); }
+                changed = true;
+                interacted = true;
+            }
+        }
+    }
+
     // ── Control bar ───────────────────────────────────────────────────────────
     let total_ch = model.cols.len();
+    let artifact_indices: Vec<usize> = data.scores.iter().enumerate()
+        .filter_map(|(i, s)| s.class.is_artifact().then_some(i))
+        .collect();
+    let rej_var_pct: f64 = rejected.iter()
+        .filter_map(|&c| data.var_explained.get(c))
+        .sum::<f64>() * 100.0;
+
     theme::pane_bar_wrapped(ui, |ui| {
+        ui.label(egui::RichText::new("Method").small().color(theme::text_muted()));
+        let cur_m = match view.method {
+            crate::ica::IcaMethod::FastIca    => 0,
+            crate::ica::IcaMethod::ExtInfomax => 1,
+        };
+        if let Some(i) = theme::segmented(ui, &["FastICA", "Ext. Infomax"], cur_m) {
+            view.method = if i == 1 {
+                crate::ica::IcaMethod::ExtInfomax
+            } else {
+                crate::ica::IcaMethod::FastIca
+            };
+            interacted = true;
+        }
+        theme::bar_divider(ui);
+
         if total_ch > 15 {
             ui.label(egui::RichText::new("Components").small().color(theme::text_muted()));
             let effective = view.n_components.filter(|&c| c < total_ch);
@@ -2507,25 +2973,85 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
         } else {
             let _ = theme::chip_kv(ui, "Components", theme::text_muted(), &n.to_string(), theme::text_primary());
         }
+
+        if data.pca_rank > 0 && data.pca_rank < total_ch {
+            let tag = format!("rank {}/{} · {:.0}% var", data.pca_rank, total_ch, data.pca_var_frac * 100.0);
+            ui.label(egui::RichText::new(tag).small().num().color(theme::text_faint()))
+                .on_hover_text("Retained PCA subspace rank and fraction of total EEG variance captured");
+        } else if n < total_ch && data.pca_var_frac > 0.0 {
+            let tag = format!("{:.0}% var", data.pca_var_frac * 100.0);
+            ui.label(egui::RichText::new(tag).small().num().color(theme::text_faint()))
+                .on_hover_text("Fraction of total EEG variance captured by the retained PCA components");
+        }
+
+        if data.hp_applied {
+            egui::Frame::none()
+                .fill(theme::surface())
+                .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+                .rounding(theme::RADIUS_SM)
+                .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("1 Hz HP fit").small().color(theme::text_muted()));
+                })
+                .response
+                .on_hover_text("Internal 1.0 Hz zero-phase high-pass applied to the ICA fit copy (Winkler et al. 2015); your filter chain is unchanged");
+        }
+
+        let (conv_txt, conv_col) = if data.converged {
+            (format!("{} iter", data.n_iter), theme::text_faint())
+        } else {
+            (format!("max iter ({})", data.n_iter), theme::warn())
+        };
+        ui.label(egui::RichText::new(conv_txt).small().num().color(conv_col))
+            .on_hover_text(format!(
+                "{} fitted on {} samples ({})",
+                data.method.label(),
+                data.n_fit_samples,
+                if data.converged { "converged" } else { "reached iteration cap" }
+            ));
+
         theme::bar_divider(ui);
         let rej_col = if rejected.is_empty() { theme::text_primary() } else { theme::error() };
         let rej_lbl = if rejected.is_empty() { theme::text_muted() } else { theme::error() };
-        let _ = theme::chip_kv(ui, "Rejected", rej_lbl, &rejected.len().to_string(), rej_col);
+        let rej_val = if rejected.is_empty() {
+            "0".to_string()
+        } else {
+            format!("{} ({:.0}%)", rejected.len(), rej_var_pct)
+        };
+        let _ = theme::chip_kv(ui, "Rejected", rej_lbl, &rej_val, rej_col);
+
+        let n_art = artifact_indices.len();
+        if ui.add_enabled(n_art > 0, egui::Button::new(format!("Auto-flag ({n_art})")))
+            .on_hover_text("Flag components classified as Eye, Heart, Muscle, Line, or Channel Noise for rejection (review before exporting)")
+            .clicked()
+        {
+            for idx in &artifact_indices {
+                if !rejected.contains(idx) {
+                    rejected.push(*idx);
+                }
+            }
+            changed = true;
+            interacted = true;
+        }
+
         if ui.add_enabled(!rejected.is_empty(), egui::Button::new("Clear all")).clicked() {
             rejected.clear();
             changed = true;
             interacted = true;
         }
-        theme::bar_divider(ui);
-        ui.label(egui::RichText::new("Sorted by scalp variance · click a card to inspect")
-            .small().color(theme::text_faint()));
+
+        if doc.ica.rx.is_some() {
+            theme::bar_divider(ui);
+            ui.spinner();
+            ui.label(egui::RichText::new("Refitting…").small().color(theme::text_muted()));
+        }
     });
 
     // ── Component grid (scrollable, shrinks cleanly for small channel counts) ──
-    const CARD_W: f32 = 116.0;
-    const MAP_SZ: f32 = 88.0;
+    const CARD_W: f32 = 120.0;
+    const MAP_SZ: f32 = 86.0;
     let avail = ui.available_rect_before_wrap();
-    let max_grid_h = (avail.height() * 0.48).max(176.0);
+    let max_grid_h = (avail.height() * 0.46).max(180.0);
     let inner_w = (avail.width() - theme::space::PAD_X * 2.0).max(CARD_W);
     let cols = ((inner_w / (CARD_W + theme::space::MD)).floor() as usize).max(1);
 
@@ -2545,13 +3071,15 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                                 let is_sel = view.selected == Some(c);
                                 let is_rej = rejected.contains(&c);
                                 let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
+                                let score = data.scores.get(c);
                                 let vals = model.map(c);
-                                // Per-component symmetric colour scale so every component's
-                                // topography reads crisply (relative magnitude is on the badge).
-                                let comp_vmax = vals.iter().fold(1e-6f64, |a, &v| a.max(v.abs())) as f32;
                                 let markers: Vec<([f32; 2], f32)> = positions.iter().zip(&vals)
                                     .filter_map(|(p, &v)| p.map(|pp| (pp, v as f32)))
                                     .collect();
+                                // Per-component symmetric scale computed strictly over positioned
+                                // scalp electrodes so unpositioned auxiliary channels never wash
+                                // out the scalp topography.
+                                let comp_vmax = markers.iter().fold(1e-6f32, |a, &(_, v)| a.max(v.abs()));
 
                                 let fill = if is_rej {
                                     theme::error().gamma_multiply(0.08)
@@ -2604,8 +3132,13 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                                             ui.vertical_centered(|ui| {
                                                 let (map_rect, resp) = ui.allocate_exact_size(
                                                     egui::vec2(MAP_SZ, MAP_SZ), egui::Sense::click());
+                                                let tip = match score {
+                                                    Some(sc) if !sc.reason.is_empty() =>
+                                                        format!("IC{c} ({pct:.1}% var) · {}: {}", sc.class.label(), sc.reason),
+                                                    _ => format!("Inspect IC{c} ({pct:.1}% scalp variance)"),
+                                                };
                                                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(format!("Inspect IC{c} ({pct:.1}% scalp variance)"));
+                                                    .on_hover_text(tip);
                                                 let painter = ui.painter_at(map_rect);
                                                 ui::ica::mini_map(&painter, map_rect, &markers, comp_vmax);
                                                 if resp.clicked() {
@@ -2613,6 +3146,15 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                                                     interacted = true;
                                                 }
                                             });
+
+                                            // Consistent-height biophysical category slot
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(card_inner_w, 18.0),
+                                                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                                |ui| {
+                                                    draw_class_badge(ui, score);
+                                                },
+                                            );
 
                                             // Explicit Reject / Rejected toggle chip
                                             ui.vertical_centered(|ui| {
@@ -2623,9 +3165,9 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                                                 };
                                                 if theme::chip_toggle(ui, lbl, is_rej, dot)
                                                     .on_hover_text(if is_rej {
-                                                        "Click to keep this component in the signal"
+                                                        "Click to keep this component in the signal (R)"
                                                     } else {
-                                                        "Click to reject (remove) this component from the signal"
+                                                        "Click to reject (remove) this component from the signal (R)"
                                                     })
                                                     .clicked()
                                                 {
@@ -2646,11 +3188,12 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                 });
         });
 
-    // ── Selected-component detail: header bar + activation & spectrum charts ──
+    // ── Selected-component detail: header bar + enlarged map, activation & PSD ─
     if let Some(c) = view.selected.filter(|&c| c < n) {
         let color = ui::spectrum::curve_color(c);
         let pct = data.var_explained.get(c).copied().unwrap_or(0.0) * 100.0;
         let is_rej = rejected.contains(&c);
+        let score = data.scores.get(c);
 
         // Top hairline divider into detail strip
         let sep_r = ui.available_rect_before_wrap();
@@ -2661,8 +3204,13 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
         theme::pane_bar_wrapped(ui, |ui| {
             ui.label(egui::RichText::new(format!("IC{c}"))
                 .strong().color(if is_rej { theme::error() } else { theme::text_primary() }));
-            ui.label(egui::RichText::new(format!("{pct:.1}% of scalp variance"))
-                .small().color(theme::text_muted()));
+            draw_class_badge(ui, score);
+            ui.label(egui::RichText::new(format!("{pct:.1}% scalp var"))
+                .small().num().color(theme::text_muted()));
+            if let Some(sc) = score.filter(|s| !s.reason.is_empty()) {
+                ui.label(egui::RichText::new(format!("· {}", sc.reason))
+                    .small().color(theme::text_faint()));
+            }
             theme::bar_divider(ui);
             let btn_txt = if is_rej {
                 egui::RichText::new(format!("{}  Keep IC{c}", icon::ARROW_COUNTER_CLOCKWISE))
@@ -2672,7 +3220,7 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
                     .color(theme::error())
             };
             if ui.button(btn_txt)
-                .on_hover_text("Toggle whether this component is subtracted from the cleaned EEG")
+                .on_hover_text("Toggle whether this component is subtracted from the cleaned EEG (shortcut: R)")
                 .clicked()
             {
                 if is_rej { rejected.retain(|&x| x != c); } else { rejected.push(c); }
@@ -2687,20 +3235,62 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
             }
         });
 
+        let vals = model.map(c);
+        let markers: Vec<([f32; 2], f32)> = positions.iter().zip(&vals)
+            .filter_map(|(p, &v)| p.map(|pp| (pp, v as f32)))
+            .collect();
+        let comp_vmax = markers.iter().fold(1e-6f32, |a, &(_, v)| a.max(v.abs()));
         let act = data.activations.get(c).map(Vec::as_slice).unwrap_or(&[]);
         let psd = data.spectra.get(c);
         let fmax = if view.psd_full { None } else { Some(60.0) };
+
         egui::Frame::none()
             .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::SM))
             .show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    let r0 = ui::ica::draw_activation(&mut cols[0], &data.times, act, color);
-                    if r0.clicked() || r0.dragged() { interacted = true; }
-                    if let Some(p) = psd {
-                        let r1 = ui::ica::draw_spectrum(&mut cols[1], &p.freqs, &p.psd, color, fmax);
-                        if r1.clicked() || r1.dragged() { interacted = true; }
-                    }
-                });
+                let rem = ui.available_rect_before_wrap();
+                let body_h = rem.height().max(150.0);
+                let show_detail_map = rem.width() >= 540.0 && !markers.is_empty();
+                let map_sz = body_h.clamp(120.0, 156.0);
+                let gap = theme::space::GAP;
+                let charts_w = if show_detail_map {
+                    (rem.width() - map_sz - gap).max(200.0)
+                } else {
+                    rem.width().max(200.0)
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(rem.width(), body_h),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if show_detail_map {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(map_sz, body_h),
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    let (map_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(map_sz, map_sz), egui::Sense::hover());
+                                    let painter = ui.painter_at(map_rect);
+                                    ui::ica::detail_map(&painter, map_rect, &markers, comp_vmax);
+                                },
+                            );
+                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(charts_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_height(body_h);
+                                ui.columns(2, |cols| {
+                                    let r0 = ui::ica::draw_activation(&mut cols[0], &data.times, act, color);
+                                    if r0.clicked() || r0.dragged() { interacted = true; }
+                                    if let Some(p) = psd {
+                                        let r1 = ui::ica::draw_spectrum(&mut cols[1], &p.freqs, &p.psd, color, fmax);
+                                        if r1.clicked() || r1.dragged() { interacted = true; }
+                                    }
+                                });
+                            },
+                        );
+                    },
+                );
             });
     }
 
@@ -2931,29 +3521,15 @@ fn note(ui: &egui::Ui, rect: egui::Rect, msg: &str) {
         egui::FontId::proportional(theme::text::BODY), theme::text_muted());
 }
 
-/// Root-mean-square of a (mean-subtracted) trace.  Samples are f32; the sum of squares
-/// accumulates in f64 (see `data::stats`) — squaring is exactly where an f32 accumulator
-/// would drift fastest.
+/// Root-mean-square of a mean-subtracted (AC) trace.  Subtracting the channel
+/// mean ensures raw DC offsets (e.g. BioSemi 11–21 mV) never masquerade as
+/// scalp EEG amplitude, matching Whole-Recording Welch RMS (Parseval).
 fn rms(trace: &[f32]) -> f32 {
     if trace.is_empty() { return 0.0; }
-    (trace.iter().map(|&v| { let v = v as f64; v * v }).sum::<f64>() / trace.len() as f64)
-        .sqrt() as f32
-}
-
-/// Band power as an amplitude (µV): integrate the channel's Welch PSD over
-/// `band` and take the square root, so it reads in the same µV units as `rms` for
-/// the topomap's colour scale / read-out — and agrees with the spectrum pane,
-/// which shares the same PSD estimator.
-fn band_power(trace: &[f32], sfreq: f32, band: Band) -> f32 {
-    let nperseg = dsp::default_nperseg(trace.len());
-    if nperseg == 0 {
-        return 0.0;
-    }
-    let (lo, hi) = band.range();
-    // Widen at the DSP boundary: the estimator computes in f64 throughout, and this is off
-    // the per-frame path (a topomap value, not a trace).
-    let psd = dsp::welch(&crate::data::stats::to_f64(trace), sfreq as f64, nperseg, nperseg / 2);
-    (psd.band_power(lo, hi).max(0.0)).sqrt() as f32
+    let inv = 1.0 / trace.len() as f64;
+    let mean = trace.iter().map(|&v| v as f64).sum::<f64>() * inv;
+    let ms = trace.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() * inv;
+    ms.sqrt() as f32
 }
 
 /// Whether a cache is min/max-enveloped (zoomed out) rather than at true sample
@@ -3326,7 +3902,7 @@ fn render_pane(
                     doc.asr_calib_band()
                 } else {
                     doc.asr_source.as_ref()
-                        .and(doc.edits.asr.filter(|a| a.enabled))
+                        .and(doc.edits.asr.filter(|a| a.enabled && a.calib_start_s.is_some()))
                         .map(|a| a.calib_range(dur))
                 },
                 // A live bracket being recorded right now → draw the band prominently.
@@ -4314,7 +4890,7 @@ fn render_live_bar(ui: &mut egui::Ui, view: &mut PlotView, doc: &mut Document, s
         if asr_on {
             // Cleaning strength: lower cutoff (σ) rejects more, cleans harder.  Changing it
             // re-fits the live model on the same reference window — no re-bracketing.
-            let mut cutoff = doc.edits.asr.map_or(5.0, |s| s.cutoff);
+            let mut cutoff = doc.edits.asr.map_or(20.0, |s| s.cutoff);
             let cr = ui.add(egui::DragValue::new(&mut cutoff).speed(0.1).range(3.0..=50.0).suffix(" σ"))
                 .on_hover_text("Burst-rejection cutoff — lower cleans harder (rejects more)");
             if cr.drag_stopped() || (cr.changed() && !cr.dragged()) {

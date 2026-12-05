@@ -38,6 +38,10 @@ pub struct Chart<'a> {
     include_y: Option<(f64, f64)>,
     x_steps:   Option<[f64; 3]>,
     #[allow(clippy::type_complexity)]
+    x_fmt:     Option<Box<dyn Fn(egui_plot::GridMark, &std::ops::RangeInclusive<f64>) -> String + 'a>>,
+    #[allow(clippy::type_complexity)]
+    y_fmt:     Option<Box<dyn Fn(egui_plot::GridMark, &std::ops::RangeInclusive<f64>) -> String + 'a>>,
+    #[allow(clippy::type_complexity)]
     tooltip:   Option<Box<dyn Fn(&str, &PlotPoint) -> String + 'a>>,
 }
 
@@ -47,7 +51,7 @@ impl<'a> Chart<'a> {
     pub fn new(id: &'a str) -> Self {
         Self {
             id, x_label: "", y_label: "", legend: None, nav: None,
-            include_x: None, include_y: None, x_steps: None, tooltip: None,
+            include_x: None, include_y: None, x_steps: None, x_fmt: None, y_fmt: None, tooltip: None,
         }
     }
 
@@ -70,6 +74,22 @@ impl<'a> Chart<'a> {
     /// Preferred major/mid/minor uniform X-axis grid steps (e.g. `[0.5, 0.2, 0.1]`
     /// so sub-second ERP axes always keep readable decimal tick labels).
     pub fn x_steps(mut self, steps: [f64; 3]) -> Self { self.x_steps = Some(steps); self }
+    /// Custom X-axis tick formatter (e.g. true Hz labels on a `log10(f)` axis).
+    pub fn x_formatter(
+        mut self,
+        f: impl Fn(egui_plot::GridMark, &std::ops::RangeInclusive<f64>) -> String + 'a,
+    ) -> Self {
+        self.x_fmt = Some(Box::new(f));
+        self
+    }
+    /// Custom Y-axis tick formatter (e.g. negative-up ERP polarity labels).
+    pub fn y_formatter(
+        mut self,
+        f: impl Fn(egui_plot::GridMark, &std::ops::RangeInclusive<f64>) -> String + 'a,
+    ) -> Self {
+        self.y_fmt = Some(Box::new(f));
+        self
+    }
 
     /// Hover read-out: `(series_name, point) → text`.
     pub fn tooltip(mut self, f: impl Fn(&str, &PlotPoint) -> String + 'a) -> Self {
@@ -99,6 +119,12 @@ impl<'a> Chart<'a> {
         if let Some((lo, hi)) = self.include_y { plot = plot.include_y(lo).include_y(hi); }
         if let Some(steps) = self.x_steps {
             plot = plot.x_grid_spacer(egui_plot::uniform_grid_spacer(move |_| steps));
+        }
+        if let Some(fmt) = self.x_fmt {
+            plot = plot.x_axis_formatter(fmt);
+        }
+        if let Some(fmt) = self.y_fmt {
+            plot = plot.y_axis_formatter(fmt);
         }
         if let Some(fmt) = self.tooltip { plot = plot.label_formatter(fmt); }
 
@@ -132,12 +158,20 @@ pub fn diverging(t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(mix(0), mix(1), mix(2))
 }
 
-/// Sequential dark-blue → cyan → green → yellow → red map for `t ∈ [0, 1]` — the
-/// magnitude ramp (spectrogram power, magnitude topomaps).
+/// Perceptually uniform **Inferno** sequential colour map for `t ∈ [0, 1]`
+/// (deep indigo-black → purple → crimson → orange → bright pale yellow).
+/// Strictly monotonic luminance and colorblind-safe (deuteranopia / protanopia /
+/// tritanopia), matching MNE-Python & Prerau et al. (2017).
 pub fn sequential(t: f32) -> egui::Color32 {
-    const STOPS: [[f32; 3]; 5] = [
-        [30.0, 30.0, 90.0], [30.0, 120.0, 200.0], [30.0, 180.0, 120.0],
-        [230.0, 200.0, 40.0], [210.0, 50.0, 40.0],
+    const STOPS: [[f32; 3]; 8] = [
+        [10.0,   8.0,  36.0],
+        [40.0,  11.0,  84.0],
+        [101.0, 21.0, 110.0],
+        [159.0, 42.0,  99.0],
+        [212.0, 72.0,  66.0],
+        [245.0, 125.0, 21.0],
+        [250.0, 193.0, 39.0],
+        [252.0, 255.0, 164.0],
     ];
     let t = t.clamp(0.0, 1.0) * (STOPS.len() - 1) as f32;
     let i = (t.floor() as usize).min(STOPS.len() - 2);

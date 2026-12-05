@@ -86,11 +86,12 @@ impl AsrSpec {
 
 impl Default for AsrSpec {
     fn default() -> Self {
-        // Cutoff 5 = the reference's "standard" preset (visibly effective); 20 is
-        // conservative, 3 aggressive.  Calibrate on 30 s starting 20% into the file.
+        // Cutoff 20 = Chang et al. (2020) / EEGLAB clean_rawdata v2 standard
+        // (preserves cortical activity while removing large bursts); 5 is aggressive.
+        // Auto calibration selects clean 1 s windows across the recording.
         AsrSpec {
             enabled:       false,
-            cutoff:        5.0,
+            cutoff:        20.0,
             calib_len_s:   30.0,
             calib_start_s: None,
             metric:        crate::asr::AsrMetric::Euclidean,

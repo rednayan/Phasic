@@ -198,9 +198,9 @@ pub fn show(
         _                              => StageStatus::Off,
     };
     let asr_status = match asr_view.as_ref() {
-        Some(a) if a.computing => StageStatus::Busy,
-        Some(a) if a.enabled   => StageStatus::On,
-        _                      => StageStatus::Off,
+        Some(a) if a.enabled && a.computing => StageStatus::Busy,
+        Some(a) if a.enabled                => StageStatus::On,
+        _                                   => StageStatus::Off,
     };
     let filt_status = match zapline_view.as_ref() {
         Some(z) if z.enabled && z.computing => StageStatus::Busy,

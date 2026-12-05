@@ -50,6 +50,8 @@ pub(crate) struct SpectrogramData {
     pub(crate) channel:      usize,
     /// Estimator that produced this grid.
     pub(crate) method:       SpectrogramMethod,
+    /// Analysis window length (s) used per column (for Welch / Multitaper).
+    pub(crate) win_s:        f64,
     pub(crate) duration_s:   f64,
 }
 
@@ -60,13 +62,15 @@ pub(crate) struct SpectrogramData {
 pub(crate) struct SpectrogramKey {
     pub(crate) channel:      usize,
     pub(crate) method:       SpectrogramMethod,
+    pub(crate) win_ms:       u32,
     pub(crate) filters:      Vec<FilterSpec>,
     pub(crate) filter_scope: crate::dsp::FilterScope,
-    pub(crate) montage: Option<MontageSpec>,
-    pub(crate) interp:  Option<crate::interp::InterpSpec>,
+    pub(crate) montage:      Option<MontageSpec>,
+    pub(crate) interp:       Option<crate::interp::InterpSpec>,
     /// ICA artifact-rejection spec; rebuilds the grid when the rejected set changes.
-    pub(crate) ica:     Option<crate::ica::IcaSpec>,
-    pub(crate) proj:    Option<Vec<(usize, String)>>,
+    pub(crate) ica:          Option<crate::ica::IcaSpec>,
+    pub(crate) proj:         Option<Vec<(usize, String)>>,
+    pub(crate) ch_kinds_sig: u64,
 }
 
 /// A viewport-less pane rendering the spectrogram for `doc`.
@@ -75,8 +79,10 @@ pub(crate) struct SpectrogramView {
     pub(crate) doc:         super::DocId,
     /// Selected displayed-channel index (into the projected / montage channel set).
     pub(crate) channel:     usize,
-    /// Estimator (Welch STFT vs Multitaper DPSS).
+    /// Estimator (Welch STFT vs Multitaper DPSS vs Superlet).
     pub(crate) method:      SpectrogramMethod,
+    /// Per-column analysis window length (s) for Welch / Multitaper.
+    pub(crate) win_s:       f64,
     /// Logarithmic (dB) vs linear power for the colour scale.
     pub(crate) log:         bool,
     /// Upper frequency shown (Hz); the colour grid is clipped to this.
@@ -91,6 +97,8 @@ pub(crate) struct SpectrogramView {
     pub(crate) tex_for:     Option<(usize, usize, bool, u64)>,
     /// Display-value range `(vmin, vmax)` of the built texture, for the colour bar.
     pub(crate) tex_range:   (f32, f32),
+    /// Exact frequency extent `(f_lo, f_hi)` (Hz) covered by the built texture.
+    pub(crate) tex_freq_range: (f64, f64),
 }
 
 impl SpectrogramView {
@@ -99,15 +107,19 @@ impl SpectrogramView {
             doc,
             channel:     0,
             method:      SpectrogramMethod::Multitaper,
+            win_s:       2.0,
             log:         true,
             fmax:        45.0,
             pending_nav: None,
             texture:     None,
             tex_for:     None,
             tex_range:   (0.0, 1.0),
+            tex_freq_range: (0.0, 45.0),
         }
     }
 
     /// Frequency-range presets offered in the control bar.
     pub(crate) const FMAX_CHOICES: [f64; 4] = [30.0, 45.0, 60.0, 100.0];
+    /// Analysis window presets (s) for Welch STFT and Multitaper.
+    pub(crate) const WIN_CHOICES:  [f64; 3] = [1.0, 2.0, 4.0];
 }

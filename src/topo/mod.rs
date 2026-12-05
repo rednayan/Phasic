@@ -11,5 +11,5 @@ pub mod interp;
 pub mod mesh;
 
 pub use coords::{canonical, lookup, match_key, place, place_measured, Electrode, Placement};
-pub use interp::{idw, idw3, Grid};
+pub use interp::{idw, idw3, idw_r, spherical_spline3, tps_2d_grid, Grid, Tps2D};
 pub use mesh::{from_obj, sphere, Mesh3};

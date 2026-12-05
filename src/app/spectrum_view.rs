@@ -42,6 +42,7 @@ impl SpectrumScope {
 /// projection order, with display names).  Each [`Psd`] carries its own frequency
 /// axis.  Cached on the `Document` and shared (`Arc`) into every spectrum pane.
 pub(crate) struct SpectrumData {
+    pub(crate) method:   SpectrumMethod,
     pub(crate) channels: Vec<(String, Psd)>,
 }
 
@@ -62,7 +63,9 @@ pub(crate) struct SpectrumKey {
     pub(crate) ica:     Option<crate::ica::IcaSpec>,
     /// The visible-channel projection `(source_index, display_name)`; `None` when
     /// a montage owns the channel set (matching the export pipeline).
-    pub(crate) proj:    Option<Vec<(usize, String)>>,
+    pub(crate) proj:         Option<Vec<(usize, String)>>,
+    /// Channel-kind override signature (filter scoping / montage depend on it).
+    pub(crate) ch_kinds_sig: u64,
     /// Welch PSD vs raw single-window magnitude — a different estimator produces a
     /// different spectrum, so switching it invalidates the cached whole-recording
     /// build.  A Band/RMS topomap always requests [`SpectrumMethod::Welch`].
@@ -79,6 +82,10 @@ pub(crate) struct SpectrumView {
     pub(crate) method:     SpectrumMethod,
     /// Logarithmic (dB) vs linear power on the y-axis.
     pub(crate) log_y:      bool,
+    /// Logarithmic vs linear frequency on the x-axis (Log Hz makes `1/f` a straight line).
+    pub(crate) log_x:      bool,
+    /// Scope displayed channels & Auto `1/f` mean to scalp EEG on mixed-modality files.
+    pub(crate) eeg_only:   bool,
     /// Shade the canonical EEG bands (δ/θ/α/β/γ) behind the curves.
     pub(crate) show_bands: bool,
     /// Show the scrollable side channel legend beside the plot (on by default).
@@ -110,6 +117,8 @@ impl SpectrumView {
             scope:           SpectrumScope::WholeRecording,
             method:          SpectrumMethod::Welch,
             log_y:           true,
+            log_x:           false,
+            eeg_only:        true,
             show_bands:        true,
             show_legend:       true,
             selected_channels: Vec::new(),

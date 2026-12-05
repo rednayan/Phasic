@@ -94,6 +94,27 @@ pub fn default_nperseg(len: usize) -> usize {
     n
 }
 
+/// Sample-rate-aware power-of-two segment length targeting `target_s` seconds
+/// (e.g. `4.0 s` for PSD -> `Δf ≈ 0.20–0.31 Hz` across 160–2048 Hz, or `2.0 s`
+/// for spectrograms).  Rounds to the nearest power of two within `[8, 16384]`
+/// that fits `len`; returns `0` when `len < 8` or `fs <= 0`.
+pub fn default_nperseg_for_fs(len: usize, fs: f64, target_s: f64) -> usize {
+    if len < 8 || !fs.is_finite() || fs <= 0.0 {
+        return 0;
+    }
+    let desired = (fs * target_s.max(0.25)).round().clamp(8.0, 16_384.0) as usize;
+    let cap = desired.min(len);
+    let mut n = 1usize;
+    while n * 2 <= cap {
+        n *= 2;
+    }
+    // Prefer the next power of two when it is strictly closer to `desired` and still fits.
+    if n * 2 <= len && n * 2 <= 16_384 && desired > n && (desired - n) > (n * 2 - desired) {
+        n *= 2;
+    }
+    if n < 8 { 0 } else { n }
+}
+
 /// The length-`n` Hann window `0.5 - 0.5·cos(2πi/(n-1))`.  Shared by [`welch`]
 /// (per segment) and [`magnitude_spectrum`] (one window) so they taper identically.
 fn hann(n: usize) -> Vec<f64> {
@@ -198,7 +219,7 @@ pub fn magnitude_spectrum(signal: &[f64], fs: f64) -> Psd {
 pub fn psd_set(channels: &[Vec<f64>], fs: f64) -> Vec<Psd> {
     use rayon::prelude::*;
     channels.par_iter().map(|ch| {
-        let nperseg = default_nperseg(ch.len());
+        let nperseg = default_nperseg_for_fs(ch.len(), fs, 4.0);
         welch(ch, fs, nperseg, nperseg / 2)
     }).collect()
 }
@@ -344,6 +365,16 @@ mod tests {
         assert_eq!(default_nperseg(8), 8);
         assert_eq!(default_nperseg(1000), 512);
         assert_eq!(default_nperseg(5000), 1024); // capped
+    }
+
+    #[test]
+    fn default_nperseg_for_fs_scales_with_sampling_rate() {
+        assert_eq!(default_nperseg_for_fs(40_000, 160.0, 4.0), 512);   // 3.2 s, df = 0.3125 Hz
+        assert_eq!(default_nperseg_for_fs(40_000, 200.0, 4.0), 1024);  // 5.12 s, df = 0.195 Hz
+        assert_eq!(default_nperseg_for_fs(40_000, 256.0, 4.0), 1024);  // 4.0 s, df = 0.25 Hz
+        assert_eq!(default_nperseg_for_fs(40_000, 512.0, 4.0), 2048);  // 4.0 s, df = 0.25 Hz
+        assert_eq!(default_nperseg_for_fs(40_000, 2048.0, 4.0), 8192); // 4.0 s, df = 0.25 Hz
+        assert_eq!(default_nperseg_for_fs(3, 256.0, 4.0), 0);
     }
 
     #[test]

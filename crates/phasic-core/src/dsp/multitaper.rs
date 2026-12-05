@@ -771,4 +771,31 @@ mod tests {
         let flat = multitaper(&[5.0; 128], 256.0, 4.0, MultitaperWeighting::Adaptive);
         assert!(flat.psd.iter().all(|&v| v.is_finite() && v >= 0.0));
     }
+
+    /// High-sample-rate (2048 Hz, 2 s / 4 s) DPSS tapers stay strictly orthonormal
+    /// and obey Parseval on a 10 Hz tone.
+    #[test]
+    fn dpss_and_multitaper_stable_at_high_sample_rate() {
+        for n in [4096usize, 8192] {
+            let d = DpssTapers::new(n, DEFAULT_NW, None).expect("high-fs DPSS");
+            assert_eq!(d.n_tapers(), 7);
+            for i in 0..d.n_tapers() {
+                let norm2: f64 = d.tapers[i].iter().map(|&x| x * x).sum();
+                assert!((norm2 - 1.0).abs() < 1e-11, "n={n} taper {i} norm2={norm2}");
+                if i > 0 {
+                    assert!(d.ratios[i - 1] >= d.ratios[i], "n={n} ratios {:?}", d.ratios);
+                }
+            }
+            let fs = 2048.0;
+            let amp = 3.0;
+            let sig: Vec<f64> = (0..n).map(|i| amp * (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
+            let p = d.psd(&sig, fs, MultitaperWeighting::Adaptive);
+            let total = p.band_power(0.0, fs * 0.5);
+            let expected = amp * amp * 0.5;
+            assert!(
+                (total - expected).abs() / expected < 0.03,
+                "n={n} Parseval {total} vs {expected}"
+            );
+        }
+    }
 }

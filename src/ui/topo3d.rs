@@ -99,14 +99,16 @@ fn align_head(m: &mut crate::topo::Mesh3) {
 /// interaction over `rect`.  Returns the clicked electrode's channel index.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
-    ui:       &mut egui::Ui,
-    rect:     egui::Rect,
-    resp:     &egui::Response,
-    markers:  &[Marker3],
-    signed:   bool,
-    selected: Option<usize>,
-    cam:      &mut Camera,
-    unit:     &str,
+    ui:          &mut egui::Ui,
+    rect:        egui::Rect,
+    resp:        &egui::Response,
+    markers:     &[Marker3],
+    signed:      bool,
+    free_min:    bool,
+    show_labels: bool,
+    selected:    Option<usize>,
+    cam:         &mut Camera,
+    unit:        &str,
 ) -> Option<usize> {
     // ── Interaction: drag to orbit, scroll to zoom.
     if resp.dragged() {
@@ -127,26 +129,57 @@ pub fn show(
         return None;
     }
 
-    // ── Per-vertex colours from the scalar field (3D IDW over electrodes).
+    // ── Per-vertex colours from Perrin Spherical Spline (m=4) over the cranial scalp,
+    //    smoothly masked back to neutral anatomical grey on the face, nose, and neck.
     let mesh = head_mesh().clone();
-    let vmax = markers.iter().fold(1e-6f32, |m, mk| m.max(mk.value.abs()));
-    // Project each electrode from the head centre (raised above the neck) onto the
-    // scalp, along its 10-20 direction, so its dot sits on the surface and the
-    // field is interpolated over real surface points.
+    let (dom_lo, dom_hi) = if signed {
+        let vmax = markers.iter().fold(1e-6f32, |m, mk| m.max(mk.value.abs()));
+        (-vmax, vmax)
+    } else if free_min {
+        let vmin = markers.iter().map(|m| m.value).fold(f32::INFINITY, f32::min);
+        let vmax = markers.iter().map(|m| m.value).fold(f32::NEG_INFINITY, f32::max);
+        if (vmax - vmin).abs() < 1e-4 { (vmin - 0.5, vmax + 0.5) } else { (vmin, vmax) }
+    } else {
+        let vmax = markers.iter().fold(1e-6f32, |m, mk| m.max(mk.value.max(0.0)));
+        (0.0, vmax)
+    };
+    let span = (dom_hi - dom_lo).max(1e-6);
+
     let origin = [0.0, 0.0, head_center_z()];
-    let surf: Vec<[f32; 3]> = markers.iter()
-        .map(|m| mesh.ray_surface(origin, normalize(m.pos3)).unwrap_or(add(origin, normalize(m.pos3))))
+    let elec_dirs: Vec<[f32; 3]> = markers.iter().map(|m| normalize(m.pos3)).collect();
+    let surf: Vec<[f32; 3]> = elec_dirs.iter()
+        .map(|&d| mesh.ray_surface(origin, d).unwrap_or(add(origin, d)))
         .collect();
-    let pts: Vec<([f32; 3], f32)> = markers.iter().zip(&surf).map(|(m, s)| (*s, m.value)).collect();
-    let scalars = crate::topo::idw3(&pts, &mesh.pos, 2.0);
+    let pts: Vec<([f32; 3], f32)> = elec_dirs.iter().zip(markers).map(|(&d, m)| (d, m.value)).collect();
+    let vert_dirs: Vec<[f32; 3]> = mesh.pos.iter().map(|&p| normalize(sub(p, origin))).collect();
+    let scalars = crate::topo::spherical_spline3(&pts, &vert_dirs);
+
+    // Neutral anatomical head tone for non-scalp vertices (face, nose, ears, neck).
+    let base_col = theme::border();
+    let neutral = [
+        (base_col.r() as f32 / 255.0).clamp(0.32, 0.80),
+        (base_col.g() as f32 / 255.0).clamp(0.32, 0.80),
+        (base_col.b() as f32 / 255.0).clamp(0.34, 0.82),
+    ];
+    // Smooth cosine mask: full colour within 26° of any electrode, fading to neutral by 42°.
+    let cos_inner = 26.0f32.to_radians().cos();
+    let cos_outer = 42.0f32.to_radians().cos();
+
     let mut colors = Vec::with_capacity(scalars.len() * 3);
-    for &s in &scalars {
+    for (&s, &vd) in scalars.iter().zip(&vert_dirs) {
         let c = if signed {
-            super::chart::diverging(s / vmax)
+            super::chart::diverging(s / dom_hi.max(1e-6))
         } else {
-            super::chart::sequential((s / vmax).clamp(0.0, 1.0))
+            super::chart::sequential(((s - dom_lo) / span).clamp(0.0, 1.0))
         };
-        colors.extend_from_slice(&[c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
+        let max_dot = elec_dirs.iter().fold(-1.0f32, |acc, &ed| acc.max(dot(vd, ed)));
+        let alpha = ((max_dot - cos_outer) / (cos_inner - cos_outer)).clamp(0.0, 1.0);
+        // Smoothstep for organic scalp-to-face transition.
+        let alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+        let r = neutral[0] + (c.r() as f32 / 255.0 - neutral[0]) * alpha;
+        let g = neutral[1] + (c.g() as f32 / 255.0 - neutral[1]) * alpha;
+        let b = neutral[2] + (c.b() as f32 / 255.0 - neutral[2]) * alpha;
+        colors.extend_from_slice(&[r, g, b]);
     }
 
     // ── Camera matrices.
@@ -160,13 +193,9 @@ pub fn show(
     let mvp = mat4_mul(proj, view);
     let nrm = mat3_of(view);
 
-    // ── Raw-GPU paint callback: the coloured, lit sphere.  `resp.id` is this pane's stable
-    // interaction id, which keys its per-pane buffers — two topomap panes in one frame must
-    // not share one colour buffer (all `prepare`s run before any `paint`, so they would
-    // overwrite each other).
     super::topo3d_wgpu::draw(&ui.painter_at(rect), rect, resp.id, mesh, colors, mvp, nrm);
 
-    // ── 2D overlays: project the (front-facing) electrodes and draw markers.
+    // ── 2D overlays: project front-facing electrodes, hover/click hit-test, colour bar.
     let painter = ui.painter_at(rect);
     let eye_dir = cam.eye_dir();
     let project = |p: [f32; 3]| -> Option<egui::Pos2> {
@@ -180,37 +209,89 @@ pub fn show(
     };
     let front = |p: [f32; 3]| dot(sub(p, origin), eye_dir) > 0.0;
 
-    let mut hit: Option<(usize, f32)> = None;
+    let hover = resp.hover_pos();
     let click = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
+    let mut hovered_ch: Option<(usize, f32)> = None;
+    let mut hit: Option<(usize, f32)> = None;
+    let mut projected: Vec<(usize, egui::Pos2, &str)> = Vec::with_capacity(markers.len());
     for (m, &sp) in markers.iter().zip(&surf) {
-        if !front(sp) {
-            continue;
-        }
+        if !front(sp) { continue; }
         let Some(p) = project(sp) else { continue };
-        let sel = selected == Some(m.ch);
-        painter.circle_filled(p, if sel { 3.5 } else { 2.5 }, theme::text_primary());
-        painter.circle_stroke(p, if sel { 3.5 } else { 2.5 }, egui::Stroke::new(1.0, theme::panel()));
-        if sel {
-            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
+        projected.push((m.ch, p, &m.label));
+        if let Some(hp) = hover {
+            let d = p.distance(hp);
+            if d <= 10.0 && hovered_ch.map_or(true, |(_, bd)| d < bd) {
+                hovered_ch = Some((m.ch, d));
+            }
         }
-        painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM, &m.label,
-            egui::FontId::proportional(theme::text::MICRO), theme::text_muted());
         if let Some(cp) = click {
             let d = p.distance(cp);
-            if d <= 9.0 && hit.map_or(true, |(_, bd)| d < bd) {
+            if d <= 10.0 && hit.map_or(true, |(_, bd)| d < bd) {
                 hit = Some((m.ch, d));
             }
         }
     }
+    let hov_id = hovered_ch.map(|(ch, _)| ch);
+    for (ch, p, label) in projected {
+        let sel = selected == Some(ch);
+        let hov = hov_id == Some(ch);
+        let dot_r = if sel || hov { 3.5 } else { 2.3 };
+        painter.circle_filled(p, dot_r, theme::text_primary());
+        painter.circle_stroke(p, dot_r, egui::Stroke::new(1.0, theme::panel()));
+        if sel {
+            painter.circle_stroke(p, 6.5, egui::Stroke::new(1.5, theme::accent()));
+        } else if hov {
+            painter.circle_stroke(p, 6.0, egui::Stroke::new(1.2, theme::text_muted()));
+        }
+        if show_labels || sel || hov {
+            let lbl_col = if sel || hov { theme::text_primary() } else { theme::text_muted() };
+            painter.text(egui::pos2(p.x, p.y - 6.0), egui::Align2::CENTER_BOTTOM, label,
+                egui::FontId::proportional(theme::text::MICRO), lbl_col);
+        }
+    }
 
-    // Read-out for the selected electrode.
-    if let Some(m) = selected.and_then(|s| markers.iter().find(|m| m.ch == s)) {
-        painter.text(egui::pos2(rect.left() + 4.0, rect.top() + 2.0), egui::Align2::LEFT_TOP,
-            format!("{}  {:+.1} {unit}", m.label, m.value),
+    // Live hover / selected-electrode read-out (top-left).
+    let readout_ch = hov_id.or(selected);
+    if let Some(m) = readout_ch.and_then(|s| markers.iter().find(|m| m.ch == s)) {
+        let val_str = if signed {
+            format!("{:+.2}", m.value)
+        } else {
+            super::topomap::fmt_tick(m.value, span.min(10.0))
+        };
+        painter.text(egui::pos2(rect.left() + 12.0, rect.top() + 10.0), egui::Align2::LEFT_TOP,
+            format!("{}  {val_str} {unit}", m.label),
             egui::FontId::proportional(theme::text::BODY), theme::text_primary());
     }
+
+    // Right-edge vertical colour bar (matching 2D topomap style).
+    if rect.height() >= 140.0 && rect.width() >= 180.0 {
+        let bar_h = (rect.height() * 0.52).min(240.0);
+        let cy = rect.center().y;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.right() - 22.0, cy - bar_h * 0.5),
+            egui::pos2(rect.right() - 12.0, cy + bar_h * 0.5),
+        );
+        let steps = 40;
+        for i in 0..steps {
+            let (f0, f1) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
+            let seg = egui::Rect::from_min_max(
+                egui::pos2(bar.left(), bar.bottom() - f1 * bar_h),
+                egui::pos2(bar.right(), bar.bottom() - f0 * bar_h),
+            );
+            let mid = (f0 + f1) * 0.5;
+            let col = if signed { super::chart::diverging(2.0 * mid - 1.0) } else { super::chart::sequential(mid) };
+            painter.rect_filled(seg, 0.0, col);
+        }
+        painter.rect_stroke(bar, 0.0, egui::Stroke::new(1.0, theme::text_faint()));
+        let num = theme::num_font(theme::text::MICRO);
+        painter.text(egui::pos2(bar.left() - 5.0, bar.top()), egui::Align2::RIGHT_TOP,
+            super::topomap::fmt_tick(dom_hi, span), num.clone(), theme::text_muted());
+        painter.text(egui::pos2(bar.left() - 5.0, bar.bottom()), egui::Align2::RIGHT_BOTTOM,
+            format!("{} {unit}", super::topomap::fmt_tick(dom_lo, span)), num, theme::text_muted());
+    }
+
     // Hint.
-    painter.text(egui::pos2(rect.left() + 4.0, rect.bottom() - 2.0), egui::Align2::LEFT_BOTTOM,
+    painter.text(egui::pos2(rect.left() + 12.0, rect.bottom() - 8.0), egui::Align2::LEFT_BOTTOM,
         "drag to rotate · scroll to zoom",
         egui::FontId::proportional(theme::text::SMALL), theme::text_faint());
 

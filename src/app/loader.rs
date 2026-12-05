@@ -871,50 +871,44 @@ impl Document {
         super::SpectrumKey {
             filters:      self.edits.filters.clone(),
             filter_scope: self.edits.filter_scope,
-            montage, interp, ica, proj, method,
+            montage, interp, ica, proj,
+            ch_kinds_sig: self.edits.ch_kinds_sig(),
+            method,
         }
     }
 
-    /// Ensure a fresh whole-recording PSD is built (or building) for the current
-    /// processing.  Cheap no-op when the cached spectrum already matches; otherwise
-    /// spawns a background build.  A PSD is an *average over segments*, so rather
-    /// than decode the whole file it samples up to `SPEC_BUDGET_S` seconds of data
-    /// as `decode_view` windows spread across the recording (the entire file when
-    /// it's short enough), applies the same montage + filter as the plot, Welch-
-    /// estimates each window, and averages — bounding cost regardless of file
-    /// length.  Called only for documents shown by a whole-recording spectrum pane.
-    pub(crate) fn ensure_spectrum(&mut self, method: crate::dsp::SpectrumMethod) {
-        let Some(src) = self.decode_source() else { return };
-        let key = self.spectrum_key(method);
-        // Already have — or are already building — the right one.
-        if self.spectrum.is_current(&key) { return; }
-
-        // Compile the montage ∘ interp plan / filter fresh from the specs (don't
-        // depend on the document's cached chain/montage, which sync one frame later).
+    /// Spawn a background whole-recording PSD worker (shared by `ensure_spectrum`
+    /// and `ensure_topo_psd`).
+    fn spawn_psd_worker(
+        &self,
+        ctx:    &egui::Context,
+        src:    Arc<dyn crate::io::FiniteSource>,
+        key:    &super::SpectrumKey,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::mpsc::Receiver<super::SpectrumData> {
         let names = src.channel_names().to_vec();
         let (montage, fast) = self.compile_channel_plan(&names);
         let filter_mask = self.filter_mask(&names, montage.as_deref());
-        let super::SpectrumKey { filters, proj, .. } = key.clone();
+        let super::SpectrumKey { filters, proj, method, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
+        let ctx   = ctx.clone();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.spectrum.begin(key, rx);
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
             use rayon::prelude::*;
 
-            /// Total seconds of signal analyzed (spread across the file); more
-            /// than enough Welch segments for a smooth estimate.
+            /// Guaranteed raw (non-enveloped) decode target (`bins = 2^27`, never overflows).
+            const RAW_DECODE_TARGET: usize = 1 << 28;
+            /// Total seconds of signal analyzed (spread across the file).
             const SPEC_BUDGET_S: f64 = 200.0;
             /// Length of each spread window when the file exceeds the budget.
             const SPEC_WINDOW_S: f64 = 25.0;
-
-            /// Length of the single raw-FFT window: one centred stretch, long enough
-            /// for a fine (sharp) frequency grid but bounded so the lone FFT stays cheap.
+            /// Length of the single raw-FFT window.
             const RAW_WINDOW_S: f64 = 30.0;
 
-            // Welch and Multitaper average many spread windows on a shared (capped) grid;
-            // Raw takes a single centred window and FFTs the whole thing, no averaging.
+            let fs = sfreq as f64;
             let raw = method == crate::dsp::SpectrumMethod::Raw;
             let (windows, nperseg) = if raw {
                 let wlen = dur.min(RAW_WINDOW_S);
@@ -922,13 +916,9 @@ impl Document {
                 (vec![(t0, t0 + wlen)], 0)
             } else {
                 let windows   = crate::dsp::spread_windows(dur, SPEC_BUDGET_S, SPEC_WINDOW_S);
-                // Fix nperseg once (from the nominal window length) so every window's
-                // PSD shares a frequency grid and they can be averaged bin-for-bin.
                 let nominal_s = if dur <= SPEC_BUDGET_S { dur } else { SPEC_WINDOW_S };
-                (windows, crate::dsp::default_nperseg((nominal_s * sfreq as f64) as usize))
+                (windows, crate::dsp::default_nperseg_for_fs((nominal_s * fs) as usize, fs, 4.0))
             };
-            // Precompute DPSS tapers once for the fixed segment length so every
-            // channel and window shares them without redundant eigensolves.
             let mt_tapers = (method == crate::dsp::SpectrumMethod::Multitaper && nperseg >= 8)
                 .then(|| crate::dsp::DpssTapers::new(
                     nperseg,
@@ -936,33 +926,28 @@ impl Document {
                     None,
                 ))
                 .flatten();
-            let chain     = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
-            let m_slice   = montage.as_deref();
+            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
+            let m_slice = montage.as_deref();
 
-            // Accumulate per-channel PSD sums across windows, then average.
             let mut names_out: Vec<String> = Vec::new();
             let mut sums:  Vec<Vec<f64>>   = Vec::new();
             let mut freqs: Vec<f64>        = Vec::new();
             let mut n_win = 0usize;
 
-            // Welch/Multitaper need a valid segment length; Raw only needs ≥ 2 samples per window.
             if raw || nperseg > 0 {
                 for (t0, t1) in windows {
-                    let wsamp = ((t1 - t0) * sfreq as f64).ceil() as usize;
+                    if cancel.load(Ordering::Relaxed) { return; }
+                    let wsamp = ((t1 - t0) * fs).ceil() as usize;
                     if wsamp < if raw { 2 } else { nperseg } { continue; }
-                    // Force a raw (non-enveloped) decode: bins ≥ raw samples.
-                    let target = wsamp * 2 + 16;
                     let cache = src.decode_view(
-                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                        t0, t1, RAW_DECODE_TARGET, None, m_slice, Some(&chain), fast.as_ref());
+                    if cancel.load(Ordering::Relaxed) { return; }
 
-                    // Display channels: the projection (no montage) or every decoded
-                    // (montage-derived) channel.
                     let display: Vec<(usize, String)> = match &proj {
                         Some(p) => p.clone(),
                         None => cache.channel_names.iter().enumerate()
                             .map(|(i, n)| (i, n.clone())).collect(),
                     };
-                    let fs = sfreq as f64;
                     let win: Vec<(String, crate::dsp::Psd)> = display.par_iter().map(|(ci, name)| {
                         let empty = crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() };
                         let psd = cache.trace(*ci).map(|t| {
@@ -997,6 +982,7 @@ impl Document {
                     n_win += 1;
                 }
             }
+            if cancel.load(Ordering::Relaxed) { return; }
 
             let inv = 1.0 / n_win.max(1) as f64;
             let channels: Vec<(String, crate::dsp::Psd)> = names_out.into_iter().zip(sums)
@@ -1005,13 +991,52 @@ impl Document {
                     (name, crate::dsp::Psd { freqs: freqs.clone(), psd })
                 })
                 .collect();
-            let _ = tx.send(super::SpectrumData { channels });
+            let _ = tx.send(super::SpectrumData { method, channels });
+            ctx.request_repaint();
         });
+        rx
+    }
+
+    /// Ensure a fresh whole-recording PSD is built (or building) for the current
+    /// processing.  Cheap no-op when the cached spectrum already matches; otherwise
+    /// cancels any in-flight build and spawns a background worker.
+    pub(crate) fn ensure_spectrum(&mut self, ctx: &egui::Context, method: crate::dsp::SpectrumMethod) {
+        let Some(src) = self.decode_source() else { return };
+        let key = self.spectrum_key(method);
+        if self.spectrum.is_current(&key) { return; }
+        if let Some(prev) = self.spectrum_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.spectrum_cancel = Some(cancel.clone());
+        let rx = self.spawn_psd_worker(ctx, src, &key, cancel);
+        self.spectrum.begin(key, rx);
     }
 
     /// Receive a finished whole-recording PSD build.
     pub(crate) fn poll_spectrum(&mut self, ctx: &egui::Context) {
         if self.spectrum.poll() { ctx.request_repaint(); }
+    }
+
+    /// Ensure a dedicated whole-recording Welch PSD is built for Band/RMS topomaps
+    /// (isolated from `doc.spectrum` so a Spectrum pane in `Raw FFT` / `Multitaper`
+    /// never collides with a Band/RMS Topomap).
+    pub(crate) fn ensure_topo_psd(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.decode_source() else { return };
+        let key = self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
+        if self.topo_psd.is_current(&key) { return; }
+        if let Some(prev) = self.topo_psd_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.topo_psd_cancel = Some(cancel.clone());
+        let rx = self.spawn_psd_worker(ctx, src, &key, cancel);
+        self.topo_psd.begin(key, rx);
+    }
+
+    /// Receive a finished Topomap Welch PSD build.
+    pub(crate) fn poll_topo_psd(&mut self, ctx: &egui::Context) {
+        if self.topo_psd.poll() { ctx.request_repaint(); }
     }
 
     /// Ensure fresh bad-channel detection metrics are built (or building) for the
@@ -1071,18 +1096,30 @@ impl Document {
     }
 
     /// Ensure a fresh spectrogram grid is built (or building) for `channel` under
-    /// the current processing.  Cheap no-op when the cache already matches.  The
-    /// build samples `SPECTRO_COLS` short windows uniformly across the recording,
-    /// Welch-estimates each into one column, and stacks them — bounded cost
-    /// regardless of file length, and uniform in time so it renders as an image.
-    /// `channel` indexes the *displayed* channels (projection / montage order).
-    pub(crate) fn ensure_spectrogram(&mut self, channel: usize, method: super::SpectrogramMethod) {
+    /// the current processing.  Uses guaranteed non-enveloped raw decodes, single-pass
+    /// decoding for recordings `≤ 300 s`, precomputed DPSS / Superlet kernels,
+    /// `rayon` column parallelism, and cooperative cancellation.
+    pub(crate) fn ensure_spectrogram(
+        &mut self,
+        ctx:     &egui::Context,
+        channel: usize,
+        method:  super::SpectrogramMethod,
+        win_s:   f64,
+    ) {
         let Some(src) = self.decode_source() else { return };
-        // The spectrogram tracks its own estimator (`method`), separate from the spectrum pane's.
-        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
-        let key = super::SpectrogramKey { channel, method, filters, filter_scope, montage, interp, ica, proj };
+        let win_ms = (win_s * 1000.0).round().max(250.0) as u32;
+        let key = super::SpectrogramKey {
+            channel, method, win_ms, filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig,
+        };
         if self.spectrogram.is_current(&key) { return; }
+
+        if let Some(prev) = self.spectrogram_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.spectrogram_cancel = Some(cancel.clone());
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
@@ -1090,46 +1127,40 @@ impl Document {
         let super::SpectrogramKey { channel, method, filters, proj, .. } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
+        let ctx   = ctx.clone();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.spectrogram.begin(key, rx);
         std::thread::spawn(move || {
-            /// Number of time columns (image width); each is one short window's PSD.
+            use std::sync::atomic::Ordering;
+            use rayon::prelude::*;
+
+            const RAW_DECODE_TARGET: usize = 1 << 28;
             const SPECTRO_COLS: usize = 500;
-            /// Nominal per-column window length (s) → sets the frequency resolution.
-            const WIN_S: f64 = 2.0;
+            const SINGLE_DECODE_MAX_S: f64 = 300.0;
 
             let fs      = sfreq as f64;
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = montage_c.as_deref();
-            let win_s   = WIN_S.min(dur);
-            let nperseg = crate::dsp::default_nperseg((win_s * fs) as usize);
+            let win_eff = win_s.clamp(0.5, 8.0).min(dur.max(0.1));
+            let nperseg = crate::dsp::default_nperseg_for_fs((win_eff * fs).round() as usize, fs, win_eff);
 
-            // Precompute DPSS tapers + FFT plan once for the fixed column window when
-            // running Multitaper (Prerau et al. 2017: NW = 3.0 → 5 Slepian tapers).
-            let mt_win_len = ((win_s * fs).floor() as usize).min(2048);
-            let mt_plan = (method == super::SpectrogramMethod::Multitaper && mt_win_len >= 16)
+            let mt_win_len = ((win_eff * fs).round() as usize).clamp(16, 8192);
+            let mt_plan = (method == super::SpectrogramMethod::Multitaper && mt_win_len >= 16 && (dur * fs) as usize >= mt_win_len)
                 .then(|| {
                     let nw = crate::dsp::DEFAULT_SPECTRO_NW.min(mt_win_len as f64 * 0.45);
                     let tapers = crate::dsp::DpssTapers::new(mt_win_len, nw, None)?;
                     let mut planner = rustfft::FftPlanner::<f64>::new();
                     let fft = planner.plan_fft_forward(mt_win_len);
-                    let scratch = crate::dsp::MultitaperScratch::new(mt_win_len, tapers.n_tapers());
-                    Some((tapers, fft, scratch))
+                    Some((tapers, fft))
                 })
                 .flatten();
 
-            // Resolve the display channel to the decoded-trace index.  With a
-            // montage (proj is None) or no projection, the display index is the
-            // trace index; with a projection it maps through `proj`.
             let trace_idx = match &proj {
                 Some(p) => p.get(channel).map(|(s, _)| *s),
                 None => Some(channel),
             };
             let _ = &names;
-
-            let mut cols:  Vec<Vec<f64>> = Vec::with_capacity(SPECTRO_COLS);
-            let mut freqs: Vec<f64> = Vec::new();
 
             let ready = match method {
                 super::SpectrogramMethod::Welch      => nperseg > 0 && dur > 0.0,
@@ -1137,8 +1168,6 @@ impl Document {
                 super::SpectrogramMethod::Superlet   => fs > 4.0 && dur > 0.25,
             };
 
-            // Superlet frequency grid: 1.0 Hz up to min(100 Hz, 0.45*fs) in 0.5 Hz steps
-            // (matches the spectrogram fmax presets while staying fast per column).
             let slt_freqs: Vec<f64> = if method == super::SpectrogramMethod::Superlet && ready {
                 let f_hi = (fs * 0.45).min(100.0);
                 let n_f = ((f_hi - 1.0) / 0.5).floor().max(1.0) as usize + 1;
@@ -1146,81 +1175,107 @@ impl Document {
             } else {
                 Vec::new()
             };
-            let slt_cfg = crate::dsp::SuperletConfig::default();
+            let slt_bank = (method == super::SpectrogramMethod::Superlet && !slt_freqs.is_empty())
+                .then(|| crate::dsp::SuperletBank::new(fs, &slt_freqs, &crate::dsp::SuperletConfig::default()));
 
-            if ready {
-                let mut mt_plan = mt_plan;
-                if let Some((ref tapers, _, _)) = mt_plan {
-                    freqs = tapers.freqs(fs);
-                } else if method == super::SpectrogramMethod::Superlet {
-                    freqs = slt_freqs.clone();
-                }
-                for i in 0..SPECTRO_COLS {
-                    // Uniform column centre; clamp the window inside the recording.
-                    let col_win = if method == super::SpectrogramMethod::Superlet {
-                        4.0f64.min(dur)
-                    } else {
-                        win_s
-                    };
-                    let col_half = col_win * 0.5;
-                    let c  = dur * (i as f64 + 0.5) / SPECTRO_COLS as f64;
-                    let t0 = (c - col_half).clamp(0.0, (dur - col_win).max(0.0));
-                    let t1 = (t0 + col_win + 2.0 / fs.max(1.0)).min(dur);
-                    // Raw (non-enveloped) decode of this short window.
-                    let wsamp = ((t1 - t0) * fs).ceil() as usize;
-                    let target = wsamp * 2 + 16;
-                    let cache = src.decode_view(
-                        t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let col = match method {
+            let freqs: Vec<f64> = if !ready {
+                Vec::new()
+            } else if let Some((ref tapers, _)) = mt_plan {
+                tapers.freqs(fs)
+            } else if method == super::SpectrogramMethod::Superlet {
+                slt_freqs
+            } else {
+                let n_bins = nperseg / 2 + 1;
+                (0..n_bins).map(|k| k as f64 * fs / nperseg as f64).collect()
+            };
+
+            let mut cols: Vec<Vec<f64>> = Vec::new();
+            if ready && trace_idx.is_some() {
+                let ti = trace_idx.unwrap();
+                let col_win = if method == super::SpectrogramMethod::Superlet {
+                    4.0f64.min(dur)
+                } else {
+                    win_eff
+                };
+
+                let compute_col = |sig: &[f64], center_idx: usize, scratch: &mut Option<crate::dsp::MultitaperScratch>| -> Vec<f64> {
+                    match method {
                         super::SpectrogramMethod::Welch => {
-                            let psd = trace_idx.and_then(|ti| cache.trace(ti))
-                                .filter(|t| t.len() >= nperseg)
-                                .map(|t| crate::dsp::welch(&crate::data::stats::to_f64(t),
-                                                           fs, nperseg, nperseg / 2))
-                                .unwrap_or(crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() });
-                            if freqs.is_empty() && !psd.freqs.is_empty() {
-                                freqs = psd.freqs;
-                            }
-                            psd.psd
+                            if sig.len() < nperseg { return Vec::new(); }
+                            let wlen = ((win_eff * fs).round() as usize).max(nperseg).min(sig.len());
+                            let half = wlen / 2;
+                            let s0 = center_idx.saturating_sub(half).min(sig.len() - wlen);
+                            crate::dsp::welch(&sig[s0..s0 + wlen], fs, nperseg, nperseg / 2).psd
                         }
                         super::SpectrogramMethod::Multitaper => {
-                            if let Some((ref tapers, ref fft, ref mut scratch)) = mt_plan {
-                                trace_idx.and_then(|ti| cache.trace(ti))
-                                    .filter(|t| t.len() >= tapers.len)
-                                    .map(|t| {
-                                        let sig = crate::data::stats::to_f64(t);
-                                        tapers.psd_segment(
-                                            &sig[..tapers.len],
-                                            fs,
-                                            crate::dsp::MultitaperWeighting::Adaptive,
-                                            &**fft,
-                                            scratch,
-                                        )
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            }
+                            let Some((ref tapers, ref fft)) = mt_plan else { return Vec::new() };
+                            if sig.len() < tapers.len { return Vec::new(); }
+                            let half = tapers.len / 2;
+                            let s0 = center_idx.saturating_sub(half).min(sig.len() - tapers.len);
+                            let sc = scratch.get_or_insert_with(|| {
+                                crate::dsp::MultitaperScratch::new(tapers.len, tapers.n_tapers())
+                            });
+                            tapers.psd_segment(
+                                &sig[s0..s0 + tapers.len],
+                                fs,
+                                crate::dsp::MultitaperWeighting::Adaptive,
+                                &**fft,
+                                sc,
+                            )
                         }
                         super::SpectrogramMethod::Superlet => {
-                            trace_idx.and_then(|ti| cache.trace(ti))
-                                .filter(|t| t.len() >= 16)
-                                .map(|t| {
-                                    let sig = crate::data::stats::to_f64(t);
-                                    let rel = ((c - t0) / (t1 - t0).max(1e-9)).clamp(0.0, 1.0);
-                                    let center = ((rel * (sig.len() - 1) as f64).round() as usize)
-                                        .min(sig.len() - 1);
-                                    crate::dsp::superlet_column(&sig, center, fs, &slt_freqs, &slt_cfg)
-                                })
-                                .unwrap_or_default()
+                            let Some(ref bank) = slt_bank else { return Vec::new() };
+                            if sig.len() < 16 { return Vec::new(); }
+                            let half = ((col_win * 0.5 * fs).ceil() as usize).max(8);
+                            let s0 = center_idx.saturating_sub(half);
+                            let s1 = (center_idx + half + 1).min(sig.len());
+                            bank.column(&sig[s0..s1], center_idx - s0)
                         }
-                    };
-                    cols.push(col);
+                    }
+                };
+
+                if dur <= SINGLE_DECODE_MAX_S {
+                    if cancel.load(Ordering::Relaxed) { return; }
+                    let cache = src.decode_view(
+                        0.0, dur, RAW_DECODE_TARGET, None, m_slice, Some(&chain), fast.as_ref());
+                    if cancel.load(Ordering::Relaxed) { return; }
+                    let full_sig: Vec<f64> = cache.trace(ti)
+                        .map(crate::data::stats::to_f64)
+                        .unwrap_or_default();
+                    let ts = &cache.timestamps;
+                    if !full_sig.is_empty() && !ts.is_empty() {
+                        cols = (0..SPECTRO_COLS).into_par_iter().map_init(
+                            || None::<crate::dsp::MultitaperScratch>,
+                            |scratch, i| {
+                                if cancel.load(Ordering::Relaxed) { return Vec::new(); }
+                                let c = dur * (i as f64 + 0.5) / SPECTRO_COLS as f64;
+                                let idx = ts.partition_point(|&t| t < c).min(full_sig.len() - 1);
+                                compute_col(&full_sig, idx, scratch)
+                            },
+                        ).collect();
+                    }
+                } else {
+                    let col_half = col_win * 0.5;
+                    cols = (0..SPECTRO_COLS).into_par_iter().map_init(
+                        || None::<crate::dsp::MultitaperScratch>,
+                        |scratch, i| {
+                            if cancel.load(Ordering::Relaxed) { return Vec::new(); }
+                            let c  = dur * (i as f64 + 0.5) / SPECTRO_COLS as f64;
+                            let t0 = (c - col_half).clamp(0.0, (dur - col_win).max(0.0));
+                            let t1 = (t0 + col_win + 2.0 / fs.max(1.0)).min(dur);
+                            let cache = src.decode_view(
+                                t0, t1, RAW_DECODE_TARGET, None, m_slice, Some(&chain), fast.as_ref());
+                            let Some(tr) = cache.trace(ti) else { return Vec::new() };
+                            let sig = crate::data::stats::to_f64(tr);
+                            let idx = cache.timestamps.partition_point(|&t| t < c)
+                                .min(sig.len().saturating_sub(1));
+                            compute_col(&sig, idx, scratch)
+                        },
+                    ).collect();
                 }
             }
+            if cancel.load(Ordering::Relaxed) { return; }
 
-            // Flatten to a row-major grid, zero-filling any short/failed column so
-            // every row has the same width.
             let n_freq = freqs.len();
             let n_time = if n_freq == 0 { 0 } else { cols.len() };
             let mut power = vec![0.0f32; n_time * n_freq];
@@ -1230,8 +1285,9 @@ impl Document {
                 }
             }
             let _ = tx.send(super::SpectrogramData {
-                freqs, power, n_time, n_freq, channel, method, duration_s: dur,
+                freqs, power, n_time, n_freq, channel, method, win_s: win_eff, duration_s: dur,
             });
+            ctx.request_repaint();
         });
     }
 
@@ -1248,17 +1304,19 @@ impl Document {
     /// for baseline correction + averaging.  Unlike the spectrum/spectrogram this
     /// depends on the events, so its key includes the matching onsets — editing
     /// an annotation rebuilds it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_erp(
         &mut self,
-        event:      &str,
-        pre_s:      f64,
-        post_s:     f64,
-        baseline:   Option<(f64, f64)>,
-        autoreject: bool,
+        ctx:           &egui::Context,
+        event:         &str,
+        compare_event: Option<&str>,
+        pre_s:         f64,
+        post_s:        f64,
+        baseline:      Option<(f64, f64)>,
+        autoreject:    bool,
     ) {
         let Some(src) = self.decode_source() else { return };
-        // The spectrogram is always Welch-based, so the key's method is irrelevant here.
-        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         // Onsets of every event whose label matches (annotations are the source
         // of truth, so edits flow through the key).
@@ -1266,143 +1324,258 @@ impl Document {
             .filter(|a| a.text == event)
             .map(|a| a.onset_s)
             .collect();
+        let compare_owned = compare_event.filter(|&c| c != event).map(str::to_string);
+        let onsets_b: Vec<f64> = match compare_owned.as_deref() {
+            Some(ev_b) => self.edits.annotations.iter()
+                .filter(|a| a.text == ev_b)
+                .map(|a| a.onset_s)
+                .collect(),
+            None => Vec::new(),
+        };
         let key = super::ErpKey {
-            event: event.to_string(), onsets, pre_s, post_s, baseline, autoreject,
-            filters, filter_scope, montage, interp, ica, proj,
+            event: event.to_string(), onsets,
+            compare_event: compare_owned, onsets_b,
+            pre_s, post_s, baseline, autoreject,
+            filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig,
         };
         if self.erp.is_current(&key) { return; }
+
+        if let Some(prev) = self.erp_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.erp_cancel = Some(Arc::clone(&cancel));
+        let ctx = ctx.clone();
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
         let filter_mask = self.filter_mask(&names, montage_c.as_deref());
+        let eeg_mask = self.display_eeg_mask();
         let electrodes = self.electrodes.clone();
-        let super::ErpKey { event, onsets, pre_s, post_s, baseline, autoreject, filters, proj, .. } = key.clone();
+        let super::ErpKey {
+            event, onsets, compare_event, onsets_b,
+            pre_s, post_s, baseline, autoreject, filters, proj, ..
+        } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.erp.begin(key, rx);
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
             use crate::dsp::{autoreject as ar, epoch};
             use rayon::prelude::*;
 
+            let is_cancelled = || cancel.load(Ordering::Relaxed);
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let m_slice = montage_c.as_deref();
             let times   = epoch::grid(pre_s, post_s, sfreq as f64);
             let bl_idx  = baseline.map(|(lo, hi)| epoch::baseline_indices(&times, lo, hi));
 
-            let mut in_bounds: Vec<f64> = Vec::with_capacity(onsets.len());
-            let mut n_dropped = 0usize;
-            for &onset in &onsets {
-                let (t0, t1) = (onset + pre_s, onset + post_s);
-                if t0 < 0.0 || t1 > dur {
-                    n_dropped += 1; // window runs off the start/end of the file
-                } else {
-                    in_bounds.push(onset);
+            // Precompute nearest-neighbour indices into `cache.timestamps`
+            // ONCE per epoch (a monotonic O(M) scan shared across all channels).
+            let slice_epoch = |cache: &crate::data::PlotCache, display: &[(usize, String)], onset: f64| -> Vec<Vec<f64>> {
+                let ts = &cache.timestamps;
+                if ts.is_empty() {
+                    return vec![vec![0.0; times.len()]; display.len()];
                 }
-            }
-
-            // Fast path: when epochs overlap or pack densely inside a moderate
-            // continuous span (e.g. 100 P300 stimuli in 31 s at 2048 Hz),
-            // decode `[t_min, t_max]` ONCE at full native sample rate and slice
-            // all epochs out of memory in parallel (avoiding 100× redundant
-            // EDF/filter passes and per-epoch filter edge transients).
-            let (mut epochs, disp_names): (Vec<Vec<Vec<f64>>>, Vec<String>) = if in_bounds.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let t_min = in_bounds.iter().fold(f64::INFINITY, |a, &o| a.min(o + pre_s));
-                let t_max = in_bounds.iter().fold(f64::NEG_INFINITY, |a, &o| a.max(o + post_s));
-                let span_s = (t_max - t_min).max(0.0);
-                let total_epoch_s = in_bounds.len() as f64 * (post_s - pre_s).max(0.0);
-                let span_samples = span_s * sfreq as f64;
-
-                // Precompute nearest-neighbour indices into `cache.timestamps`
-                // ONCE per epoch (a monotonic O(M) scan shared across all
-                // channels instead of repeating O(log N) binary searches per
-                // channel × sample).
-                let slice_epoch = |cache: &crate::data::PlotCache, display: &[(usize, String)], onset: f64| -> Vec<Vec<f64>> {
-                    let ts = &cache.timestamps;
-                    if ts.is_empty() {
-                        return vec![vec![0.0; times.len()]; display.len()];
+                let last = ts.len() - 1;
+                let mut pos = ts.partition_point(|&x| x < onset + times[0]).min(last);
+                let idxs: Vec<usize> = times.iter().map(|&tr| {
+                    let t = onset + tr;
+                    while pos < last && ts[pos] < t {
+                        pos += 1;
                     }
-                    let last = ts.len() - 1;
-                    let mut pos = ts.partition_point(|&x| x < onset + times[0]).min(last);
-                    let idxs: Vec<usize> = times.iter().map(|&tr| {
-                        let t = onset + tr;
-                        while pos < last && ts[pos] < t {
-                            pos += 1;
-                        }
-                        if pos == 0 {
-                            0
-                        } else if (ts[pos] - t).abs() < (t - ts[pos - 1]).abs() {
-                            pos
-                        } else {
-                            pos - 1
-                        }
-                    }).collect();
-                    display.iter().map(|&(ci, _)| {
-                        match cache.trace(ci) {
-                            Some(tr) => idxs.iter().map(|&i| tr.get(i).copied().unwrap_or(0.0) as f64).collect(),
-                            None => vec![0.0; times.len()],
-                        }
-                    }).collect()
-                };
+                    if pos == 0 {
+                        0
+                    } else if (ts[pos] - t).abs() < (t - ts[pos - 1]).abs() {
+                        pos
+                    } else {
+                        pos - 1
+                    }
+                }).collect();
+                display.iter().map(|&(ci, _)| {
+                    match cache.trace(ci) {
+                        Some(tr) => idxs.iter().map(|&i| tr.get(i).copied().unwrap_or(0.0) as f64).collect(),
+                        None => vec![0.0; times.len()],
+                    }
+                }).collect()
+            };
 
-                if span_s <= total_epoch_s * 1.25 && span_samples <= 300_000.0 {
-                    let target = ((span_samples.ceil() as usize).saturating_mul(4)).max(65_536);
-                    let cache = src.decode_view(
-                        t_min, t_max, target, None, m_slice, Some(&chain), fast.as_ref());
-                    let display: Vec<(usize, String)> = match &proj {
-                        Some(p) => p.clone(),
-                        None => cache.channel_names.iter().enumerate()
-                            .map(|(i, n)| (i, n.clone())).collect(),
-                    };
-                    let dnames: Vec<String> = display.iter().map(|(_, n)| n.clone()).collect();
-                    let eps: Vec<Vec<Vec<f64>>> = in_bounds.par_iter()
-                        .map(|&onset| slice_epoch(&cache, &display, onset))
-                        .collect();
-                    (eps, dnames)
+            let build_cond = |cond_onsets: &[f64]|
+                -> Option<(epoch::Erp, usize, usize, usize, Option<super::ArStats>)>
+            {
+                if is_cancelled() { return None; }
+                let mut in_bounds: Vec<f64> = Vec::with_capacity(cond_onsets.len());
+                let mut n_dropped = 0usize;
+                for &onset in cond_onsets {
+                    let (t0, t1) = (onset + pre_s, onset + post_s);
+                    if t0 < 0.0 || t1 > dur {
+                        n_dropped += 1;
+                    } else {
+                        in_bounds.push(onset);
+                    }
+                }
+
+                // Fast path: decode `[t_min, t_max]` ONCE at native sample rate whenever
+                // the total span is modest (≤ 300k samples, e.g. 125 s @ 160 Hz) or
+                // densely packed, avoiding redundant file reads and ensuring continuous
+                // filter state across all epochs.
+                let (mut epochs, disp_names): (Vec<Vec<Vec<f64>>>, Vec<String>) = if in_bounds.is_empty() {
+                    (Vec::new(), Vec::new())
                 } else {
-                    // Sparse epochs across a long recording: decode each epoch
-                    // at true native sample rate in parallel across cores.
-                    let wsamp = ((post_s - pre_s) * sfreq as f64).ceil() as usize;
-                    let target = (wsamp.saturating_mul(8)).max(65_536);
-                    let decoded: Vec<(Vec<String>, Vec<Vec<f64>>)> = in_bounds.par_iter().map(|&onset| {
-                        let (t0, t1) = (onset + pre_s, onset + post_s);
+                    let t_min = in_bounds.iter().fold(f64::INFINITY, |a, &o| a.min(o + pre_s));
+                    let t_max = in_bounds.iter().fold(f64::NEG_INFINITY, |a, &o| a.max(o + post_s));
+                    let span_s = (t_max - t_min).max(0.0);
+                    let total_epoch_s = in_bounds.len() as f64 * (post_s - pre_s).max(0.0);
+                    let span_samples = span_s * sfreq as f64;
+
+                    if span_samples <= 300_000.0
+                        || (span_s <= total_epoch_s * 1.25 && span_samples <= 1_500_000.0)
+                    {
                         let cache = src.decode_view(
-                            t0, t1, target, None, m_slice, Some(&chain), fast.as_ref());
+                            t_min, t_max, 1 << 28, None, m_slice, Some(&chain), fast.as_ref());
+                        if is_cancelled() { return None; }
                         let display: Vec<(usize, String)> = match &proj {
                             Some(p) => p.clone(),
                             None => cache.channel_names.iter().enumerate()
                                 .map(|(i, n)| (i, n.clone())).collect(),
                         };
                         let dnames: Vec<String> = display.iter().map(|(_, n)| n.clone()).collect();
-                        let ep = slice_epoch(&cache, &display, onset);
-                        (dnames, ep)
-                    }).collect();
-                    let dnames = decoded.first().map(|(n, _)| n.clone()).unwrap_or_default();
-                    let eps = decoded.into_iter().map(|(_, ep)| ep).collect();
-                    (eps, dnames)
+                        let eps: Vec<Vec<Vec<f64>>> = in_bounds.par_iter()
+                            .map(|&onset| slice_epoch(&cache, &display, onset))
+                            .collect();
+                        (eps, dnames)
+                    } else {
+                        let decoded: Vec<Option<(Vec<String>, Vec<Vec<f64>>)>> = in_bounds.par_iter().map(|&onset| {
+                            if is_cancelled() { return None; }
+                            let (t0, t1) = (onset + pre_s, onset + post_s);
+                            let cache = src.decode_view(
+                                t0, t1, 1 << 28, None, m_slice, Some(&chain), fast.as_ref());
+                            let display: Vec<(usize, String)> = match &proj {
+                                Some(p) => p.clone(),
+                                None => cache.channel_names.iter().enumerate()
+                                    .map(|(i, n)| (i, n.clone())).collect(),
+                            };
+                            let dnames: Vec<String> = display.iter().map(|(_, n)| n.clone()).collect();
+                            let ep = slice_epoch(&cache, &display, onset);
+                            Some((dnames, ep))
+                        }).collect();
+                        if is_cancelled() { return None; }
+                        let decoded: Vec<(Vec<String>, Vec<Vec<f64>>)> = decoded.into_iter().flatten().collect();
+                        let dnames = decoded.first().map(|(n, _)| n.clone()).unwrap_or_default();
+                        let eps = decoded.into_iter().map(|(_, ep)| ep).collect();
+                        (eps, dnames)
+                    }
+                };
+
+                if is_cancelled() { return None; }
+
+                // Apply baseline correction BEFORE Autoreject (Jas et al. 2017 / MNE
+                // canonical pipeline) so CV losses and Perrin spline repair are never
+                // corrupted by trial-to-trial drift or channel DC offsets.
+                if let Some(bl) = bl_idx {
+                    epoch::apply_baseline(&mut epochs, bl);
                 }
+
+                // Optional Autoreject (Jas et al. 2017) scoped strictly to scalp EEG
+                // channels (MNE `picks='eeg'`), keeping non-EEG channels untouched on
+                // surviving epochs.
+                let (n_repaired, n_ar_dropped, ar_stats) = if autoreject && !disp_names.is_empty() {
+                    if epochs.len() < 4 {
+                        (0, 0, Some(super::ArStats {
+                            rho: 0,
+                            kappa: 1.0,
+                            repaired_channels: 0,
+                            median_tau_uv: None,
+                            skipped_too_few: true,
+                        }))
+                    } else {
+                        let eeg_cols: Vec<usize> = (0..disp_names.len())
+                            .filter(|&i| eeg_mask.get(i).copied().unwrap_or(false))
+                            .collect();
+                        let ar_cols: Vec<usize> = if eeg_cols.len() >= 2 {
+                            eeg_cols
+                        } else {
+                            (0..disp_names.len()).collect()
+                        };
+                        let ar_names: Vec<String> = ar_cols.iter()
+                            .map(|&i| disp_names[i].clone())
+                            .collect();
+                        let epochs_ar: Vec<Vec<Vec<f64>>> = epochs.iter()
+                            .map(|ep| ar_cols.iter().map(|&c| ep[c].clone()).collect())
+                            .collect();
+                        let positions_ar = crate::interp::positions_for(&ar_names, electrodes.as_deref());
+                        let res = ar::autoreject_cancellable(
+                            &epochs_ar,
+                            &positions_ar,
+                            &ar::AutorejectConfig::default(),
+                            Some(&cancel),
+                        )?;
+                        let mut kept_full = Vec::with_capacity(res.kept_indices.len());
+                        for (out_i, &orig_e) in res.kept_indices.iter().enumerate() {
+                            let mut ep = epochs[orig_e].clone();
+                            for (k, &col) in ar_cols.iter().enumerate() {
+                                ep[col] = res.epochs[out_i][k].clone();
+                            }
+                            kept_full.push(ep);
+                        }
+                        let mut finite_taus: Vec<f64> = res.thresholds.iter().copied()
+                            .filter(|t| t.is_finite())
+                            .collect();
+                        finite_taus.sort_by(|a, b| a.total_cmp(b));
+                        let median_tau_uv = if finite_taus.is_empty() {
+                            None
+                        } else {
+                            let m = finite_taus.len();
+                            Some(if m % 2 == 1 {
+                                finite_taus[m / 2]
+                            } else {
+                                0.5 * (finite_taus[m / 2 - 1] + finite_taus[m / 2])
+                            })
+                        };
+                        let stats = super::ArStats {
+                            rho:               res.rho,
+                            kappa:             res.kappa,
+                            repaired_channels: res.repaired_channels,
+                            median_tau_uv,
+                            skipped_too_few:   false,
+                        };
+                        let rep = res.repaired_epochs;
+                        let drp = res.dropped_indices.len();
+                        epochs = kept_full;
+                        (rep, drp, Some(stats))
+                    }
+                } else {
+                    (0, 0, None)
+                };
+
+                if is_cancelled() { return None; }
+                // Baseline was already applied above; average with `None`.
+                let erp = epoch::average(times.clone(), &disp_names, &epochs, None);
+                Some((erp, n_dropped, n_repaired, n_ar_dropped, ar_stats))
             };
 
-            // Optional Autoreject (Jas et al. 2017): cross-validated per-channel
-            // thresholds + local spherical-spline repair + consensus epoch drop.
-            let (n_repaired, n_ar_dropped) = if autoreject && epochs.len() >= 4 && !disp_names.is_empty() {
-                let positions = crate::interp::positions_for(&disp_names, electrodes.as_deref());
-                let res = ar::autoreject(&epochs, &positions, &ar::AutorejectConfig::default());
-                let rep = res.repaired_epochs;
-                let drp = res.dropped_indices.len();
-                epochs = res.epochs;
-                (rep, drp)
+            let Some((erp, n_dropped, n_repaired, n_ar_dropped, ar_stats)) = build_cond(&onsets) else {
+                return;
+            };
+            let (erp_b, n_dropped_b, n_repaired_b, n_ar_dropped_b, ar_stats_b) = if compare_event.is_some() {
+                let Some((eb, db, rb, ab, sb)) = build_cond(&onsets_b) else {
+                    return;
+                };
+                (Some(eb), db, rb, ab, sb)
             } else {
-                (0, 0)
+                (None, 0, 0, 0, None)
             };
 
-            let erp = epoch::average(times, &disp_names, &epochs, bl_idx);
-            let _ = tx.send(super::ErpData {
-                erp, event, n_dropped, n_repaired, n_ar_dropped, autoreject,
-            });
+            if !is_cancelled() {
+                let _ = tx.send(super::ErpData {
+                    erp, event, pre_s, post_s, baseline,
+                    n_dropped, n_repaired, n_ar_dropped, ar_stats, autoreject,
+                    compare_event, erp_b, n_dropped_b, n_repaired_b, n_ar_dropped_b, ar_stats_b,
+                });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1433,7 +1606,7 @@ impl Document {
         sorted_classes.dedup();
         if sorted_classes.len() < 2 { return; }
 
-        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig: _, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         let events: Vec<(usize, f64)> = self.edits.annotations.iter()
             .filter_map(|a| {
@@ -1731,121 +1904,180 @@ impl Document {
 
     /// The processing + fit signature that determines the ICA decomposition.
     /// Reuses the same filter / montage / interp / projection as the spectrum, plus
-    /// the FastICA parameters (so it rebuilds when the processed data or the fit
+    /// the solver parameters (so it rebuilds when the processed data or the fit
     /// settings change, but *not* when the rejected set changes — that needs no
     /// refit).
-    fn ica_key(&self, n_components: Option<usize>) -> super::IcaKey {
+    fn ica_key(
+        &self,
+        n_components: Option<usize>,
+        method:       crate::ica::IcaMethod,
+        mains_hz:     f64,
+    ) -> super::IcaKey {
         // The fit runs on the display base (montage ∘ interp ∘ projection), so the
         // key captures that projection directly — independent of `edits.ica`, so
         // rejecting components reuses the same decomposition (no refit).  Mirrors
-        // `compile_display_base`'s channel selection.
+        // `compile_display_base`'s channel selection (keeping projection whenever
+        // the montage does not replace channels, e.g. CAR / Reference / CSD).
         let montage = self.edits.montage.clone();
         let interp  = self.edits.interp.clone().filter(|s| !s.is_empty());
-        let proj = if montage.is_some() {
+        let proj = if montage.as_ref().is_some_and(|m| m.replaces_channels()) {
             None
         } else {
             self.edits.channels.as_ref().map(|c| {
                 c.iter().filter(|e| e.visible).map(|e| (e.src, e.name.clone())).collect()
             })
         };
+        let defaults = crate::ica::fastica::IcaOpts::default();
         super::IcaKey {
             filters:      self.edits.filters.clone(),
             filter_scope: self.edits.filter_scope,
-            montage, interp, proj, n_components,
-            max_iter: crate::ica::fastica::IcaOpts::default().max_iter,
-            seed:     crate::ica::fastica::IcaOpts::default().seed,
+            montage, interp, proj, n_components, method,
+            ch_kinds_sig: self.edits.ch_kinds_sig(),
+            mains_hz_x10: (mains_hz * 10.0).round().max(0.0) as u32,
+            max_iter:     defaults.max_iter,
+            seed:         defaults.seed,
         }
     }
 
     /// Ensure a fresh ICA decomposition is built (or building) for the current
     /// processing.  Cheap no-op when the cached fit already matches; otherwise
-    /// spawns a background FastICA on a bounded sample of the display channels
-    /// (same windowed sampling as `ensure_spectrum` — decode several spread
-    /// windows and concatenate them along time), then precomputes per-component
-    /// activation previews and spectra so the pane is pure-draw.  Called only
-    /// while an ICA review pane is open for this document.
-    pub(crate) fn ensure_ica(&mut self, ctx: &egui::Context, n_components: Option<usize>) {
+    /// cancels any in-flight fit and spawns a background solver (FastICA or
+    /// Extended Infomax) on a bounded spread sample of the scalp-EEG channels,
+    /// applying a canonical internal 1.0 Hz high-pass to the fit copy (Winkler
+    /// et al. 2015) whenever the active filter chain lacks one.  Precomputes
+    /// centered activation previews, multi-window Welch spectra, and biophysical
+    /// artifact scores so the pane is pure-draw.
+    pub(crate) fn ensure_ica(
+        &mut self,
+        ctx:          &egui::Context,
+        n_components: Option<usize>,
+        method:       crate::ica::IcaMethod,
+        mains_hz:     f64,
+    ) {
         let Some(src) = self.decode_source() else { return };
         // Base display plan (montage ∘ interp ∘ projection) — the full display channel
         // set; compiled fresh from the specs, WITHOUT ICA cleaning.
         let names = src.channel_names().to_vec();
         let base = self.compile_display_base(&names);
-        // Scope the decomposition to electrophysiology (Phase 3): fit only the EEG/EOG/
-        // ECG/EMG display channels; SpO2 / respiration / position pass through cleaning.
-        // For an all-electrophys document this is every channel (unchanged behaviour).
+        // Scope the decomposition to scalp EEG channels (fallback to all electrophys
+        // only when <2 EEG channels exist).  External EOG/ECG stay out of the mixing
+        // matrix and are used as reference channels for artifact classification.
         let cols = self.ica_fit_cols(&base, &names);
+        let (aux_eog, aux_ecg) = self.ica_aux_ref_cols(&base, &names);
         // Normalize the requested cap against actual fitted channel count so e.g.
         // `Some(20)` on an 8-ch recording maps cleanly to `None` (all 8 channels).
         let cap = n_components.filter(|&c| c < cols.len()).map(|c| c.max(2));
-        let key = self.ica_key(cap);
+        let key = self.ica_key(cap, method, mains_hz);
         if self.ica.is_current(&key) { return; }
 
+        // Cooperatively cancel any previous in-flight ICA worker before spawning.
+        if let Some(prev) = self.ica_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ica_cancel = Some(cancel.clone());
+
         let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+        let fit_positions: Vec<Option<[f32; 2]>> = cols.iter().map(|&c| {
+            let name = &disp_names[c];
+            self.electrodes.as_ref()
+                .and_then(|m| m.get(&crate::topo::match_key(name)).copied())
+                .or_else(|| crate::topo::lookup(name))
+                .map(|e| e.pos2)
+        }).collect();
         let filter_mask = self.filter_mask(&names, Some(base.as_slice()));
         let filters = key.filters.clone();
+        // Canonical Winkler et al. (2015) / MNE / EEGLAB practice: ICA requires ≥1 Hz
+        // high-pass stationarity.  Apply an internal 1.0 Hz zero-phase HP to the fit
+        // copy (never mutating the user's filter chain) unless an enabled ≥0.8 Hz HP
+        // or BP is already active.
+        let has_hp = filters.iter().any(|f| f.enabled && match f.kind {
+            crate::dsp::FilterKind::HighPass { cutoff_hz, .. } => cutoff_hz >= 0.8,
+            crate::dsp::FilterKind::BandPass { low_hz, .. }    => low_hz >= 0.8,
+            _ => false,
+        });
+        let need_hp = !has_hp;
+
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
         let mut opts = crate::ica::fastica::IcaOpts::default();
         opts.n_components = cap;
-        // High-dimensional fits (> 12 components) use interactive convergence
-        // settings so 20–64 component decompositions stay responsive.
-        if cap.unwrap_or(cols.len()) > 12 {
-            opts.max_iter = 60;
-            opts.tol = 1e-3;
-        }
+        opts.method = method;
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.ica.begin(key, rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            use rayon::prelude::*;
+
             /// Total seconds of signal fed to the fit (spread across the file).
-            const ICA_BUDGET_S: f64 = 60.0;
+            const ICA_BUDGET_S: f64 = 90.0;
             /// Length of each spread window.
-            const ICA_WINDOW_S: f64 = 20.0;
+            const ICA_WINDOW_S: f64 = 30.0;
             /// Contiguous window (from the start) used for the activation preview.
             const PREVIEW_S: f64 = 20.0;
-            /// Upper bound on time samples fed to FastICA so high-rate / multi-channel
-            /// recordings stay responsive without losing temporal spread.
-            const MAX_FIT_SAMPLES: usize = 4_000;
+            /// Upper bound on time samples fed to the ICA solver (canonical statistical
+            /// density: ≥20×m² even for 32-ch EEG, while keeping fits responsive).
+            const MAX_FIT_SAMPLES: usize = 24_000;
 
-            use rayon::prelude::*;
             let n = base.len();                 // full display width
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
+            let hp_chain = need_hp.then(|| {
+                crate::dsp::FilterChain::design(
+                    &[crate::dsp::FilterSpec {
+                        kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
+                        enabled: true,
+                    }],
+                    sfreq,
+                )
+            });
             let m_slice = Some(base.as_slice());
 
             let decode_window = |t0: f64, t1: f64| -> Vec<Vec<f64>> {
-                let wsamp  = ((t1 - t0) * sfreq as f64).ceil() as usize;
-                let target = (wsamp.saturating_mul(8)).max(65_536); // true raw (non-enveloped)
-                let cache  = src.decode_view(t0, t1, target, None, m_slice, Some(&chain), None);
+                let cache = src.decode_view(t0, t1, 1 << 28, None, m_slice, Some(&chain), None);
                 (0..n).map(|ci| cache.trace(ci).map(crate::data::stats::to_f64)
                                 .unwrap_or_default()).collect()
             };
-            // Subset a full-width decode to the fitted (electrophys) channels.
-            let pick = |full: &[Vec<f64>]| -> Vec<Vec<f64>> {
-                cols.iter().map(|&c| full.get(c).cloned().unwrap_or_default()).collect()
+            let pick_cols = |full: &[Vec<f64>], idxs: &[usize]| -> Vec<Vec<f64>> {
+                idxs.iter().map(|&c| full.get(c).cloned().unwrap_or_default()).collect()
             };
-            let k = cols.len();                 // fitted (electrophys) channels
+            let apply_hp = |rows: &mut [Vec<f64>]| {
+                if let Some(hp) = hp_chain.as_ref() {
+                    rows.par_iter_mut().for_each(|r| hp.apply_zero_phase_even(r));
+                }
+            };
+
+            let k = cols.len();                 // fitted scalp-EEG channels
             let fit_names: Vec<String> = cols.iter().map(|&c| disp_names[c].clone()).collect();
 
-            // Fit matrix X (k × T): concatenate evenly-spread windows along time, keeping
-            // only the electrophys rows, then uniformly subsample if over the fit budget.
+            // Fit matrix X (k × T): decode evenly-spread windows, high-pass each window
+            // independently (no seam step transients!), keep window slices for averaged
+            // Welch PSDs, and concatenate for the solver.
             let windows = crate::dsp::spread_windows(dur, ICA_BUDGET_S, ICA_WINDOW_S);
-            let mut x: Vec<Vec<f64>> = vec![Vec::new(); k];
+            let mut fit_windows_x: Vec<Vec<Vec<f64>>> = Vec::with_capacity(windows.len());
+            let mut x_concat: Vec<Vec<f64>> = vec![Vec::new(); k];
             for (t0, t1) in windows {
-                let w = pick(&decode_window(t0, t1));
-                for (ci, col) in w.into_iter().enumerate() {
-                    if let Some(row) = x.get_mut(ci) { row.extend(col); }
+                if cancel.load(Ordering::Relaxed) { return; }
+                let mut w = pick_cols(&decode_window(t0, t1), &cols);
+                apply_hp(&mut w);
+                for (ci, col) in w.iter().enumerate() {
+                    if let Some(row) = x_concat.get_mut(ci) { row.extend_from_slice(col); }
                 }
+                fit_windows_x.push(w);
             }
-            let raw_t = x.first().map_or(0, Vec::len);
-            if raw_t > MAX_FIT_SAMPLES {
+            if cancel.load(Ordering::Relaxed) { return; }
+
+            let raw_t = x_concat.first().map_or(0, Vec::len);
+            let x_fit: Vec<Vec<f64>> = if raw_t > MAX_FIT_SAMPLES {
                 let idx: Vec<usize> = (0..MAX_FIT_SAMPLES)
                     .map(|i| i * raw_t / MAX_FIT_SAMPLES)
                     .collect();
-                for row in &mut x {
-                    *row = idx.iter().map(|&j| row[j]).collect();
-                }
-            }
+                x_concat.iter().map(|row| idx.iter().map(|&j| row[j]).collect()).collect()
+            } else {
+                x_concat
+            };
+            let n_fit_samples = x_fit.first().map_or(0, Vec::len);
 
             // Fit; on failure (too few channels / rank-deficient) send an empty
             // model so the pane can report it instead of spinning.
@@ -1854,17 +2086,22 @@ impl Document {
                     unmixing: Vec::new(), mixing: Vec::new(), mean: Vec::new(),
                     names: Vec::new(), display: Vec::new(), cols: Vec::new(),
                 }),
-                times: Vec::new(), activations: Vec::new(), spectra: Vec::new(), var_explained: Vec::new(),
+                times: Vec::new(), activations: Vec::new(), spectra: Vec::new(),
+                var_explained: Vec::new(), scores: Vec::new(),
+                method, hp_applied: need_hp, converged: false, n_iter: 0,
+                pca_rank: 0, pca_var_frac: 0.0, n_fit_samples,
             };
-            let Some(f) = crate::ica::fastica::fit(&x, opts) else {
+            let Some(f) = crate::ica::fastica::fit_with_cancel(&x_fit, opts, Some(&cancel)) else {
+                if cancel.load(Ordering::Relaxed) { return; }
                 let _ = tx.send(empty);
                 ctx.request_repaint();
                 return;
             };
+            if cancel.load(Ordering::Relaxed) { return; }
             let m = f.unmixing.len();
 
             // Order components descending by scalp variance explained (‖A[:,i]‖²),
-            // matching EEGLAB / MNE so dominant artifact & brain components appear first.
+            // normalized by true total EEG variance (not just the retained PCA subspace).
             let raw_energy: Vec<f64> = (0..m).map(|i| {
                 (0..k).map(|ch| f.mixing[ch][i].powi(2)).sum()
             }).collect();
@@ -1875,30 +2112,92 @@ impl Document {
             let mixing: Vec<Vec<f64>> = (0..k).map(|ch| {
                 order.iter().map(|&i| f.mixing[ch][i]).collect()
             }).collect();
-            let total: f64 = raw_energy.iter().sum::<f64>().max(1e-12);
-            let var_explained: Vec<f64> = order.iter().map(|&i| raw_energy[i] / total).collect();
+            let denom = f.total_var.max(raw_energy.iter().sum::<f64>()).max(1e-12);
+            let var_explained: Vec<f64> = order.iter().map(|&i| raw_energy[i] / denom).collect();
 
             let model = std::sync::Arc::new(crate::ica::IcaModel {
                 unmixing, mixing, mean: f.mean,
                 names: fit_names, display: disp_names, cols: cols.clone(),
             });
 
-            // Contiguous preview window → per-component activation (U·preview) and
-            // its Welch PSD (computed in parallel across components).
-            let preview = pick(&decode_window(0.0, PREVIEW_S.min(dur)));
-            let tp = preview.first().map_or(0, |r| r.len());
+            // Contiguous preview window → centered per-component activations U·(x − μ)
+            // and external EOG/ECG reference traces (same 1 Hz HP if applied to fit).
+            let full_prev = decode_window(0.0, PREVIEW_S.min(dur));
+            let mut preview = pick_cols(&full_prev, &cols);
+            apply_hp(&mut preview);
+            let mut eog_refs = pick_cols(&full_prev, &aux_eog);
+            apply_hp(&mut eog_refs);
+            let mut ecg_refs = pick_cols(&full_prev, &aux_ecg);
+            apply_hp(&mut ecg_refs);
+
+            let tp = preview.first().map_or(0, Vec::len);
             let times: Vec<f64> = (0..tp).map(|s| s as f64 / sfreq as f64).collect();
-            let nperseg = crate::dsp::default_nperseg(tp);
             let activations: Vec<Vec<f64>> = (0..m).into_par_iter().map(|i| {
                 let u = &model.unmixing[i];
-                (0..tp).map(|t| (0..k).map(|j| u[j] * preview[j][t]).sum()).collect()
+                (0..tp).map(|t| {
+                    (0..k).map(|j| u[j] * (preview[j][t] - model.mean[j])).sum()
+                }).collect()
             }).collect();
-            let spectra: Vec<crate::dsp::Psd> = activations.par_iter().map(|a| {
-                if nperseg > 0 { crate::dsp::welch(a, sfreq as f64, nperseg, nperseg / 2) }
+
+            // Multi-window averaged Welch PSD across all decoded fit windows so spectra
+            // reflect the full fit budget with low variance.
+            let win_min_len = fit_windows_x.iter()
+                .filter_map(|w| w.first().map(Vec::len))
+                .min()
+                .unwrap_or(0);
+            let nperseg = crate::dsp::default_nperseg(win_min_len);
+            let spectra: Vec<crate::dsp::Psd> = (0..m).into_par_iter().map(|i| {
+                if nperseg > 0 && !fit_windows_x.is_empty() {
+                    let u = &model.unmixing[i];
+                    let mut avg_psd: Vec<f64> = Vec::new();
+                    let mut freqs: Vec<f64> = Vec::new();
+                    let mut count = 0usize;
+                    for w in &fit_windows_x {
+                        let tw = w.first().map_or(0, Vec::len);
+                        if tw < nperseg { continue; }
+                        let act_w: Vec<f64> = (0..tw).map(|t| {
+                            (0..k).map(|j| u[j] * (w[j][t] - model.mean[j])).sum()
+                        }).collect();
+                        let p = crate::dsp::welch(&act_w, sfreq as f64, nperseg, nperseg / 2);
+                        if count == 0 {
+                            freqs = p.freqs;
+                            avg_psd = p.psd;
+                        } else if p.psd.len() == avg_psd.len() {
+                            for (a, b) in avg_psd.iter_mut().zip(&p.psd) { *a += *b; }
+                        }
+                        count += 1;
+                    }
+                    if count > 0 {
+                        let inv = 1.0 / count as f64;
+                        for v in &mut avg_psd { *v *= inv; }
+                        return crate::dsp::Psd { freqs, psd: avg_psd };
+                    }
+                }
+                let np = crate::dsp::default_nperseg(tp);
+                if np > 0 { crate::dsp::welch(&activations[i], sfreq as f64, np, np / 2) }
                 else { crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() } }
             }).collect();
 
-            let _ = tx.send(super::IcaData { model, times, activations, spectra, var_explained });
+            let scores = crate::ica::classify::classify_components(
+                &model, &activations, &spectra, &fit_positions, &eog_refs, &ecg_refs, mains_hz,
+            );
+            if cancel.load(Ordering::Relaxed) { return; }
+
+            let _ = tx.send(super::IcaData {
+                model,
+                times,
+                activations,
+                spectra,
+                var_explained,
+                scores,
+                method,
+                hp_applied: need_hp,
+                converged: f.converged,
+                n_iter: f.n_iter,
+                pca_rank: f.pca_rank,
+                pca_var_frac: f.pca_var_frac,
+                n_fit_samples,
+            });
             ctx.request_repaint();
         });
     }
@@ -1913,7 +2212,7 @@ impl Document {
     /// and clean the original source's scalp-EEG channels, materializing a cleaned
     /// buffer served as `asr_source` so every view/analysis/export sees cleaned data.
     /// Returns `true` when the active source changed so the caller refreshes plot views.
-    pub(crate) fn ensure_asr(&mut self) -> bool {
+    pub(crate) fn ensure_asr(&mut self, ctx: &egui::Context) -> bool {
         // A live stream is unbounded, so it can't be materialized whole — it runs the
         // online ASR finalizer instead (ZapLine-plus applies to finite recordings).
         if self.is_live() { return self.ensure_live_asr(); }
@@ -1922,23 +2221,32 @@ impl Document {
         let want_zap = self.edits.zapline.filter(|s| !s.is_empty());
         let want_any = want_asr.is_some() || want_zap.is_some();
         let kinds_sig = self.edits.ch_kinds_sig();
+        let mut bad_sig: Vec<usize> = self.edits.interp.as_ref()
+            .map(|s| s.bad.clone()).unwrap_or_default();
+        bad_sig.sort_unstable();
+        bad_sig.dedup();
         let building = self.asr_rx.is_some();
         // Nothing to do: the current buffer/job already matches, or both are off.
         if self.asr_for == want_asr
             && self.zapline_for == want_zap
-            && (!want_any || self.clean_kinds_for == kinds_sig)
-            && (self.asr_clean.is_some() || building || !want_any)
+            && (!want_any || (self.clean_kinds_for == kinds_sig && self.clean_bad_for == bad_sig))
+            && (self.asr_clean.is_some() || self.asr_report.is_some() || building || !want_any)
         {
             return false;
         }
 
-        // Spec changed: revert to the original source and, if enabled, (re)build.
-        // Dropping `asr_rx` supersedes any in-flight job (result-discard, like ICA).
+        // Spec changed: cancel any in-flight worker cooperatively, revert to original,
+        // and rebuild if either ASR or ZapLine is enabled.
+        if let Some(c) = self.asr_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.asr_for         = want_asr;
         self.zapline_for     = want_zap;
         self.clean_kinds_for = kinds_sig;
+        self.clean_bad_for   = bad_sig.clone();
         self.asr_clean       = None;
         self.asr_source      = None;
+        self.asr_report      = None;
         self.zapline_report  = None;
         self.asr_rx          = None;
         self.invalidate_asr_dependents();
@@ -1946,50 +2254,92 @@ impl Document {
         if want_any {
             let sfreq = src.sfreq();
             let dur   = src.duration_s();
-            // Scope both ASR and ZapLine-plus to scalp EEG: a mixed PSG file's
-            // ECG/SpO2/resp channels must not enter the spatial covariance nor be altered.
-            let eeg = self.eeg_channel_indices(src.channel_names());
+            // Scope both ZapLine-plus and ASR to good scalp-EEG channels only:
+            // exclude non-EEG modalities AND flagged bad channels (which are
+            // spline-interpolated downstream from the cleaned good channels).
+            let all_eeg = self.eeg_channel_indices(src.channel_names());
+            let good_eeg: Vec<usize> = all_eeg.iter().copied()
+                .filter(|i| !bad_sig.contains(i))
+                .collect();
+            let n_excluded_bad = all_eeg.len().saturating_sub(good_eeg.len());
+            let n_excluded_other = src.channel_names().len().saturating_sub(all_eeg.len());
+
             self.asr_progress.store(0, std::sync::atomic::Ordering::Relaxed);
             let progress = self.asr_progress.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.asr_cancel = Some(cancel.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             self.asr_rx = Some(rx);
+            let ctx_bg = ctx.clone();
+
             std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
                 let fs = sfreq as f64;
                 let names = src.channel_names().to_vec();
                 let total = src.n_samples();
-                let mut channels = if let Some(spec) = want_asr {
-                    let (cal_start, cal_end) = spec.calib_range(dur);
-                    let a = ((cal_start * fs) as usize).min(total);
-                    let b = ((cal_end   * fs) as usize).clamp(a, total);
-                    crate::app::batch::asr_clean_scoped(
-                        &src, &eeg, (a, b), fs, spec.cutoff, spec.metric,
-                        crate::asr::AsrParams::default(), Some(&progress),
-                    )
-                } else {
-                    progress.store(20, std::sync::atomic::Ordering::Relaxed);
-                    src.read_raw(0, total)
-                };
-                let report = if let Some(z) = want_zap {
-                    // When ASR ran first, keep progress monotonic at 90..=100%; when ZapLine
-                    // runs standalone, stream live per-chunk progress (10..=98% → 100%).
-                    let zap_prog = if want_asr.is_some() {
-                        progress.store(90, std::sync::atomic::Ordering::Relaxed);
-                        None
+                let wake = || ctx_bg.request_repaint();
+
+                let calib_mode = |spec: super::edits::AsrSpec| -> crate::app::batch::AsrCalibMode {
+                    if spec.calib_start_s.is_some() {
+                        let (cal_start, cal_end) = spec.calib_range(dur);
+                        let a = ((cal_start * fs) as usize).min(total);
+                        let b = ((cal_end   * fs) as usize).clamp(a, total);
+                        crate::app::batch::AsrCalibMode::Manual { start: a, end: b }
                     } else {
-                        Some(&*progress)
-                    };
-                    let rep = crate::app::batch::zapline_clean_scoped(&mut channels, &eeg, fs, z, zap_prog);
-                    progress.store(100, std::sync::atomic::Ordering::Relaxed);
-                    rep
-                } else {
-                    None
+                        crate::app::batch::AsrCalibMode::AutoClean
+                    }
                 };
+
+                // Order (Klug & Kloosterman 2022): ZapLine-plus BEFORE ASR when both are
+                // enabled, so stationary mains harmonics do not pollute ASR covariances.
+                let (channels, asr_report, zap_report) = match (want_zap, want_asr) {
+                    (Some(z), Some(spec)) => {
+                        let mut ch = src.read_raw(0, total);
+                        if cancel.load(Ordering::Relaxed) { return; }
+                        progress.store(5, Ordering::Relaxed);
+                        wake();
+                        let zrep = crate::app::batch::zapline_clean_scoped(&mut ch, &good_eeg, fs, z, None);
+                        if cancel.load(Ordering::Relaxed) { return; }
+                        progress.store(30, Ordering::Relaxed);
+                        wake();
+                        let Some((cleaned, arep)) = crate::app::batch::asr_clean_in_memory(
+                            ch, &good_eeg, n_excluded_bad, n_excluded_other,
+                            calib_mode(spec), fs, spec.cutoff, spec.metric,
+                            crate::asr::AsrParams::default(),
+                            Some(&progress), (30, 100), Some(&cancel), Some(&wake),
+                        ) else { return; };
+                        (cleaned, Some(arep), zrep)
+                    }
+                    (Some(z), None) => {
+                        let mut ch = src.read_raw(0, total);
+                        if cancel.load(Ordering::Relaxed) { return; }
+                        let zrep = crate::app::batch::zapline_clean_scoped(&mut ch, &good_eeg, fs, z, Some(&progress));
+                        if cancel.load(Ordering::Relaxed) { return; }
+                        progress.store(100, Ordering::Relaxed);
+                        (ch, None, zrep)
+                    }
+                    (None, Some(spec)) => {
+                        let Some((cleaned, arep)) = crate::app::batch::asr_clean_scoped(
+                            &src, &good_eeg, n_excluded_bad, n_excluded_other,
+                            calib_mode(spec), fs, spec.cutoff, spec.metric,
+                            crate::asr::AsrParams::default(),
+                            Some(&progress), (0, 100), Some(&cancel), Some(&wake),
+                        ) else { return; };
+                        (cleaned, Some(arep), None)
+                    }
+                    (None, None) => return,
+                };
+
+                if cancel.load(Ordering::Relaxed) { return; }
+                progress.store(100, Ordering::Relaxed);
                 let _ = tx.send((
                     std::sync::Arc::new(crate::asr::AsrClean {
                         channels, names, sfreq, duration_s: dur,
                     }),
-                    report,
+                    asr_report,
+                    zap_report,
                 ));
+                ctx_bg.request_repaint();
             });
         }
         true
@@ -2042,10 +2392,13 @@ impl Document {
         // variance and ASR then rejects on them.  The worker cleans these rows only and
         // scatters them back over an untouched raw read, so a mixed LSL session behaves like
         // the mixed-file path (`batch::asr_clean_scoped`) rather than folding everything in.
-        let eeg = self.eeg_channel_indices(src.channel_names());
-        if eeg.is_empty() {
-            return Err("no scalp-EEG channels to clean — set channel types first".into());
+        let bad: &[usize] = self.edits.interp.as_ref().map(|s| s.bad.as_slice()).unwrap_or(&[]);
+        let eeg: Vec<usize> = self.eeg_channel_indices(src.channel_names())
+            .into_iter().filter(|i| !bad.contains(i)).collect();
+        if eeg.len() < 2 {
+            return Err("need at least 2 good scalp-EEG channels to clean".into());
         }
+        let n_eeg = eeg.len();
 
         // Cleaned samples grow into their own ring, index-aligned with the raw ring (skip
         // the un-cleaned prefix) so the raw ghost overlay lines up; wrapped as a normal
@@ -2071,7 +2424,7 @@ impl Document {
         self.asr_source      = None;
         self.asr_live        = Some(super::document::LiveAsr {
             for_spec: spec, calib: (start, total),
-            delay:   crate::asr::live_delay(fs, crate::asr::AsrParams::default()),
+            delay:   crate::asr::live_delay_for(fs, crate::asr::AsrParams::default(), n_eeg),
             for_kinds: self.edits.ch_kinds_sig(),
             fitting: true, cmd: cmd_tx, outcome: out_rx, pending_source: Some(pending) });
         self.asr_calib_start = None;
@@ -2202,17 +2555,35 @@ impl Document {
     pub(crate) fn poll_asr(&mut self, ctx: &egui::Context) -> bool {
         let Some(rx) = self.asr_rx.as_ref() else { return false };
         match rx.try_recv() {
-            Ok((clean, report)) => {
-                self.asr_source     = Some(Arc::new(crate::io::mem::MemSource::new(clean.clone())));
-                self.asr_clean      = Some(clean);
-                self.zapline_report = report;
+            Ok((clean, asr_report, zap_report)) => {
+                // Only install the cleaned overlay if ZapLine ran OR ASR actually
+                // calibrated — never paint a bogus "ASR cleaned" overlay on failed calibration.
+                let has_clean = zap_report.is_some()
+                    || asr_report.as_ref().is_some_and(|r| r.calibrated);
+                if has_clean {
+                    self.asr_source = Some(Arc::new(crate::io::mem::MemSource::new(clean.clone())));
+                    self.asr_clean  = Some(clean);
+                } else {
+                    self.asr_source = None;
+                    self.asr_clean  = None;
+                }
+                self.asr_report     = asr_report;
+                self.zapline_report = zap_report;
                 self.asr_rx         = None;
+                self.asr_cancel     = None;
                 self.invalidate_asr_dependents();
                 ctx.request_repaint();
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => { ctx.request_repaint(); false }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.asr_rx = None; false }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.asr_rx     = None;
+                self.asr_cancel = None;
+                false
+            }
         }
     }
 
@@ -2232,9 +2603,25 @@ impl Document {
         // re-commit a round level from that stale EMA first.  Reset it so the first frame on the
         // new source snaps straight to its own amplitude (fresh EMA ⇒ correct round scale).
         self.live_scale_ema = None;
+        if let Some(c) = self.spectrum_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.spectrum.invalidate();
+        if let Some(c) = self.topo_psd_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.topo_psd.invalidate();
+        if let Some(c) = self.spectrogram_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.spectrogram.invalidate();
+        if let Some(c) = self.erp_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.erp.invalidate();
+        if let Some(c) = self.ica_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.ica.invalidate();
         self.bci.invalidate();
     }

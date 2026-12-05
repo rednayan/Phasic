@@ -140,6 +140,68 @@ pub fn weights(good: &[[f64; 3]], targets: &[[f64; 3]]) -> Vec<Vec<f64>> {
     }).collect()
 }
 
+/// Precompute the symmetric `N × N` Perrin spherical-spline Gram matrix
+/// `G[i, j] = gₘ(unit(pts[i]) · unit(pts[j]))` (row-major, length `N * N`).
+/// Useful when solving many electrode subsets over the same sensor layout
+/// (e.g., per-epoch local Autoreject repair) without recomputing 50-term
+/// Legendre sums on every subset.
+pub fn gram_matrix(pts: &[[f64; 3]]) -> Vec<f64> {
+    let n = pts.len();
+    let u: Vec<[f64; 3]> = pts.iter().map(|&v| unit(v)).collect();
+    let mut gram = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let val = g_kernel(dot(u[i], u[j]));
+            gram[i * n + j] = val;
+            gram[j * n + i] = val;
+        }
+    }
+    gram
+}
+
+/// Spherical-spline interpolation weights computed directly from a precomputed
+/// [`gram_matrix`] of size `n_pts × n_pts`.  Bit-for-bit equivalent to
+/// [`weights`] over the corresponding subsets of `pts`, without re-evaluating
+/// the Legendre kernel.
+pub fn weights_from_gram(
+    gram:    &[f64],
+    n_pts:   usize,
+    good:    &[usize],
+    targets: &[usize],
+) -> Vec<Vec<f64>> {
+    let m = good.len();
+    if m < 3 || gram.len() < n_pts * n_pts {
+        return targets.iter().map(|_| Vec::new()).collect();
+    }
+    let dim = m + 1;
+    let mut a = vec![0.0f64; dim * dim];
+    for (i, &gi) in good.iter().enumerate() {
+        let row_off = gi * n_pts;
+        for (j, &gj) in good.iter().enumerate() {
+            let mut val = gram[row_off + gj];
+            if i == j { val += INTERP_RIDGE; }
+            a[i * dim + j] = val;
+        }
+        a[i * dim + m] = 1.0;
+        a[m * dim + i] = 1.0;
+    }
+
+    let lu = LuDecomp::new(a, dim);
+
+    targets.iter().map(|&ti| {
+        let row_off = ti * n_pts;
+        let mut rhs = vec![0.0f64; dim];
+        for (i, &gi) in good.iter().enumerate() {
+            rhs[i] = gram[row_off + gi];
+        }
+        rhs[m] = 1.0;
+        match &lu {
+            Some(lu) => { let y = lu.solve(&rhs); y[..m].to_vec() }
+            None => Vec::new(),
+        }
+    }).collect()
+}
+
 /// Current Source Density (Surface Laplacian) linear operator rows for a set of
 /// positioned scalp electrodes.
 ///
@@ -586,5 +648,25 @@ mod tests {
         // Coincident electrodes with λ = 0 ⇒ singular ⇒ safe empty fallback.
         let dup = vec![[0.0, 0.0, 1.0]; 5];
         assert!(csd_weights(&dup, 0.0, 4, 50, 0.095).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn weights_from_gram_matches_weights() {
+        let elec = montage_10_20();
+        let gram = gram_matrix(&elec);
+        let good_idx: Vec<usize> = (0..elec.len()).filter(|&i| i != 0 && i != 2 && i != 7).collect();
+        let target_idx = vec![0usize, 2, 7];
+        let good_pts: Vec<[f64; 3]> = good_idx.iter().map(|&i| elec[i]).collect();
+        let target_pts: Vec<[f64; 3]> = target_idx.iter().map(|&i| elec[i]).collect();
+
+        let w_ref = weights(&good_pts, &target_pts);
+        let w_gram = weights_from_gram(&gram, elec.len(), &good_idx, &target_idx);
+        assert_eq!(w_ref.len(), w_gram.len());
+        for (r, g) in w_ref.iter().zip(&w_gram) {
+            assert_eq!(r.len(), g.len());
+            for (&a, &b) in r.iter().zip(g) {
+                assert!((a - b).abs() < 1e-12, "mismatch {a} vs {b}");
+            }
+        }
     }
 }

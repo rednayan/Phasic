@@ -33,23 +33,82 @@ impl Erp {
     /// at each time point — a reference-free summary of evoked activity, peaking
     /// where the scalp field is strongest.  Empty when there are no channels.
     pub fn gfp(&self) -> Vec<f64> {
-        let n_ch = self.channels.len();
-        if n_ch == 0 {
+        let mask = vec![true; self.channels.len()];
+        self.gfp_masked(&mask)
+    }
+
+    /// Global Field Power computed strictly over channels where `mask[i]` is
+    /// true (e.g. scalp EEG channels only, excluding EOG/ECG/EMG/Resp/SaO2).
+    /// Returns zeros when no channels are included (or empty if `channels` is empty).
+    pub fn gfp_masked(&self, mask: &[bool]) -> Vec<f64> {
+        if self.channels.is_empty() {
             return Vec::new();
         }
+        let active: Vec<usize> = (0..self.channels.len())
+            .filter(|&i| mask.get(i).copied().unwrap_or(true))
+            .collect();
         let n_t = self.times.len();
+        if active.is_empty() {
+            return vec![0.0; n_t];
+        }
+        let n_ch = active.len() as f64;
         (0..n_t).map(|t| {
-            let mean = self.channels.iter()
-                .map(|c| c.mean.get(t).copied().unwrap_or(0.0))
-                .sum::<f64>() / n_ch as f64;
-            let var = self.channels.iter()
-                .map(|c| {
-                    let v = c.mean.get(t).copied().unwrap_or(0.0) - mean;
+            let mean = active.iter()
+                .map(|&i| self.channels[i].mean.get(t).copied().unwrap_or(0.0))
+                .sum::<f64>() / n_ch;
+            let var = active.iter()
+                .map(|&i| {
+                    let v = self.channels[i].mean.get(t).copied().unwrap_or(0.0) - mean;
                     v * v
                 })
-                .sum::<f64>() / n_ch as f64;
+                .sum::<f64>() / n_ch;
             var.sqrt()
         }).collect()
+    }
+
+    /// Compute the difference wave `self − other` with exact independent-samples
+    /// standard error `SEM = √(SEM_A² + SEM_B²)`.  Returns `None` if time grids
+    /// or channel counts do not match.
+    pub fn difference(&self, other: &Erp) -> Option<Erp> {
+        if self.times.len() != other.times.len() || self.channels.len() != other.channels.len() {
+            return None;
+        }
+        let channels = self.channels.iter().zip(other.channels.iter()).map(|(a, b)| {
+            let mean: Vec<f64> = a.mean.iter().zip(b.mean.iter()).map(|(&va, &vb)| va - vb).collect();
+            let stderr: Vec<f64> = a.stderr.iter().zip(b.stderr.iter())
+                .map(|(&sa, &sb)| (sa * sa + sb * sb).sqrt())
+                .collect();
+            ErpChannel { name: a.name.clone(), mean, stderr }
+        }).collect();
+        Some(Erp {
+            times:    self.times.clone(),
+            channels,
+            n_epochs: self.n_epochs.min(other.n_epochs),
+        })
+    }
+}
+
+/// Subtract each `(epoch, channel)`'s mean over the half-open sample index range
+/// `[lo, hi)` in place.  Must be applied *before* Autoreject when baseline
+/// correction is active so cross-validation losses and spherical-spline repair
+/// are not corrupted by trial-to-trial drift or static DC offsets.
+pub fn apply_baseline(epochs: &mut [Vec<Vec<f64>>], baseline: (usize, usize)) {
+    let (lo, hi) = baseline;
+    if hi <= lo {
+        return;
+    }
+    for ep in epochs.iter_mut() {
+        for trace in ep.iter_mut() {
+            let l = lo.min(trace.len());
+            let h = hi.min(trace.len());
+            if h <= l {
+                continue;
+            }
+            let base = trace[l..h].iter().sum::<f64>() / (h - l) as f64;
+            for v in trace.iter_mut() {
+                *v -= base;
+            }
+        }
     }
 }
 
@@ -83,18 +142,19 @@ pub fn average(
 ) -> Erp {
     let n_ch = names.len();
     let n_t  = times.len();
-    let mut sum   = vec![vec![0.0f64; n_t]; n_ch];
-    let mut sumsq = vec![vec![0.0f64; n_t]; n_ch];
-    let mut n = 0usize;
+    let mut sum = vec![vec![0.0f64; n_t]; n_ch];
+    let mut valid_idx: Vec<usize> = Vec::with_capacity(epochs.len());
+    let mut bases: Vec<Vec<f64>> = Vec::with_capacity(epochs.len());
 
-    for epoch in epochs {
+    // Pass 1: per-epoch baseline mean + running sum for exact channel means.
+    for (ei, epoch) in epochs.iter().enumerate() {
         if epoch.len() != n_ch {
             continue;
         }
-        n += 1;
+        valid_idx.push(ei);
+        let mut ep_base = vec![0.0f64; n_ch];
         for c in 0..n_ch {
             let trace = &epoch[c];
-            // Per-channel baseline: mean over the baseline window (clamped).
             let base = match baseline {
                 Some((lo, hi)) => {
                     let (lo, hi) = (lo.min(n_t), hi.min(n_t));
@@ -106,28 +166,47 @@ pub fn average(
                 }
                 None => 0.0,
             };
+            ep_base[c] = base;
             for t in 0..n_t {
                 let v = trace.get(t).copied().unwrap_or(0.0) - base;
-                sum[c][t]   += v;
-                sumsq[c][t] += v * v;
+                sum[c][t] += v;
+            }
+        }
+        bases.push(ep_base);
+    }
+
+    let n = valid_idx.len();
+    let inv = 1.0 / n.max(1) as f64;
+    let means: Vec<Vec<f64>> = sum.iter().map(|s| s.iter().map(|&v| v * inv).collect()).collect();
+
+    // Pass 2: exact two-pass variance → SEM = sqrt(sum((v - mean)²) / (n·(n-1))),
+    // eliminating catastrophic cancellation on high-DC raw signals when baseline is None.
+    let mut sq = vec![vec![0.0f64; n_t]; n_ch];
+    if n >= 2 {
+        for (&ei, ep_base) in valid_idx.iter().zip(bases.iter()) {
+            let epoch = &epochs[ei];
+            for c in 0..n_ch {
+                let trace = &epoch[c];
+                let base = ep_base[c];
+                let mean_c = &means[c];
+                let sq_c = &mut sq[c];
+                for t in 0..n_t {
+                    let v = trace.get(t).copied().unwrap_or(0.0) - base;
+                    let d = v - mean_c[t];
+                    sq_c[t] += d * d;
+                }
             }
         }
     }
 
-    let inv = 1.0 / n.max(1) as f64;
+    let denom = if n >= 2 { (n as f64 - 1.0) * (n as f64) } else { 1.0 };
     let channels = names.iter().enumerate().map(|(c, name)| {
-        let mean: Vec<f64> = sum[c].iter().map(|s| s * inv).collect();
-        let stderr: Vec<f64> = (0..n_t).map(|t| {
-            if n < 2 {
-                return 0.0;
-            }
-            let m = mean[t];
-            // Population variance → sample variance (n/(n-1)) → SEM (÷√n).
-            let var_pop = (sumsq[c][t] * inv - m * m).max(0.0);
-            let var_samp = var_pop * n as f64 / (n as f64 - 1.0);
-            (var_samp / n as f64).sqrt()
-        }).collect();
-        ErpChannel { name: name.clone(), mean, stderr }
+        let stderr: Vec<f64> = if n < 2 {
+            vec![0.0; n_t]
+        } else {
+            sq[c].iter().map(|&s| (s / denom).max(0.0).sqrt()).collect()
+        };
+        ErpChannel { name: name.clone(), mean: means[c].clone(), stderr }
     }).collect();
 
     Erp { times, channels, n_epochs: n }
@@ -242,5 +321,68 @@ mod tests {
         let erp = average(times, &names(2), &epochs, None);
         assert_eq!(erp.n_epochs, 1, "the wrong-shaped epoch is dropped");
         assert!(erp.channels[0].mean.iter().all(|&m| (m - 2.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn two_pass_variance_survives_huge_dc_offset() {
+        let times = grid(0.0, 0.04, 100.0);
+        let vals = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let zero_dc: Vec<Vec<Vec<f64>>> = vals.iter().map(|&v| vec![vec![v; times.len()]]).collect();
+        let high_dc: Vec<Vec<Vec<f64>>> = vals.iter().map(|&v| vec![vec![500_000.0 + v; times.len()]]).collect();
+        let erp0 = average(times.clone(), &names(1), &zero_dc, None);
+        let erp1 = average(times, &names(1), &high_dc, None);
+        for (&s0, &s1) in erp0.channels[0].stderr.iter().zip(erp1.channels[0].stderr.iter()) {
+            assert!((s0 - s1).abs() < 1e-9, "SEM mismatch under 500mV DC: {s0} vs {s1}");
+        }
+    }
+
+    #[test]
+    fn apply_baseline_matches_average_baseline() {
+        let times = vec![-0.02, -0.01, 0.0, 0.01];
+        let mut epochs = vec![
+            vec![vec![5.0, 7.0, 10.0, 12.0]],
+            vec![vec![15.0, 17.0, 22.0, 24.0]],
+        ];
+        let bl = baseline_indices(&times, -0.02, -0.01);
+        let erp_direct = average(times.clone(), &names(1), &epochs, Some(bl));
+        apply_baseline(&mut epochs, bl);
+        let erp_pre = average(times, &names(1), &epochs, None);
+        for (a, b) in erp_direct.channels[0].mean.iter().zip(&erp_pre.channels[0].mean) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        for (a, b) in erp_direct.channels[0].stderr.iter().zip(&erp_pre.channels[0].stderr) {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn gfp_masked_excludes_non_eeg_channels() {
+        let times = vec![0.0];
+        // Two EEG channels at +1 and -1 (GFP = 1.0), plus one non-EEG channel at +100.
+        let epochs = vec![vec![vec![1.0], vec![-1.0], vec![100.0]]];
+        let erp = average(times, &names(3), &epochs, None);
+        let g_eeg = erp.gfp_masked(&[true, true, false]);
+        assert!((g_eeg[0] - 1.0).abs() < 1e-9, "masked GFP should ignore ch2, got {}", g_eeg[0]);
+    }
+
+    #[test]
+    fn difference_wave_computes_delta_and_combined_sem() {
+        let times = vec![0.0, 0.1];
+        // A: mean [4, 6], stderr [3, 0]; B: mean [1, 2], stderr [4, 0]
+        let a = Erp {
+            times: times.clone(),
+            channels: vec![ErpChannel { name: "Pz".into(), mean: vec![4.0, 6.0], stderr: vec![3.0, 0.0] }],
+            n_epochs: 20,
+        };
+        let b = Erp {
+            times,
+            channels: vec![ErpChannel { name: "Pz".into(), mean: vec![1.0, 2.0], stderr: vec![4.0, 0.0] }],
+            n_epochs: 100,
+        };
+        let d = a.difference(&b).expect("compatible ERPs");
+        assert_eq!(d.n_epochs, 20);
+        assert!((d.channels[0].mean[0] - 3.0).abs() < 1e-12);
+        assert!((d.channels[0].mean[1] - 4.0).abs() < 1e-12);
+        assert!((d.channels[0].stderr[0] - 5.0).abs() < 1e-12); // sqrt(3^2 + 4^2) = 5
     }
 }

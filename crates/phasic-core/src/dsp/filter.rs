@@ -169,6 +169,38 @@ impl FilterChain {
         FilterChain { sections, warmup, mask: None }
     }
 
+    /// Zero-phase perceptual spectral shaping cascade for ASR detection
+    /// (Mullen et al. 2015; Kothe & Jung 2016; EEGLAB `asr_calibrate`).
+    ///
+    /// Designed so that applying [`apply_zero_phase`](Self::apply_zero_phase)
+    /// produces squared magnitude `|H(f)|²` matching Kothe's EEG weighting:
+    /// - `< 2 Hz` (EOG blinks / drift): boosted `~2.5–3×`
+    /// - `3–13 Hz` (theta / alpha brain rhythms): attenuated `~0.39–0.51×`
+    /// - `16–40 Hz` (beta): `~0.75–1.1×`
+    /// - `> 50 Hz` (EMG muscle): boosted `~1.8–3×`
+    ///
+    /// Built from unconditionally stable RBJ second-order biquads (poles strictly
+    /// inside the unit circle at every sample rate `128–2048+ Hz`).
+    pub fn asr_shaping(sfreq: f32) -> FilterChain {
+        let fs = sfreq as f64;
+        if !fs.is_finite() || fs <= 0.0 {
+            return FilterChain { sections: Vec::new(), warmup: 0, mask: None };
+        }
+        let nyq = 0.5 * fs;
+        let mut sections = Vec::with_capacity(3);
+        if nyq > 2.2 {
+            sections.push(rbj_lowshelf(1.8, 4.8, 0.9, fs));
+        }
+        if nyq > 8.5 {
+            sections.push(rbj_peaking(7.2, -5.0, 0.65, fs));
+        }
+        if nyq > 58.0 {
+            sections.push(rbj_highshelf(52.0, 4.8, 0.9, fs));
+        }
+        let warmup = compute_warmup_from_sections(&sections, fs);
+        FilterChain { sections, warmup, mask: None }
+    }
+
     /// Attach a per-channel filter mask (`true` = filter, `false` = passthrough).
     /// Drops the mask when every channel is enabled so the common path stays free.
     pub fn with_mask(mut self, mask: Vec<bool>) -> Self {
@@ -241,6 +273,35 @@ impl FilterChain {
         ext.extend((1..=pad).rev().map(|k| 2.0 * first - buf[k]));
         ext.extend_from_slice(buf);
         ext.extend((1..=pad).map(|k| 2.0 * last - buf[n - 1 - k]));
+        self.run(&mut ext);
+        ext.reverse();
+        self.run(&mut ext);
+        ext.reverse();
+        buf.copy_from_slice(&ext[pad..pad + n]);
+    }
+
+    /// Zero-phase filtering with **even (symmetric) mirror reflection** at both edges
+    /// (`buf[k]` / `buf[n - 1 - k]`).  Unlike odd reflection (`2*end - buf`), even
+    /// reflection preserves the exact signal mean/DC across the boundary even when the
+    /// recording ends mid-oscillation — avoiding artificial low-frequency boundary steps
+    /// that would otherwise be amplified by ASR's `< 2 Hz` perceptual shaping low-shelf.
+    pub fn apply_zero_phase_even(&self, buf: &mut [f64]) {
+        if self.sections.is_empty() || buf.is_empty() {
+            return;
+        }
+        let n   = buf.len();
+        let pad = self.warmup.min(n - 1);
+        if pad == 0 {
+            self.run(buf);
+            buf.reverse();
+            self.run(buf);
+            buf.reverse();
+            return;
+        }
+        let mut ext = Vec::with_capacity(n + 2 * pad);
+        ext.extend((1..=pad).rev().map(|k| buf[k]));
+        ext.extend_from_slice(buf);
+        ext.extend((1..=pad).map(|k| buf[n - 1 - k]));
         self.run(&mut ext);
         ext.reverse();
         self.run(&mut ext);
@@ -841,4 +902,73 @@ mod tests {
         assert_eq!(FilterScope::Eeg.mask_kinds(imu), vec![true, true, true]);
         assert_eq!(FilterScope::Exg.mask_kinds(imu), vec![true, true, true]);
     }
+
+    #[test]
+    fn asr_shaping_matches_kothe_envelope_across_rates() {
+        for fs in [128.0_f64, 160.0, 200.0, 256.0, 512.0, 2048.0] {
+            let chain = FilterChain::asr_shaping(fs as f32);
+            assert!(!chain.is_empty(), "empty shaping chain at {fs} Hz");
+            // Jury stability condition for every second-order section: |a2| < 1 and |a1| < 1 + a2.
+            for (k, c) in chain.sections.iter().enumerate() {
+                assert!(c.a2.abs() < 1.0 && c.a1.abs() < 1.0 + c.a2,
+                        "unstable biquad {k} at {fs} Hz: a1={}, a2={}", c.a1, c.a2);
+            }
+            let mag2 = |f: f64| {
+                let (re, im) = chain.frequency_response(f, fs);
+                re * re + im * im
+            };
+            assert!(mag2(0.5) > 2.2, "fs={fs}: <1 Hz boost too weak: {}", mag2(0.5));
+            assert!(mag2(9.0) < 0.50, "fs={fs}: alpha protection too weak: {}", mag2(9.0));
+            if fs >= 160.0 {
+                assert!(mag2(70.0) > 1.8, "fs={fs}: >60 Hz EMG boost too weak: {}", mag2(70.0));
+            }
+        }
+    }
+}
+
+/// RBJ Audio EQ Cookbook low-shelf biquad (`gain_db` per single pass).
+fn rbj_lowshelf(f0: f64, gain_db: f64, slope: f64, fs: f64) -> BiquadCoeffs {
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * PI * f0 / fs;
+    let (sw, cw) = w0.sin_cos();
+    let alpha = 0.5 * sw * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+    let b0 = a * ((a + 1.0) - (a - 1.0) * cw + two_sqrt_a_alpha);
+    let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw);
+    let b2 = a * ((a + 1.0) - (a - 1.0) * cw - two_sqrt_a_alpha);
+    let a0 = (a + 1.0) + (a - 1.0) * cw + two_sqrt_a_alpha;
+    let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cw);
+    let a2 = (a + 1.0) + (a - 1.0) * cw - two_sqrt_a_alpha;
+    BiquadCoeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+/// RBJ Audio EQ Cookbook high-shelf biquad (`gain_db` per single pass).
+fn rbj_highshelf(f0: f64, gain_db: f64, slope: f64, fs: f64) -> BiquadCoeffs {
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * PI * f0 / fs;
+    let (sw, cw) = w0.sin_cos();
+    let alpha = 0.5 * sw * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+    let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+    let b0 = a * ((a + 1.0) + (a - 1.0) * cw + two_sqrt_a_alpha);
+    let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw);
+    let b2 = a * ((a + 1.0) + (a - 1.0) * cw - two_sqrt_a_alpha);
+    let a0 = (a + 1.0) - (a - 1.0) * cw + two_sqrt_a_alpha;
+    let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw);
+    let a2 = (a + 1.0) - (a - 1.0) * cw - two_sqrt_a_alpha;
+    BiquadCoeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+/// RBJ Audio EQ Cookbook peaking EQ biquad (`gain_db` per single pass).
+fn rbj_peaking(f0: f64, gain_db: f64, q: f64, fs: f64) -> BiquadCoeffs {
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let w0 = 2.0 * PI * f0 / fs;
+    let (sw, cw) = w0.sin_cos();
+    let alpha = sw / (2.0 * q);
+    let b0 = 1.0 + alpha * a;
+    let b1 = -2.0 * cw;
+    let b2 = 1.0 - alpha * a;
+    let a0 = 1.0 + alpha / a;
+    let a1 = -2.0 * cw;
+    let a2 = 1.0 - alpha / a;
+    BiquadCoeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
 }

@@ -200,8 +200,11 @@ pub fn pinv(b: &Matrix, tol: f64) -> Matrix {
     let bt = b.transpose();
     let g = bt.matmul(b);
     let (evals, w) = jacobi_eigen(&g);
-    let sigma_max = evals.first().copied().unwrap_or(0.0).max(0.0).sqrt();
-    let cut2 = (tol * sigma_max).powi(2);
+    let ev_max = evals.first().copied().unwrap_or(0.0).max(0.0);
+    let sigma_max = ev_max.sqrt();
+    // Guard against normal-equation (BᵀB) round-off eigenvalues leaking above
+    // tol²: `jacobi_eigen` stops at `1e-13 · ‖G‖_F`, so keep a 100× safety floor.
+    let cut2 = (tol * sigma_max).powi(2).max(1e-11 * ev_max);
 
     let mut out = Matrix::zeros(n, m);
     for (i, &ev) in evals.iter().enumerate() {
@@ -279,5 +282,23 @@ mod tests {
         approx(&w.transpose().matmul(&a).matmul(&w), &Matrix::diag(&evals), 1e-11);
         // A W = B W Λ
         approx(&a.matmul(&w), &b.matmul(&w).matmul(&Matrix::diag(&evals)), 1e-11);
+    }
+
+    #[test]
+    fn pinv_rank_deficient_duplicate_rows_stays_bounded() {
+        // Duplicate rows + high dynamic range -> strictly rank-deficient Gram matrix.
+        // Calling with an aggressive tol=1e-10 must still respect the 1e-11 Gram floor
+        // and never invert spurious nullspace round-off eigenvalues.
+        let m = Matrix::from_rows(&[
+            vec![100.0,  20.0,  -5.0,  1.0],
+            vec![  2.0,  50.0,  10.0, -3.0],
+            vec![100.0,  20.0,  -5.0,  1.0], // exact duplicate of row 0
+            vec![102.0,  70.0,   5.0, -2.0], // row 0 + row 1
+        ]);
+        let p = pinv(&m, 1e-10);
+        assert!(p.is_finite(), "pinv produced non-finite entries");
+        assert!(p.frobenius_norm() < 10.0, "pinv blew up: ‖P‖_F = {}", p.frobenius_norm());
+        let mpm = m.matmul(&p).matmul(&m);
+        approx(&mpm, &m, 1e-6);
     }
 }

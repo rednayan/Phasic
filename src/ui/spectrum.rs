@@ -75,6 +75,7 @@ pub fn draw(
     bands:       &[BandSpan],
     method:      crate::dsp::SpectrumMethod,
     log_y:       bool,
+    log_x:       bool,
     fmax:        f64,
     nav:         Option<Nav>,
     csd:         bool,
@@ -215,16 +216,20 @@ pub fn draw(
 
     // Peak value over the shown curves & frequency range → sets the display y domain
     // and, in log mode, the noise floor.
+    let fmin_x = if log_x { 0.5 } else { 0.0 };
     let mut peak = 0.0f64;
     for (idx, c) in curves.iter().enumerate() {
         if filtering && !selected.contains(&idx) { continue; }
         for (k, &f) in c.psd.freqs.iter().enumerate() {
-            if f <= fmax {
+            if f >= fmin_x && f <= fmax {
                 let v = c.psd.psd[k];
                 if v.is_finite() && v > peak { peak = v; }
             }
         }
     }
+
+    let to_x = move |f: f64| if log_x { f.max(0.5).log10() } else { f };
+    let (x_lo, x_hi) = (to_x(fmin_x), to_x(fmax));
 
     // Display transform + y domain (band rectangles span this).
     let floor_lin = peak * 10f64.powf(-DYN_DB / db);
@@ -237,31 +242,44 @@ pub fn draw(
     };
 
     let y_label = if log_y { format!("{kind} (dB {unit})") } else { format!("{kind} ({unit})") };
+    let x_label = if log_x { "Frequency (Hz, log)" } else { "Frequency (Hz)" };
 
     // Snapshot band spans (owned) so the closure doesn't borrow `bands`.
     let band_rects: Vec<(f64, f64, &'static str, Color32)> = bands.iter()
         .filter_map(|b| {
-            let (lo, hi) = (b.lo.max(0.0), b.hi.min(fmax));
-            (hi > lo).then_some((lo, hi, b.label, b.color))
+            let (lo, hi) = (b.lo.max(fmin_x), b.hi.min(fmax));
+            (hi > lo).then_some((to_x(lo), to_x(hi), b.label, b.color))
         })
         .collect();
 
-    let plot_response = Chart::new("psd_plot")
-        .x_label("Frequency (Hz)")
+    let mut chart = Chart::new("psd_plot")
+        .x_label(x_label)
         .y_label(&y_label)
-        .include_x(0.0, fmax)
+        .include_x(x_lo, x_hi)
         .include_y(y_lo, y_hi)
         .nav(nav)
         .tooltip(move |name, p| {
-            // `p.y` is already in display units (dB, or the linear unit).
+            let freq_hz = if log_x { 10f64.powf(p.x) } else { p.x };
             let unit = if log_y { "dB" } else { unit };
             if name.is_empty() {
-                format!("{:.1} Hz\n{:.2} {unit}", p.x, p.y)
+                format!("{freq_hz:.1} Hz\n{:.2} {unit}", p.y)
             } else {
-                format!("{name}\n{:.1} Hz\n{:.2} {unit}", p.x, p.y)
+                format!("{name}\n{freq_hz:.1} Hz\n{:.2} {unit}", p.y)
             }
-        })
-        .show(ui, |pui| {
+        });
+    if log_x {
+        chart = chart.x_formatter(|mark, _range| {
+            let hz = 10f64.powf(mark.value);
+            if hz < 1.0 {
+                format!("{hz:.1}")
+            } else if hz < 10.0 {
+                format!("{hz:.1}")
+            } else {
+                format!("{hz:.0}")
+            }
+        });
+    }
+    let plot_response = chart.show(ui, |pui| {
             // ── Band shading (under the curves) ───────────────────────────────
             for (lo, hi, label, color) in &band_rects {
                 let poly = Polygon::new(vec![
@@ -285,8 +303,8 @@ pub fn draw(
                     continue;
                 }
                 let pts = c.psd.freqs.iter().zip(c.psd.psd.iter())
-                    .filter(|(f, v)| **f <= fmax && v.is_finite())
-                    .map(|(f, v)| [*f, to_disp(*v)]);
+                    .filter(|(f, v)| **f >= fmin_x && **f <= fmax && v.is_finite())
+                    .map(|(f, v)| [to_x(*f), to_disp(*v)]);
                 if let Some(line) = chart::finite_line(pts) {
                     let width = if sp_dim {
                         if shown_n <= 1 { 1.4 } else { 0.95 }
@@ -308,8 +326,8 @@ pub fn draw(
             // ── FOOOF / specparam 1/f aperiodic + full model + peak markers ──
             if let Some(sp) = specparam {
                 let ap_pts = sp.freqs.iter().zip(&sp.aperiodic_fit_log10)
-                    .filter(|(f, _)| **f <= fmax)
-                    .map(|(&f, &y)| [f, to_disp(10f64.powf(y))]);
+                    .filter(|(f, _)| **f >= fmin_x && **f <= fmax)
+                    .map(|(&f, &y)| [to_x(f), to_disp(10f64.powf(y))]);
                 if let Some(line) = chart::finite_line(ap_pts) {
                     pui.line(
                         line.color(super::theme::warn())
@@ -321,8 +339,8 @@ pub fn draw(
                 }
 
                 let mod_pts = sp.freqs.iter().zip(&sp.modeled_log10)
-                    .filter(|(f, _)| **f <= fmax)
-                    .map(|(&f, &y)| [f, to_disp(10f64.powf(y))]);
+                    .filter(|(f, _)| **f >= fmin_x && **f <= fmax)
+                    .map(|(&f, &y)| [to_x(f), to_disp(10f64.powf(y))]);
                 if let Some(line) = chart::finite_line(mod_pts) {
                     pui.line(
                         line.color(super::theme::text_primary())
@@ -340,10 +358,11 @@ pub fn draw(
                 let mut prev_cf = f64::NEG_INFINITY;
                 let mut tier = 0u32;
                 for pk in &sp.peaks {
-                    if pk.cf_hz > fmax { continue; }
+                    if pk.cf_hz < fmin_x || pk.cf_hz > fmax { continue; }
                     let y_log10 = sp.aperiodic.eval_log10(pk.cf_hz) + pk.pw_log10;
                     let y_disp = to_disp(10f64.powf(y_log10));
-                    apexes.push([pk.cf_hz, y_disp]);
+                    let x_disp = to_x(pk.cf_hz);
+                    apexes.push([x_disp, y_disp]);
                     if pk.cf_hz - prev_cf < 4.5 {
                         tier = (tier + 1) % 3;
                     } else {
@@ -352,7 +371,7 @@ pub fn draw(
                     prev_cf = pk.cf_hz;
                     let extra = tier as f64 * label_lift * 1.9;
                     pui.text(Text::new(
-                        PlotPoint::new(pk.cf_hz, y_disp + label_lift + extra),
+                        PlotPoint::new(x_disp, y_disp + label_lift + extra),
                         egui::RichText::new(format!("{:.1} Hz", pk.cf_hz))
                             .color(super::theme::warn())
                             .size(13.0)

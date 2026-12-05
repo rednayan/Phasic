@@ -17,6 +17,8 @@ use super::{scalp, theme};
 /// Interpolation grid resolution for a compact map (coarser than the full
 /// topomap — these are thumbnails).
 const GRID: usize = 40;
+/// Higher grid resolution for the enlarged selected-component detail map.
+const GRID_DETAIL: usize = 64;
 
 /// Draw a component's scalp map into `rect`: the interpolated field of the
 /// component's per-channel projection, clipped to a head disc, plus electrode
@@ -40,6 +42,29 @@ pub fn mini_map(painter: &egui::Painter, rect: egui::Rect, markers: &[([f32; 2],
     // Electrode dots.
     for &(p, _) in markers {
         painter.circle_filled(scalp::to_screen(center, r, p), 1.2, theme::text_muted());
+    }
+}
+
+/// Draw an enlarged scalp map for the selected component in the detail strip:
+/// higher interpolation resolution, full head outline (ears + nose), and crisp
+/// electrode markers.
+pub fn detail_map(painter: &egui::Painter, rect: egui::Rect, markers: &[([f32; 2], f32)], vmax: f32) {
+    let r = rect.width().min(rect.height()) * 0.5 * 0.84;
+    let center = rect.center();
+
+    if markers.is_empty() {
+        scalp::empty_disc(painter, center, r);
+        return;
+    }
+    let vmax = vmax.max(1e-6);
+
+    scalp::field_mesh(painter, center, r, markers, GRID_DETAIL, |v| chart::diverging(v / vmax));
+    scalp::head_outline(painter, center, r, egui::Stroke::new(1.5, theme::text_primary()), true);
+
+    for &(p, _) in markers {
+        let pt = scalp::to_screen(center, r, p);
+        painter.circle_filled(pt, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+        painter.circle_filled(pt, 1.3, theme::text_primary());
     }
 }
 

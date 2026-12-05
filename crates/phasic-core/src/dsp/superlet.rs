@@ -111,6 +111,67 @@ pub fn superlet_schedule(order: f64, cfg: &SuperletConfig) -> Vec<(f64, f64)> {
     sched
 }
 
+/// Precomputed bank of DC-corrected Morlet wavelet kernels for every frequency
+/// in a Fractional Adaptive Superlet grid.  Build once and reuse across all
+/// spectrogram columns (in parallel via `rayon`) to avoid redundant kernel
+/// allocations and trigonometry in the inner loop.
+pub struct SuperletBank {
+    pub freqs: Vec<f64>,
+    /// Per-frequency list of `(kernel, weight)` (empty when `f <= 0 || f >= fs/2`).
+    kernels: Vec<Vec<(Vec<Complex<f64>>, f64)>>,
+}
+
+impl SuperletBank {
+    pub fn new(fs: f64, freqs: &[f64], cfg: &SuperletConfig) -> Self {
+        let f_min = freqs.iter().copied().fold(f64::INFINITY, f64::min);
+        let f_max = freqs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let f_span = (f_max - f_min).max(1e-9);
+        let kernels = freqs.iter().map(|&f| {
+            if fs <= 0.0 || f <= 0.0 || f >= fs * 0.5 {
+                return Vec::new();
+            }
+            let frac_f = ((f - f_min) / f_span).clamp(0.0, 1.0);
+            let order = cfg.order_min + (cfg.order_max - cfg.order_min) * frac_f;
+            superlet_schedule(order, cfg)
+                .into_iter()
+                .map(|(cycles, weight)| (morlet_kernel(f, cycles, fs), weight))
+                .collect()
+        }).collect();
+        Self { freqs: freqs.to_vec(), kernels }
+    }
+
+    /// Evaluate the superlet power column at `center` of `signal` (mean-detrended).
+    pub fn column(&self, signal: &[f64], center: usize) -> Vec<f64> {
+        if signal.is_empty() || self.freqs.is_empty() {
+            return vec![0.0; self.freqs.len()];
+        }
+        let mean = signal.iter().sum::<f64>() / signal.len() as f64;
+        let n = signal.len() as isize;
+        let ctr = center.min(signal.len() - 1) as isize;
+        self.kernels.iter().map(|bank| {
+            if bank.is_empty() {
+                return 0.0;
+            }
+            let mut log_acc = 0.0;
+            for (kernel, weight) in bank {
+                let half = (kernel.len() / 2) as isize;
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for (k_idx, w) in kernel.iter().enumerate() {
+                    let offset = k_idx as isize - half;
+                    let s_idx = reflect_index(ctr + offset, n) as usize;
+                    let x = signal[s_idx] - mean;
+                    re += x * w.re;
+                    im -= x * w.im;
+                }
+                let pow = (re * re + im * im).max(1e-30);
+                log_acc += weight * pow.ln();
+            }
+            log_acc.exp()
+        }).collect()
+    }
+}
+
 /// Evaluate the Fractional Adaptive Superlet power at a **single** center sample
 /// index `center` of `signal` across all requested `freqs` (Hz).
 ///
@@ -332,5 +393,23 @@ mod tests {
         assert!(p1 > 5.0 * p_trough_t, "temporal resolution failed: {p1} vs {p_trough_t}");
         assert!(p1 > 10.0 * p_trough_f, "spectral resolution failed: {p1} vs {p_trough_f}");
         assert!(p2 > 5.0 * p_trough_t, "second burst failed: {p2} vs {p_trough_t}");
+    }
+
+    #[test]
+    fn superlet_bank_matches_superlet_column() {
+        let fs = 256.0;
+        let n = 1024;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| 3.0 * (2.0 * PI * 14.0 * i as f64 / fs).cos() + 1.5 * (2.0 * PI * 28.0 * i as f64 / fs).sin())
+            .collect();
+        let freqs: Vec<f64> = (4..=40).map(|f| f as f64).collect();
+        let cfg = SuperletConfig::default();
+        let bank = SuperletBank::new(fs, &freqs, &cfg);
+        let a = bank.column(&sig, 512);
+        let b = superlet_column(&sig, 512, fs, &freqs, &cfg);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-12, "bank {x} vs column {y}");
+        }
     }
 }

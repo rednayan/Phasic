@@ -187,8 +187,9 @@ fn process_inner(
         edits.visible_projection(usize::MAX)
     };
 
-    // 6. Materialized whole-signal cleaning: ASR (if enabled) → ZapLine-plus (if enabled).
-    let cleaned = resolve_cleaned(&source, &edits);
+    // 6. Materialized whole-signal cleaning: ZapLine-plus (if enabled) → ASR (if enabled),
+    //    both scoped to good scalp-EEG channels (excluding flagged bad channels).
+    let cleaned = resolve_cleaned(&source, &edits, &car_mask);
 
     // 7. Bake (shared with the interactive export) → write.
     let data = crate::io::bake::bake(
@@ -239,10 +240,24 @@ fn resolve_bad_channels(
     detect::suggested_bad(&metrics)
 }
 
-/// Run whole-recording ASR and/or ZapLine-plus on the source, replicating
-/// `Document::ensure_asr`.  Returns the cleaned per-channel samples (source order),
-/// or `None` when both are disabled.
-fn resolve_cleaned(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<Vec<f32>>> {
+/// Calibration mode for [`asr_clean_scoped`] / [`asr_clean_in_memory`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AsrCalibMode {
+    /// Automatic EEGLAB `clean_windows` selection across up to 300 s of the recording.
+    AutoClean,
+    /// User-specified manual `[start, end)` sample range.
+    Manual { start: usize, end: usize },
+}
+
+/// Run whole-recording ZapLine-plus and/or ASR on the source, replicating
+/// `Document::ensure_asr`: both exclude flagged bad channels (`edits.interp`) and
+/// non-EEG channels, and when both are enabled ZapLine strips stationary mains
+/// before ASR fits its broadband spatial covariance (Klug & Kloosterman 2022).
+fn resolve_cleaned(
+    source:   &Arc<dyn FiniteSource>,
+    edits:    &Edits,
+    eeg_mask: &[bool],
+) -> Option<Vec<Vec<f32>>> {
     let asr_spec = edits.asr.filter(|s| s.enabled);
     let zap_spec = edits.zapline.filter(|s| s.enabled);
     if asr_spec.is_none() && zap_spec.is_none() {
@@ -251,20 +266,55 @@ fn resolve_cleaned(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Option<Vec<
     let fs    = source.sfreq() as f64;
     let dur   = source.duration_s();
     let total = source.n_samples();
-    let eeg   = eeg_indices(source, edits);
-    let mut channels = if let Some(spec) = asr_spec {
-        let (cal_start, cal_end) = spec.calib_range(dur);
-        let a = ((cal_start * fs) as usize).min(total);
-        let b = ((cal_end   * fs) as usize).clamp(a, total);
-        asr_clean_scoped(source, &eeg, (a, b), fs, spec.cutoff, spec.metric,
-                         crate::asr::AsrParams::default(), None)
-    } else {
-        source.read_raw(0, total)
+    let n_all = source.channel_names().len();
+    let bad: &[usize] = edits.interp.as_ref().map(|s| s.bad.as_slice()).unwrap_or(&[]);
+    let all_eeg: Vec<usize> = eeg_mask.iter().enumerate()
+        .filter(|&(_, &is_eeg)| is_eeg)
+        .map(|(i, _)| i)
+        .collect();
+    let good_eeg: Vec<usize> = all_eeg.iter().copied()
+        .filter(|i| !bad.contains(i))
+        .collect();
+    let n_excluded_bad = all_eeg.len().saturating_sub(good_eeg.len());
+    let n_excluded_other = n_all.saturating_sub(all_eeg.len());
+
+    let calib_mode = |spec: super::edits::AsrSpec| -> AsrCalibMode {
+        if spec.calib_start_s.is_some() {
+            let (cal_start, cal_end) = spec.calib_range(dur);
+            let a = ((cal_start * fs) as usize).min(total);
+            let b = ((cal_end   * fs) as usize).clamp(a, total);
+            AsrCalibMode::Manual { start: a, end: b }
+        } else {
+            AsrCalibMode::AutoClean
+        }
     };
-    if let Some(z) = zap_spec {
-        let _ = zapline_clean_scoped(&mut channels, &eeg, fs, z, None);
+
+    match (zap_spec, asr_spec) {
+        (Some(z), Some(spec)) => {
+            let mut channels = source.read_raw(0, total);
+            let _ = zapline_clean_scoped(&mut channels, &good_eeg, fs, z, None);
+            let (cleaned, _) = asr_clean_in_memory(
+                channels, &good_eeg, n_excluded_bad, n_excluded_other,
+                calib_mode(spec), fs, spec.cutoff, spec.metric,
+                crate::asr::AsrParams::default(), None, (0, 100), None, None,
+            )?;
+            Some(cleaned)
+        }
+        (Some(z), None) => {
+            let mut channels = source.read_raw(0, total);
+            let _ = zapline_clean_scoped(&mut channels, &good_eeg, fs, z, None);
+            Some(channels)
+        }
+        (None, Some(spec)) => {
+            let (cleaned, _) = asr_clean_scoped(
+                source, &good_eeg, n_excluded_bad, n_excluded_other,
+                calib_mode(spec), fs, spec.cutoff, spec.metric,
+                crate::asr::AsrParams::default(), None, (0, 100), None, None,
+            )?;
+            Some(cleaned)
+        }
+        (None, None) => None,
     }
-    Some(channels)
 }
 
 /// Apply ZapLine / ZapLine-plus in place to the `eeg` source channels of `channels`,
@@ -305,6 +355,7 @@ pub(crate) fn zapline_clean_scoped(
 
 /// Source-channel indices that are scalp EEG (original source's typed meta + manual
 /// overrides).  The batch mirror of `Document::eeg_channel_indices`.
+#[cfg(test)]
 pub(crate) fn eeg_indices(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Vec<usize> {
     let base = source.channel_meta().map(<[_]>::to_vec)
         .unwrap_or_else(|| source.channel_names().iter()
@@ -315,54 +366,205 @@ pub(crate) fn eeg_indices(source: &Arc<dyn FiniteSource>, edits: &Edits) -> Vec<
         .collect()
 }
 
-/// Calibrate + clean ASR **scoped to the `eeg` source channels**, returning a full
-/// source-order channel set (EEG rows cleaned, everything else passed through).  A
-/// pure-EEG file (`eeg == all`) keeps the original whole-file streaming path with no
-/// passthrough merge; a mixed file streams only the EEG rows and merges them back over
-/// the untouched source (one extra full read).  Shared by the interactive
-/// (`ensure_asr`) and batch paths so the two can never drift.  Empty `eeg`, or a
-/// degenerate calibration, ⇒ passthrough of the original samples.
+/// Build calibration blocks for `AutoClean` mode (whole recording if `<= 300 s`,
+/// otherwise 12 evenly spread 25 s blocks = 300 s survey budget).
+fn auto_calib_ranges(total: usize, fs: f64) -> Vec<(usize, usize)> {
+    let max_survey = (300.0 * fs) as usize;
+    if total <= max_survey {
+        return vec![(0, total)];
+    }
+    let n_blocks = 12usize;
+    let blk_len = ((25.0 * fs) as usize).min(total / n_blocks).max(1);
+    let stride = (total - blk_len) / (n_blocks - 1).max(1);
+    (0..n_blocks).map(|k| {
+        let s = (k * stride).min(total.saturating_sub(blk_len));
+        (s, (s + blk_len).min(total))
+    }).collect()
+}
+
+/// Core scoped ASR calibration + streaming cleaning over an arbitrary `read_eeg(i0, i1)`
+/// reader returning `good_eeg.len()` rows of `f32`.  Shared by [`asr_clean_scoped`]
+/// (streaming from a `FiniteSource`) and [`asr_clean_in_memory`] (cleaning an
+/// already-materialized ZapLine-cleaned buffer).
+#[allow(clippy::too_many_arguments)]
+fn asr_clean_rows(
+    read_eeg:         &(impl Fn(usize, usize) -> Vec<Vec<f32>> + Sync),
+    n_good:           usize,
+    n_excluded_bad:   usize,
+    n_excluded_other: usize,
+    total:            usize,
+    calib:            AsrCalibMode,
+    fs:               f64,
+    cutoff:           f64,
+    metric:           crate::asr::AsrMetric,
+    params:           crate::asr::AsrParams,
+    progress:         Option<&std::sync::atomic::AtomicU32>,
+    prog_range:       (u32, u32),
+    cancel:           Option<&std::sync::atomic::AtomicBool>,
+    on_progress:      Option<&(dyn Fn() + Sync)>,
+) -> Option<(Option<Vec<Vec<f32>>>, crate::asr::AsrReport)> {
+    use std::sync::atomic::Ordering;
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled() { return None; }
+
+    let fallback_calib = match calib {
+        AsrCalibMode::AutoClean => crate::asr::AsrCalibSummary::AutoClean {
+            clean_s: 0.0, surveyed_s: (total as f64 / fs.max(1.0)).min(300.0),
+        },
+        AsrCalibMode::Manual { start, end } => crate::asr::AsrCalibSummary::Manual {
+            start_s: start as f64 / fs.max(1.0), end_s: end as f64 / fs.max(1.0),
+        },
+    };
+    if n_good < 2 {
+        return Some((None, crate::asr::AsrReport {
+            metric, n_eeg_cleaned: n_good, n_excluded_bad, n_excluded_other,
+            calib: fallback_calib, windows_total: 0, windows_modified: 0,
+            var_retained_pct: 100.0, calibrated: false,
+            note: Some("Need ≥ 2 good scalp-EEG channels".into()),
+        }));
+    }
+
+    let (p_lo, p_hi) = (prog_range.0.min(100), prog_range.1.min(100));
+    let cal_done_pct = (p_lo + ((p_hi.saturating_sub(p_lo)) / 10).max(1)).min(p_hi);
+
+    // 1. Calibrate (AutoClean or Manual).
+    let (state_opt, calib_summary) = match calib {
+        AsrCalibMode::AutoClean => {
+            let ranges = auto_calib_ranges(total, fs);
+            let mut blocks: Vec<Vec<Vec<f64>>> = Vec::with_capacity(ranges.len());
+            for (a, b) in ranges {
+                if cancelled() { return None; }
+                let raw = read_eeg(a, b);
+                blocks.push(raw.into_iter().map(|r| r.into_iter().map(|v| v as f64).collect()).collect());
+            }
+            match crate::asr::calibrate_auto_clean(&blocks, fs, cutoff, metric, cancel) {
+                Some((st, clean_s, surveyed_s)) => (
+                    Some(st),
+                    crate::asr::AsrCalibSummary::AutoClean { clean_s, surveyed_s },
+                ),
+                None => {
+                    if cancelled() { return None; }
+                    (None, fallback_calib)
+                }
+            }
+        }
+        AsrCalibMode::Manual { start, end } => {
+            let raw = read_eeg(start, end);
+            let cal: Vec<Vec<f64>> = raw.into_iter()
+                .map(|r| r.into_iter().map(|v| v as f64).collect())
+                .collect();
+            let st = crate::asr::calibrate_with_metric_cancel(&cal, fs, cutoff, metric, cancel);
+            if st.is_none() && cancelled() { return None; }
+            (st, fallback_calib)
+        }
+    };
+
+    let Some(state) = state_opt else {
+        return Some((None, crate::asr::AsrReport {
+            metric, n_eeg_cleaned: n_good, n_excluded_bad, n_excluded_other,
+            calib: calib_summary, windows_total: 0, windows_modified: 0,
+            var_retained_pct: 100.0, calibrated: false,
+            note: Some("Calibration failed — reference signal too flat or short".into()),
+        }));
+    };
+
+    if let Some(pr) = progress { pr.store(cal_done_pct, Ordering::Relaxed); }
+    if let Some(cb) = on_progress { cb(); }
+
+    // 2. Stream-clean with live progress + stats.
+    let (cleaned, stats) = crate::asr::clean_streaming_with_stats(
+        &state, n_good, total, fs, params,
+        |i0, i1| read_eeg(i0, i1),
+        progress, (cal_done_pct, p_hi), cancel, on_progress,
+    )?;
+
+    let report = crate::asr::AsrReport {
+        metric,
+        n_eeg_cleaned: n_good,
+        n_excluded_bad,
+        n_excluded_other,
+        calib: calib_summary,
+        windows_total: stats.windows_total,
+        windows_modified: stats.windows_modified,
+        var_retained_pct: stats.var_retained_pct(),
+        calibrated: true,
+        note: None,
+    };
+    Some((Some(cleaned), report))
+}
+
+/// Calibrate + clean ASR **scoped to `good_eeg` source channels**, streaming from
+/// `source` and returning `(full_channels, AsrReport)` (or `None` if cancelled).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn asr_clean_scoped(
-    source:    &Arc<dyn FiniteSource>,
-    eeg:       &[usize],
-    cal_range: (usize, usize),
-    fs:        f64,
-    cutoff:    f64,
-    metric:    crate::asr::AsrMetric,
-    params:    crate::asr::AsrParams,
-    progress:  Option<&std::sync::atomic::AtomicU32>,
-) -> Vec<Vec<f32>> {
+    source:           &Arc<dyn FiniteSource>,
+    good_eeg:         &[usize],
+    n_excluded_bad:   usize,
+    n_excluded_other: usize,
+    calib:            AsrCalibMode,
+    fs:               f64,
+    cutoff:           f64,
+    metric:           crate::asr::AsrMetric,
+    params:           crate::asr::AsrParams,
+    progress:         Option<&std::sync::atomic::AtomicU32>,
+    prog_range:       (u32, u32),
+    cancel:           Option<&std::sync::atomic::AtomicBool>,
+    on_progress:      Option<&(dyn Fn() + Sync)>,
+) -> Option<(Vec<Vec<f32>>, crate::asr::AsrReport)> {
     let total = source.n_samples();
     let n     = source.channel_names().len();
-    let all_eeg = eeg.len() == n;
-    let rows: Vec<usize> = if all_eeg { (0..n).collect() } else { eeg.to_vec() };
-    if rows.is_empty() { return source.read_raw(0, total); }
-
-    let (a, b) = cal_range;
-    let cal_all = source.read_raw(a, b);
-    let cal: Vec<Vec<f64>> = rows.iter()
-        .map(|&c| cal_all[c].iter().map(|&v| v as f64).collect())
-        .collect();
-    match crate::asr::calibrate_with_metric(&cal, fs, cutoff, metric) {
-        Some(state) => {
-            let reader = source.clone();
-            let sel = rows.clone();
-            let cleaned = crate::asr::clean_streaming(
-                &state, rows.len(), total, fs, params,
-                move |i0, i1| {
-                    let all = reader.read_raw(i0, i1);
-                    sel.iter().map(|&c| all[c].clone()).collect()
-                },
-                progress,
-            );
-            if all_eeg { return cleaned; }
+    let all_eeg = good_eeg.len() == n;
+    let reader = source.clone();
+    let sel = good_eeg.to_vec();
+    let read_eeg = move |i0: usize, i1: usize| -> Vec<Vec<f32>> {
+        let all = reader.read_raw(i0, i1);
+        if all_eeg { all } else { sel.iter().map(|&c| all[c].clone()).collect() }
+    };
+    let (cleaned_opt, report) = asr_clean_rows(
+        &read_eeg, good_eeg.len(), n_excluded_bad, n_excluded_other,
+        total, calib, fs, cutoff, metric, params, progress, prog_range, cancel, on_progress,
+    )?;
+    match cleaned_opt {
+        Some(cleaned) if all_eeg => Some((cleaned, report)),
+        Some(cleaned) => {
             let mut full = source.read_raw(0, total);
-            crate::asr::scatter_cleaned(&mut full, &rows, &cleaned);
-            full
+            crate::asr::scatter_cleaned(&mut full, good_eeg, &cleaned);
+            Some((full, report))
         }
-        None => source.read_raw(0, total),
+        None => Some((source.read_raw(0, total), report)),
     }
+}
+
+/// Calibrate + clean ASR **scoped to `good_eeg`** on an already-materialized
+/// source-order channel buffer (used when ZapLine-plus runs first).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn asr_clean_in_memory(
+    mut full:         Vec<Vec<f32>>,
+    good_eeg:         &[usize],
+    n_excluded_bad:   usize,
+    n_excluded_other: usize,
+    calib:            AsrCalibMode,
+    fs:               f64,
+    cutoff:           f64,
+    metric:           crate::asr::AsrMetric,
+    params:           crate::asr::AsrParams,
+    progress:         Option<&std::sync::atomic::AtomicU32>,
+    prog_range:       (u32, u32),
+    cancel:           Option<&std::sync::atomic::AtomicBool>,
+    on_progress:      Option<&(dyn Fn() + Sync)>,
+) -> Option<(Vec<Vec<f32>>, crate::asr::AsrReport)> {
+    let total = full.first().map_or(0, Vec::len);
+    let read_eeg = |i0: usize, i1: usize| -> Vec<Vec<f32>> {
+        good_eeg.iter().map(|&c| full[c][i0..i1].to_vec()).collect()
+    };
+    let (cleaned_opt, report) = asr_clean_rows(
+        &read_eeg, good_eeg.len(), n_excluded_bad, n_excluded_other,
+        total, calib, fs, cutoff, metric, params, progress, prog_range, cancel, on_progress,
+    )?;
+    if let Some(cleaned) = cleaned_opt {
+        crate::asr::scatter_cleaned(&mut full, good_eeg, &cleaned);
+    }
+    Some((full, report))
 }
 
 // ── Output paths + provenance ────────────────────────────────────────────────
@@ -532,13 +734,72 @@ mod tests {
 
         let total = reader.n_samples();
         let orig  = reader.read_raw(0, total);
-        let out   = asr_clean_scoped(&reader, &[0], (0, total), 100.0, 5.0,
-                                     crate::asr::AsrMetric::Euclidean,
-                                     crate::asr::AsrParams::default(), None);
+        let (out, rep) = asr_clean_scoped(
+            &reader, &[0], 0, 1,
+            AsrCalibMode::Manual { start: 0, end: total }, 100.0, 20.0,
+            crate::asr::AsrMetric::Euclidean,
+            crate::asr::AsrParams::default(), None, (0, 100), None, None,
+        ).expect("not cancelled");
         let _ = std::fs::remove_file(&path);
 
+        assert!(!rep.calibrated, "1 EEG channel should honestly report calibrated=false");
         assert_eq!(out.len(), 2, "full channel set preserved");
         assert_eq!(out[1], orig[1], "SpO2 passed through untouched by ASR");
+    }
+
+    #[test]
+    fn asr_excludes_flagged_bad_channels_and_runs_after_zapline() {
+        let enc = BdfEncoding { phys_min: -5000.0, phys_max: 5000.0,
+                                dig_min: -8_388_608, dig_max: 8_388_607 };
+        let fs = 200.0_f64;
+        let n = 4000usize; // 20 s
+        let mut channels = Vec::new();
+        for (c, name) in ["Fp1", "Fp2", "C3", "C4", "O1"].iter().enumerate() {
+            let mut s: Vec<f32> = (0..n).map(|i| {
+                let t = i as f64 / fs;
+                let eeg = 15.0 * (2.0 * std::f64::consts::PI * (8.0 + c as f64) * t).sin()
+                    + 40.0 * (2.0 * std::f64::consts::PI * 50.0 * t).sin();
+                eeg as f32
+            }).collect();
+            // Channel 4 (O1) is a broken/bad electrode with huge erratic spikes.
+            if c == 4 {
+                for (i, v) in s.iter_mut().enumerate() {
+                    if i % 37 < 5 { *v += 1500.0; }
+                }
+            }
+            channels.push(ExportChannel {
+                name: (*name).into(), unit: "uV".into(), kind: Default::default(),
+                samples: s, bdf: Some(enc),
+            });
+        }
+        let data = ExportData {
+            channels, sfreq: fs as f32, samples_per_record: 200,
+            record_duration_s: 1.0, start: None, n_samples: n,
+        };
+        let path = std::env::temp_dir().join(format!("phasic_asr_bad_zap_{}.bdf", std::process::id()));
+        crate::io::writer::write(&path, &data, &[]).expect("write bdf");
+        let reader: Arc<dyn FiniteSource> =
+            Arc::new(crate::io::bdf::BdfReader::open(&path).expect("open bdf"));
+        let orig = reader.read_raw(0, n);
+
+        let mut edits = Edits::default();
+        edits.set_bad_channels(vec![4]); // O1 flagged bad
+        edits.set_zapline(super::super::edits::ZapLineSpec {
+            enabled: true, line_hz: 50.0, adaptive: false, n_remove: Some(1),
+        });
+        edits.set_asr(super::super::edits::AsrSpec {
+            enabled: true, cutoff: 20.0, ..Default::default()
+        });
+        let eeg_mask = vec![true; 5];
+        let cleaned = resolve_cleaned(&reader, &edits, &eeg_mask).expect("cleaned");
+        let _ = std::fs::remove_file(&path);
+
+        // Bad channel 4 (O1) must be excluded from ZapLine + ASR (passed through raw for downstream interp).
+        assert_eq!(cleaned[4], orig[4], "flagged bad channel must be excluded from ASR & ZapLine");
+        // Good channels should have 50 Hz mains strongly attenuated by ZapLine-before-ASR.
+        let rms_in: f64 = orig[0].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let rms_out: f64 = cleaned[0].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        assert!(rms_out < 0.7 * rms_in, "ZapLine+ASR did not attenuate 50 Hz mains: {rms_out} vs {rms_in}");
     }
 
     #[test]

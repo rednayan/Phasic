@@ -605,6 +605,11 @@ fn draw_plot(
                     egui::pos2(x_a + 4.0, plot_rect.top() + 3.0),
                     egui::Align2::LEFT_TOP, "CALIBRATING",
                     egui::FontId::proportional(theme::text::TICK), theme::calib_edge());
+            } else {
+                painter.text(
+                    egui::pos2(x_a + 4.0, plot_rect.top() + 3.0),
+                    egui::Align2::LEFT_TOP, "ASR REF",
+                    egui::FontId::proportional(theme::text::TICK), theme::text_muted());
             }
         }
     }

@@ -26,10 +26,27 @@ pub(crate) struct IcaData {
     pub(crate) times:         Vec<f64>,
     /// Per-component activation over the preview window (`times`-aligned).
     pub(crate) activations:   Vec<Vec<f64>>,
-    /// Per-component Welch PSD of the activation.
+    /// Per-component Welch PSD of the activation (averaged across fit windows).
     pub(crate) spectra:       Vec<Psd>,
-    /// Per-component fraction of total scalp-map variance (0..1), for labelling.
+    /// Per-component fraction of total EEG scalp variance (0..1), for labelling.
     pub(crate) var_explained: Vec<f64>,
+    /// Per-component canonical biophysical artifact scores.
+    pub(crate) scores:        Vec<crate::ica::classify::IcScore>,
+    /// Solver that produced this decomposition.
+    pub(crate) method:        crate::ica::IcaMethod,
+    /// Whether an internal 1.0 Hz high-pass filter was applied to the fit copy
+    /// (Winkler et al. 2015) because the active filter chain lacked ≥0.8 Hz HP.
+    pub(crate) hp_applied:    bool,
+    /// Whether the solver converged within `tol` before hitting `max_iter`.
+    pub(crate) converged:     bool,
+    /// Number of iterations executed by the solver.
+    pub(crate) n_iter:        usize,
+    /// Retained PCA rank after canonical singular-value truncation.
+    pub(crate) pca_rank:      usize,
+    /// Fraction of total EEG variance captured by the retained PCA subspace.
+    pub(crate) pca_var_frac:  f64,
+    /// Number of time samples fed to the ICA solver.
+    pub(crate) n_fit_samples: usize,
 }
 
 /// The inputs that determine an ICA fit: the same filter / montage / interp /
@@ -45,7 +62,13 @@ pub(crate) struct IcaKey {
     pub(crate) proj:         Option<Vec<(usize, String)>>,
     /// PCA dimensionality cap (`None` = full channel count, `Some(m)` = top-`m` PCA subspace).
     pub(crate) n_components: Option<usize>,
-    /// FastICA max iterations + seed — part of the reproducibility signature.
+    /// Selected ICA solver (FastICA or Extended Infomax).
+    pub(crate) method:       crate::ica::IcaMethod,
+    /// Channel-kind override signature (EEG scoping and external EOG/ECG refs depend on it).
+    pub(crate) ch_kinds_sig: u64,
+    /// Mains frequency (tenths of Hz, e.g. 500 or 600) for line-noise IC classification.
+    pub(crate) mains_hz_x10: u32,
+    /// Solver max iterations + seed — part of the reproducibility signature.
     pub(crate) max_iter:     usize,
     pub(crate) seed:         u64,
 }
@@ -60,12 +83,20 @@ pub(crate) struct IcaView {
     /// Requested PCA component cap (`Some(20)` default — matches MNE's standard
     /// tutorial cap on high-density EEG; `None` = all channels).
     pub(crate) n_components: Option<usize>,
+    /// ICA algorithm used to fit the decomposition.
+    pub(crate) method:       crate::ica::IcaMethod,
     /// Component PSD range: `false` = EEG focus (`0–60 Hz`), `true` = full Nyquist.
     pub(crate) psd_full:     bool,
 }
 
 impl IcaView {
     pub(crate) fn new(doc: super::DocId) -> Self {
-        Self { doc, selected: None, n_components: Some(20), psd_full: false }
+        Self {
+            doc,
+            selected: None,
+            n_components: Some(20),
+            method: crate::ica::IcaMethod::FastIca,
+            psd_full: false,
+        }
     }
 }

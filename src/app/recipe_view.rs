@@ -53,7 +53,7 @@ impl RecipeView {
             doc, selected: None, buf_for: None, seeded: false,
             name: String::new(),
             cutoff: 1.0, low: 1.0, high: 40.0, freq: 50.0, q: 30.0, order: 2,
-            asr_cutoff: 5.0, asr_calib_len: 30.0, resample_rate: 128.0,
+            asr_cutoff: 20.0, asr_calib_len: 30.0, resample_rate: 128.0,
             pan: egui::Vec2::ZERO, zoom: 1.0, node_pos: Vec::new(),
             auto: true, row_heights: Vec::new(), laid_out: false,
         }

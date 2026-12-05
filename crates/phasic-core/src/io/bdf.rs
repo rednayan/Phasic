@@ -507,7 +507,7 @@ impl BdfReader {
         }
 
         let bins        = (target_points / 2).max(1);
-        let raw_per_bin = (n_raw + bins - 1) / bins; // ≥ 1
+        let raw_per_bin = n_raw.div_ceil(bins); // ≥ 1
         let envelope    = raw_per_bin >= 2;
 
         let data_start = meta.header_bytes + rec_start * meta.rec_bytes;
