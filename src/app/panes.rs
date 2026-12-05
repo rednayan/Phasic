@@ -17,10 +17,19 @@ use super::{Band, BciTab, BciView, CompareMode, Dim, Document, DocId, ErpView, I
 use super::InferView;
 use crate::recipe::Recipe;
 
-/// A meta action from a recipe pane that acts on the focused document / a file
-/// dialog (rather than on the working recipe), bubbled up to `App` after the tree
-/// renders (it needs full `App` access the pane closure doesn't have).
-pub(crate) enum RecipeMeta { Extract, Apply, Save, Load }
+/// A meta action from a recipe pane that needs full `App` access (extract/apply/
+/// undo/redo/save/load/batch), bubbled up after the tree renders.
+pub(crate) enum RecipeMeta {
+    Undo,
+    Redo,
+    Extract,
+    Apply,
+    ApplyAll,
+    RunBatch(usize),
+    Save,
+    Load,
+    ConvertLegacyMontage,
+}
 
 /// Time-zoom multipliers per button click (in shrinks the window, out grows it).
 const ZOOM_IN:  f64 = 0.8;
@@ -110,19 +119,19 @@ pub(crate) enum Pane {
 }
 
 impl Pane {
-    /// The document this pane visualises (every variant carries one).
-    pub(crate) fn doc(&self) -> DocId {
+    /// The document this pane visualises (`None` for a standalone Recipe pane with no open file).
+    pub(crate) fn doc(&self) -> Option<DocId> {
         match self {
-            Pane::Plot(v) => v.doc,
-            Pane::Topo(v) => v.doc,
-            Pane::Spectrum(v) => v.doc,
-            Pane::Spectrogram(v) => v.doc,
-            Pane::Erp(v) => v.doc,
-            Pane::Ica(v) => v.doc,
-            Pane::Bci(v) => v.doc,
-            Pane::Recipe(v) => v.doc,
+            Pane::Plot(v)        => Some(v.doc),
+            Pane::Topo(v)        => Some(v.doc),
+            Pane::Spectrum(v)    => Some(v.doc),
+            Pane::Spectrogram(v) => Some(v.doc),
+            Pane::Erp(v)         => Some(v.doc),
+            Pane::Ica(v)         => Some(v.doc),
+            Pane::Bci(v)         => Some(v.doc),
+            Pane::Recipe(v)      => v.doc,
             #[cfg(feature = "onnx")]
-            Pane::Infer(v) => v.doc,
+            Pane::Infer(v)       => Some(v.doc),
         }
     }
     /// Whether this pane should show the document's load error in place of its own content.
@@ -215,9 +224,19 @@ pub(crate) struct PaneBehavior<'a> {
     pub analysis:      &'a HashMap<DocId, AnalysisInput>,
     /// The single working recipe (shared by every recipe pane).
     pub recipe:        &'a mut Recipe,
-    /// Set by a recipe pane to a meta action (extract/apply/save/load) for `App` to
-    /// run after the tree renders.
-    pub recipe_meta:   &'a mut Option<(DocId, RecipeMeta)>,
+    /// Set by a recipe pane to a meta action for `App` to run after the tree renders.
+    pub recipe_meta:   &'a mut Option<(Option<DocId>, RecipeMeta)>,
+    /// Snapshot of `recipe` captured right before any inline edit so `App` pushes one undo step.
+    pub recipe_prev:   &'a mut Option<Recipe>,
+    /// Whether the working recipe was replaced wholesale (preset/reset) and needs sibling invalidation.
+    pub recipe_wholesale: &'a mut bool,
+    pub recipe_can_undo:  bool,
+    pub recipe_can_redo:  bool,
+    pub recipe_dirty:     bool,
+    /// Open BIDS datasets `(index, name)` for the Recipe Workbench's `Run BIDS…` button.
+    pub datasets_info:      &'a [(usize, String)],
+    pub dataset_powerlines: &'a [(u32, usize)],
+    pub dataset_sfreqs:     &'a [(u32, usize)],
     /// Set to the live document a plot pane's Stop button was pressed for; `App`
     /// finalizes its spool and swaps in the recorded file after the tree renders.
     pub stop_live:     &'a mut Option<DocId>,
@@ -268,8 +287,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
         // place.
         if pane.shows_load_error() {
             let rect = ui.available_rect_before_wrap();
-            let clicked = self.documents.iter()
-                .find(|d| d.id == pane.doc())
+            let clicked = pane.doc()
+                .and_then(|id| self.documents.iter().find(|d| d.id == id))
                 .and_then(|d| d.error.as_deref())
                 .map(|err| note_error(ui, rect, err));
             if let Some(clicked) = clicked {
@@ -325,18 +344,32 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 self.documents.iter_mut().find(|d| d.id == view.doc)
                     .is_some_and(|doc| render_bci(ui, view, doc, input))
             }
-            // The recipe is document-independent; the pane only needs its bound
-            // file's Nyquist to bound the filter fields.  Step edits mutate the
-            // shared recipe here; meta actions bubble up via `recipe_meta`.
+            // The recipe is document-independent and works even with zero open files.
             Pane::Recipe(view) => {
-                let doc = self.documents.iter().find(|d| d.id == view.doc);
-                let nyq = doc
-                    .and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64 * 0.5))
-                    .unwrap_or(256.0);
-                let mains = doc
-                    .and_then(|d| d.info.as_ref().and_then(|i| i.power_line_hz))
-                    .unwrap_or(50.0);
-                render_recipe(ui, view, self.recipe, nyq, mains, self.recipe_meta)
+                // Ensure `view.doc` still points to an open document (or None).
+                if let Some(id) = view.doc {
+                    if !self.documents.iter().any(|d| d.id == id) {
+                        view.doc = self.documents.first().map(|d| d.id);
+                    }
+                } else if let Some(first) = self.documents.first() {
+                    view.doc = Some(first.id);
+                }
+                render_recipe(
+                    ui,
+                    view,
+                    self.documents,
+                    self.recipe,
+                    self.mains_hz,
+                    self.recipe_can_undo,
+                    self.recipe_can_redo,
+                    self.recipe_dirty,
+                    self.datasets_info,
+                    self.dataset_powerlines,
+                    self.dataset_sfreqs,
+                    self.recipe_prev,
+                    self.recipe_wholesale,
+                    self.recipe_meta,
+                )
             }
             // Running a model attaches its predictions to the document, so this pane needs
             // mutable access (like the plot and ICA).
@@ -351,7 +384,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
     }
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        let doc = self.documents.iter().find(|d| d.id == pane.doc());
+        let doc = pane.doc().and_then(|id| self.documents.iter().find(|d| d.id == id));
         let name = doc.and_then(|d| d.file_name.as_deref()).unwrap_or("(file)");
         let multi = self.documents.len() > 1;
         let analysis_title = |glyph: &str, kind: &str| -> egui::WidgetText {
@@ -3416,79 +3449,192 @@ fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
     view.job = Some(super::infer_view::InferJob { rx, progress });
 }
 
-/// Render the recipe pane: draw the editor against the shared working `recipe`,
-/// apply its step edits in place, and bubble meta actions (extract/apply/save/load)
-/// up to `App` via `meta`.  Returns whether the pane was interacted with.
+/// Render the Recipe Workbench pane: draw the two-column editor against the shared
+/// working `recipe`, apply stage edits in place (capturing an undo snapshot in `recipe_prev`),
+/// and bubble meta actions up to `App` via `meta`.
+#[allow(clippy::too_many_arguments)]
 fn render_recipe(
-    ui:       &mut egui::Ui,
-    view:     &mut RecipeView,
-    recipe:   &mut Recipe,
-    nyquist:  f64,
-    mains_hz: f64,
-    meta:     &mut Option<(DocId, RecipeMeta)>,
+    ui:                 &mut egui::Ui,
+    view:               &mut RecipeView,
+    documents:          &[Document],
+    recipe:             &mut Recipe,
+    app_mains_hz:       f64,
+    can_undo:           bool,
+    can_redo:           bool,
+    dirty:              bool,
+    datasets:           &[(usize, String)],
+    dataset_powerlines: &[(u32, usize)],
+    dataset_sfreqs:     &[(u32, usize)],
+    recipe_prev:        &mut Option<Recipe>,
+    recipe_wholesale:   &mut bool,
+    meta:               &mut Option<(Option<DocId>, RecipeMeta)>,
 ) -> bool {
-    use crate::ui::recipe::{self, RecipeBuffers, Canvas};
+    use crate::ui::recipe::{self, RecipeBuffers, RecipeContext};
     view.seed_always(recipe);
     view.seed_filter(recipe);
-    view.seed_layout();
 
-    let res = recipe::body(ui, recipe, nyquist, mains_hz, RecipeBuffers {
-        name:          &mut view.name,
-        selected:      &mut view.selected,
-        cutoff:        &mut view.cutoff,
-        low:           &mut view.low,
-        high:          &mut view.high,
-        freq:          &mut view.freq,
-        q:             &mut view.q,
-        order:         &mut view.order,
-        asr_cutoff:    &mut view.asr_cutoff,
-        asr_calib_len: &mut view.asr_calib_len,
-        resample_rate: &mut view.resample_rate,
-    }, Canvas {
-        pan:         &mut view.pan,
-        zoom:        &mut view.zoom,
-        node_pos:    &mut view.node_pos,
-        auto:        &mut view.auto,
-        row_heights: &mut view.row_heights,
+    let open_docs: Vec<(DocId, String)> = documents.iter()
+        .filter(|d| d.source.is_some() && !d.is_live())
+        .map(|d| (d.id, d.file_name.clone().unwrap_or_else(|| format!("Doc {}", d.id))))
+        .collect();
+    let target_doc_ref = view.doc.and_then(|id| documents.iter().find(|d| d.id == id));
+    let channel_names: Vec<String> = target_doc_ref
+        .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
+        .unwrap_or_default();
+    let sfreq = target_doc_ref.and_then(|d| d.source.as_ref().map(|s| s.sfreq() as f64));
+    let duration_s = target_doc_ref.and_then(|d| d.source.as_ref().map(|s| s.duration_s()));
+    let eeg_count = target_doc_ref.map(|d| d.eeg_mask(&channel_names).into_iter().filter(|&b| b).count());
+    let csd_positioned = target_doc_ref.map(|d| d.csd_positioned_count());
+    let file_line_hz = target_doc_ref.and_then(|d| d.info.as_ref().and_then(|i| i.power_line_hz));
+
+    let ctx_info = RecipeContext {
+        target_doc: view.doc,
+        open_docs: &open_docs,
+        datasets,
+        sfreq,
+        duration_s,
+        channel_names: &channel_names,
+        eeg_count,
+        csd_positioned,
+        file_line_hz,
+        mains_hz: app_mains_hz,
+        can_undo,
+        can_redo,
+        dirty,
+        dataset_powerlines,
+        dataset_sfreqs,
+    };
+
+    let res = recipe::body(ui, recipe, &ctx_info, RecipeBuffers {
+        selected_stage:  &mut view.selected_stage,
+        show_methods:    &mut view.show_methods,
+        methods_tab:     &mut view.methods_tab,
+        name:            &mut view.name,
+        description:     &mut view.description,
+        author:          &mut view.author,
+        notes:           &mut view.notes,
+        selected:        &mut view.selected,
+        cutoff:          &mut view.cutoff,
+        low:             &mut view.low,
+        high:            &mut view.high,
+        freq:            &mut view.freq,
+        q:               &mut view.q,
+        order:           &mut view.order,
+        asr_cutoff:      &mut view.asr_cutoff,
+        asr_calib_len:   &mut view.asr_calib_len,
+        asr_calib_start: &mut view.asr_calib_start,
+        resample_rate:   &mut view.resample_rate,
+        csd_lambda_exp:  &mut view.csd_lambda_exp,
+        csd_stiffness:   &mut view.csd_stiffness,
+        csd_legendre:    &mut view.csd_legendre,
+        csd_radius_cm:   &mut view.csd_radius_cm,
+        ref_input:       &mut view.ref_input,
+        bip_a_input:     &mut view.bip_a_input,
+        bip_b_input:     &mut view.bip_b_input,
+        ica_k_buf:       &mut view.ica_k_buf,
+        zap_k_buf:       &mut view.zap_k_buf,
     });
 
     let mut interacted = false;
-    // ── Preset / clear replace the working recipe wholesale ───────────────────
+    let mut snapshot = |r: &Recipe| {
+        if recipe_prev.is_none() {
+            *recipe_prev = Some(r.clone());
+        }
+    };
+
+    if let Some(id) = res.set_target {
+        view.doc = Some(id);
+        interacted = true;
+    }
     if let Some(preset) = res.load_preset {
+        snapshot(recipe);
         *recipe = preset;
         view.selected = None;
         view.invalidate();
+        *recipe_wholesale = true;
         interacted = true;
     }
     if res.clear_all {
+        snapshot(recipe);
         *recipe = Recipe::default();
         view.selected = None;
         view.invalidate();
+        *recipe_wholesale = true;
         interacted = true;
     }
-    // ── Step edits mutate the shared recipe directly ──────────────────────────
-    if let Some(name) = res.set_name       { recipe.name = name; interacted = true; }
-    if let Some(s)    = res.set_asr         { recipe.asr = s; interacted = true; }
-    if let Some(z)    = res.set_zapline     { recipe.zapline = z; interacted = true; }
-    if let Some(b)    = res.set_badchan     { recipe.bad_channels.enabled = b; interacted = true; }
-    if let Some(m)    = res.set_montage     { recipe.montage = m; interacted = true; }
+    if let Some(name) = res.set_name        { snapshot(recipe); recipe.name = name; interacted = true; }
+    if let Some(desc) = res.set_description { snapshot(recipe); recipe.description = desc; interacted = true; }
+    if let Some(auth) = res.set_author      { snapshot(recipe); recipe.author = auth; interacted = true; }
+    if let Some(note) = res.set_notes       { snapshot(recipe); recipe.notes = note; interacted = true; }
+    if let Some(b)    = res.set_badchan     { snapshot(recipe); recipe.bad_channels = b; interacted = true; }
+    if let Some(z)    = res.set_zapline     { snapshot(recipe); recipe.zapline = z; interacted = true; }
+    if let Some(hz)   = res.disable_overlap_notches {
+        snapshot(recipe);
+        recipe.disable_overlapping_notches(hz);
+        interacted = true;
+    }
+    if let Some(s)    = res.set_asr         { snapshot(recipe); recipe.asr = s; interacted = true; }
+    if let Some(m)    = res.set_montage     { snapshot(recipe); recipe.montage = m; interacted = true; }
+    if let Some(ica)  = res.set_ica         { snapshot(recipe); recipe.ica = ica; interacted = true; }
+    if let Some(sc)   = res.set_filter_scope { snapshot(recipe); recipe.filter_scope = sc; interacted = true; }
+    if let Some(am)   = res.set_notch_auto  { snapshot(recipe); recipe.notch_auto_mains = am; interacted = true; }
+    if let Some(flts) = res.set_filters {
+        snapshot(recipe);
+        recipe.filters = flts;
+        view.selected = recipe.filters.is_empty().then_some(0).and(None);
+        interacted = true;
+    }
     if let Some(kind) = res.filter_add {
+        snapshot(recipe);
         recipe.add_filter(kind);
         view.selected = Some(recipe.filters.len().saturating_sub(1));
         interacted = true;
     }
-    if let Some(i)    = res.filter_select   { view.selected = Some(i); interacted = true; }
-    if let Some(i)    = res.filter_toggle   { recipe.toggle_filter(i); interacted = true; }
-    if let Some((i, k)) = res.filter_set_kind { recipe.set_filter_kind(i, k); interacted = true; }
-    if let Some((from, to)) = res.filter_reorder { recipe.reorder_filter(from, to); view.selected = None; interacted = true; }
-    if let Some(i)    = res.filter_delete   { recipe.delete_filter(i); view.selected = None; interacted = true; }
-    if let Some(r)    = res.set_resample    { recipe.preprocess.resample_hz = r; interacted = true; }
-    if let Some(n)    = res.set_normalize   { recipe.preprocess.normalize = n; interacted = true; }
-    // ── Meta actions bubble up (they need full `App`) ─────────────────────────
-    if res.extract { *meta = Some((view.doc, RecipeMeta::Extract)); interacted = true; }
-    if res.apply   { *meta = Some((view.doc, RecipeMeta::Apply));   interacted = true; }
-    if res.save    { *meta = Some((view.doc, RecipeMeta::Save));    interacted = true; }
-    if res.load    { *meta = Some((view.doc, RecipeMeta::Load));    interacted = true; }
+    if let Some((f0, q)) = res.filter_add_harmonics {
+        snapshot(recipe);
+        let nyq = sfreq.unwrap_or(512.0) * 0.5;
+        let mut k = 2.0;
+        while f0 * k < nyq * 0.95 && k <= 5.0 {
+            let fh = f0 * k;
+            let exists = recipe.filters.iter().any(|f| {
+                matches!(f.kind, crate::dsp::FilterKind::Notch { freq_hz, .. } if (freq_hz - fh).abs() < 1.0)
+            });
+            if !exists {
+                recipe.add_filter(crate::dsp::FilterKind::Notch { freq_hz: fh, q });
+            }
+            k += 1.0;
+        }
+        interacted = true;
+    }
+    if let Some(i) = res.filter_select   { view.selected = Some(i); interacted = true; }
+    if let Some(i) = res.filter_toggle   { snapshot(recipe); recipe.toggle_filter(i); interacted = true; }
+    if let Some((i, k)) = res.filter_set_kind { snapshot(recipe); recipe.set_filter_kind(i, k); interacted = true; }
+    if let Some((from, to)) = res.filter_reorder {
+        snapshot(recipe);
+        recipe.reorder_filter(from, to);
+        view.selected = None;
+        interacted = true;
+    }
+    if let Some(i) = res.filter_delete {
+        snapshot(recipe);
+        recipe.delete_filter(i);
+        view.selected = None;
+        interacted = true;
+    }
+    if let Some(r) = res.set_resample    { snapshot(recipe); recipe.preprocess.resample_hz = r; interacted = true; }
+    if let Some(n) = res.set_normalize   { snapshot(recipe); recipe.preprocess.normalize = n; interacted = true; }
+    if let Some(o) = res.set_output      { snapshot(recipe); recipe.output = o; interacted = true; }
+
+    // ── Meta actions bubble up (need full `App`) ──────────────────────────────
+    if res.undo                    { *meta = Some((view.doc, RecipeMeta::Undo)); interacted = true; }
+    if res.redo                    { *meta = Some((view.doc, RecipeMeta::Redo)); interacted = true; }
+    if res.extract                 { *meta = Some((view.doc, RecipeMeta::Extract)); interacted = true; }
+    if res.apply                   { *meta = Some((view.doc, RecipeMeta::Apply)); interacted = true; }
+    if res.apply_all               { *meta = Some((view.doc, RecipeMeta::ApplyAll)); interacted = true; }
+    if let Some(di) = res.run_batch { *meta = Some((view.doc, RecipeMeta::RunBatch(di))); interacted = true; }
+    if res.save                    { *meta = Some((view.doc, RecipeMeta::Save)); interacted = true; }
+    if res.load                    { *meta = Some((view.doc, RecipeMeta::Load)); interacted = true; }
+    if res.convert_legacy_montage  { *meta = Some((view.doc, RecipeMeta::ConvertLegacyMontage)); interacted = true; }
     interacted
 }
 
@@ -5089,7 +5235,7 @@ mod tests {
             // Renders the error itself, inside its own chrome.
             ("Plot", Pane::Plot(PlotView::new(d)), false),
             // Document-independent: it edits the shared recipe and works beside a failed file.
-            ("Recipe", Pane::Recipe(RecipeView::new(d)), false),
+            ("Recipe", Pane::Recipe(RecipeView::new(Some(d))), false),
             ("Topo", Pane::Topo(TopoView::new(d)), true),
             ("Spectrum", Pane::Spectrum(SpectrumView::new(d)), true),
             ("Spectrogram", Pane::Spectrogram(SpectrogramView::new(d)), true),

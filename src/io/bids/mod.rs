@@ -32,21 +32,24 @@ const MAX_DEPTH: usize = 6;
 /// the tree may specify only some (e.g. root-level `task-rest_eeg.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entities {
-    pub sub:    Option<String>,
-    pub ses:    Option<String>,
-    pub task:   Option<String>,
-    pub acq:    Option<String>,
-    pub run:    Option<String>,
+    pub sub:       Option<String>,
+    pub ses:       Option<String>,
+    pub task:      Option<String>,
+    pub acq:       Option<String>,
+    pub run:       Option<String>,
+    pub recording: Option<String>,
+    pub space:     Option<String>,
+    pub split:     Option<String>,
     /// The datatype suffix (`eeg`, `channels`, `events`, `electrodes`, …).
-    pub suffix: Option<String>,
+    pub suffix:    Option<String>,
     /// File extension (`edf`, `tsv`, `json`, …; compound like `tsv.gz` kept whole).
-    pub ext:    Option<String>,
+    pub ext:       Option<String>,
 }
 
 impl Entities {
     /// Parse a BIDS filename into entities.  Splits on `_` into `key-value`
     /// chunks; the final chunk without a `-` is the `suffix.ext`.  Unknown entity
-    /// keys (`space-`, `desc-`, …) are ignored — they don't affect which sidecar
+    /// keys (`desc-`, …) are ignored — they don't affect which sidecar
     /// applies to a recording in this layer.
     pub fn parse(filename: &str) -> Self {
         let mut e = Entities::default();
@@ -55,11 +58,14 @@ impl Entities {
         for (i, tok) in tokens.iter().enumerate() {
             match tok.split_once('-') {
                 Some((key, val)) => match key {
-                    "sub"  => e.sub  = Some(val.to_string()),
-                    "ses"  => e.ses  = Some(val.to_string()),
-                    "task" => e.task = Some(val.to_string()),
-                    "acq"  => e.acq  = Some(val.to_string()),
-                    "run"  => e.run  = Some(val.to_string()),
+                    "sub"       => e.sub       = Some(val.to_string()),
+                    "ses"       => e.ses       = Some(val.to_string()),
+                    "task"      => e.task      = Some(val.to_string()),
+                    "acq"       => e.acq       = Some(val.to_string()),
+                    "run"       => e.run       = Some(val.to_string()),
+                    "recording" => e.recording = Some(val.to_string()),
+                    "space"     => e.space     = Some(val.to_string()),
+                    "split"     => e.split     = Some(val.to_string()),
                     _ => {}
                 },
                 // A chunk with no `-` is the trailing `suffix.ext` (splitting on
@@ -79,16 +85,18 @@ impl Entities {
     pub fn descriptor(&self) -> String {
         let mut parts = Vec::new();
         for (k, v) in [("sub", &self.sub), ("ses", &self.ses), ("task", &self.task),
-                       ("acq", &self.acq), ("run", &self.run)] {
+                       ("acq", &self.acq), ("run", &self.run), ("recording", &self.recording),
+                       ("space", &self.space), ("split", &self.split)] {
             if let Some(val) = v { parts.push(format!("{k}-{val}")); }
         }
         parts.join("  ")
     }
 
-    /// Number of matching entities this file specifies (`sub`…`run`) — its
+    /// Number of matching entities this file specifies (`sub`…`split`) — its
     /// specificity for the inheritance principle: more specific wins.
     fn specificity(&self) -> usize {
-        [&self.sub, &self.ses, &self.task, &self.acq, &self.run]
+        [&self.sub, &self.ses, &self.task, &self.acq, &self.run,
+         &self.recording, &self.space, &self.split]
             .iter().filter(|o| o.is_some()).count()
     }
 
@@ -101,6 +109,8 @@ impl Entities {
         }
         m(&self.sub, &rec.sub) && m(&self.ses, &rec.ses) && m(&self.task, &rec.task)
             && m(&self.acq, &rec.acq) && m(&self.run, &rec.run)
+            && m(&self.recording, &rec.recording) && m(&self.space, &rec.space)
+            && m(&self.split, &rec.split)
     }
 }
 
@@ -280,9 +290,9 @@ fn build(root: PathBuf) -> Dataset {
             }
         })
         .collect();
-    // Stable order for the browser: by path groups sub-01 < sub-02, and sessions
-    // / runs sort naturally within a subject.
-    recordings.sort_by(|a, b| a.path.cmp(&b.path));
+    // Natural numeric order so `sub-hc1, sub-hc2, …, sub-hc10` sort cleanly
+    // instead of lexicographically (`sub-hc1, sub-hc10, sub-hc2`).
+    recordings.sort_by(|a, b| natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
 
     // Prefer the dataset's declared `Name`; fall back to the root directory name.
     let description = root.join("dataset_description.json");
@@ -368,6 +378,109 @@ fn resolve_all(
     let mut c = candidates(files, rec, rec_dir, suffix, ext);
     c.sort_by_key(|f| (f.entities.specificity(), f.path.components().count()));
     c.into_iter().map(|f| f.path.clone()).collect()
+}
+
+/// Natural numeric string comparison (`sub-hc2` < `sub-hc10`, `run-2` < `run-10`).
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let (i0, j0) = (i, j);
+            while i < ab.len() && ab[i].is_ascii_digit() { i += 1; }
+            while j < bb.len() && bb[j].is_ascii_digit() { j += 1; }
+            let sa = &a[i0..i];
+            let sb = &b[j0..j];
+            let ta = sa.trim_start_matches('0');
+            let tb = sb.trim_start_matches('0');
+            match ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)) {
+                Ordering::Equal => match sa.len().cmp(&sb.len()) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                },
+                ord => return ord,
+            }
+        } else {
+            match ab[i].cmp(&bb[j]) {
+                Ordering::Equal => { i += 1; j += 1; }
+                ord => return ord,
+            }
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+/// Authoritative BIDS `_channels.tsv` resolution shared between interactive load
+/// (`Document::apply_sidecars`) and headless BIDS batch processing (`batch::process_inner`).
+/// Returns `(resolved_channel_meta, bad_indices_from_status_column)`.
+pub fn resolve_channel_meta(
+    names:   &[String],
+    base:    &[crate::signal::ChannelMeta],
+    sidecar: &[sidecar::ChannelMeta],
+) -> (Vec<crate::signal::ChannelMeta>, Vec<usize>) {
+    let mut out = Vec::with_capacity(names.len());
+    let mut bad_indices = Vec::new();
+    for (src, name) in names.iter().enumerate() {
+        let fallback = base.get(src).cloned()
+            .unwrap_or_else(|| crate::signal::ChannelMeta::eeg(name));
+        if let Some(m) = sidecar.iter().find(|c| c.name.eq_ignore_ascii_case(name.trim())) {
+            if m.bad {
+                bad_indices.push(src);
+            }
+            let disp = if m.name.is_empty() { name.clone() } else { m.name.clone() };
+            let kind_lc = m.kind.trim().to_ascii_lowercase();
+            let resolved = if kind_lc == "trig" || kind_lc == "status" || kind_lc == "stim" {
+                crate::signal::ChannelMeta {
+                    name: disp,
+                    kind: crate::signal::ChannelKind::Misc,
+                    unit: String::new(),
+                    unit_declared: true,
+                    group: crate::signal::ChannelKind::Misc.group().to_string(),
+                }
+            } else if !m.kind.is_empty() || !m.units.is_empty() {
+                let unit_str = if !m.units.is_empty() { m.units.as_str() } else { fallback.unit.as_str() };
+                let mut r = crate::signal::ChannelMeta::resolve(&disp, "", &m.kind, unit_str);
+                if m.kind.eq_ignore_ascii_case("EEG") {
+                    r.kind = crate::signal::ChannelKind::Eeg;
+                    r.group = crate::signal::ChannelKind::Eeg.group().to_string();
+                }
+                r
+            } else {
+                fallback
+            };
+            out.push(resolved);
+        } else {
+            out.push(fallback);
+        }
+    }
+    (out, bad_indices)
+}
+
+/// Scalp-EEG reference eligibility mask shared by interactive view and batch processing:
+/// selects scalp-EEG channels and excludes any bad channel that cannot be spline-interpolated
+/// (lacks a 3D position or fewer than 3 good positioned EEG neighbors exist), so un-repaired
+/// electrode noise never pollutes CAR / CSD / EEG re-referencing.
+pub fn car_ref_mask(
+    meta:      &[crate::signal::ChannelMeta],
+    bad:       &[usize],
+    positions: &[Option<[f32; 3]>],
+) -> Vec<bool> {
+    let mut mask: Vec<bool> = meta.iter()
+        .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
+        .collect();
+    if !bad.is_empty() {
+        let bad_set: std::collections::HashSet<usize> = bad.iter().copied().collect();
+        let n_good_pos = (0..meta.len())
+            .filter(|i| mask[*i] && !bad_set.contains(i) && positions.get(*i).copied().flatten().is_some())
+            .count();
+        for &b in bad {
+            if b < mask.len() && (n_good_pos < 3 || positions.get(b).copied().flatten().is_none()) {
+                mask[b] = false;
+            }
+        }
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -461,5 +574,12 @@ mod tests {
         assert!(s2.sidecars.channels.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn natural_sort_orders_numeric_subject_ids() {
+        let mut items = vec!["sub-hc10", "sub-hc2", "sub-hc1", "sub-hc20", "sub-hc18"];
+        items.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(items, vec!["sub-hc1", "sub-hc2", "sub-hc10", "sub-hc18", "sub-hc20"]);
     }
 }

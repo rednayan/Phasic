@@ -491,7 +491,7 @@ fn add_filter_buttons(ui: &mut egui::Ui, mains_hz: f64, nyquist: f64) -> Option<
 
 /// Live Bode magnitude plot (`dB` vs log `Hz`) of the compiled filter cascade,
 /// plus a technical readout of zero-phase vs causal mode and settling margin.
-fn draw_bode_response(
+pub(crate) fn draw_bode_response(
     ui:      &mut egui::Ui,
     chain:   &FilterChain,
     specs:   &[FilterSpec],

@@ -288,9 +288,13 @@ pub struct App {
     /// The single working processing recipe (a document-independent template
     /// edited in the recipe pane, extracted from / applied to any file).
     pub(crate) recipe: crate::recipe::Recipe,
-    /// A document awaiting auto bad-channel detection to finish so a just-applied
-    /// recipe can interpolate the suggested set (the one async apply step).
-    pub(crate) pending_badchan_apply: Option<DocId>,
+    pub(crate) recipe_undo: Vec<crate::recipe::Recipe>,
+    pub(crate) recipe_redo: Vec<crate::recipe::Recipe>,
+    pub(crate) recipe_dirty: bool,
+    pub(crate) recipe_path: Option<std::path::PathBuf>,
+    /// Deferred async stages of interactive recipe applies (bad-channel detection
+    /// before ASR + optional Auto-ICA), merged into the same single undo step.
+    pub(crate) pending_recipe_applies: Vec<batch_ui::PendingRecipeApply>,
     /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
     pub(crate) batch: Option<Batch>,
     /// In-flight background Save As + move/copy for finalized live XDF recordings, so the
@@ -440,7 +444,11 @@ impl Default for App {
             saving: None,
             save_error: None,
             recipe: crate::recipe::Recipe::default(),
-            pending_badchan_apply: None,
+            recipe_undo: Vec::new(),
+            recipe_redo: Vec::new(),
+            recipe_dirty: false,
+            recipe_path: None,
+            pending_recipe_applies: Vec::new(),
             batch: None,
             rec_saving: Vec::new(),
             plot_screenshot: None,
@@ -621,10 +629,8 @@ impl App {
         // review panel is open.
         let want_badchan: Option<DocId> =
             if self.show_badchannels { self.focused_doc_id() } else { None };
-        // A recipe apply that requested auto bad channels waits here for detection
-        // to land, then interpolates the suggested set (the one async apply step).
-        let pending_bc = self.pending_badchan_apply;
-        let mut clear_pending_bc = false;
+        let mut pending_applies = std::mem::take(&mut self.pending_recipe_applies);
+        let mut recipe_notices: Vec<String> = Vec::new();
         // Documents whose active decode source changed this frame (ASR built,
         // rebuilt, or toggled off) — their plot views must re-decode.
         let mut asr_dirty: Vec<DocId> = Vec::new();
@@ -672,19 +678,71 @@ impl App {
             if let Some(&(ch, method, win_s)) = want_spectrogram.get(&doc.id) {
                 doc.ensure_spectrogram(ctx, ch, method, win_s);
             }
-            if want_badchan == Some(doc.id) || pending_bc == Some(doc.id) {
+            let pending_idx = pending_applies.iter().position(|p| p.doc_id == doc.id);
+            let needs_bc = pending_idx.is_some_and(|idx| pending_applies[idx].bad_step.is_some());
+            if want_badchan == Some(doc.id) || needs_bc {
                 doc.ensure_badchan(ctx, self.mains_hz);
             }
-            // Deferred recipe apply: once detection for this file's *current*
-            // filters has landed (a rebuild clears `badchan` until then), commit the
-            // suggested bad-channel set as a second undo step.
-            if pending_bc == Some(doc.id) {
-                if let Some(bad) = doc.badchan.value.as_ref()
-                    .map(|d| crate::interp::detect::suggested_bad(&d.metrics))
-                {
-                    let cur = doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default();
-                    if cur != bad { doc.commit(|e| e.set_bad_channels(bad)); }
-                    clear_pending_bc = true;
+            // Deferred recipe apply: merge detected bad channels + deferred ASR into the
+            // same single undo step (`apply_live`), then optionally run Auto-ICA.
+            if let Some(idx) = pending_idx {
+                let mut remove = false;
+                if let Some(bc_step) = pending_applies[idx].bad_step {
+                    if let Some(data) = doc.badchan.value.as_ref() {
+                        let auto_bad = crate::interp::detect::suggested_bad_with(&data.metrics, bc_step.criteria);
+                        let n_eeg = data.metrics.iter().filter(|m| m.evaluated).count();
+                        let cap = ((n_eeg as f64) * bc_step.max_bad_frac).ceil() as usize;
+                        let mut merged: Vec<usize> = if bc_step.source == crate::recipe::BadChannelSource::AutoAndBids {
+                            doc.edits.interp.as_ref().map(|s| s.bad.clone()).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if n_eeg > 0 && auto_bad.len() > cap {
+                            recipe_notices.push(format!(
+                                "Recipe: auto bad-ch flagged {}/{n_eeg} EEG (exceeds {:.0}% cap) — skipped auto-interp",
+                                auto_bad.len(), bc_step.max_bad_frac * 100.0,
+                            ));
+                        } else {
+                            merged.extend(auto_bad);
+                        }
+                        merged.sort_unstable();
+                        merged.dedup();
+                        let deferred_asr = pending_applies[idx].deferred_asr.take();
+                        doc.apply_live(|e| {
+                            if merged.is_empty() { e.interp = None; } else { e.set_bad_channels(merged); }
+                            if let Some(asr) = deferred_asr { e.set_asr(asr); }
+                        });
+                        pending_applies[idx].bad_step = None;
+                        if pending_applies[idx].deferred_ica.is_none() {
+                            remove = true;
+                        }
+                    }
+                } else if let Some(ica_step) = pending_applies[idx].deferred_ica {
+                    let mains = pending_applies[idx].mains_hz;
+                    doc.ensure_ica(ctx, ica_step.n_components, ica_step.method, mains);
+                    if let Some(ica_data) = doc.ica.value.as_ref() {
+                        let rejected: Vec<usize> = ica_data.scores.iter().enumerate()
+                            .filter(|(_, sc)| ica_step.reject.matches(sc.class))
+                            .map(|(i, _)| i)
+                            .collect();
+                        let model = std::sync::Arc::clone(&ica_data.model);
+                        let n_rej = rejected.len();
+                        doc.apply_live(|e| {
+                            if rejected.is_empty() {
+                                e.ica = None;
+                            } else {
+                                e.set_ica_reject(model, rejected);
+                            }
+                        });
+                        recipe_notices.push(format!("Auto-ICA rejected {n_rej} artifact component(s)"));
+                        pending_applies[idx].deferred_ica = None;
+                        remove = true;
+                    }
+                } else {
+                    remove = true;
+                }
+                if remove {
+                    pending_applies.remove(idx);
                 }
             }
             if let Some((event, cmp, pre, post, bl, ar)) = want_erp.get(&doc.id) {
@@ -697,7 +755,12 @@ impl App {
                 doc.ensure_bci(ctx, cls, *dec, *aln, *pre, *post, *nf);
             }
         }
-        if clear_pending_bc { self.pending_badchan_apply = None; }
+        // Drop any pending apply whose document was closed.
+        pending_applies.retain(|p| self.documents.iter().any(|d| d.id == p.doc_id));
+        self.pending_recipe_applies = pending_applies;
+        if let Some(msg) = recipe_notices.into_iter().next() {
+            self.set_notice(msg);
+        }
         if let Some(m) = synced_mains { self.mains_hz = m; }
         // Surface an off-thread live-ASR fit failure (degenerate reference) as a notice.
         if let Some(e) = asr_errors.into_iter().next() {
@@ -858,7 +921,7 @@ impl App {
     // ── Focus accessors ───────────────────────────────────────────────────────
     fn focused_doc_id(&self) -> Option<DocId> {
         match self.tree.tiles.get(self.focused?)? {
-            Tile::Pane(p) => Some(p.doc()),
+            Tile::Pane(p) => p.doc(),
             _ => None,
         }
     }
@@ -984,6 +1047,7 @@ impl App {
             ctx,
             &crate::ui::toolbar::ToolbarState {
                 has_file: fi.has_file,
+                has_dataset: !self.datasets.is_empty(),
                 can_replay,
                 annotations_ready: fi.annotations_ready,
                 annotations_loading: fi.annotations_loading,
@@ -1101,9 +1165,7 @@ impl App {
             }
         }
         if cmd.open_recipe {
-            if let Some(id) = self.focused_doc_id() {
-                self.add_recipe_pane(id);
-            }
+            self.add_recipe_pane(self.focused_doc_id());
         }
         #[cfg(feature = "onnx")]
         if cmd.open_infer {
@@ -1879,7 +1941,15 @@ impl App {
         }
 
         let analysis_inputs = self.build_analysis_inputs();
-        let mut recipe_meta: Option<(DocId, panes::RecipeMeta)> = None;
+        let mut recipe_meta: Option<(Option<DocId>, panes::RecipeMeta)> = None;
+        let mut recipe_prev: Option<crate::recipe::Recipe> = None;
+        let mut recipe_wholesale = false;
+        let datasets_info: Vec<(usize, String)> = self.datasets.iter().enumerate()
+            .map(|(i, d)| (i, d.name.clone()))
+            .collect();
+        let (dataset_powerlines, dataset_sfreqs) = self.batch.as_ref()
+            .map(|b| (b.summary.powerlines.clone(), b.summary.sfreqs.clone()))
+            .unwrap_or_default();
         let mut stop_req: Option<DocId> = None;
         let mut stop_session_req: Option<SessionId> = None;
         let mut record_toggle_req: Option<SessionId> = None;
@@ -1894,6 +1964,9 @@ impl App {
         let session_rec_s: std::collections::HashMap<SessionId, f64> = self.live_sessions.iter()
             .filter_map(|s| s.rec_started.map(|t| (s.id, t.elapsed().as_secs_f64())))
             .collect();
+        let recipe_can_undo = !self.recipe_undo.is_empty();
+        let recipe_can_redo = !self.recipe_redo.is_empty();
+        let recipe_dirty = self.recipe_dirty;
         {
             let Self {
                 tree,
@@ -1917,6 +1990,14 @@ impl App {
                     analysis: &analysis_inputs,
                     recipe,
                     recipe_meta: &mut recipe_meta,
+                    recipe_prev: &mut recipe_prev,
+                    recipe_wholesale: &mut recipe_wholesale,
+                    recipe_can_undo,
+                    recipe_can_redo,
+                    recipe_dirty,
+                    datasets_info: &datasets_info,
+                    dataset_powerlines: &dataset_powerlines,
+                    dataset_sfreqs: &dataset_sfreqs,
                     stop_live: &mut stop_req,
                     stop_session: &mut stop_session_req,
                     record_toggle: &mut record_toggle_req,
@@ -1935,6 +2016,12 @@ impl App {
                     *focused = Some(nf);
                 }
             });
+        }
+        if let Some(prev) = recipe_prev {
+            self.push_recipe_undo(prev);
+            if recipe_wholesale {
+                self.invalidate_recipe_panes();
+            }
         }
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(doc_id, meta);

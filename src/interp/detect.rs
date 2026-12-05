@@ -45,6 +45,22 @@ const NEIGHBORS_K: usize = 4;
 /// Default mains frequency (Hz) when none is given by the recording metadata.
 pub const DEFAULT_LINE_HZ: f64 = 50.0;
 
+/// Selectable PREP bad-channel criteria (all enabled by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BadCriteria {
+    pub flat:         bool,
+    pub noisy:        bool,
+    pub hf_noise:     bool,
+    pub line_noise:   bool,
+    pub uncorrelated: bool,
+}
+
+impl Default for BadCriteria {
+    fn default() -> Self {
+        Self { flat: true, noisy: true, hf_noise: true, line_noise: true, uncorrelated: true }
+    }
+}
+
 /// Which criteria tripped for a channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BadFlags {
@@ -59,6 +75,15 @@ impl BadFlags {
     /// Any criterion tripped ⇒ suggested bad.
     pub fn any(&self) -> bool {
         self.flat || self.noisy || self.hf_noise || self.line_noise || self.uncorrelated
+    }
+
+    /// Any enabled criterion in `c` tripped ⇒ suggested bad under `c`.
+    pub fn matches(&self, c: BadCriteria) -> bool {
+        (c.flat && self.flat)
+            || (c.noisy && self.noisy)
+            || (c.hf_noise && self.hf_noise)
+            || (c.line_noise && self.line_noise)
+            || (c.uncorrelated && self.uncorrelated)
     }
 
     /// A short human-readable reason (for tooltips / the review list).
@@ -333,7 +358,12 @@ pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
 
 /// The suggested-bad source indices from a metrics set (evaluated EEG channels only).
 pub fn suggested_bad(metrics: &[ChannelMetrics]) -> Vec<usize> {
-    metrics.iter().filter(|m| m.evaluated && m.flags.any()).map(|m| m.index).collect()
+    suggested_bad_with(metrics, BadCriteria::default())
+}
+
+/// Like [`suggested_bad`], considering only the criteria enabled in `criteria`.
+pub fn suggested_bad_with(metrics: &[ChannelMetrics], criteria: BadCriteria) -> Vec<usize> {
+    metrics.iter().filter(|m| m.evaluated && m.flags.matches(criteria)).map(|m| m.index).collect()
 }
 
 /// PREP-style 1-second windowed max |Pearson correlation| with the `NEIGHBORS_K`

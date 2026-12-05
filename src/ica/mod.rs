@@ -30,7 +30,7 @@ use std::sync::Arc;
 use crate::montage::MontageChannel;
 
 /// ICA decomposition solver.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IcaMethod {
     /// Symmetric `logcosh` FastICA (Hyvärinen & Oja 2000).
     #[default]
@@ -194,6 +194,202 @@ impl IcaSpec {
             }
         }).collect()
     }
+}
+
+/// Outcome of an automated headless ICA decomposition + biophysical classification
+/// (shared by BIDS batch processing).
+pub struct AutoIcaOutcome {
+    pub model:         Arc<IcaModel>,
+    pub scores:        Vec<classify::IcScore>,
+    pub var_explained: Vec<f64>,
+    pub converged:     bool,
+    pub n_iter:        usize,
+    pub pca_rank:      usize,
+}
+
+/// Fit ICA (FastICA or Extended Infomax) on spread windows of `src` through `base`
+/// (`montage ∘ interp`), applying a canonical Winkler et al. (2015) internal 1.0 Hz
+/// zero-phase HP to the fit copy when `filters` lacks a `≥ 0.8 Hz` HP/BP, then compute
+/// multi-window Welch PSDs and biophysical artifact classifications (`classify::classify_all`).
+/// Returns `None` if cancelled, too few channels (`< 2`), or solver fails.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_and_classify_auto(
+    src:           &dyn crate::io::SignalSource,
+    base:          &[MontageChannel],
+    fit_cols:      &[usize],
+    aux_eog:       &[usize],
+    aux_ecg:       &[usize],
+    fit_positions: &[Option<[f32; 2]>],
+    filters:       &[crate::dsp::FilterSpec],
+    filter_mask:   Vec<bool>,
+    method:        IcaMethod,
+    n_components:  Option<usize>,
+    mains_hz:      f64,
+    cancel:        Option<&std::sync::atomic::AtomicBool>,
+) -> Option<AutoIcaOutcome> {
+    use std::sync::atomic::Ordering;
+    use rayon::prelude::*;
+
+    const ICA_BUDGET_S: f64 = 90.0;
+    const ICA_WINDOW_S: f64 = 30.0;
+    const PREVIEW_S: f64 = 20.0;
+    const MAX_FIT_SAMPLES: usize = 24_000;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() || fit_cols.len() < 2 { return None; }
+
+    let sfreq = src.sfreq();
+    let dur = src.duration_s();
+    if sfreq <= 0.0 || dur <= 0.0 { return None; }
+
+    let n = base.len();
+    let k = fit_cols.len();
+    let disp_names: Vec<String> = base.iter().map(|c| c.name.clone()).collect();
+    let fit_names: Vec<String> = fit_cols.iter()
+        .map(|&c| disp_names.get(c).cloned().unwrap_or_default())
+        .collect();
+
+    let has_hp = filters.iter().any(|f| f.enabled && match f.kind {
+        crate::dsp::FilterKind::HighPass { cutoff_hz, .. } => cutoff_hz >= 0.8,
+        crate::dsp::FilterKind::BandPass { low_hz, .. }    => low_hz >= 0.8,
+        _ => false,
+    });
+    let chain = crate::dsp::FilterChain::design(filters, sfreq).with_mask(filter_mask);
+    let hp_chain = (!has_hp).then(|| {
+        crate::dsp::FilterChain::design(
+            &[crate::dsp::FilterSpec {
+                kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
+                enabled: true,
+            }],
+            sfreq,
+        )
+    });
+
+    let decode_window = |t0: f64, t1: f64| -> Vec<Vec<f64>> {
+        let cache = src.decode_view(t0, t1, 1 << 28, None, Some(base), Some(&chain), None);
+        (0..n).map(|ci| cache.trace(ci).map(crate::data::stats::to_f64).unwrap_or_default()).collect()
+    };
+    let pick_cols = |full: &[Vec<f64>], idxs: &[usize]| -> Vec<Vec<f64>> {
+        idxs.iter().map(|&c| full.get(c).cloned().unwrap_or_default()).collect()
+    };
+    let apply_hp = |rows: &mut [Vec<f64>]| {
+        if let Some(hp) = hp_chain.as_ref() {
+            rows.par_iter_mut().for_each(|r| hp.apply_zero_phase_even(r));
+        }
+    };
+
+    let windows = crate::dsp::spread_windows(dur, ICA_BUDGET_S, ICA_WINDOW_S);
+    let mut fit_windows_x: Vec<Vec<Vec<f64>>> = Vec::with_capacity(windows.len());
+    for &(t0, t1) in &windows {
+        if is_cancelled() { return None; }
+        let full = decode_window(t0, t1);
+        let mut xw = pick_cols(&full, fit_cols);
+        apply_hp(&mut xw);
+        if xw.first().is_some_and(|r| !r.is_empty()) {
+            fit_windows_x.push(xw);
+        }
+    }
+    if fit_windows_x.is_empty() || is_cancelled() { return None; }
+
+    let total_t: usize = fit_windows_x.iter().map(|w| w[0].len()).sum();
+    let stride = (total_t / MAX_FIT_SAMPLES).max(1);
+    let mut x_fit: Vec<Vec<f64>> = vec![Vec::with_capacity(total_t.div_ceil(stride)); k];
+    for w in &fit_windows_x {
+        for ch in 0..k {
+            x_fit[ch].extend(w[ch].iter().step_by(stride).copied());
+        }
+    }
+
+    let cap = n_components.filter(|&c| c < k).map(|c| c.max(2));
+    let mut opts = fastica::IcaOpts::default();
+    opts.n_components = cap;
+    opts.method = method;
+
+    let f = fastica::fit_with_cancel(&x_fit, opts, cancel)?;
+    if is_cancelled() { return None; }
+    let m = f.unmixing.len();
+    if m == 0 { return None; }
+
+    let raw_energy: Vec<f64> = (0..m).map(|i| {
+        (0..k).map(|ch| f.mixing[ch][i].powi(2)).sum()
+    }).collect();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| raw_energy[b].total_cmp(&raw_energy[a]));
+
+    let unmixing: Vec<Vec<f64>> = order.iter().map(|&i| f.unmixing[i].clone()).collect();
+    let mixing: Vec<Vec<f64>> = (0..k).map(|ch| {
+        order.iter().map(|&i| f.mixing[ch][i]).collect()
+    }).collect();
+    let denom = f.total_var.max(raw_energy.iter().sum::<f64>()).max(1e-12);
+    let var_explained: Vec<f64> = order.iter().map(|&i| raw_energy[i] / denom).collect();
+
+    let model = Arc::new(IcaModel {
+        unmixing, mixing, mean: f.mean,
+        names: fit_names, display: disp_names, cols: fit_cols.to_vec(),
+    });
+
+    if is_cancelled() { return None; }
+    let full_prev = decode_window(0.0, PREVIEW_S.min(dur));
+    let mut preview = pick_cols(&full_prev, fit_cols);
+    apply_hp(&mut preview);
+    let mut eog_refs = pick_cols(&full_prev, aux_eog);
+    apply_hp(&mut eog_refs);
+    let mut ecg_refs = pick_cols(&full_prev, aux_ecg);
+    apply_hp(&mut ecg_refs);
+
+    let tp = preview.first().map_or(0, Vec::len);
+    let activations: Vec<Vec<f64>> = (0..m).into_par_iter().map(|i| {
+        let u = &model.unmixing[i];
+        (0..tp).map(|t| (0..k).map(|j| u[j] * (preview[j][t] - model.mean[j])).sum()).collect()
+    }).collect();
+
+    let win_min_len = fit_windows_x.iter()
+        .filter_map(|w| w.first().map(Vec::len))
+        .min()
+        .unwrap_or(0);
+    let nperseg = crate::dsp::default_nperseg_for_fs(win_min_len, sfreq as f64, 2.0);
+    let spectra: Vec<crate::dsp::Psd> = (0..m).into_par_iter().map(|i| {
+        if nperseg > 0 && !fit_windows_x.is_empty() {
+            let u = &model.unmixing[i];
+            let mut avg_psd: Vec<f64> = Vec::new();
+            let mut freqs: Vec<f64> = Vec::new();
+            let mut count = 0usize;
+            for w in &fit_windows_x {
+                let tw = w.first().map_or(0, Vec::len);
+                if tw < nperseg { continue; }
+                let act_w: Vec<f64> = (0..tw).map(|t| {
+                    (0..k).map(|j| u[j] * (w[j][t] - model.mean[j])).sum()
+                }).collect();
+                let p = crate::dsp::welch(&act_w, sfreq as f64, nperseg, nperseg / 2);
+                if count == 0 {
+                    freqs = p.freqs;
+                    avg_psd = p.psd;
+                } else if p.psd.len() == avg_psd.len() {
+                    for (a, b) in avg_psd.iter_mut().zip(&p.psd) { *a += *b; }
+                }
+                count += 1;
+            }
+            if count > 0 {
+                let inv = 1.0 / count as f64;
+                for v in &mut avg_psd { *v *= inv; }
+                return crate::dsp::Psd { freqs, psd: avg_psd };
+            }
+        }
+        crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() }
+    }).collect();
+
+    let scores = classify::classify_components(
+        &model, &activations, &spectra, fit_positions, &eog_refs, &ecg_refs, mains_hz,
+    );
+
+    Some(AutoIcaOutcome {
+        model,
+        scores,
+        var_explained,
+        converged: f.converged,
+        n_iter:    f.n_iter,
+        pca_rank:  f.pca_rank,
+    })
 }
 
 #[cfg(test)]

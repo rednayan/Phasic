@@ -103,6 +103,21 @@ pub fn zapline_clean_with_progress(
     cfg:      &ZapLineConfig,
     progress: Option<&AtomicU32>,
 ) -> (Vec<Vec<f64>>, ZapLineReport) {
+    zapline_clean_with_cancel(channels, fs, cfg, progress, None)
+        .expect("uncancelled zapline always returns a result")
+}
+
+/// Same as [`zapline_clean_with_progress`], aborting early and returning `None` when
+/// `cancel` is set.
+pub fn zapline_clean_with_cancel(
+    channels: &[Vec<f64>],
+    fs:       f64,
+    cfg:      &ZapLineConfig,
+    progress: Option<&AtomicU32>,
+    cancel:   Option<&std::sync::atomic::AtomicBool>,
+) -> Option<(Vec<Vec<f64>>, ZapLineReport)> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() { return None; }
     let c = channels.len();
     let t = channels.first().map_or(0, Vec::len);
     let mut report = ZapLineReport {
@@ -115,7 +130,7 @@ pub fn zapline_clean_with_progress(
         || cfg.line_hz <= 0.0 || cfg.line_hz >= fs * 0.49
         || channels.iter().any(|ch| ch.len() != t)
     {
-        return (channels.to_vec(), report);
+        return Some((channels.to_vec(), report));
     }
 
     // Probe alternate mains frequency (50 vs 60 Hz) on up to the first 30 s so the UI
@@ -128,6 +143,7 @@ pub fn zapline_clean_with_progress(
         None
     };
     if let Some(ahz) = alt_hz.filter(|&f| f < fs * 0.49) {
+        if is_cancelled() { return None; }
         let probe_len = t.min((30.0 * fs).round() as usize);
         let probe: Vec<Vec<f64>> = channels.iter().map(|ch| ch[..probe_len].to_vec()).collect();
         let (alt_med_snr, _, _) = measure_line_snr(&probe, fs, ahz);
@@ -142,8 +158,10 @@ pub fn zapline_clean_with_progress(
         .max(256);
 
     if t <= chunk_len + chunk_len / 4 {
+        if is_cancelled() { return None; }
         if let Some(p) = progress { p.store(25, Ordering::Relaxed); }
         let b = clean_block(channels, fs, cfg);
+        if is_cancelled() { return None; }
         if let Some(p) = progress { p.store(98, Ordering::Relaxed); }
         report.n_chunks = 1;
         report.detected_hz = b.f_use;
@@ -151,7 +169,7 @@ pub fn zapline_clean_with_progress(
         report.top_scores.push(b.top_score);
         report.snr_before_db = b.snr_before;
         report.snr_after_db = b.snr_after;
-        return (b.cleaned, report);
+        return Some((b.cleaned, report));
     }
 
     // Build overlapping chunk ranges, merging a tiny trailing tail into the last chunk.
@@ -174,9 +192,10 @@ pub fn zapline_clean_with_progress(
     let done = AtomicUsize::new(0);
     if let Some(p) = progress { p.store(10, Ordering::Relaxed); }
 
-    let results: Vec<BlockResult> = ranges
+    let results: Vec<Option<BlockResult>> = ranges
         .par_iter()
         .map(|&(s, e)| {
+            if is_cancelled() { return None; }
             let slice: Vec<Vec<f64>> = channels.iter().map(|ch| ch[s..e].to_vec()).collect();
             let res = clean_block(&slice, fs, cfg);
             let k = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -184,9 +203,13 @@ pub fn zapline_clean_with_progress(
                 let pct = 10 + ((k * 88) / n_chunks.max(1)) as u32;
                 p.store(pct.min(98), Ordering::Relaxed);
             }
-            res
+            Some(res)
         })
         .collect();
+    if is_cancelled() || results.iter().any(Option::is_none) {
+        return None;
+    }
+    let results: Vec<BlockResult> = results.into_iter().flatten().collect();
 
     // Deterministic raised-cosine overlap-add recombination.
     let mut acc = vec![vec![0.0f64; t]; c];
@@ -236,7 +259,7 @@ pub fn zapline_clean_with_progress(
     report.detected_hz   = median_unsorted(&mut det_freqs);
     report.snr_before_db = median_unsorted(&mut snrs_before);
     report.snr_after_db  = median_unsorted(&mut snrs_after);
-    (acc, report)
+    Some((acc, report))
 }
 
 struct BlockResult {

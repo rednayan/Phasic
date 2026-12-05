@@ -6,7 +6,9 @@ use super::AppCmd;
 
 pub struct ToolbarState<'a> {
     /// Whether a file is loaded — gates the info button & view tools.
-    pub has_file:   bool,
+    pub has_file:    bool,
+    /// Whether at least one BIDS dataset is open — surfaces the standalone Recipe button.
+    pub has_dataset: bool,
     /// Whether the focused document is a finite recording ready for Live Replay.
     pub can_replay: bool,
     /// Whether the active file's annotation parse has finished — gates the
@@ -119,6 +121,16 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     };
                     if replay_resp.clicked() {
                         cmd.start_replay = true;
+                    }
+                }
+
+                if !s.has_file && s.has_dataset {
+                    theme::bar_divider(ui);
+                    if ui.button(format!("{}  Recipe", icon::FLASK))
+                        .on_hover_text("Open the Recipe Pipeline Workbench (build or load a recipe before batch-running BIDS)")
+                        .clicked()
+                    {
+                        cmd.open_recipe = true;
                     }
                 }
 

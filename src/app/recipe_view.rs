@@ -1,80 +1,111 @@
-//! A Recipe pane: edit a reusable, document-independent pipeline (the app's single
-//! working [`crate::recipe::Recipe`]) and extract / apply / save / load it.
+//! A Recipe pane: edit the app's single working [`crate::recipe::Recipe`] in a
+//! two-column Pipeline Workbench (honest wired execution flow + spacious Stage
+//! Inspector) and extract / apply / save / load / batch-run it.
 //!
-//! Unlike the analysis panes it owns no decomposition — it only holds the UI
-//! scratch buffers the editor drags against (mirroring `App`'s filter-editor
-//! buffers).  The recipe *data* lives on `App` so every recipe pane views the same
-//! template; a pane is bound to a `DocId` purely as the extract/apply target.
+//! `doc` is `Option<DocId>` so the Recipe Workbench works seamlessly even when
+//! zero recordings are open (e.g. right after opening a BIDS dataset folder).
 
-use eframe::egui;
-use crate::recipe::Recipe;
 use crate::dsp::FilterKind;
+use crate::recipe::{Recipe, RecipeMontage, StageId};
 
-/// A viewport-less pane editing the working recipe, targeting document `doc`.
+/// A viewport-less pane editing the working recipe, optionally targeting `doc`.
 pub(crate) struct RecipeView {
-    /// The document Extract/Apply act on.
-    pub(crate) doc:      super::DocId,
-    /// Selected filter (its parameter editor is shown), or `None`.
-    pub(crate) selected: Option<usize>,
-    /// Which filter index the parameter buffers are currently seeded for.
-    buf_for:  Option<usize>,
-    /// Whether the always-visible buffers (name / ASR / resample) are seeded.
-    seeded:   bool,
-    // ── Scratch buffers (edited by the view, committed on drag-stop) ───────────
-    pub(crate) name:          String,
-    pub(crate) cutoff:        f64,
-    pub(crate) low:           f64,
-    pub(crate) high:          f64,
-    pub(crate) freq:          f64,
-    pub(crate) q:             f64,
-    pub(crate) order:         u32,
-    pub(crate) asr_cutoff:    f64,
-    pub(crate) asr_calib_len: f64,
-    pub(crate) resample_rate: f64,
-    // ── Node-canvas state (ephemeral UI; not part of the recipe) ───────────────
-    /// Pan offset (screen px) applied to the node canvas.
-    pub(crate) pan:      egui::Vec2,
-    /// Zoom factor of the node canvas.
-    pub(crate) zoom:     f32,
-    /// Per-node top-left in canvas space (see `ui::recipe::layout_grid`).
-    pub(crate) node_pos: Vec<egui::Pos2>,
-    /// Auto-arrange: while true the nodes re-flow into a responsive grid every
-    /// frame (adapting to pane width); dragging a node turns it off.
-    pub(crate) auto:     bool,
-    /// Per-row max heights measured last frame — spaces each auto-grid row tightly.
-    pub(crate) row_heights: Vec<f32>,
-    /// Whether `node_pos` has been seeded (length-initialised).
-    laid_out: bool,
+    /// Target document for Extract / Apply (may be `None` when browsing BIDS with no file open).
+    pub(crate) doc:            Option<super::DocId>,
+    /// Currently inspected pipeline stage.
+    pub(crate) selected_stage: StageId,
+    /// When `true`, the right inspector shows the copyable Methods / JSON drawer.
+    pub(crate) show_methods:   bool,
+    /// `0` = Methods paragraph, `1` = Recipe JSON.
+    pub(crate) methods_tab:    usize,
+    /// Selected filter index in the Filters stage, or `None`.
+    pub(crate) selected:       Option<usize>,
+    /// Which filter index the filter parameter buffers are currently seeded for.
+    buf_for:                   Option<usize>,
+    /// Whether the always-visible buffers are seeded from `Recipe`.
+    seeded:                    bool,
+    // ── Scratch buffers (edited by the view) ──────────────────────────────────
+    pub(crate) name:            String,
+    pub(crate) description:     String,
+    pub(crate) author:          String,
+    pub(crate) notes:           String,
+    pub(crate) cutoff:          f64,
+    pub(crate) low:             f64,
+    pub(crate) high:            f64,
+    pub(crate) freq:            f64,
+    pub(crate) q:               f64,
+    pub(crate) order:           u32,
+    pub(crate) asr_cutoff:      f64,
+    pub(crate) asr_calib_len:   f64,
+    pub(crate) asr_calib_start: f64,
+    pub(crate) resample_rate:   f64,
+    pub(crate) csd_lambda_exp:  f64,
+    pub(crate) csd_stiffness:   u32,
+    pub(crate) csd_legendre:    usize,
+    pub(crate) csd_radius_cm:   f64,
+    pub(crate) ref_input:       String,
+    pub(crate) bip_a_input:     String,
+    pub(crate) bip_b_input:     String,
+    pub(crate) ica_k_buf:       usize,
+    pub(crate) zap_k_buf:       usize,
 }
 
 impl RecipeView {
-    pub(crate) fn new(doc: super::DocId) -> Self {
+    pub(crate) fn new(doc: Option<super::DocId>) -> Self {
         Self {
-            doc, selected: None, buf_for: None, seeded: false,
-            name: String::new(),
-            cutoff: 1.0, low: 1.0, high: 40.0, freq: 50.0, q: 30.0, order: 2,
-            asr_cutoff: 20.0, asr_calib_len: 30.0, resample_rate: 128.0,
-            pan: egui::Vec2::ZERO, zoom: 1.0, node_pos: Vec::new(),
-            auto: true, row_heights: Vec::new(), laid_out: false,
+            doc,
+            selected_stage:  StageId::Filters,
+            show_methods:    false,
+            methods_tab:     0,
+            selected:        None,
+            buf_for:         None,
+            seeded:          false,
+            name:            String::new(),
+            description:     String::new(),
+            author:          String::new(),
+            notes:           String::new(),
+            cutoff:          1.0,
+            low:             0.5,
+            high:            40.0,
+            freq:            50.0,
+            q:               30.0,
+            order:           4,
+            asr_cutoff:      20.0,
+            asr_calib_len:   30.0,
+            asr_calib_start: 0.0,
+            resample_rate:   256.0,
+            csd_lambda_exp:  -5.0,
+            csd_stiffness:   4,
+            csd_legendre:    50,
+            csd_radius_cm:   9.5,
+            ref_input:       String::new(),
+            bip_a_input:     String::new(),
+            bip_b_input:     String::new(),
+            ica_k_buf:       20,
+            zap_k_buf:       1,
         }
     }
 
-    /// Length-initialise `node_pos` the first time so the canvas can index it (the
-    /// responsive re-flow in `ui::recipe::body` fills the actual positions).
-    pub(crate) fn seed_layout(&mut self) {
-        if self.laid_out { return; }
-        self.node_pos = crate::ui::recipe::layout_grid(880.0, 110.0).to_vec();
-        self.laid_out = true;
-    }
-
-    /// Reseed the always-visible buffers (name / ASR / resample) from the recipe
-    /// the first time, or after [`invalidate`](Self::invalidate) (extract / load).
+    /// Reseed the always-visible buffers from the recipe the first time or after
+    /// [`invalidate`](Self::invalidate) (preset / extract / load / undo / redo).
     pub(crate) fn seed_always(&mut self, recipe: &Recipe) {
         if self.seeded { return; }
-        self.name          = recipe.name.clone();
-        self.asr_cutoff    = recipe.asr.cutoff;
-        self.asr_calib_len = recipe.asr.calib_len_s;
-        self.resample_rate = recipe.preprocess.resample_hz.unwrap_or(128.0) as f64;
+        self.name            = recipe.name.clone();
+        self.description     = recipe.description.clone();
+        self.author          = recipe.author.clone();
+        self.notes           = recipe.notes.clone();
+        self.asr_cutoff      = recipe.asr.cutoff;
+        self.asr_calib_len   = recipe.asr.calib_len_s;
+        self.asr_calib_start = recipe.asr.calib_start_s.unwrap_or(0.0);
+        self.resample_rate   = recipe.preprocess.resample_hz.unwrap_or(256.0) as f64;
+        self.ica_k_buf       = recipe.ica.n_components.unwrap_or(20);
+        self.zap_k_buf       = recipe.zapline.n_remove.unwrap_or(1);
+        if let Some(RecipeMontage::Csd { lambda, stiffness, n_legendre, head_radius }) = &recipe.montage {
+            self.csd_lambda_exp = lambda.max(1e-12).log10();
+            self.csd_stiffness  = *stiffness;
+            self.csd_legendre   = *n_legendre;
+            self.csd_radius_cm  = *head_radius * 100.0;
+        }
         self.seeded = true;
     }
 
@@ -95,8 +126,7 @@ impl RecipeView {
         }
     }
 
-    /// Force a reseed of every buffer (after the recipe is replaced wholesale by an
-    /// extract or a load).
+    /// Force a reseed of every buffer (after the recipe is replaced wholesale).
     pub(crate) fn invalidate(&mut self) {
         self.seeded = false;
         self.buf_for = None;

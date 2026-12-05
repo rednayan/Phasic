@@ -878,41 +878,7 @@ impl Document {
             let base: Vec<crate::signal::ChannelMeta> = self.source.as_ref()
                 .and_then(|s| s.channel_meta().map(<[_]>::to_vec))
                 .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
-            let mut bids_meta = Vec::with_capacity(names.len());
-            let mut bad_indices = Vec::new();
-            for (src, name) in names.iter().enumerate() {
-                let fallback = base.get(src).cloned()
-                    .unwrap_or_else(|| crate::signal::ChannelMeta::eeg(name));
-                if let Some(m) = sc.channels.iter().find(|c| c.name.eq_ignore_ascii_case(name.trim())) {
-                    if m.bad {
-                        bad_indices.push(src);
-                    }
-                    let disp = if m.name.is_empty() { name.clone() } else { m.name.clone() };
-                    let kind_lc = m.kind.trim().to_ascii_lowercase();
-                    let resolved = if kind_lc == "trig" || kind_lc == "status" || kind_lc == "stim" {
-                        crate::signal::ChannelMeta {
-                            name: disp,
-                            kind: crate::signal::ChannelKind::Misc,
-                            unit: String::new(),
-                            unit_declared: true,
-                            group: crate::signal::ChannelKind::Misc.group().to_string(),
-                        }
-                    } else if !m.kind.is_empty() || !m.units.is_empty() {
-                        let unit_str = if !m.units.is_empty() { m.units.as_str() } else { fallback.unit.as_str() };
-                        let mut r = crate::signal::ChannelMeta::resolve(&disp, "", &m.kind, unit_str);
-                        if m.kind.eq_ignore_ascii_case("EEG") {
-                            r.kind = crate::signal::ChannelKind::Eeg;
-                            r.group = crate::signal::ChannelKind::Eeg.group().to_string();
-                        }
-                        r
-                    } else {
-                        fallback
-                    };
-                    bids_meta.push(resolved);
-                } else {
-                    bids_meta.push(fallback);
-                }
-            }
+            let (bids_meta, bad_indices) = crate::io::bids::resolve_channel_meta(&names, &base, &sc.channels);
             self.bids_ch_meta = bids_meta;
             if !bad_indices.is_empty() && self.edits.interp.is_none() {
                 self.edits.interp = Some(crate::interp::InterpSpec { bad: bad_indices });
@@ -1066,22 +1032,10 @@ impl Document {
     /// (no 3D position or < 3 good positioned neighbors), so un-repaired noise never
     /// pollutes the reference.
     pub(crate) fn car_ref_mask(&self, names: &[String]) -> Vec<bool> {
-        let mut mask: Vec<bool> = self.source_meta(names).iter()
-            .map(|m| m.kind == crate::signal::ChannelKind::Eeg)
-            .collect();
-        if let Some(interp) = self.edits.interp.as_ref().filter(|s| !s.is_empty()) {
-            let bad: std::collections::HashSet<usize> = interp.bad.iter().copied().collect();
-            let pos = crate::interp::positions_for(names, self.electrodes.as_deref());
-            let n_good_pos = (0..names.len())
-                .filter(|i| !bad.contains(i) && pos.get(*i).copied().flatten().is_some())
-                .count();
-            for &b in &bad {
-                if b < mask.len() && (n_good_pos < 3 || pos.get(b).copied().flatten().is_none()) {
-                    mask[b] = false;
-                }
-            }
-        }
-        mask
+        let meta = self.source_meta(names);
+        let bad: &[usize] = self.edits.interp.as_ref().map(|s| s.bad.as_slice()).unwrap_or(&[]);
+        let pos = crate::interp::positions_for(names, self.electrodes.as_deref());
+        crate::io::bids::car_ref_mask(&meta, bad, &pos)
     }
 
     /// Per-source-channel mask of channels actually transformed by CSD (`true` iff CSD

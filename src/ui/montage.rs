@@ -435,7 +435,7 @@ fn bipolar_editor(
 
 /// Standard ACNS transverse-bipolar chain (14 pairs across frontal, central, parietal,
 /// and occipital coronal rows).
-fn transverse_bipolar(names: &[String]) -> Vec<(usize, usize)> {
+pub(crate) fn transverse_bipolar(names: &[String]) -> Vec<(usize, usize)> {
     const CHAIN: &[(&str, &str)] = &[
         ("Fp1", "Fp2"),
         ("F7", "F3"), ("F3", "Fz"), ("Fz", "F4"), ("F4", "F8"),
@@ -451,7 +451,7 @@ fn transverse_bipolar(names: &[String]) -> Vec<(usize, usize)> {
 /// The standard longitudinal-bipolar ("double banana") chain, as electrode-label
 /// pairs.  Resolved against the file's channel names (case-insensitive, with
 /// old/new 10-20 aliases); only pairs whose *both* electrodes exist are kept.
-fn double_banana(names: &[String]) -> Vec<(usize, usize)> {
+pub(crate) fn double_banana(names: &[String]) -> Vec<(usize, usize)> {
     const CHAIN: &[(&str, &str)] = &[
         ("Fp1", "F7"), ("F7", "T7"), ("T7", "P7"), ("P7", "O1"),
         ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),
@@ -470,10 +470,12 @@ fn double_banana(names: &[String]) -> Vec<(usize, usize)> {
 ///   while rejecting already-bipolar electrode pairs (`FP1-F7`, `F3-C3`),
 /// - trailing BCI2000 dots (`Fc5.`, `Cz..`),
 /// - old (T3/T4/T5/T6) ⇄ new (T7/T8/P7/P8) naming.
-fn find_electrode(names: &[String], label: &str) -> Option<usize> {
+pub(crate) fn find_electrode(names: &[String], label: &str) -> Option<usize> {
     const REF_SUFFIXES: &[&str] = &["REF", "LE", "AR", "AVG", "CAR", "M1", "M2", "A1", "A2"];
-    let alias = match label {
+    let label_up = label.trim().to_ascii_uppercase();
+    let alias = match label_up.as_str() {
         "T7" => "T3", "T8" => "T4", "P7" => "T5", "P8" => "T6",
+        "T3" => "T7", "T4" => "T8", "T5" => "P7", "T6" => "P8",
         _ => "",
     };
     names.iter().position(|raw| {

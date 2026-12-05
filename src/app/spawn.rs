@@ -152,12 +152,23 @@ impl App {
                                 || Pane::Bci(BciView::new(doc_id)));
     }
 
-    /// Open a Recipe pane for `doc_id` as a right-split, focusing an existing one
-    /// instead of duplicating.  Mirrors `add_ica_pane`.  The recipe *data* is the
-    /// shared `self.recipe`; the pane is bound to `doc_id` only as its Extract /
-    /// Apply target.
-    pub(crate) fn add_recipe_pane(&mut self, doc_id: DocId) {
-        self.open_or_focus_pane(|p| matches!(p, Pane::Recipe(v) if v.doc == doc_id),
+    /// Open a Recipe Workbench pane (optionally bound to `doc_id`), focusing an existing
+    /// Recipe pane instead of duplicating.  Works with zero files open (`doc_id == None`).
+    pub(crate) fn add_recipe_pane(&mut self, doc_id: Option<DocId>) {
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::Recipe(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::Recipe(v))) = self.tree.tiles.get_mut(tid) {
+                if doc_id.is_some() {
+                    v.doc = doc_id;
+                }
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        self.open_or_focus_pane(|p| matches!(p, Pane::Recipe(_)),
                                 || Pane::Recipe(RecipeView::new(doc_id)));
     }
 

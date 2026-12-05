@@ -1,725 +1,1440 @@
-//! Recipe pane view — a Blender-style **node canvas** over the app's linear
-//! processing pipeline.  Each stage in canonical execution order
-//! (raw → ASR → bad channels → montage → filters → resample → normalize → output)
-//! is a draggable node card, wired left-to-right by bezier connectors on a
-//! pan/zoom canvas.  Only the filter chain is reorderable (order is the one thing
-//! that matters there); the topology is otherwise fixed — the wires visualise the
-//! recipe's data flow, they are not user-connectable.
+//! Recipe Workbench UI — a two-column **Wired Pipeline Flow + Stage Inspector**
+//! over Phasic's exact canonical execution order:
 //!
-//! Purely a view: it reports actions via [`RecipeResult`]; the pane glue applies
-//! them to the (document-independent) working [`crate::recipe::Recipe`] and, for
-//! the meta actions, extracts / applies / saves / loads it.  The node bodies reuse
-//! the same field editors the old card list used, so the `RecipeResult` contract is
-//! unchanged.
+//! `Raw → 1·Bad-ch detect → 2·ZapLine-plus → 3·ASR/rASR → (↳ Spline interp) →
+//!  4·Montage → 5·Auto-ICA → 6·IIR Filters → 7·Resample → 8·Normalize → Output`
 //!
-//! Canvas mechanics follow egui's own `pan_zoom` pattern: each node is an
-//! [`egui::Area`] whose layer carries a [`TSTransform`] (pan + zoom); wires and the
-//! backdrop grid are painted on the base layer (below the floating node areas),
-//! mapping canvas → screen through the same transform — the "static painter,
-//! interactive overlay separate" rule the plot code follows.
+//! Purely a view: emits actions via [`RecipeResult`] and never mutates `App`
+//! directly.  Side-by-side when the pane is `≥ 680 px` wide, auto-stacking
+//! cleanly on narrow splits, with zero scroll-wheel hijacking and continuous
+//! active signal-flow wiring (bypass rails around disabled stages).
 
 use eframe::egui;
-use egui::{Pos2, Rect, Vec2, Sense, Stroke, Color32, pos2, vec2};
-use egui::emath::TSTransform;
-use egui::epaint::CubicBezierShape;
+use egui::{Sense, Stroke, pos2, vec2};
 use egui_phosphor::regular as icon;
-use crate::recipe::Recipe;
-use crate::dsp::FilterKind;
-use crate::montage::MontageSpec;
+use crate::app::DocId;
 use crate::app::edits::AsrSpec;
+use crate::dsp::{FilterChain, FilterKind, FilterScope, FilterSpec};
+use crate::ica::IcaMethod;
+use crate::recipe::{
+    BadChannelSource, BadChannelStep, BatchFormat, BipolarPreset, ChannelPolicy,
+    IcaRecipeStep, LineFreqMode, OutputStep, Recipe, RecipeMontage, STAGE_COUNT,
+    StageId, ValidationContext, ValidationIssue, ValidationSeverity, ZapLineStep,
+};
 use super::theme::{self, UiExt};
 
-/// Working edit buffers owned by the pane (seeded from the recipe; see
-/// `RecipeView`).  Only the fields relevant to the selected filter / visible
-/// stages are read each frame.
-pub(crate) struct RecipeBuffers<'a> {
-    /// Recipe name edit buffer.
-    pub name:          &'a mut String,
-    /// Selected filter index (its editor is shown), or `None`.
-    pub selected:      &'a mut Option<usize>,
-    /// High-/low-pass cut-off (Hz).
-    pub cutoff:        &'a mut f64,
-    /// Band-pass edges (Hz).
-    pub low:           &'a mut f64,
-    pub high:          &'a mut f64,
-    /// Notch centre (Hz) + Q.
-    pub freq:          &'a mut f64,
-    pub q:             &'a mut f64,
-    /// Butterworth order.
-    pub order:         &'a mut u32,
-    /// ASR cutoff (SD) + calibration-window length (s).
-    pub asr_cutoff:    &'a mut f64,
-    pub asr_calib_len: &'a mut f64,
-    /// Resample target rate (Hz).
-    pub resample_rate: &'a mut f64,
-}
-
-/// Node-canvas viewport state, borrowed from `RecipeView` for the frame.
-pub(crate) struct Canvas<'a> {
-    /// Pan offset in screen px.
-    pub pan:         &'a mut Vec2,
-    /// Zoom factor.
-    pub zoom:        &'a mut f32,
-    /// Per-node top-left in canvas space (length [`NODE_COUNT`]).
-    pub node_pos:    &'a mut [Pos2],
-    /// Auto-arrange: re-flow into a responsive grid each frame until a node is dragged.
-    pub auto:        &'a mut bool,
-    /// Per-row max heights measured last frame (spaces each auto-grid row tightly).
-    pub row_heights: &'a mut Vec<f32>,
-}
-
-/// Actions emitted by the recipe pane this frame.  Meta actions act on the focused
-/// document / a file dialog; the rest mutate the working recipe.
-#[derive(Default)]
-pub(crate) struct RecipeResult {
-    // ── Meta ──────────────────────────────────────────────────────────────────
-    /// Replace the recipe with one extracted from the focused document's edits.
-    pub extract: bool,
-    /// Apply the recipe to the focused document.
-    pub apply:   bool,
-    /// Save the recipe to a `.json` file.
-    pub save:    bool,
-    /// Load a recipe from a `.json` file.
-    pub load:    bool,
-    /// Replace the working recipe with a built-in starter preset.
-    pub load_preset: Option<Recipe>,
-    /// Reset all stages to defaults.
-    pub clear_all:   bool,
-    /// Commit a new recipe name.
-    pub set_name: Option<String>,
-    // ── Stage edits ───────────────────────────────────────────────────────────
-    pub set_asr:      Option<AsrSpec>,
-    pub set_zapline:  Option<crate::app::edits::ZapLineSpec>,
-    pub set_badchan:  Option<bool>,
-    /// `Some(None)` clears the montage; `Some(Some(spec))` sets it.
-    pub set_montage:  Option<Option<MontageSpec>>,
-    pub filter_add:      Option<FilterKind>,
-    pub filter_select:   Option<usize>,
-    pub filter_toggle:   Option<usize>,
-    pub filter_delete:   Option<usize>,
-    pub filter_set_kind: Option<(usize, FilterKind)>,
-    pub filter_reorder:  Option<(usize, usize)>,
-    /// `Some(None)` disables resampling; `Some(Some(hz))` sets the target rate.
-    pub set_resample:  Option<Option<f32>>,
-    pub set_normalize: Option<crate::io::Normalize>,
-}
-
-/// Selectable Butterworth orders (matches the filters panel).
+/// Selectable Butterworth orders (matches the interactive Filters panel).
 const ORDERS: [u32; 4] = [2, 4, 6, 8];
 
-// ── Node model ────────────────────────────────────────────────────────────────
+/// Common resample rate presets (Hz).
+const RESAMPLE_PRESETS: [f32; 5] = [128.0, 200.0, 250.0, 256.0, 500.0];
 
-/// The pipeline stages, in canonical execution (left→right) order.  `Raw`/`Output`
-/// are pin-only endcaps; the rest map to an editable stage of the recipe.
-#[derive(Clone, Copy, PartialEq)]
-enum Node { Raw, Asr, BadChan, Montage, Filters, Resample, Normalize, Output }
-
-const NODES: [Node; NODE_COUNT] =
-    [Node::Raw, Node::Asr, Node::BadChan, Node::Montage,
-     Node::Filters, Node::Resample, Node::Normalize, Node::Output];
-
-/// Number of pipeline nodes on the canvas.
-pub(crate) const NODE_COUNT: usize = 8;
-
-// Canvas geometry (canvas-space units at zoom 1).
-const NODE_W:        f32 = 232.0;
-const COL_GAP:       f32 = 36.0;
-const ROW_GAP:       f32 = 36.0;
-const MARGIN:        f32 = 18.0;
-const DEFAULT_ROW_H: f32 = 104.0;
-const PIN_R:         f32 = 4.5;
-const ZOOM_MIN:      f32 = 0.35;
-const ZOOM_MAX:      f32 = 2.4;
-
-/// Responsive auto-layout: fit as many [`NODE_W`] columns as `avail_w` allows, then
-/// flow the nodes row-major (left→right, top→bottom), rows spaced by `row_h` + gap.
-/// Deterministic, so it's also unit-testable.
-pub(crate) fn layout_grid(avail_w: f32, row_h: f32) -> [Pos2; NODE_COUNT] {
-    let cols = (((avail_w - 2.0 * MARGIN + COL_GAP) / (NODE_W + COL_GAP)) as usize).clamp(1, NODE_COUNT);
-    let mut out = [Pos2::ZERO; NODE_COUNT];
-    for (i, p) in out.iter_mut().enumerate() {
-        let (row, col) = (i / cols, i % cols);
-        *p = pos2(MARGIN + col as f32 * (NODE_W + COL_GAP),
-                  MARGIN + row as f32 * (row_h + ROW_GAP));
-    }
-    out
+/// Context about open documents, datasets, and recipe undo/dirty state.
+pub(crate) struct RecipeContext<'a> {
+    pub target_doc:     Option<DocId>,
+    pub open_docs:      &'a [(DocId, String)],
+    pub datasets:       &'a [(usize, String)],
+    pub sfreq:          Option<f64>,
+    pub duration_s:     Option<f64>,
+    pub channel_names:  &'a [String],
+    pub eeg_count:      Option<usize>,
+    pub csd_positioned: Option<usize>,
+    pub file_line_hz:   Option<f64>,
+    pub mains_hz:       f64,
+    pub can_undo:       bool,
+    pub can_redo:       bool,
+    pub dirty:          bool,
+    pub dataset_powerlines: &'a [(u32, usize)],
+    pub dataset_sfreqs:     &'a [(u32, usize)],
 }
 
-/// Responsive auto-layout using per-row measured heights so short rows stay compact
-/// even when the Filters row expands vertically.  Returns `(positions, cols)`.
-pub(crate) fn layout_grid_rows(avail_w: f32, row_heights: &[f32]) -> ([Pos2; NODE_COUNT], usize) {
-    let cols = (((avail_w - 2.0 * MARGIN + COL_GAP) / (NODE_W + COL_GAP)) as usize).clamp(1, NODE_COUNT);
-    let n_rows = NODE_COUNT.div_ceil(cols);
-    let mut row_y = Vec::with_capacity(n_rows);
-    let mut y = MARGIN;
-    for r in 0..n_rows {
-        row_y.push(y);
-        let rh = row_heights.get(r).copied().unwrap_or(DEFAULT_ROW_H).max(64.0);
-        y += rh + ROW_GAP;
-    }
-    let mut out = [Pos2::ZERO; NODE_COUNT];
-    for (i, p) in out.iter_mut().enumerate() {
-        let (row, col) = (i / cols, i % cols);
-        *p = pos2(MARGIN + col as f32 * (NODE_W + COL_GAP), row_y[row]);
-    }
-    (out, cols)
+/// Working edit buffers owned by `RecipeView`.
+pub(crate) struct RecipeBuffers<'a> {
+    pub selected_stage:  &'a mut StageId,
+    pub show_methods:    &'a mut bool,
+    pub methods_tab:     &'a mut usize,
+    pub name:            &'a mut String,
+    pub description:     &'a mut String,
+    pub author:          &'a mut String,
+    pub notes:           &'a mut String,
+    pub selected:        &'a mut Option<usize>,
+    pub cutoff:          &'a mut f64,
+    pub low:             &'a mut f64,
+    pub high:            &'a mut f64,
+    pub freq:            &'a mut f64,
+    pub q:               &'a mut f64,
+    pub order:           &'a mut u32,
+    pub asr_cutoff:      &'a mut f64,
+    pub asr_calib_len:   &'a mut f64,
+    pub asr_calib_start: &'a mut f64,
+    pub resample_rate:   &'a mut f64,
+    pub csd_lambda_exp:  &'a mut f64,
+    pub csd_stiffness:   &'a mut u32,
+    pub csd_legendre:    &'a mut usize,
+    pub csd_radius_cm:   &'a mut f64,
+    pub ref_input:       &'a mut String,
+    pub bip_a_input:     &'a mut String,
+    pub bip_b_input:     &'a mut String,
+    pub ica_k_buf:       &'a mut usize,
+    pub zap_k_buf:       &'a mut usize,
 }
 
-/// Input (left-centre) and output (right-centre) pin anchors of a node rect.
-fn pin_anchors(rect: Rect) -> (Pos2, Pos2) {
-    (pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y))
+/// Actions emitted by the Recipe Workbench this frame.
+#[derive(Default)]
+pub(crate) struct RecipeResult {
+    // ── Meta / App-level ──────────────────────────────────────────────────────
+    pub set_target:       Option<DocId>,
+    pub undo:             bool,
+    pub redo:             bool,
+    pub extract:          bool,
+    pub apply:            bool,
+    pub apply_all:        bool,
+    pub run_batch:        Option<usize>,
+    pub save:             bool,
+    pub load:             bool,
+    pub load_preset:      Option<Recipe>,
+    pub clear_all:        bool,
+    pub convert_legacy_montage: bool,
+    // ── Metadata ──────────────────────────────────────────────────────────────
+    pub set_name:         Option<String>,
+    pub set_description:  Option<String>,
+    pub set_author:       Option<String>,
+    pub set_notes:        Option<String>,
+    // ── Stage edits ───────────────────────────────────────────────────────────
+    pub set_badchan:      Option<BadChannelStep>,
+    pub set_zapline:      Option<ZapLineStep>,
+    pub disable_overlap_notches: Option<f64>,
+    pub set_asr:          Option<AsrSpec>,
+    pub set_montage:      Option<Option<RecipeMontage>>,
+    pub set_ica:          Option<IcaRecipeStep>,
+    pub set_filter_scope: Option<FilterScope>,
+    pub set_notch_auto:   Option<bool>,
+    pub set_filters:      Option<Vec<FilterSpec>>,
+    pub filter_add:       Option<FilterKind>,
+    pub filter_add_harmonics: Option<(f64, f64)>,
+    pub filter_select:    Option<usize>,
+    pub filter_toggle:    Option<usize>,
+    pub filter_delete:    Option<usize>,
+    pub filter_set_kind:  Option<(usize, FilterKind)>,
+    pub filter_reorder:   Option<(usize, usize)>,
+    pub set_resample:     Option<Option<f32>>,
+    pub set_normalize:    Option<crate::io::Normalize>,
+    pub set_output:       Option<OutputStep>,
 }
 
-/// Whether a stage is active (drives node/wire dimming).  Endcaps always read as
-/// active; `Filters` is active only when ZapLine-plus or ≥ 1 filter is enabled.
-fn stage_enabled(node: Node, r: &Recipe) -> bool {
-    match node {
-        Node::Raw | Node::Output => true,
-        Node::Asr       => r.asr.enabled,
-        Node::BadChan   => r.bad_channels.enabled,
-        Node::Montage   => r.montage.is_some(),
-        Node::Filters   => r.zapline.enabled || r.filters.iter().any(|f| f.enabled),
-        Node::Resample  => r.preprocess.resample_hz.is_some(),
-        Node::Normalize => r.preprocess.normalize.is_on(),
-    }
-}
-
-fn node_title(node: Node) -> &'static str {
-    match node {
-        Node::Raw       => "Raw",
-        Node::Asr       => "1 · ASR cleaning",
-        Node::BadChan   => "2 · Bad channels",
-        Node::Montage   => "3 · Montage",
-        Node::Filters   => "4 · Filters",
-        Node::Resample  => "5 · Resample",
-        Node::Normalize => "6 · Normalize",
-        Node::Output    => "Output",
-    }
-}
-
-// ── Body ──────────────────────────────────────────────────────────────────────
-
-/// Render the recipe pane.  `nyquist` (focused file's sfreq / 2, or a default)
-/// bounds the frequency fields; `mains_hz` seeds preset notch frequencies.
+/// Render the Recipe Workbench pane.
 pub(crate) fn body(
     ui:       &mut egui::Ui,
     recipe:   &Recipe,
-    nyquist:  f64,
-    mains_hz: f64,
+    ctx_info: &RecipeContext<'_>,
     mut bufs: RecipeBuffers<'_>,
-    canvas:   Canvas<'_>,
 ) -> RecipeResult {
     let mut res = RecipeResult::default();
     let sel = bufs.selected.filter(|&i| i < recipe.filters.len());
 
+    let val_ctx = ValidationContext {
+        sfreq:              ctx_info.sfreq,
+        duration_s:         ctx_info.duration_s,
+        channel_names:      ctx_info.channel_names,
+        eeg_count:          ctx_info.eeg_count,
+        csd_positioned:     ctx_info.csd_positioned,
+        file_line_hz:       ctx_info.file_line_hz,
+        app_mains_hz:       ctx_info.mains_hz,
+        dataset_powerlines: ctx_info.dataset_powerlines,
+        dataset_sfreqs:     ctx_info.dataset_sfreqs,
+    };
+    let issues = recipe.validate(&val_ctx);
+
     theme::pane_bar(ui, |ui| {
-        header(ui, recipe, mains_hz, bufs.name, canvas.auto, canvas.pan, canvas.zoom, &mut res);
+        header(ui, recipe, ctx_info, &issues, &mut bufs, &mut res);
     });
 
-    // ── Canvas region ─────────────────────────────────────────────────────────
-    let rect = ui.available_rect_before_wrap();
-    let bg = ui.interact(rect, ui.id().with("recipe_canvas"), Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::surface());
+    let avail = ui.available_rect_before_wrap();
+    let side_by_side = avail.width() >= 680.0;
 
-    // Pan/zoom → the inner transform (translation = pan, scaling = zoom); the outer
-    // translation shifts canvas-space into the pane's screen position.
-    let mut inner = TSTransform { translation: *canvas.pan, scaling: *canvas.zoom };
-    if bg.dragged() { inner.translation += bg.drag_delta(); }
-    if bg.double_clicked() { inner = TSTransform::IDENTITY; }
-    // Zoom whenever the cursor is over the canvas — including over a node (the
-    // background reports `hovered == false` there, so gate on the rect instead).
-    let hover = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-    if let Some(ptr) = hover {
-        // Scroll-wheel zooms about the cursor (Blender-style); pinch too.
-        let (scroll_y, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-        let factor = pinch * (scroll_y * 0.0018).exp();
-        if (factor - 1.0).abs() > f32::EPSILON {
-            let full = TSTransform::from_translation(rect.left_top().to_vec2()) * inner;
-            let p = full.inverse() * ptr;                       // cursor in canvas space
-            let target  = (inner.scaling * factor).clamp(ZOOM_MIN, ZOOM_MAX);
-            let applied = target / inner.scaling;
-            inner = inner
-                * TSTransform::from_translation(p.to_vec2())
-                * TSTransform::from_scaling(applied)
-                * TSTransform::from_translation(-p.to_vec2());
-        }
-    }
-    *canvas.pan  = inner.translation;
-    *canvas.zoom = inner.scaling;
-    let zoom = inner.scaling;
-    let transform = TSTransform::from_translation(rect.left_top().to_vec2()) * inner;
-
-    // Auto-arrange: re-flow the grid to the visible pane width using per-row heights.
-    let avail_w = (rect.width() / zoom).max(NODE_W + 2.0 * MARGIN);
-    let mut grid_cols = (((avail_w - 2.0 * MARGIN + COL_GAP) / (NODE_W + COL_GAP)) as usize).clamp(1, NODE_COUNT);
-    if *canvas.auto {
-        let (positions, cols) = layout_grid_rows(avail_w, canvas.row_heights);
-        grid_cols = cols;
-        canvas.node_pos.copy_from_slice(&positions);
-    }
-
-    // Backdrop dot-grid (canvas space; screen density held ~constant across zoom).
-    draw_grid(&painter, transform, rect, zoom);
-
-    // ── Nodes (floating, transformed layers) ──────────────────────────────────
-    let pane_layer = ui.layer_id();
-    let clip = transform.inverse() * rect;
-    let mut sizes = [Vec2::ZERO; NODE_COUNT];
-    for i in 0..NODE_COUNT {
-        let node = NODES[i];
-        let pos  = canvas.node_pos[i];
-        let dim  = !stage_enabled(node, recipe);
-        let area = egui::Area::new(ui.id().with(("recipe_node", i)))
-            .fixed_pos(pos)
-            .order(egui::Order::Middle)
-            .constrain(false)
-            .show(ui.ctx(), |ui| {
-                node_ui(ui, node, i, recipe, sel, nyquist, dim, clip, transform, &mut bufs, &mut res)
-            });
-        ui.ctx().set_transform_layer(area.response.layer_id, transform);
-        ui.ctx().set_sublayer(pane_layer, area.response.layer_id);   // nest under the pane
-        sizes[i] = area.response.rect.size();
-        // Header drag moves the node and drops out of auto-arrange.
-        if area.inner.dragged() {
-            canvas.node_pos[i] += area.inner.drag_delta();
-            *canvas.auto = false;
-        }
-    }
-    // Feed per-row tallest nodes into next frame's auto-grid row heights.
-    let n_rows = NODE_COUNT.div_ceil(grid_cols);
-    let mut next_rh = vec![DEFAULT_ROW_H; n_rows];
-    for i in 0..NODE_COUNT {
-        let r = i / grid_cols;
-        if sizes[i].y > 1.0 {
-            next_rh[r] = if i % grid_cols == 0 { sizes[i].y } else { next_rh[r].max(sizes[i].y) };
-        }
-    }
-    *canvas.row_heights = next_rh;
-
-    // Compute per-row bottom Y (canvas space) so row-wrap wires route cleanly through the gutter.
-    let mut row_bottoms = vec![0.0f32; n_rows];
-    for i in 0..NODE_COUNT {
-        let r = i / grid_cols;
-        let b = canvas.node_pos[i].y + sizes[i].y;
-        if b > row_bottoms[r] { row_bottoms[r] = b; }
-    }
-
-    // ── Wires + pins (base layer, painted below the node areas) ────────────────
-    for i in 0..NODE_COUNT - 1 {
-        let a = Rect::from_min_size(canvas.node_pos[i],     sizes[i]);
-        let b = Rect::from_min_size(canvas.node_pos[i + 1], sizes[i + 1]);
-        let out = transform * pin_anchors(a).1;
-        let inp = transform * pin_anchors(b).0;
-        let on  = stage_enabled(NODES[i], recipe) && stage_enabled(NODES[i + 1], recipe);
-        let r_from = i / grid_cols;
-        let from_row_bot = (transform * pos2(0.0, row_bottoms[r_from].max(a.bottom()))).y;
-        let to_row_top   = (transform * pos2(0.0, b.top())).y;
-        wire(&painter, out, inp, from_row_bot, to_row_top, on, zoom);
-    }
+    egui::Frame::none()
+        .fill(theme::surface())
+        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
+        .show(ui, |ui| {
+            if side_by_side {
+                let flow_w = (avail.width() * 0.40).clamp(256.0, 350.0);
+                let insp_w = (ui.available_width() - flow_w - theme::space::LG).max(240.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = theme::space::LG;
+                    ui.allocate_ui_with_layout(
+                        vec2(flow_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(flow_w);
+                            ui.set_max_width(flow_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt("recipe_flow_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(flow_w - 6.0);
+                                    pipeline_flow(ui, recipe, ctx_info, &issues, &mut bufs, &mut res);
+                                });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(insp_w, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(insp_w);
+                            ui.set_max_width(insp_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt("recipe_insp_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_max_width(insp_w - 6.0);
+                                    stage_inspector(ui, recipe, ctx_info, &issues, sel, &mut bufs, &mut res);
+                                });
+                        },
+                    );
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("recipe_stacked_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        pipeline_flow(ui, recipe, ctx_info, &issues, &mut bufs, &mut res);
+                        ui.add_space(theme::space::MD);
+                        ui.separator();
+                        ui.add_space(theme::space::MD);
+                        stage_inspector(ui, recipe, ctx_info, &issues, sel, &mut bufs, &mut res);
+                    });
+            }
+        });
 
     res
 }
 
-/// Name field, active-stage badge, presets/extract/apply/save/load controls, and
-/// auto-arrange (which also resets pan & zoom so nodes return cleanly into view).
-#[allow(clippy::too_many_arguments)]
+// ── Header Bar ────────────────────────────────────────────────────────────────
+
 fn header(
     ui:       &mut egui::Ui,
     recipe:   &Recipe,
-    mains_hz: f64,
-    name:     &mut String,
-    auto:     &mut bool,
-    pan:      &mut Vec2,
-    zoom:     &mut f32,
+    ctx_info: &RecipeContext<'_>,
+    issues:   &[ValidationIssue],
+    bufs:     &mut RecipeBuffers<'_>,
     res:      &mut RecipeResult,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::space::GAP;
+    // Row 1: Name + Active badge + Undo/Redo + Target doc + Preflight status pill.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::XS);
         ui.muted_label("Recipe");
-        let r = ui.add(egui::TextEdit::singleline(name).desired_width(160.0).hint_text("name"));
-        if r.lost_focus() && *name != recipe.name {
-            res.set_name = Some(name.clone());
+        let name_r = ui.add(
+            egui::TextEdit::singleline(bufs.name)
+                .desired_width(172.0)
+                .hint_text("Recipe name"),
+        );
+        if name_r.changed() && *bufs.name != recipe.name {
+            res.set_name = Some(bufs.name.clone());
+        }
+        if ctx_info.dirty {
+            ui.label(egui::RichText::new("●").small().color(theme::warn()))
+                .on_hover_text("Unsaved changes to working recipe");
         }
         let active = recipe.active_stage_count();
         let val_col = if active > 0 { theme::accent_active() } else { theme::text_muted() };
-        let _ = theme::chip_kv(ui, "Active", theme::text_muted(), &format!("{active}/6"), val_col);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let hint = if *auto { "auto-arranged · drag a node to place freely" }
-                       else     { "manual · drag canvas to pan · double-click to reset" };
-            ui.faint_label(hint);
-        });
+        let _ = theme::chip_kv(ui, "Active", theme::text_muted(), &format!("{active}/{STAGE_COUNT}"), val_col);
+
+        theme::bar_divider(ui);
+        if ui.add_enabled(ctx_info.can_undo, egui::Button::new(icon::ARROW_U_UP_LEFT))
+            .on_hover_text("Undo recipe edit")
+            .clicked()
+        {
+            res.undo = true;
+        }
+        if ui.add_enabled(ctx_info.can_redo, egui::Button::new(icon::ARROW_U_UP_RIGHT))
+            .on_hover_text("Redo recipe edit")
+            .clicked()
+        {
+            res.redo = true;
+        }
+
+        theme::bar_divider(ui);
+        ui.muted_label("Target");
+        if ctx_info.open_docs.is_empty() {
+            ui.faint_label("No file open");
+        } else {
+            let cur_name = ctx_info.target_doc
+                .and_then(|id| ctx_info.open_docs.iter().find(|(d, _)| *d == id))
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("Select file…");
+            egui::ComboBox::from_id_salt("recipe_target_doc")
+                .width(170.0)
+                .selected_text(cur_name)
+                .show_ui(ui, |ui| {
+                    for (id, name) in ctx_info.open_docs {
+                        if ui.selectable_label(ctx_info.target_doc == Some(*id), name).clicked() {
+                            res.set_target = Some(*id);
+                        }
+                    }
+                });
+        }
+
+        let n_warn = issues.iter()
+            .filter(|i| matches!(i.severity, ValidationSeverity::Warn | ValidationSeverity::Error))
+            .count();
+        if n_warn > 0 {
+            let col = if issues.iter().any(|i| i.severity == ValidationSeverity::Error) {
+                theme::error()
+            } else {
+                theme::warn()
+            };
+            if ui.add(egui::Button::new(
+                egui::RichText::new(format!("{}  {n_warn}", icon::WARNING)).small().color(col),
+            ).frame(false))
+                .on_hover_text("Click to jump to the first preflight warning")
+                .clicked()
+            {
+                if let Some(first) = issues.iter().find(|i| matches!(i.severity, ValidationSeverity::Warn | ValidationSeverity::Error)) {
+                    *bufs.selected_stage = first.stage;
+                    *bufs.show_methods = false;
+                }
+            }
+        }
     });
+
     ui.add_space(theme::space::XS);
+
+    // Row 2: Presets · Extract · Apply · Apply all · Run BIDS · Save / Load · Methods · Reset.
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::SM);
+        ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::XS);
         ui.menu_button(format!("{}  Presets", icon::SPARKLE), |ui| {
-            ui.set_min_width(240.0);
-            for (title, sub, preset) in Recipe::presets(mains_hz) {
+            ui.set_min_width(280.0);
+            for (title, sub, preset) in Recipe::presets(ctx_info.mains_hz) {
                 if ui.button(title).on_hover_text(sub).clicked() {
                     res.load_preset = Some(preset);
                     ui.close_menu();
                 }
             }
-            ui.separator();
-            if ui.button(egui::RichText::new(format!("{}  Clear all stages", icon::TRASH)).color(theme::error()))
-                .on_hover_text("Reset every stage to off")
+        }).response.on_hover_text("Load a literature-grounded EEG preprocessing template");
+
+        let has_target = ctx_info.target_doc.is_some();
+        if ui.add_enabled(has_target, egui::Button::new(format!("{}  Extract", icon::DOWNLOAD_SIMPLE)))
+            .on_hover_text("Capture the target file's current processing steps as a portable recipe")
+            .clicked()
+        {
+            res.extract = true;
+        }
+        if ui.add_enabled(has_target, egui::Button::new(
+            egui::RichText::new(format!("{}  Apply", icon::PLAY))
+                .color(if has_target { theme::on_accent() } else { theme::text_muted() }),
+        ).fill(if has_target { theme::accent() } else { theme::panel() }))
+            .on_hover_text("Apply this recipe to the target file (single undoable step)")
+            .clicked()
+        {
+            res.apply = true;
+        }
+        if ctx_info.open_docs.len() >= 2 {
+            if ui.button(format!("{}  Apply all ({})", icon::PLAY_CIRCLE, ctx_info.open_docs.len()))
+                .on_hover_text("Apply this recipe to every open recording")
                 .clicked()
             {
-                res.clear_all = true;
-                ui.close_menu();
+                res.apply_all = true;
             }
-        }).response.on_hover_text("Load a built-in EEG preprocessing template");
-        if ui.button(format!("{}  Extract from current", icon::DOWNLOAD_SIMPLE))
-            .on_hover_text("Replace this recipe with the focused file's current processing steps")
-            .clicked() { res.extract = true; }
-        if ui.primary_button(format!("{}  Apply to current", icon::PLAY))
-            .on_hover_text("Apply these steps to the focused file (undoable)")
-            .clicked() { res.apply = true; }
+        }
+        if !ctx_info.datasets.is_empty() {
+            if ctx_info.datasets.len() == 1 {
+                let (di, ref ds_name) = ctx_info.datasets[0];
+                if ui.button(egui::RichText::new(format!("{}  Run BIDS…", icon::FOLDERS)).color(theme::accent()))
+                    .on_hover_text(format!("Run this recipe across BIDS dataset “{ds_name}”"))
+                    .clicked()
+                {
+                    res.run_batch = Some(di);
+                }
+            } else {
+                ui.menu_button(
+                    egui::RichText::new(format!("{}  Run BIDS…", icon::FOLDERS)).color(theme::accent()),
+                    |ui| {
+                        for (di, ds_name) in ctx_info.datasets {
+                            if ui.button(ds_name).clicked() {
+                                res.run_batch = Some(*di);
+                                ui.close_menu();
+                            }
+                        }
+                    },
+                );
+            }
+        }
 
         theme::bar_divider(ui);
         if ui.button(format!("{}  Save…", icon::FLOPPY_DISK))
-            .on_hover_text("Save this recipe to a .json file").clicked() { res.save = true; }
+            .on_hover_text("Save recipe to .json (v2 portable format)")
+            .clicked()
+        {
+            res.save = true;
+        }
         if ui.button(format!("{}  Load…", icon::FOLDER_OPEN))
-            .on_hover_text("Load a recipe from a .json file").clicked() { res.load = true; }
+            .on_hover_text("Load a recipe .json (supports v1 auto-migration)")
+            .clicked()
+        {
+            res.load = true;
+        }
 
         theme::bar_divider(ui);
-        // Auto-arrange highlights when active; clicking re-flows the grid and resets pan/zoom.
-        let tidy = egui::RichText::new(format!("{}  Auto-arrange", icon::SQUARES_FOUR));
-        let tidy = if *auto { tidy.color(theme::accent_active()) } else { tidy };
-        if ui.button(tidy).on_hover_text("Re-flow nodes into a tidy grid and reset canvas pan/zoom").clicked() {
-            *auto = true;
-            *pan = Vec2::ZERO;
-            *zoom = 1.0;
+        if ui.selectable_label(*bufs.show_methods, format!("{}  Methods / JSON", icon::FILE_TEXT))
+            .on_hover_text("View copyable publication Methods paragraph & recipe JSON")
+            .clicked()
+        {
+            *bufs.show_methods = !*bufs.show_methods;
+        }
+        if ui.button(egui::RichText::new(format!("{}  Reset", icon::TRASH)).color(theme::error()))
+            .on_hover_text("Reset all stages to off (undoable)")
+            .clicked()
+        {
+            res.clear_all = true;
         }
     });
 }
 
-// ── Node rendering ─────────────────────────────────────────────────────────────
+// ── Left Column: Honest Wired Pipeline Flow ──────────────────────────────────
 
-/// One node card: a coloured title bar (drag handle + enable/add control) over the
-/// stage's field editors.  Returns the title-bar drag response so the caller can
-/// move the node.
-#[allow(clippy::too_many_arguments)]
-fn node_ui(
-    ui:        &mut egui::Ui,
-    node:      Node,
-    idx:       usize,
-    recipe:    &Recipe,
-    sel:       Option<usize>,
-    nyquist:   f64,
-    dim:       bool,
-    clip:      Rect,
-    transform: TSTransform,
-    bufs:      &mut RecipeBuffers<'_>,
-    res:       &mut RecipeResult,
-) -> egui::Response {
-    ui.set_clip_rect(clip);          // keep the node inside the canvas (no bleed)
-    ui.set_min_width(NODE_W);
-    ui.set_max_width(NODE_W);
-    let frame = egui::Frame::none()
-        .fill(if dim { theme::panel() } else { theme::surface() })
-        .stroke(Stroke::new(1.0, if dim { theme::border() } else { theme::border_strong() }))
-        .rounding(egui::Rounding::same(theme::RADIUS))
-        .shadow(egui::epaint::Shadow {
-            offset: vec2(0.0, 2.0), blur: 10.0, spread: 0.0,
-            color: Color32::from_black_alpha(20),
-        })
-        .inner_margin(egui::Margin::ZERO);
-    frame.show(ui, |ui| {
-        ui.vertical(|ui| {
-            let drag = node_titlebar(ui, node, recipe, dim, res);
-            egui::Frame::none().inner_margin(theme::space::MD).show(ui, |ui| {
-                node_content(ui, node, idx, recipe, sel, nyquist, transform, bufs, res);
-            });
-            drag
-        }).inner
-    }).inner
-}
-
-/// The node's title strip: an enable checkbox (toggle stages) as an independent
-/// click target, then a full-width **drag handle** (senses drag → node move) that
-/// deliberately does *not* overlap the checkbox, plus the filters Add menu.
-/// Returns the handle's drag response.
-fn node_titlebar(ui: &mut egui::Ui, node: Node, recipe: &Recipe, dim: bool, res: &mut RecipeResult) -> egui::Response {
-    egui::Frame::none()
-        .fill(if dim { theme::bg() } else { theme::accent_weak() })
-        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
-        .rounding(egui::Rounding { nw: theme::RADIUS, ne: theme::RADIUS, sw: 0.0, se: 0.0 })
-        .show(ui, |ui| {
-            ui.set_width(NODE_W - 2.0 * theme::space::MD);
-            ui.horizontal(|ui| {
-                // Enable toggle for the on/off stages — its own click target, kept
-                // to the left of the drag handle so both stay independently usable.
-                match node {
-                    Node::Asr => {
-                        let mut on = recipe.asr.enabled;
-                        if ui.checkbox(&mut on, "").changed() { res.set_asr = Some(AsrSpec { enabled: on, ..recipe.asr }); }
-                    }
-                    Node::BadChan => {
-                        let mut on = recipe.bad_channels.enabled;
-                        if ui.checkbox(&mut on, "").changed() { res.set_badchan = Some(on); }
-                    }
-                    Node::Resample => {
-                        let mut on = recipe.preprocess.resample_hz.is_some();
-                        if ui.checkbox(&mut on, "").changed() {
-                            res.set_resample = Some(on.then_some(recipe.preprocess.resample_hz.unwrap_or(128.0)));
-                        }
-                    }
-                    _ => {}
-                }
-                // Drag handle: fills the remaining width (reserving room for the
-                // filters Add button) and paints the title left-aligned.
-                let reserve = if node == Node::Filters { 64.0 } else { 0.0 };
-                let avail = (ui.available_width() - reserve).max(24.0);
-                let (r, drag) = ui.allocate_exact_size(vec2(avail, theme::CONTROL_H), Sense::drag());
-                let tcol = if dim { theme::text_muted() } else { theme::accent_active() };
-                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, node_title(node),
-                    egui::TextStyle::Body.resolve(ui.style()), tcol);
-                if drag.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
-                if drag.dragged()  { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
-                if node == Node::Filters {
-                    ui.menu_button(format!("{}  Add", icon::PLUS), |ui| {
-                        for (label, kind) in add_menu() {
-                            if ui.button(label).clicked() { res.filter_add = Some(kind); ui.close_menu(); }
-                        }
-                    });
-                }
-                drag
-            }).inner
-        }).inner
-}
-
-/// The stage's field editors, sized strictly within `NODE_W - 2 * MD`.
-#[allow(clippy::too_many_arguments)]
-fn node_content(
-    ui:        &mut egui::Ui,
-    node:      Node,
-    idx:       usize,
-    recipe:    &Recipe,
-    sel:       Option<usize>,
-    nyquist:   f64,
-    transform: TSTransform,
-    bufs:      &mut RecipeBuffers<'_>,
-    res:       &mut RecipeResult,
+fn pipeline_flow(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    issues:   &[ValidationIssue],
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
 ) {
-    let inner_w = NODE_W - 2.0 * theme::space::MD;
-    ui.set_min_width(inner_w);
-    ui.set_max_width(inner_w);
-    match node {
-        Node::Raw    => { ui.muted_label("Input recording"); }
-        Node::Output => { ui.muted_label("Cleaned signal"); }
-
-        Node::Asr => {
-            if recipe.asr.enabled {
-                ui.horizontal(|ui| {
-                    ui.muted_label("Metric");
-                    let cur = if recipe.asr.metric == crate::asr::AsrMetric::Euclidean { 0 } else { 1 };
-                    if let Some(i) = theme::segmented(ui, &["Eucl", "rASR"], cur) {
-                        let m = if i == 0 { crate::asr::AsrMetric::Euclidean } else { crate::asr::AsrMetric::Riemannian };
-                        res.set_asr = Some(AsrSpec { metric: m, ..recipe.asr });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.muted_label("Cutoff (SD)");
-                    let r = ui.add(egui::DragValue::new(bufs.asr_cutoff).speed(0.1).range(1.0..=100.0));
-                    if r.drag_stopped() || r.lost_focus() { commit_asr(recipe, bufs, res); }
-                });
-                ui.horizontal(|ui| {
-                    ui.muted_label("Calib (s)");
-                    let r = ui.add(egui::DragValue::new(bufs.asr_calib_len).speed(0.5).range(5.0..=600.0).suffix(" s"));
-                    if r.drag_stopped() || r.lost_focus() { commit_asr(recipe, bufs, res); }
-                });
-            } else {
-                ui.faint_label("off — enable to configure");
-            }
-        }
-
-        Node::BadChan => {
-            if recipe.bad_channels.enabled {
-                ui.muted_label("Auto-detect + interpolate,");
-                ui.muted_label("re-fit per file.");
-            } else {
-                ui.faint_label("off");
-            }
-        }
-
-        Node::Montage => {
-            let cur = &recipe.montage;
-            let label = match cur {
-                None                                  => "Off".to_string(),
-                Some(MontageSpec::Average)            => "Common average (CAR)".to_string(),
-                Some(MontageSpec::Csd { .. })         => "Surface Laplacian (CSD)".to_string(),
-                Some(MontageSpec::Reference { refs }) => format!("Reference · {} ch", refs.len()),
-                Some(MontageSpec::Bipolar { pairs })  => format!("Bipolar · {} pairs", pairs.len()),
-            };
-            egui::ComboBox::from_id_salt(("recipe_montage", idx))
-                .width(inner_w)
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_none(), "Off").clicked() {
-                        res.set_montage = Some(None);
-                    }
-                    if ui.selectable_label(matches!(cur, Some(MontageSpec::Average)), "Common average (CAR)").clicked() {
-                        res.set_montage = Some(Some(MontageSpec::Average));
-                    }
-                    if ui.selectable_label(matches!(cur, Some(MontageSpec::Csd { .. })), "Surface Laplacian (CSD)").clicked() {
-                        res.set_montage = Some(Some(MontageSpec::csd_default()));
-                    }
-                });
-            if matches!(cur, Some(MontageSpec::Reference { .. }) | Some(MontageSpec::Bipolar { .. })) {
-                ui.faint_label("extracted — replays as-is");
-            }
-        }
-
-        Node::Filters => {
-            let edit = FilterEdit {
-                cutoff: &mut *bufs.cutoff, low: &mut *bufs.low, high: &mut *bufs.high,
-                freq:   &mut *bufs.freq,   q:   &mut *bufs.q,    order: &mut *bufs.order,
-            };
-            filters_body(ui, recipe, sel, nyquist, inner_w, transform, edit, res);
-        }
-
-        Node::Resample => {
-            if recipe.preprocess.resample_hz.is_some() {
-                ui.horizontal(|ui| {
-                    ui.muted_label("Rate");
-                    let r = ui.add(egui::DragValue::new(bufs.resample_rate).speed(1.0).range(16.0..=4096.0).suffix(" Hz"));
-                    if r.drag_stopped() || r.lost_focus() { res.set_resample = Some(Some(*bufs.resample_rate as f32)); }
-                });
-            } else {
-                ui.faint_label("off");
-            }
-        }
-
-        Node::Normalize => {
-            use crate::io::Normalize;
-            let cur = recipe.preprocess.normalize;
-            let label = |m: Normalize| match m {
-                Normalize::Off    => "Off",
-                Normalize::Robust => "Robust (median / IQR)",
-                Normalize::ZScore => "Z-score",
-            };
-            egui::ComboBox::from_id_salt(("recipe_normalize", idx))
-                .width(inner_w)
-                .selected_text(label(cur))
-                .show_ui(ui, |ui| {
-                    for m in [Normalize::Off, Normalize::Robust, Normalize::ZScore] {
-                        if ui.selectable_label(cur == m, label(m)).clicked() {
-                            res.set_normalize = Some(m);
-                        }
-                    }
-                });
-            match cur {
-                Normalize::Off    => { ui.faint_label("off"); }
-                Normalize::Robust => { ui.muted_label("Median / IQR scaling"); }
-                Normalize::ZScore => { ui.muted_label("Zero mean, unit variance"); }
-            }
-        }
-    }
-}
-
-/// Commit the ASR buffers as an enabled `AsrSpec` (keeps the recipe's calib start).
-fn commit_asr(recipe: &Recipe, bufs: &RecipeBuffers<'_>, res: &mut RecipeResult) {
-    res.set_asr = Some(AsrSpec {
-        enabled: true,
-        cutoff:  *bufs.asr_cutoff,
-        calib_len_s:   *bufs.asr_calib_len,
-        calib_start_s: recipe.asr.calib_start_s,
-        metric:        recipe.asr.metric,
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("PIPELINE EXECUTION ORDER").small().strong().color(theme::text_muted()));
     });
-}
-
-// ── Filter sub-list (drag-reorderable) ─────────────────────────────────────────
-
-/// Filter-editor buffers grouped so the filters node takes one argument.
-struct FilterEdit<'a> {
-    cutoff: &'a mut f64,
-    low:    &'a mut f64,
-    high:   &'a mut f64,
-    freq:   &'a mut f64,
-    q:      &'a mut f64,
-    order:  &'a mut u32,
-}
-
-/// The reorderable filter rows + the selected-filter parameter editor.  `transform`
-/// maps the (global) drag pointer into this node's canvas-local space so the
-/// above/below insertion split is correct at any zoom.
-#[allow(clippy::too_many_arguments)]
-fn filters_body(
-    ui:        &mut egui::Ui,
-    recipe:    &Recipe,
-    selected:  Option<usize>,
-    nyquist:   f64,
-    inner_w:   f32,
-    transform: TSTransform,
-    edit:      FilterEdit<'_>,
-    res:       &mut RecipeResult,
-) {
-    // Compact ZapLine-plus toggle inside the Filters stage.
-    let mut on = recipe.zapline.enabled;
-    if ui.checkbox(&mut on, "ZapLine-plus")
-        .on_hover_text("Spatial-spectral DSS mains removal (de Cheveigné 2020; Klug & Kloosterman 2022)")
-        .changed()
-    {
-        let mut next = recipe.zapline;
-        next.enabled = on;
-        res.set_zapline = Some(next);
-    }
-    if recipe.zapline.enabled {
-        ui.horizontal(|ui| {
-            ui.muted_label("Line");
-            let cur = if (recipe.zapline.line_hz - 60.0).abs() < 0.5 { 1 } else { 0 };
-            if let Some(i) = theme::segmented(ui, &["50 Hz", "60 Hz"], cur) {
-                let mut next = recipe.zapline;
-                next.line_hz = if i == 0 { 50.0 } else { 60.0 };
-                res.set_zapline = Some(next);
-            }
-        });
-    }
     ui.add_space(theme::space::XS);
 
-    if recipe.filters.is_empty() {
-        ui.faint_label("No filters — click + Add above.");
+    // Reserve a left rail (`RAIL_W`) where we paint the continuous active signal wire
+    // + bypass rails after recording every card's vertical center.
+    const RAIL_W: f32 = 22.0;
+    let rail_x = ui.cursor().left() + 9.0;
+    let mut anchors: Vec<(StageId, f32, bool)> = Vec::with_capacity(StageId::ALL.len());
+
+    for &stage in &StageId::ALL {
+        let on = recipe.stage_enabled(stage);
+        let selected = !*bufs.show_methods && *bufs.selected_stage == stage;
+        let stage_warn = issues.iter()
+            .filter(|i| i.stage == stage && matches!(i.severity, ValidationSeverity::Warn | ValidationSeverity::Error))
+            .max_by_key(|i| if i.severity == ValidationSeverity::Error { 2 } else { 1 });
+
+        let card_rect = ui.horizontal(|ui| {
+            ui.add_space(RAIL_W);
+            let card_w = (ui.available_width() - 2.0).max(160.0);
+            let fill = if selected {
+                theme::accent_weak()
+            } else if on {
+                theme::panel()
+            } else {
+                theme::bg()
+            };
+            let stroke_col = if selected {
+                theme::accent()
+            } else if on {
+                theme::border_strong()
+            } else {
+                theme::border()
+            };
+            let fr = egui::Frame::none()
+                .fill(fill)
+                .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_col))
+                .rounding(theme::RADIUS)
+                .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
+                .show(ui, |ui| {
+                    let inner_w = (card_w - 2.0 * theme::space::MD).max(120.0);
+                    ui.vertical(|ui| {
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::SM;
+                            // Independent quick enable checkbox for toggleable stages.
+                            match stage {
+                                StageId::BadChannels => {
+                                    let mut v = recipe.bad_channels.enabled;
+                                    if ui.checkbox(&mut v, "").changed() {
+                                        res.set_badchan = Some(BadChannelStep { enabled: v, ..recipe.bad_channels });
+                                    }
+                                }
+                                StageId::ZapLine => {
+                                    let mut v = recipe.zapline.enabled;
+                                    if ui.checkbox(&mut v, "").changed() {
+                                        res.set_zapline = Some(ZapLineStep { enabled: v, ..recipe.zapline });
+                                    }
+                                }
+                                StageId::Asr => {
+                                    let mut v = recipe.asr.enabled;
+                                    if ui.checkbox(&mut v, "").changed() {
+                                        res.set_asr = Some(AsrSpec { enabled: v, ..recipe.asr });
+                                    }
+                                }
+                                StageId::Ica => {
+                                    let mut v = recipe.ica.enabled;
+                                    if ui.checkbox(&mut v, "").changed() {
+                                        res.set_ica = Some(IcaRecipeStep { enabled: v, ..recipe.ica });
+                                    }
+                                }
+                                StageId::Resample => {
+                                    let mut v = recipe.preprocess.resample_hz.is_some();
+                                    if ui.checkbox(&mut v, "").changed() {
+                                        let rate = (*bufs.resample_rate).clamp(16.0, 4096.0) as f32;
+                                        res.set_resample = Some(v.then_some(rate));
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            // Title + step number.
+                            let title = match stage.step_num() {
+                                Some(n) => format!("{n} · {}", stage.label()),
+                                None    => stage.label().to_string(),
+                            };
+                            let tcol = if selected {
+                                theme::accent_active()
+                            } else if on {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            };
+                            ui.label(egui::RichText::new(title).strong().color(tcol));
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(iss) = stage_warn {
+                                    let wc = if iss.severity == ValidationSeverity::Error { theme::error() } else { theme::warn() };
+                                    ui.label(egui::RichText::new(icon::WARNING).small().color(wc))
+                                        .on_hover_text(&iss.message);
+                                }
+                            });
+                        });
+                        let summary = stage_summary(stage, recipe, ctx_info);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(summary)
+                                    .small()
+                                    .color(if on { theme::text_muted() } else { theme::text_faint() }),
+                            ).truncate(),
+                        );
+                    });
+                });
+            let resp = ui.interact(
+                fr.response.rect,
+                ui.id().with(("recipe_stage_card", stage)),
+                Sense::click(),
+            ).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                *bufs.selected_stage = stage;
+                *bufs.show_methods = false;
+            }
+            fr.response.rect
+        }).inner;
+
+        anchors.push((stage, card_rect.center().y, on));
+        ui.add_space(6.0);
+
+        // Linked spline-interpolation indicator right after ASR so the exact 2-phase
+        // execution (detect first → exclude from ZapLine/ASR → interpolate before Montage)
+        // is completely transparent.
+        if stage == StageId::Asr && recipe.bad_channels.enabled {
+            ui.horizontal(|ui| {
+                ui.add_space(RAIL_W + 4.0);
+                let link = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}  Spline-interpolate flagged bad channels (from step 1)", icon::ARROW_ELBOW_DOWN_RIGHT))
+                            .small()
+                            .color(theme::accent()),
+                    ).sense(Sense::click()),
+                ).on_hover_cursor(egui::CursorIcon::PointingHand)
+                 .on_hover_text("Flagged bad channels are excluded from ZapLine & ASR above, then reconstructed here before Montage.");
+                if link.clicked() {
+                    *bufs.selected_stage = StageId::BadChannels;
+                    *bufs.show_methods = false;
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+
+    // Paint the continuous active signal-flow spine along `rail_x`:
+    // - Always solid `theme::accent()` connecting consecutive active stages so signal
+    //   never appears broken.
+    // - Disabled stages get a hollow muted bypass node on the rail.
+    let p = ui.painter();
+    if anchors.len() >= 2 {
+        let top_y = anchors.first().unwrap().1;
+        let bot_y = anchors.last().unwrap().1;
+        p.line_segment(
+            [pos2(rail_x, top_y), pos2(rail_x, bot_y)],
+            Stroke::new(2.0, theme::accent()),
+        );
+        for &(stage, cy, on) in &anchors {
+            let selected = !*bufs.show_methods && *bufs.selected_stage == stage;
+            let c = pos2(rail_x, cy);
+            if on {
+                let r = if selected { 5.5 } else { 4.2 };
+                p.circle_filled(c, r, theme::accent());
+                if selected {
+                    p.circle_stroke(c, r + 2.0, Stroke::new(1.5, theme::accent_weak()));
+                }
+            } else {
+                p.circle_filled(c, 3.8, theme::surface());
+                p.circle_stroke(c, 3.8, Stroke::new(1.5, theme::border_strong()));
+            }
+        }
+    }
+}
+
+fn stage_summary(stage: StageId, r: &Recipe, ctx: &RecipeContext<'_>) -> String {
+    match stage {
+        StageId::Input => {
+            if let Some(fs) = ctx.sfreq {
+                let ch = ctx.channel_names.len();
+                let line = ctx.file_line_hz.map(|f| format!(" · {f:.0} Hz mains")).unwrap_or_default();
+                format!("{fs:.0} Hz · {ch} ch{line}")
+            } else {
+                "Portable template (no file bound)".to_string()
+            }
+        }
+        StageId::BadChannels => {
+            if r.bad_channels.enabled {
+                format!("{} · cap {:.0}%", r.bad_channels.source.label(), r.bad_channels.max_bad_frac * 100.0)
+            } else {
+                "Bypassed".to_string()
+            }
+        }
+        StageId::ZapLine => {
+            if r.zapline.enabled {
+                let hz = match r.zapline.line_mode {
+                    LineFreqMode::AutoFromBids { fallback_hz } => format!("Auto ({fallback_hz:.0} Hz)"),
+                    LineFreqMode::Fixed(f) => format!("{f:.0} Hz"),
+                };
+                let mode = if r.zapline.adaptive { "adaptive" } else { "single" };
+                let comp = r.zapline.n_remove.map_or("auto k".into(), |k| format!("k={k}"));
+                format!("{hz} · {mode} · {comp}")
+            } else {
+                "Bypassed".to_string()
+            }
+        }
+        StageId::Asr => {
+            if r.asr.enabled {
+                let m = match r.asr.metric {
+                    crate::asr::AsrMetric::Euclidean  => "Eucl",
+                    crate::asr::AsrMetric::Riemannian => "rASR",
+                };
+                let cal = match r.asr.calib_start_s {
+                    None    => "Auto".to_string(),
+                    Some(s) => format!("Manual {s:.0}s+{:.0}s", r.asr.calib_len_s),
+                };
+                format!("{m} · {:.1} σ · {cal}", r.asr.cutoff)
+            } else {
+                "Bypassed".to_string()
+            }
+        }
+        StageId::Montage => {
+            r.montage.as_ref().map_or_else(|| "Bypassed (raw)".to_string(), RecipeMontage::short_label)
+        }
+        StageId::Ica => {
+            if r.ica.enabled {
+                format!("{} · reject {}", r.ica.method.label(), r.ica.reject.summary())
+            } else {
+                "Bypassed".to_string()
+            }
+        }
+        StageId::Filters => {
+            let active: Vec<String> = r.filters.iter().filter(|f| f.enabled).map(|f| describe(&f.kind)).collect();
+            if active.is_empty() {
+                "Bypassed".to_string()
+            } else {
+                let sc = match r.filter_scope {
+                    FilterScope::Eeg => "EEG",
+                    FilterScope::Exg => "ExG",
+                    FilterScope::All => "All",
+                };
+                format!("{sc} · {}", active.join(" · "))
+            }
+        }
+        StageId::Resample => {
+            match r.preprocess.resample_hz {
+                Some(hz) => format!("{hz:.0} Hz · polyphase FIR"),
+                None     => "Bypassed".to_string(),
+            }
+        }
+        StageId::Normalize => {
+            match r.preprocess.normalize {
+                crate::io::Normalize::Off    => "Bypassed (keep µV)".to_string(),
+                crate::io::Normalize::Robust => "Robust (median / IQR)".to_string(),
+                crate::io::Normalize::ZScore => "Z-score (mean / SD)".to_string(),
+            }
+        }
+        StageId::Output => {
+            let sc = if r.output.write_bids_sidecars { " · BIDS sidecars" } else { "" };
+            format!("{} · {}{sc}", r.output.channel_policy.label(), r.output.format.label())
+        }
+    }
+}
+
+// ── Right Column: Spacious Stage Inspector + Methods Drawer + Preflight ──────
+
+#[allow(clippy::too_many_arguments)]
+fn stage_inspector(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    issues:   &[ValidationIssue],
+    sel:      Option<usize>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    if *bufs.show_methods {
+        methods_drawer(ui, recipe, bufs);
         return;
     }
 
-    // Rows: drag-handle carries reorder payload; checkbox = toggle, click = select.
-    egui::Frame::none()
-        .fill(theme::bg())
-        .stroke(Stroke::new(1.0, theme::border()))
-        .rounding(theme::RADIUS_SM)
-        .inner_margin(theme::space::SM)
-        .show(ui, |ui| {
-            let list_w = (inner_w - 2.0 * theme::space::SM).max(120.0);
-            ui.set_min_width(list_w);
-            ui.set_max_width(list_w);
+    let stage = *bufs.selected_stage;
+    ui.horizontal(|ui| {
+        let heading = match stage.step_num() {
+            Some(n) => format!("Stage {n} · {}", stage.label()),
+            None    => stage.label().to_string(),
+        };
+        ui.label(egui::RichText::new(heading).size(theme::text::HEADING).strong().color(theme::text_primary()));
+    });
+    ui.add_space(theme::space::XS);
+    ui.separator();
+    ui.add_space(theme::space::SM);
+
+    match stage {
+        StageId::Input       => inspect_input(ui, recipe, ctx_info, bufs, res),
+        StageId::BadChannels => inspect_badchan(ui, recipe, res),
+        StageId::ZapLine     => inspect_zapline(ui, recipe, ctx_info, bufs, res),
+        StageId::Asr         => inspect_asr(ui, recipe, ctx_info, bufs, res),
+        StageId::Montage     => inspect_montage(ui, recipe, ctx_info, bufs, res),
+        StageId::Ica         => inspect_ica(ui, recipe, bufs, res),
+        StageId::Filters     => inspect_filters(ui, recipe, ctx_info, sel, bufs, res),
+        StageId::Resample    => inspect_resample(ui, recipe, ctx_info, bufs, res),
+        StageId::Normalize   => inspect_normalize(ui, recipe, res),
+        StageId::Output      => inspect_output(ui, recipe, res),
+    }
+
+    ui.add_space(theme::space::MD);
+    preflight_card(ui, issues, bufs);
+}
+
+fn methods_drawer(ui: &mut egui::Ui, recipe: &Recipe, bufs: &mut RecipeBuffers<'_>) {
+    ui.horizontal(|ui| {
+        if let Some(i) = theme::segmented(ui, &["Methods paragraph", "Recipe JSON"], *bufs.methods_tab) {
+            *bufs.methods_tab = i;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(icon::X).on_hover_text("Back to stage inspector").clicked() {
+                *bufs.show_methods = false;
+            }
+            let text = if *bufs.methods_tab == 0 {
+                recipe.methods_text()
+            } else {
+                serde_json::to_string_pretty(recipe).unwrap_or_default()
+            };
+            if ui.button(format!("{}  Copy", icon::COPY))
+                .on_hover_text("Copy to clipboard")
+                .clicked()
+            {
+                ui.ctx().copy_text(text);
+            }
+        });
+    });
+    ui.add_space(theme::space::SM);
+    let mut text = if *bufs.methods_tab == 0 {
+        recipe.methods_text()
+    } else {
+        serde_json::to_string_pretty(recipe).unwrap_or_default()
+    };
+    let mut te = egui::TextEdit::multiline(&mut text)
+        .desired_width(f32::INFINITY)
+        .desired_rows(14);
+    if *bufs.methods_tab == 1 {
+        te = te.code_editor();
+    }
+    ui.add_enabled(true, te);
+    ui.add_space(theme::space::XS);
+    ui.faint_label("Automatically generated from the current recipe parameters (also written to methods.txt & recipe.json on BIDS batch runs).");
+}
+
+fn inspect_input(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    theme::card(ui, |ui| {
+        ui.muted_label("Recipe metadata");
+        ui.add_space(theme::space::XS);
+        ui.horizontal(|ui| {
+            ui.add_sized([78.0, theme::CONTROL_H], egui::Label::new(egui::RichText::new("Description").small().color(theme::text_muted())));
+            if ui.add(egui::TextEdit::singleline(bufs.description).desired_width(f32::INFINITY).hint_text("Short summary of pipeline purpose")).changed()
+                && *bufs.description != recipe.description
+            {
+                res.set_description = Some(bufs.description.clone());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized([78.0, theme::CONTROL_H], egui::Label::new(egui::RichText::new("Author").small().color(theme::text_muted())));
+            if ui.add(egui::TextEdit::singleline(bufs.author).desired_width(f32::INFINITY).hint_text("Lab / researcher name")).changed()
+                && *bufs.author != recipe.author
+            {
+                res.set_author = Some(bufs.author.clone());
+            }
+        });
+        ui.add_space(theme::space::XS);
+        ui.muted_label("Notes");
+        if ui.add(egui::TextEdit::multiline(bufs.notes).desired_width(f32::INFINITY).desired_rows(3).hint_text("Protocol notes, dataset assumptions, references…")).changed()
+            && *bufs.notes != recipe.notes
+        {
+            res.set_notes = Some(bufs.notes.clone());
+        }
+    });
+    ui.add_space(theme::space::SM);
+    theme::card(ui, |ui| {
+        ui.muted_label("Target recording context");
+        ui.add_space(theme::space::XS);
+        if let Some(fs) = ctx_info.sfreq {
+            let dur = ctx_info.duration_s.map(|d| format!(" · {d:.1} s")).unwrap_or_default();
+            let eeg = ctx_info.eeg_count.map(|e| format!(" · {e} scalp EEG")).unwrap_or_default();
+            let line = ctx_info.file_line_hz.map(|f| format!(" · {f:.0} Hz mains")).unwrap_or_default();
+            ui.label(format!("{fs:.0} Hz · {} ch{eeg}{dur}{line}", ctx_info.channel_names.len()));
+        } else {
+            ui.faint_label("No recording bound. Recipes remain fully editable and can be saved or run directly on a BIDS dataset.");
+        }
+    });
+}
+
+fn inspect_badchan(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
+    let mut step = recipe.bad_channels;
+    let mut changed = false;
+    if ui.checkbox(&mut step.enabled, "Enable bad-channel detection & spline interpolation").changed() {
+        changed = true;
+    }
+    ui.add_space(theme::space::XS);
+    ui.faint_label("Two-phase execution: bad channels are flagged first, excluded from ZapLine-plus & ASR covariance estimation, then reconstructed via Perrin spherical-spline interpolation before Montage.");
+    ui.add_space(theme::space::SM);
+
+    ui.add_enabled_ui(step.enabled, |ui| {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Source");
+                let cur = match step.source {
+                    BadChannelSource::AutoAndBids => 0,
+                    BadChannelSource::AutoOnly    => 1,
+                    BadChannelSource::BidsOnly    => 2,
+                };
+                if let Some(i) = theme::segmented(ui, &["Auto + BIDS", "Auto (PREP)", "BIDS only"], cur) {
+                    step.source = match i {
+                        1 => BadChannelSource::AutoOnly,
+                        2 => BadChannelSource::BidsOnly,
+                        _ => BadChannelSource::AutoAndBids,
+                    };
+                    changed = true;
+                }
+            });
+            if step.source != BadChannelSource::BidsOnly {
+                ui.add_space(theme::space::SM);
+                ui.muted_label("PREP criteria (Bigdely-Shamlo et al. 2015)");
+                ui.horizontal_wrapped(|ui| {
+                    changed |= ui.checkbox(&mut step.criteria.flat, "Flat").changed();
+                    changed |= ui.checkbox(&mut step.criteria.noisy, "Noisy (z-dev)").changed();
+                    changed |= ui.checkbox(&mut step.criteria.hf_noise, "HF noise").changed();
+                    changed |= ui.checkbox(&mut step.criteria.line_noise, "Line noise").changed();
+                    changed |= ui.checkbox(&mut step.criteria.uncorrelated, "Uncorrelated").changed();
+                });
+                ui.add_space(theme::space::SM);
+                let mut cap_pct = step.max_bad_frac * 100.0;
+                if theme::tick_slider(ui, "Safety cap", &mut cap_pct, 5.0..=60.0, 1.0, "%") {
+                    step.max_bad_frac = (cap_pct / 100.0).clamp(0.05, 1.0);
+                    changed = true;
+                }
+                ui.faint_label("Skips auto-interpolation (with warning) if more than this share of EEG channels trips.");
+            }
+        });
+    });
+
+    ui.add_space(theme::space::SM);
+    if ui.checkbox(&mut step.clear_when_disabled, "Clear existing bad-channel flags when stage is off")
+        .on_hover_text("When this stage is bypassed, also clear any previous bad-channel interpolation on Apply")
+        .changed()
+    {
+        changed = true;
+    }
+
+    if changed {
+        res.set_badchan = Some(step);
+    }
+}
+
+fn inspect_zapline(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    let mut step = recipe.zapline;
+    let mut changed = false;
+    if ui.checkbox(&mut step.enabled, "Enable ZapLine-plus spatial-spectral mains removal").changed() {
+        changed = true;
+    }
+    ui.faint_label("Removes mains fundamental + harmonics via DSS on good scalp-EEG channels before ASR without carving a spectral notch hole (de Cheveigné 2020; Klug & Kloosterman 2022).");
+    ui.add_space(theme::space::SM);
+
+    ui.add_enabled_ui(step.enabled, |ui| {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Mains");
+                let cur = match step.line_mode {
+                    LineFreqMode::AutoFromBids { .. } => 0,
+                    LineFreqMode::Fixed(f) if (f - 60.0).abs() < 1.0 => 2,
+                    LineFreqMode::Fixed(_) => 1,
+                };
+                if let Some(i) = theme::segmented(ui, &["Auto (_eeg.json)", "50 Hz", "60 Hz"], cur) {
+                    step.line_mode = match i {
+                        1 => LineFreqMode::Fixed(50.0),
+                        2 => LineFreqMode::Fixed(60.0),
+                        _ => LineFreqMode::AutoFromBids { fallback_hz: ctx_info.mains_hz },
+                    };
+                    changed = true;
+                }
+            });
+            if let LineFreqMode::AutoFromBids { mut fallback_hz } = step.line_mode {
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    ui.faint_label("Fallback if absent:");
+                    let cur = if (fallback_hz - 60.0).abs() < 1.0 { 1 } else { 0 };
+                    if let Some(i) = theme::segmented(ui, &["50 Hz", "60 Hz"], cur) {
+                        fallback_hz = if i == 0 { 50.0 } else { 60.0 };
+                        step.line_mode = LineFreqMode::AutoFromBids { fallback_hz };
+                        changed = true;
+                    }
+                });
+            }
+
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("Mode");
+                let cur = if step.adaptive { 0 } else { 1 };
+                if let Some(i) = theme::segmented(ui, &["Adaptive (30 s chunks)", "Single chunk"], cur) {
+                    step.adaptive = i == 0;
+                    changed = true;
+                }
+            });
+
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("DSS components");
+                let cur = if step.n_remove.is_none() { 0 } else { 1 };
+                if let Some(i) = theme::segmented(ui, &["Auto", "Fixed"], cur) {
+                    step.n_remove = if i == 0 { None } else { Some((*bufs.zap_k_buf).clamp(1, 10)) };
+                    changed = true;
+                }
+                if step.n_remove.is_some() {
+                    let r = ui.add(egui::DragValue::new(bufs.zap_k_buf).range(1..=10).speed(0.1));
+                    if r.changed() {
+                        step.n_remove = Some((*bufs.zap_k_buf).clamp(1, 10));
+                        changed = true;
+                    }
+                }
+            });
+        });
+    });
+
+    // Overlap warning + one-click fix if an IIR Notch sits at the same mains frequency.
+    if step.enabled {
+        let z_hz = step.line_mode.resolve(ctx_info.file_line_hz, ctx_info.mains_hz);
+        let overlap = recipe.filters.iter().any(|f| {
+            f.enabled && matches!(f.kind, FilterKind::Notch { freq_hz, .. } if (freq_hz - z_hz).abs() <= 2.0)
+        });
+        if overlap {
+            ui.add_space(theme::space::SM);
+            theme::card(ui, |ui| {
+                ui.colored_label(theme::warn(), format!(
+                    "{}  An enabled IIR Notch overlaps ZapLine-plus ({z_hz:.0} Hz).",
+                    icon::WARNING,
+                ));
+                if ui.button("Disable overlapping notches").clicked() {
+                    res.disable_overlap_notches = Some(z_hz);
+                }
+            });
+        }
+    }
+
+    if changed {
+        res.set_zapline = Some(step);
+    }
+}
+
+fn inspect_asr(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    let mut spec = recipe.asr;
+    let mut changed = false;
+    if ui.checkbox(&mut spec.enabled, "Enable ASR continuous artifact cleaning").changed() {
+        changed = true;
+    }
+    ui.add_space(theme::space::SM);
+
+    ui.add_enabled_ui(spec.enabled, |ui| {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Metric");
+                let cur = if spec.metric == crate::asr::AsrMetric::Euclidean { 0 } else { 1 };
+                if let Some(i) = theme::segmented(ui, &["Euclidean (ASR)", "Riemannian (rASR)"], cur) {
+                    spec.metric = if i == 0 {
+                        crate::asr::AsrMetric::Euclidean
+                    } else {
+                        crate::asr::AsrMetric::Riemannian
+                    };
+                    changed = true;
+                }
+            });
+            ui.add_space(theme::space::SM);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::XS;
+                for (val, lbl, tip) in [
+                    (5.0,  "5 σ",  "Aggressive burst removal; may attenuate cortical rhythms"),
+                    (10.0, "10 σ", "Moderate burst rejection"),
+                    (20.0, "20 σ", "Standard EEGLAB / Chang et al. (2020) default"),
+                    (30.0, "30 σ", "Conservative — large non-stationary artifacts only"),
+                ] {
+                    if theme::chip_toggle(ui, lbl, (*bufs.asr_cutoff - val).abs() < 0.25, None)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        *bufs.asr_cutoff = val;
+                        spec.cutoff = val;
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(theme::space::XS);
+            if theme::tick_slider(ui, "Cutoff σ", bufs.asr_cutoff, 3.0..=50.0, 0.2, " σ") {
+                spec.cutoff = bufs.asr_cutoff.clamp(3.0, 50.0);
+                changed = true;
+            }
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("Calibration");
+                let is_auto = spec.calib_start_s.is_none();
+                if let Some(i) = theme::segmented(ui, &["Auto (clean_windows)", "Manual"], if is_auto { 0 } else { 1 }) {
+                    spec.calib_start_s = if i == 0 { None } else { Some(bufs.asr_calib_start.max(0.0)) };
+                    changed = true;
+                }
+            });
+            if spec.calib_start_s.is_none() {
+                ui.add_space(theme::space::XS);
+                ui.faint_label("Automatically selects clean 1 s windows per recording (up to 300 s surveyed). Ideal for portable recipes & BIDS batch runs.");
+            } else {
+                ui.add_space(theme::space::XS);
+                let max_dur = ctx_info.duration_s.unwrap_or(600.0).max(10.0);
+                if theme::tick_slider(ui, "Start", bufs.asr_calib_start, 0.0..=(max_dur - 1.0).max(1.0), 1.0, " s") {
+                    spec.calib_start_s = Some(bufs.asr_calib_start.max(0.0));
+                    changed = true;
+                }
+                if theme::tick_slider(ui, "Length", bufs.asr_calib_len, 5.0..=300.0, 1.0, " s") {
+                    spec.calib_len_s = bufs.asr_calib_len.clamp(5.0, 300.0);
+                    changed = true;
+                }
+                ui.colored_label(
+                    theme::warn(),
+                    format!("{}  Fixed manual start times may not align across recordings of varying length.", icon::WARNING),
+                );
+            }
+        });
+    });
+
+    if changed {
+        res.set_asr = Some(spec);
+    }
+}
+
+fn inspect_montage(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    let cur_mode = match &recipe.montage {
+        None                                    => 0,
+        Some(RecipeMontage::Average)            => 1,
+        Some(RecipeMontage::Reference { .. })   => 2,
+        Some(RecipeMontage::BipolarPreset { .. } | RecipeMontage::Bipolar { .. }) => 3,
+        Some(RecipeMontage::Csd { .. })         => 4,
+        Some(RecipeMontage::LegacyIndices { .. }) => 5,
+    };
+
+    if let Some(i) = theme::segmented(ui, &["Off", "CAR", "Ref", "Bipolar", "CSD"], cur_mode.min(4)) {
+        if i != cur_mode {
+            res.set_montage = Some(match i {
+                0 => None,
+                1 => Some(RecipeMontage::Average),
+                2 => Some(RecipeMontage::Reference { channels: vec!["M1".into(), "M2".into()] }),
+                3 => Some(RecipeMontage::BipolarPreset { preset: BipolarPreset::DoubleBanana }),
+                _ => Some(RecipeMontage::csd_default()),
+            });
+            return;
+        }
+    }
+    ui.add_space(theme::space::SM);
+
+    match &recipe.montage {
+        None => {
+            ui.faint_label("No re-referencing — raw recorded reference is preserved.");
+        }
+        Some(RecipeMontage::Average) => {
+            theme::card(ui, |ui| {
+                ui.muted_label("Common Average Reference (CAR)");
+                ui.faint_label("Averages across good/interpolated scalp-EEG channels only; non-EEG & un-interpolatable bad channels pass through untouched.");
+            });
+        }
+        Some(RecipeMontage::Reference { channels }) => {
+            theme::card(ui, |ui| {
+                ui.muted_label("Named reference electrodes (portable across channel orders)");
+                ui.add_space(theme::space::XS);
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, preset) in [
+                        ("M1 + M2", vec!["M1".to_string(), "M2".to_string()]),
+                        ("A1 + A2", vec!["A1".to_string(), "A2".to_string()]),
+                        ("Cz",      vec!["Cz".to_string()]),
+                    ] {
+                        if theme::chip_toggle(ui, lbl, *channels == preset, None).clicked() {
+                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: preset }));
+                        }
+                    }
+                });
+                ui.add_space(theme::space::SM);
+                if channels.is_empty() {
+                    ui.faint_label("No reference electrodes selected.");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, name) in channels.iter().enumerate() {
+                            if ui.button(format!("{name}  {}", icon::X)).clicked() {
+                                let mut next = channels.clone();
+                                next.remove(idx);
+                                res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                            }
+                        }
+                    });
+                }
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(bufs.ref_input)
+                            .desired_width(120.0)
+                            .hint_text("Electrode name…"),
+                    );
+                    let add_now = ui.button(format!("{}  Add", icon::PLUS)).clicked()
+                        || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if add_now {
+                        let t = bufs.ref_input.trim().to_string();
+                        if !t.is_empty() && !channels.iter().any(|c| c.eq_ignore_ascii_case(&t)) {
+                            let mut next = channels.clone();
+                            next.push(t);
+                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                        }
+                        bufs.ref_input.clear();
+                    }
+                    if !ctx_info.channel_names.is_empty() {
+                        ui.menu_button("From file ▾", |ui| {
+                            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                                for ch in ctx_info.channel_names {
+                                    if ui.button(ch).clicked() {
+                                        if !channels.iter().any(|c| c.eq_ignore_ascii_case(ch)) {
+                                            let mut next = channels.clone();
+                                            next.push(ch.clone());
+                                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        }
+        Some(RecipeMontage::BipolarPreset { preset }) => {
+            theme::card(ui, |ui| {
+                ui.muted_label("Portable 10-20 bipolar preset");
+                ui.add_space(theme::space::XS);
+                ui.horizontal_wrapped(|ui| {
+                    for p in [BipolarPreset::DoubleBanana, BipolarPreset::Transverse] {
+                        if theme::chip_toggle(ui, p.label(), *preset == p, None).clicked() {
+                            res.set_montage = Some(Some(RecipeMontage::BipolarPreset { preset: p }));
+                        }
+                    }
+                    if ui.button("Custom pairs…").clicked() {
+                        res.set_montage = Some(Some(RecipeMontage::Bipolar {
+                            pairs: vec![("Fp1".into(), "F3".into()), ("F3".into(), "C3".into())],
+                        }));
+                    }
+                });
+                ui.add_space(theme::space::XS);
+                ui.faint_label("Resolved per file by 10-20 electrode names (with T3/T7, T4/T8, T5/P7, T6/P8 aliases).");
+            });
+        }
+        Some(RecipeMontage::Bipolar { pairs }) => {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.muted_label("Custom named bipolar pairs");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("10-20 Double-banana").clicked() {
+                            res.set_montage = Some(Some(RecipeMontage::BipolarPreset { preset: BipolarPreset::DoubleBanana }));
+                        }
+                    });
+                });
+                ui.add_space(theme::space::XS);
+                for (i, (a, b)) in pairs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(icon::X).frame(false)).clicked() {
+                            let mut next = pairs.clone();
+                            next.remove(i);
+                            res.set_montage = Some(Some(RecipeMontage::Bipolar { pairs: next }));
+                        }
+                        ui.label(format!("{a} − {b}"));
+                    });
+                }
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(bufs.bip_a_input).desired_width(72.0).hint_text("Anode"));
+                    ui.muted_label("−");
+                    ui.add(egui::TextEdit::singleline(bufs.bip_b_input).desired_width(72.0).hint_text("Cathode"));
+                    if ui.button(format!("{}  Add", icon::PLUS)).clicked() {
+                        let (a, b) = (bufs.bip_a_input.trim().to_string(), bufs.bip_b_input.trim().to_string());
+                        if !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(&b) {
+                            let mut next = pairs.clone();
+                            next.push((a, b));
+                            res.set_montage = Some(Some(RecipeMontage::Bipolar { pairs: next }));
+                            bufs.bip_a_input.clear();
+                            bufs.bip_b_input.clear();
+                        }
+                    }
+                });
+            });
+        }
+        Some(RecipeMontage::Csd { lambda, stiffness, n_legendre, head_radius }) => {
+            theme::card(ui, |ui| {
+                ui.muted_label("Surface Laplacian (CSD · Perrin et al. 1989)");
+                ui.add_space(theme::space::XS);
+                let mut changed = false;
+                if theme::tick_slider(ui, "log₁₀ λ²", bufs.csd_lambda_exp, -8.0..=-2.0, 0.25, "") {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.muted_label("Stiffness m");
+                    if let Some(i) = theme::segmented(ui, &["3", "4", "5"], (*bufs.csd_stiffness).saturating_sub(3).min(2) as usize) {
+                        *bufs.csd_stiffness = (i + 3) as u32;
+                        changed = true;
+                    }
+                });
+                if theme::tick_slider(ui, "Head radius", bufs.csd_radius_cm, 7.0..=12.0, 0.1, " cm") {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.faint_label(format!(
+                        "λ² = {:.1e} · m = {} · {} Legendre · R = {:.1} cm",
+                        lambda, stiffness, n_legendre, head_radius * 100.0
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Defaults").clicked() {
+                            *bufs.csd_lambda_exp = -5.0;
+                            *bufs.csd_stiffness = 4;
+                            *bufs.csd_legendre = 50;
+                            *bufs.csd_radius_cm = 9.5;
+                            res.set_montage = Some(Some(RecipeMontage::csd_default()));
+                        }
+                    });
+                });
+                if changed {
+                    res.set_montage = Some(Some(RecipeMontage::Csd {
+                        lambda:      10.0_f64.powf(*bufs.csd_lambda_exp),
+                        stiffness:   (*bufs.csd_stiffness).clamp(2, 6),
+                        n_legendre:  (*bufs.csd_legendre).clamp(20, 100),
+                        head_radius: (*bufs.csd_radius_cm / 100.0).clamp(0.05, 0.15),
+                    }));
+                }
+            });
+        }
+        Some(RecipeMontage::LegacyIndices { .. }) => {
+            theme::card(ui, |ui| {
+                ui.colored_label(
+                    theme::warn(),
+                    format!("{}  Legacy v1 index-based montage (not portable across differing channel layouts).", icon::WARNING),
+                );
+                if !ctx_info.channel_names.is_empty() {
+                    ui.add_space(theme::space::XS);
+                    if ui.button("Convert indices to electrode names using target file").clicked() {
+                        res.convert_legacy_montage = true;
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn inspect_ica(
+    ui:     &mut egui::Ui,
+    recipe: &Recipe,
+    bufs:   &mut RecipeBuffers<'_>,
+    res:    &mut RecipeResult,
+) {
+    let mut step = recipe.ica;
+    let mut changed = false;
+    if ui.checkbox(&mut step.enabled, "Enable Auto-ICA biophysical artifact rejection").changed() {
+        changed = true;
+    }
+    ui.faint_label("Fits ICA on scalp EEG using an internal 1.0 Hz zero-phase HP copy (Winkler et al. 2015), correlates with external EOG/ECG when present, and projects out selected artifact classes.");
+    ui.add_space(theme::space::SM);
+
+    ui.add_enabled_ui(step.enabled, |ui| {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Solver");
+                let cur = if step.method == IcaMethod::FastIca { 0 } else { 1 };
+                if let Some(i) = theme::segmented(ui, &["FastICA", "Ext. Infomax"], cur) {
+                    step.method = if i == 0 { IcaMethod::FastIca } else { IcaMethod::ExtInfomax };
+                    changed = true;
+                }
+            });
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("Components");
+                let cur = if step.n_components.is_none() { 0 } else { 1 };
+                if let Some(i) = theme::segmented(ui, &["All EEG", "Cap"], cur) {
+                    step.n_components = if i == 0 { None } else { Some((*bufs.ica_k_buf).clamp(2, 128)) };
+                    changed = true;
+                }
+                if step.n_components.is_some() {
+                    let r = ui.add(egui::DragValue::new(bufs.ica_k_buf).range(2..=128).speed(1.0));
+                    if r.changed() {
+                        step.n_components = Some((*bufs.ica_k_buf).clamp(2, 128));
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(theme::space::SM);
+            ui.muted_label("Auto-reject artifact classes");
+            changed |= ui.checkbox(&mut step.reject.eye, "Eye (EOG |r| ≥ 0.45 or frontal delta + kurtosis)").changed();
+            changed |= ui.checkbox(&mut step.reject.heart, "Heart (ECG |r| ≥ 0.45)").changed();
+            changed |= ui.checkbox(&mut step.reject.muscle, "Muscle (flat/rising 7–45 Hz myogenic slope)").changed();
+            changed |= ui.checkbox(&mut step.reject.line, "Line (narrowband mains peak ≥ 10 dB)").changed();
+            changed |= ui.checkbox(&mut step.reject.channel_noise, "Channel noise (≥ 60% single-electrode focal energy)").changed();
+        });
+    });
+
+    if changed {
+        res.set_ica = Some(step);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_filters(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    selected: Option<usize>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
+) {
+    let mains = ctx_info.file_line_hz.unwrap_or(ctx_info.mains_hz);
+
+    // Scope + quick paradigm chips + Add menu.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::XS);
+        ui.muted_label("Scope");
+        let cur_sc = match recipe.filter_scope {
+            FilterScope::Eeg => 0,
+            FilterScope::Exg => 1,
+            FilterScope::All => 2,
+        };
+        if let Some(i) = theme::segmented(ui, &["EEG", "ExG", "All"], cur_sc) {
+            res.set_filter_scope = Some(match i {
+                0 => FilterScope::Eeg,
+                1 => FilterScope::Exg,
+                _ => FilterScope::All,
+            });
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button(format!("{}  Add", icon::PLUS), |ui| {
+                for (label, kind) in add_menu(mains) {
+                    if ui.button(label).clicked() {
+                        res.filter_add = Some(kind);
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+    });
+
+    ui.add_space(theme::space::XS);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::space::XS;
+        for (lbl, lo, hi) in [
+            ("0.5–40 Hz", 0.5, 40.0),
+            ("1–40 Hz",   1.0, 40.0),
+            ("0.1–30 ERP", 0.1, 30.0),
+            ("8–30 MI",   8.0, 30.0),
+        ] {
+            if ui.small_button(lbl).on_hover_text(format!("Set filter chain to {lo}–{hi} Hz order-4 band-pass")).clicked() {
+                res.set_filters = Some(vec![FilterSpec {
+                    kind: FilterKind::BandPass { low_hz: lo, high_hz: hi, order: 4 },
+                    enabled: true,
+                }]);
+            }
+        }
+    });
+
+    ui.add_space(theme::space::XS);
+    let mut auto_mains = recipe.notch_auto_mains;
+    if ui.checkbox(&mut auto_mains, "Adapt 50/60 Hz notch (& harmonics) to BIDS _eeg.json PowerLineFrequency")
+        .changed()
+    {
+        res.set_notch_auto = Some(auto_mains);
+    }
+
+    ui.add_space(theme::space::SM);
+    if recipe.filters.is_empty() {
+        theme::card(ui, |ui| {
+            ui.faint_label("No IIR filters in cascade — click + Add or a band chip above.");
+        });
+    } else {
+        theme::card(ui, |ui| {
             for (idx, f) in recipe.filters.iter().enumerate() {
                 let row = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = theme::space::SM;
-                    let handle = ui.add(egui::Label::new(
-                        egui::RichText::new(icon::DOTS_SIX_VERTICAL).color(theme::text_faint()))
-                        .sense(Sense::drag()));
+                    let handle = ui.add(
+                        egui::Label::new(egui::RichText::new(icon::DOTS_SIX_VERTICAL).color(theme::text_faint()))
+                            .sense(Sense::drag()),
+                    );
                     handle.dnd_set_drag_payload(idx);
                     let mut on = f.enabled;
                     if ui.checkbox(&mut on, "").changed() { res.filter_toggle = Some(idx); }
-                    let label_w = ui.available_width().max(40.0);
+                    let label_w = (ui.available_width() - 26.0).max(80.0);
                     let text = if f.enabled {
-                        egui::RichText::new(describe(&f.kind)).small()
+                        egui::RichText::new(describe(&f.kind))
                     } else {
-                        egui::RichText::new(describe(&f.kind)).small().color(theme::text_muted())
+                        egui::RichText::new(describe(&f.kind)).color(theme::text_muted())
                     };
-                    let sel_resp = ui.add_sized(
-                        vec2(label_w, theme::CHIP_H),
-                        egui::SelectableLabel::new(selected == Some(idx), text),
-                    );
-                    if sel_resp.clicked() {
+                    if ui.add_sized(vec2(label_w, theme::CHIP_H), egui::SelectableLabel::new(selected == Some(idx), text))
+                        .clicked()
+                    {
                         res.filter_select = Some(idx);
+                    }
+                    if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text("Delete filter").clicked() {
+                        res.filter_delete = Some(idx);
                     }
                 });
                 let resp = row.response;
                 let rect = resp.rect;
-                let ptr = ui.input(|inp| inp.pointer.interact_pos()).map(|p| transform.inverse() * p);
+                let ptr = ui.input(|inp| inp.pointer.interact_pos());
                 if let (Some(p), Some(_)) = (ptr, resp.dnd_hover_payload::<usize>()) {
                     let before = p.y < rect.center().y;
                     let y = if before { rect.top() } else { rect.bottom() };
@@ -732,107 +1447,194 @@ fn filters_body(
             }
         });
 
-    // Selected-filter parameter editor.
-    if let Some(idx) = selected {
-        if let Some(f) = recipe.filters.get(idx) {
-            ui.add_space(theme::space::XS);
-            filter_editor(ui, idx, &f.kind, nyquist, edit, res);
+        // Selected-filter parameter editor (document-independent range 0.01..=2000 Hz).
+        if let Some(idx) = selected {
+            if let Some(f) = recipe.filters.get(idx) {
+                ui.add_space(theme::space::SM);
+                theme::card(ui, |ui| {
+                    filter_editor(ui, idx, &f.kind, bufs, res);
+                });
+            }
+        }
+
+        // Live composite zero-phase Bode magnitude response preview.
+        if recipe.filters.iter().any(|f| f.enabled) {
+            ui.add_space(theme::space::SM);
+            let eval_fs = ctx_info.sfreq.unwrap_or(512.0).max(20.0);
+            let chain = FilterChain::design(&recipe.filters, eval_fs as f32);
+            crate::ui::filters::draw_bode_response(ui, &chain, &recipe.filters, eval_fs, false);
         }
     }
 }
 
-// ── Canvas painting ────────────────────────────────────────────────────────────
-
-/// A faint dot-grid on the canvas.  Drawn in canvas space (via `transform`) with a
-/// zoom-scaled step so the on-screen dot spacing — and thus the dot count — stays
-/// roughly constant regardless of zoom.
-fn draw_grid(painter: &egui::Painter, transform: TSTransform, screen: Rect, zoom: f32) {
-    let step = 32.0 / zoom;                       // canvas units → ~32 px on screen
-    let region = transform.inverse() * screen;    // visible canvas rect
-    let mut x = (region.left() / step).floor() * step;
-    while x <= region.right() {
-        let mut y = (region.top() / step).floor() * step;
-        while y <= region.bottom() {
-            painter.circle_filled(transform * pos2(x, y), 0.9, theme::border());
-            y += step;
-        }
-        x += step;
-    }
-}
-
-/// Connector between two screen-space pins (output `from` → input `to`), plus pin
-/// dots.  Forward hops use a short horizontal bezier; row-wrap hops route cleanly
-/// through the horizontal gutter midway between `from_row_bot` and `to_row_top` so
-/// wires never cut across adjacent node cards.
-fn wire(
-    painter:      &egui::Painter,
-    from:         Pos2,
-    to:           Pos2,
-    from_row_bot: f32,
-    to_row_top:   f32,
-    on:           bool,
-    zoom:         f32,
+fn inspect_resample(
+    ui:       &mut egui::Ui,
+    recipe:   &Recipe,
+    ctx_info: &RecipeContext<'_>,
+    bufs:     &mut RecipeBuffers<'_>,
+    res:      &mut RecipeResult,
 ) {
-    let col = if on { theme::accent() } else { theme::border_strong() };
-    let stroke = Stroke::new(2.0 * zoom, col);
-    if to.x >= from.x - 1.0 {
-        let dx = ((to.x - from.x) * 0.5).max(24.0 * zoom);
-        let pts = [from, pos2(from.x + dx, from.y), pos2(to.x - dx, to.y), to];
-        painter.add(CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, stroke));
-    } else {
-        let stub = 16.0 * zoom;
-        let gutter_y = ((from_row_bot + to_row_top) * 0.5).max(from_row_bot + 10.0 * zoom);
-        let rx = from.x + stub;
-        let lx = to.x - stub;
-        let max_r = 8.0 * zoom;
-        let r1 = max_r.min((gutter_y - from.y).abs() * 0.45).max(1.0);
-        let r2 = max_r.min((to.y - gutter_y).abs() * 0.45).max(1.0);
-
-        let mut pts = Vec::with_capacity(20);
-        pts.push(from);
-        // Corner 1: right → down into gutter
-        let d1 = (gutter_y - from.y).signum();
-        arc_quad(&mut pts, pos2(rx - r1, from.y), pos2(rx, from.y), pos2(rx, from.y + d1 * r1));
-        // Corner 2: down → left along gutter
-        arc_quad(&mut pts, pos2(rx, gutter_y - d1 * r1), pos2(rx, gutter_y), pos2(rx - r1, gutter_y));
-        // Corner 3: left → down toward target row
-        let d2 = (to.y - gutter_y).signum();
-        arc_quad(&mut pts, pos2(lx + r2, gutter_y), pos2(lx, gutter_y), pos2(lx, gutter_y + d2 * r2));
-        // Corner 4: down → right into target pin
-        arc_quad(&mut pts, pos2(lx, to.y - d2 * r2), pos2(lx, to.y), pos2(lx + r2, to.y));
-        pts.push(to);
-
-        painter.add(egui::epaint::PathShape::line(pts, stroke));
+    let mut on = recipe.preprocess.resample_hz.is_some();
+    if ui.checkbox(&mut on, "Enable polyphase FIR anti-alias resampling").changed() {
+        let rate = (*bufs.resample_rate).clamp(16.0, 4096.0) as f32;
+        res.set_resample = Some(on.then_some(rate));
     }
-    painter.circle_filled(from, PIN_R * zoom, col);
-    painter.circle_filled(to,   PIN_R * zoom, col);
+    ui.add_space(theme::space::SM);
+    ui.add_enabled_ui(on, |ui| {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Target rate");
+                let r = ui.add(
+                    egui::DragValue::new(bufs.resample_rate)
+                        .speed(1.0)
+                        .range(16.0..=4096.0)
+                        .suffix(" Hz"),
+                );
+                if r.drag_stopped() || r.lost_focus() {
+                    res.set_resample = Some(Some((*bufs.resample_rate).clamp(16.0, 4096.0) as f32));
+                }
+            });
+            ui.add_space(theme::space::XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::XS;
+                for &hz in &RESAMPLE_PRESETS {
+                    let active = recipe.preprocess.resample_hz.is_some_and(|v| (v - hz).abs() < 0.5);
+                    if theme::chip_toggle(ui, &format!("{hz:.0} Hz"), active, None).clicked() {
+                        *bufs.resample_rate = hz as f64;
+                        res.set_resample = Some(Some(hz));
+                    }
+                }
+            });
+            if let (Some(target), Some(src)) = (recipe.preprocess.resample_hz, ctx_info.sfreq) {
+                if (target as f64) > src + 0.5 {
+                    ui.add_space(theme::space::XS);
+                    ui.colored_label(
+                        theme::warn(),
+                        format!("Upsamples from {src:.0} Hz — does not add high-frequency detail."),
+                    );
+                }
+            }
+        });
+    });
 }
 
-/// Append a 4-segment quadratic bezier corner (`p0 → ctrl → p2`) to `pts`.
-fn arc_quad(pts: &mut Vec<Pos2>, p0: Pos2, ctrl: Pos2, p2: Pos2) {
-    for step in 0..=4 {
-        let t = step as f32 / 4.0;
-        let u = 1.0 - t;
-        let x = u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p2.x;
-        let y = u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p2.y;
-        pts.push(pos2(x, y));
+fn inspect_normalize(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
+    use crate::io::Normalize;
+    let cur = recipe.preprocess.normalize;
+    let modes = [
+        (Normalize::Off,    "Off",     "Preserve physical units (µV or µV/m²)."),
+        (Normalize::Robust, "Robust",  "Per-channel (x − median) / IQR — robust to outliers."),
+        (Normalize::ZScore, "Z-score", "Per-channel (x − mean) / SD — zero mean, unit variance."),
+    ];
+    let labels: Vec<&str> = modes.iter().map(|(_, l, _)| *l).collect();
+    let sel = modes.iter().position(|(m, _, _)| *m == cur).unwrap_or(0);
+    theme::card(ui, |ui| {
+        if let Some(i) = theme::segmented(ui, &labels, sel) {
+            res.set_normalize = Some(modes[i].0);
+        }
+        ui.add_space(theme::space::XS);
+        ui.muted_label(modes[sel].2);
+        if cur.is_on() {
+            ui.add_space(theme::space::XS);
+            ui.faint_label("Note: outputs are dimensionless (clamped to ±16 for 24-bit integer BDF export; use BrainVision or XDF for float32).");
+        }
+    });
+}
+
+fn inspect_output(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
+    let mut out = recipe.output;
+    let mut changed = false;
+    theme::card(ui, |ui| {
+        ui.muted_label("Channel retention (batch & derivative export)");
+        ui.add_space(theme::space::XS);
+        let cur_p = match out.channel_policy {
+            ChannelPolicy::BidsVisible     => 0,
+            ChannelPolicy::EegOnly         => 1,
+            ChannelPolicy::ElectrophysOnly => 2,
+            ChannelPolicy::All             => 3,
+        };
+        if let Some(i) = theme::segmented(ui, &["BIDS visible", "EEG only", "ExG", "All"], cur_p) {
+            out.channel_policy = match i {
+                1 => ChannelPolicy::EegOnly,
+                2 => ChannelPolicy::ElectrophysOnly,
+                3 => ChannelPolicy::All,
+                _ => ChannelPolicy::BidsVisible,
+            };
+            changed = true;
+        }
+        ui.add_space(theme::space::SM);
+        ui.muted_label("Default batch output format");
+        ui.add_space(theme::space::XS);
+        let cur_f = match out.format {
+            BatchFormat::Bdf         => 0,
+            BatchFormat::BrainVision => 1,
+            BatchFormat::Xdf         => 2,
+        };
+        if let Some(i) = theme::segmented(ui, &["BDF (24-bit)", "BrainVision (f32)", "XDF (f32)"], cur_f) {
+            out.format = match i {
+                1 => BatchFormat::BrainVision,
+                2 => BatchFormat::Xdf,
+                _ => BatchFormat::Bdf,
+            };
+            changed = true;
+        }
+        ui.add_space(theme::space::SM);
+        if ui.checkbox(&mut out.write_bids_sidecars, "Write BIDS Derivatives sidecars (_eeg.json, _channels.tsv, _events.tsv)")
+            .changed()
+        {
+            changed = true;
+        }
+    });
+    if changed {
+        res.set_output = Some(out);
     }
 }
 
-// ── Filter editors (shared helpers) ────────────────────────────────────────────
+fn preflight_card(ui: &mut egui::Ui, issues: &[ValidationIssue], bufs: &mut RecipeBuffers<'_>) {
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("PREFLIGHT VALIDATION").small().strong().color(theme::text_muted()));
+        });
+        ui.add_space(theme::space::XS);
+        if issues.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("{}  All checks passed — ready to apply or batch-run.", icon::CHECK))
+                    .small()
+                    .color(theme::accent()),
+            );
+        } else {
+            for iss in issues {
+                let (glyph, col) = match iss.severity {
+                    ValidationSeverity::Error => (icon::X_CIRCLE, theme::error()),
+                    ValidationSeverity::Warn  => (icon::WARNING,  theme::warn()),
+                    ValidationSeverity::Info  => (icon::INFO,     theme::text_muted()),
+                };
+                let resp = ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(glyph).small().color(col));
+                    ui.label(egui::RichText::new(&iss.message).small().color(col));
+                }).response;
+                if resp.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *bufs.selected_stage = iss.stage;
+                }
+            }
+        }
+    });
+}
 
-/// The "Add" menu entries and their default-parameterised kinds (matches filters).
-fn add_menu() -> [(&'static str, FilterKind); 4] {
+// ── Filter Editor Helpers ────────────────────────────────────────────────────
+
+fn add_menu(mains_hz: f64) -> [(&'static str, FilterKind); 4] {
+    let mains = if mains_hz > 10.0 { mains_hz } else { 50.0 };
     [
-        ("High-pass",        FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }),
-        ("Low-pass",         FilterKind::LowPass  { cutoff_hz: 40.0, order: 2 }),
-        ("Band-pass",        FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 2 }),
-        ("Notch (50/60 Hz)", FilterKind::Notch    { freq_hz: 50.0, q: 30.0 }),
+        ("High-pass (1 Hz · ord 4)",      FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }),
+        ("Low-pass (40 Hz · ord 4)",      FilterKind::LowPass  { cutoff_hz: 40.0, order: 4 }),
+        ("Band-pass (0.5–40 Hz · ord 4)", FilterKind::BandPass { low_hz: 0.5, high_hz: 40.0, order: 4 }),
+        ("Mains notch (50/60 Hz)",        FilterKind::Notch    { freq_hz: mains, q: 30.0 }),
     ]
 }
 
-/// Compact frequency formatting (`40.0` → `"40"`, `0.5` → `"0.5"`, `12.5` → `"12.5"`).
-fn fmt_hz(v: f64) -> String {
+/// Compact frequency formatting (`40.0` → `"40"`, `0.5` → `"0.5"`, `12.25` → `"12.25"`).
+pub(crate) fn fmt_hz(v: f64) -> String {
     if (v - v.round()).abs() < 1e-3 {
         format!("{:.0}", v.round())
     } else if (v * 10.0 - (v * 10.0).round()).abs() < 1e-3 {
@@ -842,7 +1644,7 @@ fn fmt_hz(v: f64) -> String {
     }
 }
 
-fn describe(kind: &FilterKind) -> String {
+pub(crate) fn describe(kind: &FilterKind) -> String {
     match kind {
         FilterKind::HighPass { cutoff_hz, order } =>
             format!("HP {} Hz · ord {order}", fmt_hz(*cutoff_hz)),
@@ -855,16 +1657,18 @@ fn describe(kind: &FilterKind) -> String {
     }
 }
 
-fn freq_field(ui: &mut egui::Ui, label: &str, val: &mut f64, max: f64) -> bool {
+fn freq_field(ui: &mut egui::Ui, label: &str, val: &mut f64) -> bool {
     ui.muted_label(label);
-    let r = ui.add(egui::DragValue::new(val).speed(0.05).range(0.01..=max.max(0.02)).suffix(" Hz"));
+    let r = ui.add(egui::DragValue::new(val).speed(0.1).range(0.01..=2000.0).suffix(" Hz"));
     r.drag_stopped() || r.lost_focus()
 }
 
 fn order_combo(ui: &mut egui::Ui, val: &mut u32) -> bool {
     let mut changed = false;
     ui.muted_label("Order");
-    egui::ComboBox::from_id_salt("recipe_flt_order").width(52.0).selected_text(format!("{val}"))
+    egui::ComboBox::from_id_salt("recipe_flt_order")
+        .width(56.0)
+        .selected_text(format!("{val}"))
         .show_ui(ui, |ui| {
             for o in ORDERS {
                 if ui.selectable_value(val, o, format!("{o}")).clicked() { changed = true; }
@@ -874,128 +1678,68 @@ fn order_combo(ui: &mut egui::Ui, val: &mut u32) -> bool {
 }
 
 fn filter_editor(
-    ui:      &mut egui::Ui,
-    idx:     usize,
-    kind:    &FilterKind,
-    nyquist: f64,
-    edit:    FilterEdit<'_>,
-    res:     &mut RecipeResult,
+    ui:   &mut egui::Ui,
+    idx:  usize,
+    kind: &FilterKind,
+    bufs: &mut RecipeBuffers<'_>,
+    res:  &mut RecipeResult,
 ) {
-    let nyq = (nyquist * 0.99).max(0.02);
     match kind {
         FilterKind::HighPass { .. } | FilterKind::LowPass { .. } => {
             let is_high = matches!(kind, FilterKind::HighPass { .. });
             let mut commit = false;
-            ui.horizontal(|ui| { commit |= freq_field(ui, "Cut-off", edit.cutoff, nyq); });
-            ui.horizontal(|ui| { commit |= order_combo(ui, edit.order); });
+            ui.horizontal(|ui| {
+                commit |= freq_field(ui, "Cut-off", bufs.cutoff);
+                commit |= order_combo(ui, bufs.order);
+            });
             if commit {
                 let k = if is_high {
-                    FilterKind::HighPass { cutoff_hz: *edit.cutoff, order: *edit.order }
+                    FilterKind::HighPass { cutoff_hz: *bufs.cutoff, order: *bufs.order }
                 } else {
-                    FilterKind::LowPass { cutoff_hz: *edit.cutoff, order: *edit.order }
+                    FilterKind::LowPass { cutoff_hz: *bufs.cutoff, order: *bufs.order }
                 };
                 res.filter_set_kind = Some((idx, k));
             }
         }
         FilterKind::BandPass { .. } => {
             let mut commit = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::space::SM;
-                commit |= freq_field(ui, "Low", edit.low, nyq);
-                commit |= freq_field(ui, "High", edit.high, nyq);
+            ui.horizontal_wrapped(|ui| {
+                commit |= freq_field(ui, "Low", bufs.low);
+                commit |= freq_field(ui, "High", bufs.high);
+                commit |= order_combo(ui, bufs.order);
             });
-            ui.horizontal(|ui| { commit |= order_combo(ui, edit.order); });
             if commit {
-                let (lo, hi) = (edit.low.min(*edit.high), edit.low.max(*edit.high));
-                res.filter_set_kind = Some((idx, FilterKind::BandPass { low_hz: lo, high_hz: hi, order: *edit.order }));
+                let lo = bufs.low.min(*bufs.high);
+                let hi = bufs.low.max(*bufs.high).max(lo + 0.05);
+                *bufs.low = lo;
+                *bufs.high = hi;
+                res.filter_set_kind = Some((idx, FilterKind::BandPass { low_hz: lo, high_hz: hi, order: *bufs.order }));
             }
         }
         FilterKind::Notch { .. } => {
             let mut commit = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::space::SM;
-                commit |= freq_field(ui, "Freq", edit.freq, nyq);
+            ui.horizontal_wrapped(|ui| {
+                commit |= freq_field(ui, "Freq", bufs.freq);
                 ui.muted_label("Q");
-                let r = ui.add(egui::DragValue::new(edit.q).speed(0.2).range(0.5..=100.0));
+                let r = ui.add(egui::DragValue::new(bufs.q).speed(0.2).range(0.5..=100.0));
                 commit |= r.drag_stopped() || r.lost_focus();
+                if ui.button("+ Harmonics")
+                    .on_hover_text("Add integer harmonics (2f₀, 3f₀, …) below Nyquist")
+                    .clicked()
+                {
+                    res.filter_add_harmonics = Some((*bufs.freq, *bufs.q));
+                }
             });
             if commit {
-                res.filter_set_kind = Some((idx, FilterKind::Notch { freq_hz: *edit.freq, q: *edit.q }));
+                res.filter_set_kind = Some((idx, FilterKind::Notch { freq_hz: *bufs.freq, q: *bufs.q }));
             }
         }
-    }
-
-    ui.add_space(theme::space::XS);
-    if ui.button(egui::RichText::new(format!("{}  Delete filter", icon::TRASH)).color(theme::error())).clicked() {
-        res.filter_delete = Some(idx);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A representative node size for overlap checks (roughly a real node's footprint).
-    fn node_rect(p: Pos2) -> Rect { Rect::from_min_size(p, vec2(NODE_W, 160.0)) }
-
-    #[test]
-    fn grid_has_one_pos_per_node() {
-        assert_eq!(layout_grid(900.0, 150.0).len(), NODE_COUNT);
-    }
-
-    #[test]
-    fn grid_single_row_when_wide() {
-        // Ample width → one row: x strictly increases, y shared.
-        let p = layout_grid(10_000.0, 150.0);
-        for i in 1..NODE_COUNT {
-            assert!(p[i].x > p[i - 1].x, "x must increase along a single row");
-            assert!((p[i].y - p[i - 1].y).abs() < f32::EPSILON, "single row shares y");
-        }
-    }
-
-    #[test]
-    fn grid_wraps_to_new_rows_when_narrow() {
-        // A pane that fits ~2 columns must push later nodes onto lower rows.
-        let p = layout_grid(600.0, 150.0);
-        assert!(p.iter().any(|q| q.y > p[0].y + 1.0), "narrow width must wrap to a new row");
-        // First two nodes still share the top row, left→right.
-        assert!((p[1].y - p[0].y).abs() < f32::EPSILON && p[1].x > p[0].x);
-    }
-
-    #[test]
-    fn grid_never_overlaps_at_any_width() {
-        for w in [300.0, 520.0, 700.0, 1100.0, 2000.0] {
-            let p = layout_grid(w, 150.0);
-            for i in 0..NODE_COUNT {
-                for j in i + 1..NODE_COUNT {
-                    assert!(!node_rect(p[i]).intersects(node_rect(p[j])),
-                        "nodes {i} and {j} overlap at width {w}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn grid_rows_packs_variable_heights_without_overlap() {
-        let heights = [90.0, 240.0, 100.0, 100.0];
-        for w in [300.0, 560.0, 810.0, 1200.0, 2000.0] {
-            let (p, cols) = layout_grid_rows(w, &heights);
-            for i in 0..NODE_COUNT {
-                let ri = i / cols;
-                let hi = heights.get(ri).copied().unwrap_or(DEFAULT_ROW_H);
-                let rect_i = Rect::from_min_size(p[i], vec2(NODE_W, hi));
-                for j in i + 1..NODE_COUNT {
-                    let rj = j / cols;
-                    let hj = heights.get(rj).copied().unwrap_or(DEFAULT_ROW_H);
-                    let rect_j = Rect::from_min_size(p[j], vec2(NODE_W, hj));
-                    assert!(!rect_i.intersects(rect_j), "nodes {i} and {j} overlap at width {w}");
-                }
-            }
-        }
-        // At 810 px (50/50 split on 1920x1080), 3 columns fit cleanly.
-        let (_, cols_split) = layout_grid_rows(810.0, &heights);
-        assert_eq!(cols_split, 3);
-    }
 
     #[test]
     fn fmt_hz_strips_trailing_zeros() {
@@ -1005,10 +1749,14 @@ mod tests {
     }
 
     #[test]
-    fn pin_anchors_sit_on_opposite_edges() {
-        let r = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 40.0));
-        let (inp, out) = pin_anchors(r);
-        assert_eq!(inp, pos2(10.0, 40.0));   // left-centre
-        assert_eq!(out, pos2(110.0, 40.0));  // right-centre
+    fn stage_order_puts_badchan_before_zapline_before_asr_before_montage() {
+        let pos = |s: StageId| StageId::ALL.iter().position(|&x| x == s).unwrap();
+        assert!(pos(StageId::BadChannels) < pos(StageId::ZapLine));
+        assert!(pos(StageId::ZapLine) < pos(StageId::Asr));
+        assert!(pos(StageId::Asr) < pos(StageId::Montage));
+        assert!(pos(StageId::Montage) < pos(StageId::Ica));
+        assert!(pos(StageId::Ica) < pos(StageId::Filters));
+        assert!(pos(StageId::Filters) < pos(StageId::Resample));
+        assert!(pos(StageId::Resample) < pos(StageId::Normalize));
     }
 }

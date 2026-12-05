@@ -713,11 +713,13 @@ impl super::App {
         }
     }
 
-    /// Close a file: remove the document and every pane showing it.
+    /// Close a file: remove the document and every pane showing it (except the
+    /// document-independent Recipe Workbench, which retargets to another open file).
     pub(crate) fn close_document(&mut self, id: super::DocId) {
         let panes: Vec<egui_tiles::TileId> = self.tree.tiles.iter()
             .filter_map(|(tid, tile)| match tile {
-                egui_tiles::Tile::Pane(v) if v.doc() == id => Some(*tid),
+                egui_tiles::Tile::Pane(super::Pane::Recipe(_)) => None,
+                egui_tiles::Tile::Pane(v) if v.doc() == Some(id) => Some(*tid),
                 _ => None,
             })
             .collect();
@@ -725,6 +727,14 @@ impl super::App {
             self.remove_pane(tid);
         }
         self.documents.retain(|d| d.id != id);
+        let fallback_doc = self.documents.first().map(|d| d.id);
+        for (_, tile) in self.tree.tiles.iter_mut() {
+            if let egui_tiles::Tile::Pane(super::Pane::Recipe(v)) = tile {
+                if v.doc == Some(id) {
+                    v.doc = fallback_doc;
+                }
+            }
+        }
         self.reconcile_focus();
     }
 

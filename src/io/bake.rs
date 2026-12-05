@@ -39,7 +39,34 @@ pub fn bake(
     normalize:    Normalize,
     proj:         Option<&[(usize, String)]>,
 ) -> Result<ExportData> {
+    bake_with_kinds(
+        source, asr_channels, interp, montage, is_csd, filters, filter_scope,
+        resample_hz, normalize, proj, None,
+    )
+}
+
+/// Same as [`bake`], optionally overriding source channel kinds (e.g. authoritative BIDS
+/// `_channels.tsv` types or manual overrides) before montage & modality-scoped filtering.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_with_kinds(
+    source:         &dyn FiniteSource,
+    asr_channels:   Option<&[Vec<f32>]>,
+    interp:         Option<&[MontageChannel]>,
+    montage:        Option<&[MontageChannel]>,
+    is_csd:         bool,
+    filters:        &[FilterSpec],
+    filter_scope:   FilterScope,
+    resample_hz:    Option<f32>,
+    normalize:      Normalize,
+    proj:           Option<&[(usize, String)]>,
+    kind_overrides: Option<&[crate::signal::ChannelKind]>,
+) -> Result<ExportData> {
     let mut data = source.export();
+    if let Some(kinds) = kind_overrides {
+        for (ch, &k) in data.channels.iter_mut().zip(kinds) {
+            ch.kind = k;
+        }
+    }
     // Bake ASR cleaning first (it sits below everything): overwrite the raw samples
     // with the materialized cleaned signal, matching the decode path.  Refuse a length
     // or channel-count mismatch instead of silently leaving raw samples uncleaned.
@@ -233,5 +260,26 @@ mod tests {
                 assert_eq!(ch.bdf.map(|b| (b.phys_min, b.phys_max)), Some((-16.0, 16.0)));
             }
         }
+    }
+
+    #[test]
+    fn bake_with_kinds_honors_channel_type_overrides() {
+        use crate::dsp::FilterKind;
+        use crate::signal::ChannelKind;
+        // Two DC-offset channels: ch0 = EEG, ch1 overridden to Misc (e.g. BIDS TRIG).
+        // Under FilterScope::Eeg + 1 Hz HP, ch0 is filtered while ch1 passes through untouched.
+        let s = Src {
+            names: vec!["Fp1".into(), "TRIG".into()],
+            ch: vec![vec![100.0; 200], vec![500.0; 200]],
+            sf: 100.0,
+        };
+        let hp = [FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }];
+        let out = bake_with_kinds(
+            &s, None, None, None, false, &hp, FilterScope::Eeg, None,
+            crate::io::Normalize::Off, None,
+            Some(&[ChannelKind::Eeg, ChannelKind::Misc]),
+        ).unwrap();
+        assert!(out.channels[0].samples[100].abs() < 1.0, "EEG channel should be high-passed");
+        assert!((out.channels[1].samples[100] - 500.0).abs() < 1e-4, "Misc channel must pass through untouched");
     }
 }
