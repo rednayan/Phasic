@@ -622,6 +622,8 @@ fn draw_plot(
         let (top, bot) = (plot_rect.top(), plot_rect.bottom());
         let page = s.view_width;
         let head = s.sweep.then(|| cache.timestamps.last().copied()).flatten();
+        let mut lane_right = [f32::NEG_INFINITY; 2];
+        let mut active_pill: Option<(f32, String, egui::Color32)> = None;
         for span in s.bci_overlays {
             // Map span into screen x (handling sweep-mode page wrap for recent windows).
             let mut segs: Vec<(f64, f64)> = Vec::with_capacity(2);
@@ -675,15 +677,48 @@ fn draw_plot(
                 painter.line_segment([egui::pos2(x_a, top), egui::pos2(x_a, bot)], stroke);
                 painter.line_segment([egui::pos2(x_b, top), egui::pos2(x_b, bot)], stroke);
                 if idx == 0 && (x_b - x_a) >= 24.0 && !span.label.is_empty() {
-                    painter.text(
-                        egui::pos2(x_a + 4.0, top + 16.0),
-                        egui::Align2::LEFT_TOP,
-                        &span.label,
-                        egui::FontId::proportional(theme::text::TICK),
-                        edge_col,
-                    );
+                    if span.active {
+                        active_pill = Some((x_a + 4.0, span.label.clone(), edge_col));
+                    } else {
+                        let font = egui::FontId::proportional(theme::text::TICK);
+                        let g = painter.layout_no_wrap(span.label.clone(), font, edge_col);
+                        let lw = g.size().x;
+                        let x_lbl = x_a + 4.0;
+                        let chosen_lane = if x_lbl >= lane_right[0] + 6.0 {
+                            Some(0)
+                        } else if x_lbl >= lane_right[1] + 6.0 {
+                            Some(1)
+                        } else {
+                            None
+                        };
+                        if let Some(lane) = chosen_lane {
+                            let y_lbl = if lane == 0 { top + 14.0 } else { top + 28.0 };
+                            painter.galley(egui::pos2(x_lbl, y_lbl), g, edge_col);
+                            lane_right[lane] = x_lbl + lw;
+                        }
+                    }
                 }
             }
+        }
+        // Paint the latest active CAPTURING / DECODE label on a crisp translucent pill so it
+        // stays legible even at rapid 0.15 s P300 ISIs.
+        if let Some((x_lbl, lbl, col)) = active_pill {
+            let font = egui::FontId::proportional(theme::text::TICK);
+            let g = painter.layout_no_wrap(lbl, font, col);
+            let pad = egui::vec2(4.0, 1.5);
+            let max_x = (r - g.size().x - pad.x * 2.0 - 2.0).max(l + 2.0);
+            let x0_p = x_lbl.min(max_x);
+            let pill = egui::Rect::from_min_size(
+                egui::pos2(x0_p, top + 14.0),
+                g.size() + pad * 2.0,
+            );
+            painter.rect(
+                pill,
+                theme::RADIUS_SM,
+                theme::panel().gamma_multiply(0.88),
+                egui::Stroke::new(theme::BORDER_W, col.gamma_multiply(0.65)),
+            );
+            painter.galley(pill.min + pad, g, col);
         }
     }
 

@@ -240,6 +240,8 @@ pub(crate) struct Document {
     /// Cached Riemannian BCI cross-validation + decoded class probability timeline,
     /// built in the background for a BCI pane in Decoder mode.
     pub(crate) bci:         super::bg_cache::BgCache<super::BciKey, super::BciData>,
+    /// Cooperative cancel token for the in-flight BCI CV / transfer worker thread.
+    pub(crate) bci_cancel:  Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Materialized ASR-cleaned signal (whole recording), built in the background
     /// when `edits.asr` is enabled.  `None` until built, while rebuilding, or when
     /// ASR is off.
@@ -488,6 +490,7 @@ impl Document {
             ica:              Default::default(),
             ica_cancel:       None,
             bci:              Default::default(),
+            bci_cancel:       None,
             asr_clean:        None,
             asr_source:       None,
             asr_for:          None,
@@ -1186,6 +1189,127 @@ impl Document {
             .filter(|(_, m)| m.kind == crate::signal::ChannelKind::Eeg)
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Eligible display channels `(display_idx, name)` for BCI covariance estimation:
+    /// honors `doc.ch_meta` / BIDS `_channels.tsv` / user `Channel types` overrides via
+    /// [`display_meta`](Self::display_meta), excludes un-interpolated bad channels, and
+    /// scopes strictly to scalp `ChannelKind::Eeg` (falling back to all non-bad channels
+    /// only if fewer than 2 EEG channels exist).
+    pub(crate) fn bci_eligible_channels(
+        &self,
+        cache_names: &[String],
+        proj:        Option<&[(usize, String)]>,
+    ) -> Vec<(usize, String)> {
+        let meta = self.display_meta(cache_names);
+        let mut uninterp_bad: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let replaces = self.edits.montage.as_ref().is_some_and(|m| m.replaces_channels());
+        if !replaces {
+            if let Some(interp) = &self.edits.interp {
+                if !interp.bad.is_empty() {
+                    let src_names: Vec<String> = self.source.as_ref()
+                        .map(|s| s.channel_names().to_vec())
+                        .unwrap_or_else(|| cache_names.to_vec());
+                    let positions = crate::interp::positions_for(&src_names, self.electrodes.as_deref());
+                    let bad_set: std::collections::HashSet<usize> = interp.bad.iter().copied().collect();
+                    let good_pos = (0..src_names.len())
+                        .filter(|&i| {
+                            !bad_set.contains(&i)
+                                && meta.get(i).is_some_and(|m| m.kind == crate::signal::ChannelKind::Eeg)
+                                && positions.get(i).is_some_and(Option::is_some)
+                        })
+                        .count();
+                    for &bi in &interp.bad {
+                        let can_interp = good_pos >= 3
+                            && meta.get(bi).is_some_and(|m| m.kind == crate::signal::ChannelKind::Eeg)
+                            && positions.get(bi).is_some_and(Option::is_some);
+                        if !can_interp {
+                            uninterp_bad.insert(bi);
+                        }
+                    }
+                }
+            }
+        }
+
+        let display: Vec<(usize, String)> = match proj {
+            Some(p) => p.to_vec(),
+            None    => cache_names.iter().enumerate().map(|(i, n)| (i, n.clone())).collect(),
+        };
+        let non_bad: Vec<(usize, String)> = display
+            .into_iter()
+            .filter(|(idx, _)| !uninterp_bad.contains(idx))
+            .collect();
+        let eeg: Vec<(usize, String)> = non_bad
+            .iter()
+            .filter(|(idx, _)| {
+                meta.get(*idx)
+                    .is_some_and(|m| m.kind == crate::signal::ChannelKind::Eeg)
+            })
+            .cloned()
+            .collect();
+        if eeg.len() >= 2 { eeg } else { non_bad }
+    }
+
+    /// Build a read-only snapshot of this document as the **target** of a
+    /// Cross-Recording Transfer BCI evaluation (`Train on source → Test on target`).
+    pub(crate) fn build_transfer_snapshot(
+        &self,
+        sorted_classes: &[String],
+        reject_bad:     bool,
+    ) -> Option<super::TransferSnapshot> {
+        if self.is_live() { return None; }
+        let src = self.decode_source()?;
+        let src_names = src.channel_names().to_vec();
+        let (montage_c, fast) = self.compile_channel_plan(&src_names);
+        let filter_mask = self.filter_mask(&src_names, montage_c.as_deref());
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig, method: _ } =
+            self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
+        let events: Vec<(usize, f64)> = self.edits.annotations.iter()
+            .filter_map(|a| {
+                sorted_classes.binary_search(&a.text).ok().map(|ci| (ci, a.onset_s))
+            })
+            .collect();
+        let bad_spans: Vec<(f64, f64)> = if reject_bad {
+            self.edits.annotations.iter()
+                .filter(|a| crate::ui::annotations::is_bad_label(&a.text))
+                .map(|a| (a.onset_s, a.onset_s + a.duration_s.max(0.0)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bad_bits: Vec<(u64, u64)> = bad_spans.iter().map(|&(a, b)| (a.to_bits(), b.to_bits())).collect();
+        let disp_names: Vec<String> = match montage_c.as_deref() {
+            Some(m) => m.iter().map(|c| c.name.clone()).collect(),
+            None    => src_names,
+        };
+        let eligible_channels = self.bci_eligible_channels(&disp_names, proj.as_deref());
+        let src_ptr = Arc::as_ptr(&src) as *const () as usize;
+        let key = super::TransferKey {
+            doc_id: self.id,
+            events,
+            bad_spans: bad_bits,
+            ch_kinds_sig,
+            filters: filters.clone(),
+            filter_scope,
+            montage,
+            interp,
+            ica,
+            proj,
+            src_ptr,
+        };
+        Some(super::TransferSnapshot {
+            name: self.file_name.clone().unwrap_or_else(|| format!("Doc {}", self.id)),
+            key,
+            sfreq: src.sfreq(),
+            dur: src.duration_s(),
+            src,
+            montage_c,
+            fast,
+            filter_mask,
+            filters,
+            eligible_channels,
+            bad_spans,
+        })
     }
 
     /// Per-display-channel mask of whether each displayed channel is scalp EEG

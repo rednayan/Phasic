@@ -12,7 +12,11 @@ use crate::data::PlotCache;
 use crate::dsp::{self, Psd};
 use crate::ui::{self, theme, N_VISIBLE};
 use crate::ui::theme::RichTextExt;
-use super::{Band, BciTab, BciView, CompareMode, Dim, Document, DocId, ErpView, IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope, SpectrumView, TopoView};
+use super::{
+    Band, BciChannelRoi, BciRequest, BciTab, BciView, CompareMode, Dim, Document, DocId, ErpView,
+    IcaView, PlotView, RecipeView, ScalarMode, SessionId, SpectrogramView, SpectrumScope,
+    SpectrumView, TopoView,
+};
 #[cfg(feature = "onnx")]
 use super::InferView;
 use crate::recipe::Recipe;
@@ -89,6 +93,73 @@ fn analysis_nav_overlay(
         ui.separator();
         set(ui, icon::CARET_LEFT, pan_lo, Nav::PanLeft);
         set(ui, icon::CARET_RIGHT, pan_hi, Nav::PanRight);
+        hit
+    })
+}
+
+/// Floating zoom/pan/fit + Follow overlay for BCI time-series plots (Phase Tracker
+/// and Live/Replay Riemannian Decoder).  When `follow` is paused (after panning away),
+/// a highlighted `Follow` action appears directly on the chart to snap back to live.
+fn bci_nav_overlay(
+    ui:      &egui::Ui,
+    body:    egui::Rect,
+    id:      egui::Id,
+    pending: &mut Option<ui::plotnav::Nav>,
+    follow:  &mut bool,
+    is_live: bool,
+) -> bool {
+    use ui::plotnav::Nav;
+    let follow_tip = if *follow {
+        if is_live { "Following live edge  ·  click to pause" }
+        else { "Following plot cursor  ·  click to pause" }
+    } else if is_live {
+        "Paused  ·  click to jump back and follow live edge"
+    } else {
+        "Paused  ·  click to jump back to plot cursor"
+    };
+    ui::paneoverlay::bar(ui, body, id, |ui| {
+        let mut hit = false;
+        if *follow {
+            let lbl = egui::RichText::new(icon::FAST_FORWARD).color(theme::accent());
+            if ui.add(egui::Button::new(lbl).frame(false)).on_hover_text(follow_tip).clicked() {
+                *follow = false;
+                hit = true;
+            }
+        } else {
+            let lbl = egui::RichText::new(format!("{} Follow", icon::FAST_FORWARD))
+                .color(theme::accent())
+                .strong();
+            if ui.add(egui::Button::new(lbl).frame(false)).on_hover_text(follow_tip).clicked() {
+                *follow = true;
+                *pending = Some(Nav::Reset);
+                hit = true;
+            }
+        }
+        theme::bar_divider(ui);
+        if ui::paneoverlay::tool(ui, icon::ARROWS_OUT, "Fit both axes & resume follow  ·  double-click").clicked() {
+            *follow = true;
+            *pending = Some(Nav::Reset);
+            hit = true;
+        }
+        if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in  ·  scroll up").clicked() {
+            *pending = Some(Nav::ZoomIn);
+            hit = true;
+        }
+        if ui::paneoverlay::tool(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out  ·  scroll down").clicked() {
+            *pending = Some(Nav::ZoomOut);
+            hit = true;
+        }
+        theme::bar_divider(ui);
+        if ui::paneoverlay::tool(ui, icon::CARET_LEFT, "Pan to earlier time  ·  drag plot").clicked() {
+            *follow = false;
+            *pending = Some(Nav::PanLeft);
+            hit = true;
+        }
+        if ui::paneoverlay::tool(ui, icon::CARET_RIGHT, "Pan to later time  ·  drag plot").clicked() {
+            *follow = false;
+            *pending = Some(Nav::PanRight);
+            hit = true;
+        }
         hit
     })
 }
@@ -171,9 +242,19 @@ impl Pane {
                 DataNeed::Erp(v.doc, e, v.compare_event.clone(), v.pre_s, v.post_s, v.baseline, v.autoreject)),
             Pane::Ica(v) => Some(DataNeed::Ica(v.doc, v.n_components, v.method)),
             Pane::Bci(v) if v.tab == BciTab::Decoder && v.selected_classes.len() >= 2 =>
-                Some(DataNeed::Bci(
-                    v.doc, v.selected_classes.clone(), v.decoder, v.align, v.pre_s, v.post_s, v.n_folds,
-                )),
+                Some(DataNeed::Bci(BciRequest {
+                    doc:             v.doc,
+                    classes:         v.selected_classes.clone(),
+                    decoder:         v.decoder,
+                    align:           v.align,
+                    pre_s:           v.pre_s,
+                    post_s:          v.post_s,
+                    n_folds:         v.n_folds,
+                    roi:             v.roi,
+                    cv_scheme:       v.cv_scheme,
+                    reject_bad:      v.reject_bad,
+                    transfer_target: v.transfer_target,
+                })),
             _ => None,
         }
     }
@@ -211,7 +292,7 @@ pub(crate) enum DataNeed {
     Spectrogram(DocId, usize, super::SpectrogramMethod, f64),
     Erp(DocId, String, Option<String>, f64, f64, Option<(f64, f64)>, bool),
     Ica(DocId, Option<usize>, crate::ica::IcaMethod),
-    Bci(DocId, Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
+    Bci(BciRequest),
 }
 
 pub(crate) struct PaneBehavior<'a> {
@@ -263,7 +344,11 @@ pub(crate) struct PaneBehavior<'a> {
     /// fits the model on the recent window after the tree renders.
     pub calibrate_asr: &'a mut Option<DocId>,
     /// Set when the user clicks "BCI" inside a live/replay bar to open BCI Studio.
-    pub open_bci:      &'a mut Option<DocId>,
+    pub open_bci:         &'a mut Option<DocId>,
+    /// Set when a BCI empty-state CTA asks to open the Annotations drawer.
+    pub open_annotations: &'a mut bool,
+    /// Set when a BCI empty-state CTA asks to start Live Replay for `doc_id`.
+    pub start_replay_doc: &'a mut Option<DocId>,
     /// Whether the wgpu render state came up (`App::wgpu`).  `false` sends the traces to
     /// the CPU polyline painter in `ui::plot` instead of the GPU paint-callback.
     pub wgpu:          bool,
@@ -346,8 +431,22 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 .is_some_and(|doc| render_ica(ui, view, doc)),
             Pane::Bci(view) => {
                 let input = self.analysis.get(&view.doc);
+                let transfer_candidates: Vec<(DocId, String)> = self.documents.iter()
+                    .filter(|d| d.id != view.doc && !d.is_live() && d.source.is_some())
+                    .map(|d| (d.id, d.file_name.clone().unwrap_or_else(|| format!("Doc {}", d.id))))
+                    .collect();
+                let mains_hz = self.mains_hz;
                 self.documents.iter_mut().find(|d| d.id == view.doc)
-                    .is_some_and(|doc| render_bci(ui, view, doc, input))
+                    .is_some_and(|doc| render_bci(
+                        ui,
+                        view,
+                        doc,
+                        input,
+                        &transfer_candidates,
+                        mains_hz,
+                        self.open_annotations,
+                        self.start_replay_doc,
+                    ))
             }
             // The recipe is document-independent and works even with zero open files.
             Pane::Recipe(view) => {
@@ -1765,37 +1864,115 @@ fn render_erp(ui: &mut egui::Ui, view: &mut ErpView, doc: &Document) -> bool {
 }
 
 /// Draw the BCI pane: switches between **Phase Tracker (ecHT)** (BCI-7) and
-/// **Riemannian Decoder (MDM / TSM+LDA + EA / RPA)** (BCI-1 / BCI-6).
+/// **Riemannian Decoder (MDM / TSM+LDA / xDAWN+RG + EA / RPA)** (BCI-1 / BCI-3 / BCI-6).
+#[allow(clippy::too_many_arguments)]
 fn render_bci(
-    ui:    &mut egui::Ui,
-    view:  &mut BciView,
-    doc:   &mut Document,
-    input: Option<&AnalysisInput>,
+    ui:                  &mut egui::Ui,
+    view:                &mut BciView,
+    doc:                 &mut Document,
+    input:               Option<&AnalysisInput>,
+    transfer_candidates: &[(DocId, String)],
+    mains_hz:            f64,
+    open_annotations:    &mut bool,
+    start_replay_doc:    &mut Option<DocId>,
 ) -> bool {
-    // ── Mode bar ──────────────────────────────────────────────────────────────
+    // ── Mode bar with collapsible `? Guide` concept toggle ────────────────────
     theme::pane_bar(ui, |ui| {
-        let lbl_phase = format!("{}  Phase Tracker (ecHT)", icon::COMPASS);
-        let lbl_dec = format!("{}  Riemannian Decoder", icon::BRAIN);
-        let cur = if view.tab == BciTab::PhaseTracker { 0 } else { 1 };
-        if let Some(i) = theme::segmented_tips(
-            ui,
-            &[
-                (&lbl_phase, "Causal Endpoint-Corrected Hilbert Transform (Schreglmann 2021): real-time phase dial, envelope & triggers"),
-                (&lbl_dec, "SPD Riemannian MDM & Tangent Space Shrinkage LDA with Euclidean Alignment / RPA"),
-            ],
-            cur,
-        ) {
-            view.tab = if i == 0 { BciTab::PhaseTracker } else { BciTab::Decoder };
-        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), theme::CONTROL_H),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::GAP;
+                let guide_lbl = format!("{} Guide", icon::QUESTION);
+                if theme::chip_toggle(ui, &guide_lbl, view.show_guide, None)
+                    .on_hover_text("Toggle plain-language BCI concept guide & pipeline overview")
+                    .clicked()
+                {
+                    view.show_guide = !view.show_guide;
+                }
+                if doc.is_live() || view.tab == BciTab::PhaseTracker {
+                    let is_live = doc.is_live();
+                    let follow_flag = if view.tab == BciTab::PhaseTracker {
+                        &mut view.phase_follow
+                    } else {
+                        &mut view.live_follow
+                    };
+                    let follow_lbl = format!("{} Follow", icon::FAST_FORWARD);
+                    let tip = if *follow_flag {
+                        if is_live {
+                            "Keep the graph pinned to the live edge (dragging pauses it; zoom keeps following)"
+                        } else {
+                            "Follow the main plot cursor window (dragging pauses it; zoom keeps following)"
+                        }
+                    } else if is_live {
+                        "Paused — click to jump back and follow the live edge"
+                    } else {
+                        "Paused — click to jump back to the main plot cursor window"
+                    };
+                    if theme::chip_toggle(ui, &follow_lbl, *follow_flag, None)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        if *follow_flag {
+                            *follow_flag = false;
+                        } else {
+                            *follow_flag = true;
+                            view.pending_nav = Some(ui::plotnav::Nav::Reset);
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let lbl_phase = format!("{}  Phase Tracker (ecHT)", icon::COMPASS);
+                    let lbl_dec = format!("{}  Riemannian Decoder", icon::BRAIN);
+                    let cur = if view.tab == BciTab::PhaseTracker { 0 } else { 1 };
+                    if let Some(i) = theme::segmented_tips(
+                        ui,
+                        &[
+                            (&lbl_phase, "Causal Endpoint-Corrected Hilbert Transform (Schreglmann 2021): real-time phase dial, envelope & triggers"),
+                            (&lbl_dec, "SPD Riemannian MDM, TSM+LDA & xDAWN+RG with Euclidean Alignment / RPA"),
+                        ],
+                        cur,
+                    ) {
+                        view.tab = if i == 0 { BciTab::PhaseTracker } else { BciTab::Decoder };
+                    }
+                });
+            },
+        );
     });
+
+    if view.show_guide {
+        ui::bci::draw_concept_guide(ui, view.tab == BciTab::PhaseTracker, doc.is_live());
+    }
 
     match view.tab {
         BciTab::PhaseTracker => {
             doc.bci_overlays.clear();
             render_bci_phase_tracker(ui, view, doc, input)
         }
-        BciTab::Decoder => render_bci_decoder(ui, view, doc),
+        BciTab::Decoder => render_bci_decoder(
+            ui, view, doc, transfer_candidates, mains_hz, open_annotations, start_replay_doc,
+        ),
     }
+}
+
+/// Check if any enabled IIR filter in `filters` attenuates the requested ecHT `[lo, hi]` band.
+fn echt_filter_conflict(filters: &[crate::dsp::FilterSpec], lo_hz: f64, hi_hz: f64) -> Option<String> {
+    use crate::dsp::FilterKind;
+    for f in filters.iter().filter(|f| f.enabled) {
+        match f.kind {
+            FilterKind::LowPass { cutoff_hz, .. } if cutoff_hz < hi_hz => {
+                return Some(format!("Active LP {cutoff_hz:.1} Hz attenuates {lo_hz:.1}–{hi_hz:.1} Hz"));
+            }
+            FilterKind::HighPass { cutoff_hz, .. } if cutoff_hz > lo_hz => {
+                return Some(format!("Active HP {cutoff_hz:.1} Hz attenuates {lo_hz:.1}–{hi_hz:.1} Hz"));
+            }
+            FilterKind::BandPass { low_hz, high_hz, .. } if low_hz > lo_hz || high_hz < hi_hz => {
+                return Some(format!("Active BP {low_hz:.1}–{high_hz:.1} Hz clips {lo_hz:.1}–{hi_hz:.1} Hz"));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Phase Tracker tab: causal ecHT polar phase dial + band-limited trace & triggers.
@@ -1814,16 +1991,28 @@ fn render_bci_phase_tracker(
     let nyq = (fs * 0.48).max(2.0);
     let dur = src.duration_s();
 
-    // Auto-pick a sensible default scalp channel (Oz/O1/O2/Pz/Cz) once, stripping
-    // trailing dots from BCI2000 / PhysioNet labels (e.g. "Oz..", "Cz..").
+    // Auto-pick occipital alpha landmark first (`Oz/O1/O2`), then `POz/Pz/Cz`,
+    // stripping trailing dots from BCI2000 / PhysioNet labels (e.g. "Oz..", "Cz..").
     if view.phase_ch.is_none() && !names.is_empty() {
-        let pick = names.iter().position(|n| {
-            let k = n.trim().trim_end_matches('.').to_ascii_lowercase();
-            matches!(k.as_str(), "oz" | "o1" | "o2" | "pz" | "cz")
-        }).unwrap_or(0);
+        let priority = ["oz", "o1", "o2", "poz", "pz", "cz"];
+        let pick = priority.iter()
+            .find_map(|&want| {
+                names.iter().position(|n| crate::topo::match_key(n).eq_ignore_ascii_case(want))
+            })
+            .unwrap_or(0);
         view.phase_ch = Some(pick);
     }
     let ch_idx = view.phase_ch.unwrap_or(0).min(names.len().saturating_sub(1));
+
+    // Resolve true display unit for the selected channel (respecting CSD µV/m² & non-EEG).
+    let disp_meta = doc.display_meta(&names);
+    let unit: String = disp_meta.get(ch_idx)
+        .map(|m| {
+            let u = crate::signal::canonical_unit(&m.unit);
+            if u.is_empty() { "a.u.".to_string() } else { u }
+        })
+        .unwrap_or_else(|| if doc.is_csd_active() { "µV/m²".into() } else { "µV".into() });
+    let gate_suffix = format!(" {unit}");
 
     // ── Control bar: channel + frequency band & target phase + gate ───────────
     theme::pane_bar(ui, |ui| {
@@ -1881,7 +2070,7 @@ fn render_bci_phase_tracker(
             theme::bar_divider(ui);
             ui.label(egui::RichText::new("Gate").small().color(theme::text_muted()));
             ui.add(egui::DragValue::new(&mut view.min_amp)
-                .speed(0.2).range(0.0..=500.0).fixed_decimals(1).suffix(" µV"))
+                .speed(0.2).range(0.0..=500.0).fixed_decimals(1).suffix(&gate_suffix))
                 .on_hover_text("Minimum instantaneous envelope amplitude required to fire a phase trigger");
             ui.label(egui::RichText::new("Refract").small().color(theme::text_muted()));
             let mut ref_ms = view.refractory_s * 1000.0;
@@ -1895,6 +2084,10 @@ fn render_bci_phase_tracker(
             {
                 view.show_triggers = !view.show_triggers;
             }
+            if let Some(conflict) = echt_filter_conflict(&doc.edits.filters, view.band_lo_hz, view.band_hi_hz) {
+                theme::chip_badge(ui, &format!("{} {conflict}", icon::WARNING), theme::warn())
+                    .on_hover_text("An enabled IIR filter in Tools → Filters narrows the signal before ecHT.");
+            }
         });
     });
 
@@ -1903,34 +2096,54 @@ fn render_bci_phase_tracker(
         return note_focus(ui, rect, "Waiting for signal data…");
     }
 
-    // Read a crisp native-rate 4-second window centered near the plot cursor (or live edge).
+    // Read a native-rate 4-second window.  On finite recordings, apply hysteresis
+    // against `view.phase_cache` so hovering/scrubbing inside the buffered window
+    // moves the dial in O(log N) with ZERO EDF decode and ZERO FFTs!
     let win_span = 4.0f64.min(dur);
     let cursor_t = if doc.is_live() {
         dur
     } else {
         input.map(|inp| inp.time).unwrap_or(dur * 0.5).clamp(0.0, dur)
     };
-    let t1 = if doc.is_live() {
-        dur
-    } else {
-        (cursor_t + 1.0).clamp(win_span, dur)
-    };
-    let t0 = (t1 - win_span).max(0.0);
-
-    // Build a cache key so idle UI frames reuse the cached ecHT trace instead of
-    // re-decoding EDF/BDF and re-running the Hilbert transform on every repaint.
-    let cache_key = super::bci_view::PhaseTrackerKey {
+    let src_ptr = std::sync::Arc::as_ptr(&src) as *const () as usize;
+    let probe_key = super::bci_view::PhaseTrackerKey {
         ch_idx,
         band_lo_bits: view.band_lo_hz.to_bits(),
         band_hi_bits: view.band_hi_hz.to_bits(),
         target_bits:  view.target_deg.to_bits(),
         min_amp_bits: view.min_amp.to_bits(),
         refr_bits:    view.refractory_s.to_bits(),
-        t0_ms:        (t0 * 1000.0).round() as i64,
-        t1_ms:        (t1 * 1000.0).round() as i64,
+        t0_ms:        0,
+        t1_ms:        0,
         filters:      doc.edits.filters.clone(),
-        has_montage:  doc.montage.is_some(),
-        has_ica:      doc.edits.ica.is_some(),
+        filter_scope: doc.edits.filter_scope,
+        montage:      doc.edits.montage.clone(),
+        interp:       doc.edits.interp.clone(),
+        ica:          doc.edits.ica.clone(),
+        ch_kinds_sig: doc.edits.ch_kinds_sig(),
+        src_ptr,
+    };
+
+    let (t0, t1) = if doc.is_live() {
+        ((dur - win_span).max(0.0), dur)
+    } else if let Some(pc) = &view.phase_cache {
+        let lo_ok = cursor_t >= pc.t0 + 0.45 || pc.t0 <= 1e-3;
+        let hi_ok = cursor_t <= pc.t1 - 0.45 || pc.t1 >= dur - 1e-3;
+        if pc.key.same_processing(&probe_key) && lo_ok && hi_ok {
+            (pc.t0, pc.t1)
+        } else {
+            let t1_new = (cursor_t + 1.5).clamp(win_span, dur);
+            ((t1_new - win_span).max(0.0), t1_new)
+        }
+    } else {
+        let t1_new = (cursor_t + 1.5).clamp(win_span, dur);
+        ((t1_new - win_span).max(0.0), t1_new)
+    };
+
+    let cache_key = super::bci_view::PhaseTrackerKey {
+        t0_ms: (t0 * 1000.0).round() as i64,
+        t1_ms: (t1 * 1000.0).round() as i64,
+        ..probe_key
     };
 
     if view.phase_cache.as_ref().is_none_or(|c| c.key != cache_key) {
@@ -1955,8 +2168,7 @@ fn render_bci_phase_tracker(
             return note_focus(ui, rect, "Window shorter than ecHT FFT buffer — zoom or wait for more data");
         }
 
-        // Step every 1–2 samples so the causal trace + triggers are crisp and sub-ms fast.
-        let hop = ((sig.len() / 600).max(1)).min(4);
+        let hop = crate::bci::safe_hop_for_band(fs, view.band_hi_hz, sig.len());
         let tracked = echt.track_signal(&sig, hop);
         if tracked.is_empty() {
             return note_focus(ui, rect, "Insufficient samples for ecHT");
@@ -1983,6 +2195,7 @@ fn render_bci_phase_tracker(
         }
         view.phase_cache = Some(super::bci_view::PhaseTrackerCache {
             key: cache_key,
+            t0, t1,
             times, real, amp, phase, triggers, max_amp,
             win_len: echt.win_len(),
         });
@@ -2012,7 +2225,6 @@ fn render_bci_phase_tracker(
     let cur_t = pc.times[dial_idx];
     let phase_err = crate::bci::echt::wrap_pi(cur_sample.phase_rad - view.target_deg.to_radians()).abs();
     let near_trig = phase_err < 18.0_f64.to_radians() && cur_sample.amplitude >= view.min_amp;
-    let unit = if doc.is_csd_active() { "µV/m²" } else { "µV" };
 
     let nav = view.pending_nav.take();
     let mut interacted = false;
@@ -2022,34 +2234,36 @@ fn render_bci_phase_tracker(
         .resizable(false)
         .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y)))
         .show_inside(ui, |ui| {
-            ui::bci::draw_polar_dial(
-                ui, 184.0, cur_sample, pc.max_amp, view.target_deg, view.min_amp, near_trig, unit,
-            );
-            ui.add_space(theme::space::GAP);
-            let tracked_dur = (pc.times.last().copied().unwrap_or(0.0) - pc.times.first().copied().unwrap_or(0.0)).max(1e-3);
-            let rate = pc.triggers.len() as f64 / tracked_dur;
-            theme::card(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = theme::space::SM;
-                let row = |ui: &mut egui::Ui, lbl: &str, val: String, col: egui::Color32, bold: bool| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(lbl).small().color(theme::text_muted()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut rt = egui::RichText::new(val).small().monospace().color(col);
-                            if bold { rt = rt.strong(); }
-                            ui.label(rt);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui::bci::draw_polar_dial(
+                    ui, 184.0, cur_sample, pc.max_amp, view.target_deg, view.min_amp, near_trig, &unit,
+                );
+                ui.add_space(theme::space::GAP);
+                let tracked_dur = (pc.times.last().copied().unwrap_or(0.0) - pc.times.first().copied().unwrap_or(0.0)).max(1e-3);
+                let rate = pc.triggers.len() as f64 / tracked_dur;
+                theme::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::space::SM;
+                    let row = |ui: &mut egui::Ui, lbl: &str, val: String, col: egui::Color32, bold: bool| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(lbl).small().color(theme::text_muted()));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut rt = egui::RichText::new(val).small().monospace().color(col);
+                                if bold { rt = rt.strong(); }
+                                ui.label(rt);
+                            });
                         });
-                    });
-                };
-                row(ui, "Phase", format!("{:+.1}°", cur_sample.phase_deg()),
-                    if near_trig { theme::asr_clean() } else { theme::text_primary() }, true);
-                row(ui, "Envelope", format!("{:.2} {unit}", cur_sample.amplitude), theme::text_primary(), false);
-                row(ui, "Triggers", format!("{} ({rate:.1} Hz)", pc.triggers.len()), theme::warn(), false);
-                row(ui, "Cursor", format!("{cur_t:.2} s"), theme::text_muted(), false);
-                ui.label(egui::RichText::new(if doc.is_live() {
-                    format!("FFT N = {} · live edge", pc.win_len)
-                } else {
-                    format!("FFT N = {} · hover plot to scrub", pc.win_len)
-                }).small().color(theme::text_faint()));
+                    };
+                    row(ui, "Phase", format!("{:+.1}°", cur_sample.phase_deg()),
+                        if near_trig { theme::asr_clean() } else { theme::text_primary() }, true);
+                    row(ui, "Envelope", format!("{:.2} {unit}", cur_sample.amplitude), theme::text_primary(), false);
+                    row(ui, "Triggers", format!("{} ({rate:.1} Hz)", pc.triggers.len()), theme::warn(), false);
+                    row(ui, "Cursor", format!("{cur_t:.2} s"), theme::text_muted(), false);
+                    ui.label(egui::RichText::new(if doc.is_live() {
+                        format!("FFT N = {} · live edge", pc.win_len)
+                    } else {
+                        format!("FFT N = {} · hover plot to scrub", pc.win_len)
+                    }).small().color(theme::text_faint()));
+                });
             });
         });
 
@@ -2058,10 +2272,15 @@ fn render_bci_phase_tracker(
             left: 0.0, right: theme::space::PAD_X, top: theme::space::SM, bottom: theme::space::SM,
         }))
         .show_inside(ui, |ui| {
+            let is_live = doc.is_live();
             let resp = ui::bci::draw_echt_trace(
-                ui, &pc.times, &pc.real, &pc.amp, &pc.triggers, view.show_triggers, Some(cur_t), nav, unit,
+                ui, &pc.times, &pc.real, &pc.amp, &pc.triggers, view.show_triggers,
+                Some(cur_t), nav, &unit, &mut view.phase_follow, is_live,
             );
-            interacted = resp.clicked() || resp.dragged();
+            let nav_used = bci_nav_overlay(
+                ui, resp.rect, ui.id().with("echtnav"), &mut view.pending_nav, &mut view.phase_follow, is_live,
+            );
+            interacted = resp.clicked() || resp.dragged() || nav_used;
         });
 
     interacted
@@ -2069,46 +2288,171 @@ fn render_bci_phase_tracker(
 
 /// Riemannian Decoder tab:
 /// - On a **live / replay** document: online 3-state machine
-///   (`Collecting calibration trials → Decoding Live`) with animated probability
-///   bars, causal EA updates, rolling probability ribbon, and online hit-rate.
-/// - On an **offline** recording: leakage-free stratified K-fold CV + confusion
-///   matrix + whole-recording probability timeline.
-fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document) -> bool {
+///   (`Collecting calibration trials → Decoding Live`) with probability tiles,
+///   causal EA updates, rolling probability ribbon, and online hit-rate.
+/// - On an **offline** recording: leakage-free Stratified / Block K-fold CV (or
+///   Cross-Recording Transfer `Train on A → Test on B`), standard BCI metrics
+///   (`Bal Acc`, `κ`, `AUC`, `ITR`), confusion matrix, xDAWN pattern topomaps,
+///   and sliding-window probability timeline with OOF trial markers.
+#[allow(clippy::too_many_arguments)]
+fn render_bci_decoder(
+    ui:                  &mut egui::Ui,
+    view:                &mut BciView,
+    doc:                 &mut Document,
+    transfer_candidates: &[(DocId, String)],
+    mains_hz:            f64,
+    open_annotations:    &mut bool,
+    start_replay_doc:    &mut Option<DocId>,
+) -> bool {
     if doc.is_live() {
-        return render_bci_decoder_live(ui, view, doc);
+        return render_bci_decoder_live(ui, view, doc, mains_hz);
     }
     doc.bci_overlays.clear();
-    use crate::bci::{BciAlignKind, BciDecoderKind};
+    use crate::bci::{BciAlignKind, BciDecoderKind, CvScheme};
 
-    // Collect distinct event labels with ≥ 2 occurrences (needed for CV).
+    // Prune stale transfer target if that document was closed.
+    if let Some(tid) = view.transfer_target {
+        if !transfer_candidates.iter().any(|&(id, _)| id == tid) {
+            view.transfer_target = None;
+        }
+    }
+
+    // Collect distinct non-empty, non-`BAD_*` event labels with ≥ 2 occurrences.
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for a in &doc.edits.annotations {
+        if a.text.trim().is_empty() || ui::annotations::is_bad_label(&a.text) {
+            continue;
+        }
         *counts.entry(a.text.as_str()).or_default() += 1;
     }
     let mut eligible: Vec<(String, usize)> = counts.into_iter()
         .filter(|&(_, c)| c >= 2)
         .map(|(k, c)| (k.to_string(), c))
         .collect();
-    eligible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Sort alphabetically so chip dot colors ALWAYS match `ensure_bci` & `draw_prob_timeline`.
+    eligible.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let rect0 = ui.available_rect_before_wrap();
     if eligible.len() < 2 {
-        return note_focus(
-            ui, rect0,
-            "Need at least 2 event types (≥ 2 trials each) to train & cross-validate a Riemannian BCI decoder",
-        );
+        let mut clicked = false;
+        ui.add_space(theme::space::XL);
+        theme::pane_card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Need at least 2 task event classes (≥ 2 trials each)")
+                    .strong()
+                    .color(theme::text_primary()),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Riemannian BCI decoding trains on labeled event epochs (excluding BAD_* artifact markers). \
+                     Add event markers or import a BIDS _events.tsv in Annotations, or launch Live Replay to drop manual cues."
+                )
+                .small()
+                .color(theme::text_muted()),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(format!("{}  Open Annotations", icon::TAG)).clicked() {
+                    *open_annotations = true;
+                    clicked = true;
+                }
+                if doc.source.is_some()
+                    && ui.button(format!("{}  Start Live Replay", icon::PLAY)).clicked()
+                {
+                    *start_replay_doc = Some(doc.id);
+                    clicked = true;
+                }
+            });
+        });
+        return clicked;
     }
 
-    // Auto-seed top 2–4 classes on first open (or prune labels that were deleted).
+    // Auto-seed top 2–4 classes on first open (preferring most frequent classes, stored sorted).
     view.selected_classes.retain(|c| eligible.iter().any(|(l, _)| l == c));
     if view.selected_classes.len() < 2 {
-        view.selected_classes = eligible.iter().take(4).map(|(l, _)| l.clone()).collect();
+        let mut by_freq = eligible.clone();
+        by_freq.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut seeded: Vec<String> = by_freq.into_iter().take(4).map(|(l, _)| l).collect();
+        seeded.sort();
+        view.selected_classes = seeded;
     }
 
-    // ── Control bar: Decoder, Alignment, Epoch Window, Folds & Classes ────────
+    // Auto-seed paradigm defaults (P300 vs Motor Imagery) once on first open so users
+    // never land on a mismatched `TSM+LDA` + `0.0..0.8 s` pairing!
+    if !view.paradigm_seeded {
+        view.paradigm_seeded = true;
+        let mut onsets: Vec<f64> = doc.edits.annotations.iter()
+            .filter(|a| view.selected_classes.contains(&a.text))
+            .map(|a| a.onset_s)
+            .collect();
+        onsets.sort_by(f64::total_cmp);
+        let mut gaps: Vec<f64> = onsets.windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|&g| g > 1e-6)
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        let med_isi = gaps.get(gaps.len() / 2).copied().unwrap_or(1.5);
+        let min_isi = gaps.first().copied().unwrap_or(med_isi);
+        let sel_counts: Vec<usize> = view.selected_classes.iter()
+            .filter_map(|c| eligible.iter().find(|(l, _)| l == c).map(|&(_, n)| n))
+            .collect();
+        let min_n = sel_counts.iter().copied().min().unwrap_or(1).max(1);
+        let max_n = sel_counts.iter().copied().max().unwrap_or(1);
+        let p300_name = view.selected_classes.iter().any(|c| {
+            let k = c.to_ascii_lowercase();
+            k.contains("target") || k.contains("standard") || k.contains("oddball")
+                || k.contains("p300") || k.contains("deviant") || k.contains("frequent")
+        });
+        if p300_name || med_isi < 1.0 || (max_n as f64 / min_n as f64) >= 2.5 {
+            view.decoder   = BciDecoderKind::XdawnRiemann;
+            view.pre_s     = 0.0;
+            view.post_s    = 0.8;
+            view.roi       = BciChannelRoi::P300;
+            view.cv_scheme = if min_isi < 0.8 { CvScheme::Block } else { CvScheme::Stratified };
+        } else if med_isi >= 2.0 {
+            view.decoder   = BciDecoderKind::TangentSpaceLda;
+            view.pre_s     = 0.5;
+            view.post_s    = 3.5;
+            view.roi       = BciChannelRoi::Motor;
+            view.cv_scheme = CvScheme::Stratified;
+        } else {
+            view.decoder   = BciDecoderKind::TangentSpaceLda;
+            view.pre_s     = 0.0;
+            view.post_s    = 1.0;
+            view.roi       = BciChannelRoi::Auto1020;
+            view.cv_scheme = CvScheme::Stratified;
+        }
+    }
+
+    // ── Control bar: Presets · Decoder · Alignment · Eval · Epoch · ROI · CV · Classes ─
     theme::pane_bar(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.label(egui::RichText::new("Preset").small().color(theme::text_muted()));
+            let is_mi = view.decoder == BciDecoderKind::TangentSpaceLda
+                && (view.pre_s - 0.5).abs() < 0.05
+                && (view.post_s - 3.5).abs() < 0.05;
+            let is_p300 = view.decoder == BciDecoderKind::XdawnRiemann
+                && view.pre_s.abs() < 0.05
+                && (view.post_s - 0.8).abs() < 0.05;
+            if theme::chip_toggle(ui, "MI", is_mi, None)
+                .on_hover_text("Motor Imagery preset: TSM + LDA, 0.50–3.50 s epoch, Motor ROI")
+                .clicked()
+            {
+                view.decoder = BciDecoderKind::TangentSpaceLda;
+                view.pre_s   = 0.5;
+                view.post_s  = 3.5;
+                view.roi     = BciChannelRoi::Motor;
+            }
+            if theme::chip_toggle(ui, "P300", is_p300, None)
+                .on_hover_text("P300 / Oddball preset: xDAWN + RG, 0.00–0.80 s epoch, P300 ROI")
+                .clicked()
+            {
+                view.decoder = BciDecoderKind::XdawnRiemann;
+                view.pre_s   = 0.0;
+                view.post_s  = 0.8;
+                view.roi     = BciChannelRoi::P300;
+            }
+
+            theme::bar_divider(ui);
             ui.label(egui::RichText::new("Decoder").small().color(theme::text_muted()));
             let cur_dec = match view.decoder {
                 BciDecoderKind::Mdm             => 0,
@@ -2141,8 +2485,8 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
             if let Some(i) = theme::segmented_tips(
                 ui,
                 &[
-                    ("None", "No cross-session covariance alignment"),
-                    ("EA", "Euclidean Alignment: whiten trial covariances by R̄^(−1/2) (He & Wu 2020)"),
+                    ("None", "No covariance alignment"),
+                    ("EA", "Euclidean Alignment: whiten trial covariances by R̄^(−1/2) (He & Wu 2020) — shines in Transfer mode"),
                     ("RPA", "Riemannian Procrustes Analysis: recenter Karcher mean + normalize dispersion (Rodrigues 2019)"),
                 ],
                 cur_aln,
@@ -2155,27 +2499,117 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
             }
 
             theme::bar_divider(ui);
+            ui.label(egui::RichText::new("Eval").small().color(theme::text_muted()));
+            let eval_full: Option<String> = view.transfer_target.and_then(|tid| {
+                transfer_candidates.iter().find(|&&(id, _)| id == tid).map(|(_, n)| n.clone())
+            });
+            let eval_lbl = match &eval_full {
+                None => "Single CV".to_string(),
+                Some(n) => {
+                    if n.chars().count() > 14 {
+                        let short: String = n.chars().take(13).collect();
+                        format!("→ {short}…")
+                    } else {
+                        format!("→ {n}")
+                    }
+                }
+            };
+            let eval_resp = egui::ComboBox::from_id_salt(ui.id().with("bci_eval_mode"))
+                .selected_text(eval_lbl)
+                .width(124.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(view.transfer_target.is_none(), "Single-recording CV").clicked() {
+                        view.transfer_target = None;
+                    }
+                    if transfer_candidates.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Open a 2nd recording to run Cross-Recording Transfer (EA/RPA)")
+                                .small()
+                                .color(theme::text_faint()),
+                        );
+                    } else {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Transfer: Train here → Test on").small().color(theme::text_faint()));
+                        for &(tid, ref tname) in transfer_candidates {
+                            if ui.selectable_label(view.transfer_target == Some(tid), format!("→ {tname}")).clicked() {
+                                view.transfer_target = Some(tid);
+                            }
+                        }
+                    }
+                });
+            if let Some(ref full) = eval_full {
+                eval_resp.response.on_hover_text(format!(
+                    "Cross-Recording Transfer: train here → test on {full}"
+                ));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
             ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
-            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=2.0).fixed_decimals(2).suffix(" s"));
             ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
-            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=6.0).fixed_decimals(2).suffix(" s"));
             if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
             view.pre_s  = (view.pre_s  * 100.0).round() / 100.0;
             view.post_s = (view.post_s * 100.0).round() / 100.0;
 
             theme::bar_divider(ui);
-            ui.label(egui::RichText::new("Folds").small().color(theme::text_muted()));
-            ui.add(egui::DragValue::new(&mut view.n_folds).speed(0.1).range(2..=10));
+            ui.label(egui::RichText::new("ROI").small().color(theme::text_muted()));
+            egui::ComboBox::from_id_salt(ui.id().with("bci_roi"))
+                .selected_text(view.roi.label())
+                .width(104.0)
+                .show_ui(ui, |ui| {
+                    for roi in BciChannelRoi::ALL {
+                        if ui.selectable_label(view.roi == roi, roi.label())
+                            .on_hover_text(roi.tooltip())
+                            .clicked()
+                        {
+                            view.roi = roi;
+                        }
+                    }
+                });
+
+            if view.transfer_target.is_none() {
+                theme::bar_divider(ui);
+                ui.label(egui::RichText::new("CV").small().color(theme::text_muted()));
+                let cur_cv = if view.cv_scheme == CvScheme::Stratified { 0 } else { 1 };
+                if let Some(i) = theme::segmented_tips(
+                    ui,
+                    &[
+                        ("Strat", "Stratified shuffled K-fold CV (distributes slow drift evenly)"),
+                        ("Block", "Chronological contiguous blocks per class (prevents overlapping-epoch leakage)"),
+                    ],
+                    cur_cv,
+                ) {
+                    view.cv_scheme = if i == 0 { CvScheme::Stratified } else { CvScheme::Block };
+                }
+                ui.add(egui::DragValue::new(&mut view.n_folds).speed(0.1).range(2..=10).suffix("f"))
+                    .on_hover_text("Number of cross-validation folds");
+            }
+
+            theme::bar_divider(ui);
+            if theme::chip_toggle(ui, "Reject BAD_*", view.reject_bad, None)
+                .on_hover_text("Exclude task epochs overlapping BAD_* artifact annotations (MNE standard)")
+                .clicked()
+            {
+                view.reject_bad = !view.reject_bad;
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
             ui.label(egui::RichText::new("Classes").small().color(theme::text_muted()));
+            let mut sorted_sel = view.selected_classes.clone();
+            sorted_sel.sort();
             for (ci, (lbl, cnt)) in eligible.iter().enumerate() {
                 let on = view.selected_classes.contains(lbl);
-                if theme::chip_toggle(ui, &format!("{lbl} ({cnt})"), on, Some(theme::categorical(ci))).clicked() {
+                let col_idx = sorted_sel.iter().position(|s| s == lbl).unwrap_or(ci);
+                if theme::chip_toggle(ui, &format!("{lbl} ({cnt})"), on, Some(theme::categorical(col_idx))).clicked() {
                     if !on {
                         view.selected_classes.push(lbl.clone());
+                        view.selected_classes.sort();
                     } else if view.selected_classes.len() > 2 {
                         view.selected_classes.retain(|x| x != lbl);
                     }
@@ -2188,13 +2622,18 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
     let rect = ui.available_rect_before_wrap();
 
     let Some(data) = doc.bci.value.clone() else {
-        return ui::loading::Busy::new("Cross-validating Riemannian BCI").centered_focus(ui, rect);
+        let msg = if view.transfer_target.is_some() {
+            "Evaluating Cross-Recording Transfer"
+        } else {
+            "Cross-validating Riemannian BCI"
+        };
+        return ui::loading::Busy::new(msg).centered_focus(ui, rect);
     };
     if let Some(err) = &data.error {
         return note_focus(ui, rect, err);
     }
 
-    // ── Metrics summary strip + significance badge + pre-flight diagnostics ───
+    // ── Standard BCI metrics summary card (`chip_kv` pills + fold bars + diagnostics) ─
     let r = &data.report;
     let k_cls = data.class_names.len().max(1);
     let chance = 100.0 / k_cls as f64;
@@ -2207,104 +2646,251 @@ fn render_bci_decoder(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document)
     let p_null = (max_cls_n as f64 / total_n as f64).max(1.0 / k_cls as f64);
     let p_val = crate::bci::binomial_p_value(k_ok, r.n_trials, p_null);
     let (sig_txt, sig_col) = if p_val < 0.001 {
-        ("p < 0.001 · above chance".to_string(), theme::asr_clean())
+        ("p < 0.001 · sig".to_string(), theme::asr_clean())
     } else if p_val < 0.05 {
-        (format!("p = {p_val:.3} · above chance"), theme::asr_clean())
+        (format!("p = {p_val:.3} · sig"), theme::asr_clean())
     } else {
-        (format!("p = {p_val:.2} · not above chance"), theme::warn())
+        (format!("p = {p_val:.2} · n.s."), theme::warn())
     };
+    let itr_trial = crate::bci::wolpaw_itr_bits_per_trial(k_cls, r.balanced_accuracy);
+    let itr_min = data.median_interval_s.filter(|&dt| dt > 0.05).map(|dt| itr_trial * 60.0 / dt);
 
+    let win_len_s = (view.post_s - view.pre_s).max(0.1);
+    let overlapping = data.min_isi_s.is_some_and(|isi| isi + 1e-3 < win_len_s);
     let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
+    let is_transfer = data.transfer_target_name.is_some();
     let mut apply_band: Option<(f64, f64)> = None;
+
     theme::pane_card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::space::SM;
         ui.horizontal_wrapped(|ui| {
-            if imbalanced {
-                ui.label(egui::RichText::new(format!("Balanced: {:.1}%", r.balanced_accuracy * 100.0))
-                    .strong().color(theme::accent()))
-                    .on_hover_text("Macro-averaged per-class recall — primary metric when classes are imbalanced");
-                ui.label(egui::RichText::new(format!("·  Raw acc: {:.1}%", r.accuracy * 100.0))
-                    .small().color(theme::text_primary()));
-            } else {
-                ui.label(egui::RichText::new(format!("Accuracy: {:.1}%", r.accuracy * 100.0))
-                    .strong().color(theme::accent()));
-                ui.label(egui::RichText::new(format!("·  Balanced: {:.1}%", r.balanced_accuracy * 100.0))
-                    .small().color(theme::text_primary()));
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
+            if let Some(ref tgt_name) = data.transfer_target_name {
+                theme::chip_badge(ui, &format!("Transfer → {tgt_name}"), theme::accent());
             }
-            ui.label(egui::RichText::new(format!("·  Chance: {chance:.1}%"))
-                .small().color(theme::text_muted()));
-            ui.label(egui::RichText::new(format!("·  {sig_txt}"))
-                .small().strong().color(sig_col))
+            let bal_val = format!("{:.1}%", r.balanced_accuracy * 100.0);
+            let acc_val = if !is_transfer && r.fold_accuracies.len() >= 2 {
+                format!("{:.1}% ±{:.0}", r.accuracy * 100.0, r.fold_sd * 100.0)
+            } else {
+                format!("{:.1}%", r.accuracy * 100.0)
+            };
+            theme::chip_kv(ui, "Balanced", theme::text_muted(), &bal_val, theme::accent())
+                .on_hover_text("Macro-averaged per-class recall (primary metric for imbalanced BCI paradigms)");
+            theme::chip_kv(ui, "Acc", theme::text_muted(), &acc_val, theme::text_primary())
+                .on_hover_text(format!("Overall accuracy (chance: {chance:.1}%)"));
+            theme::chip_kv(
+                ui,
+                "κ",
+                theme::text_muted(),
+                &format!("{:.2}", r.cohen_kappa),
+                if r.cohen_kappa >= 0.4 { theme::accent() } else { theme::text_primary() },
+            )
+            .on_hover_text("Cohen's kappa (0 = chance, 1 = perfect — canonical BCI Competition metric)");
+            if let Some(auc) = r.roc_auc {
+                theme::chip_kv(
+                    ui,
+                    "AUC",
+                    theme::text_muted(),
+                    &format!("{auc:.2}"),
+                    if auc >= 0.70 { theme::accent() } else { theme::text_primary() },
+                )
+                .on_hover_text("Exact Wilcoxon–Mann–Whitney binary ROC-AUC on out-of-fold probabilities");
+            }
+            let itr_tip = match itr_min {
+                Some(bm) => format!("Wolpaw ITR: {itr_trial:.2} bits/trial · {bm:.1} bits/min (median ISI {:.2} s)", data.median_interval_s.unwrap_or(0.0)),
+                None     => format!("Wolpaw ITR: {itr_trial:.2} bits/trial"),
+            };
+            theme::chip_kv(ui, "ITR", theme::text_muted(), &format!("{itr_trial:.2} b/tr"), theme::text_primary())
+                .on_hover_text(itr_tip);
+            theme::chip_badge(ui, &sig_txt, sig_col)
                 .on_hover_text("Exact one-sided binomial test against max(1/K, majority-class rate)");
-            ui.label(egui::RichText::new(format!(
-                "·  {} trials · {} EEG ch · {}-fold CV",
-                data.n_epochs, data.n_channels, r.fold_accuracies.len()
-            )).small().color(theme::text_faint()));
+            let tr_val = if data.rejected_bad_n > 0 {
+                format!("{} (−{} BAD)", data.n_epochs, data.rejected_bad_n)
+            } else {
+                format!("{}", data.n_epochs)
+            };
+            theme::chip_kv(ui, "Trials", theme::text_muted(), &tr_val, theme::text_muted());
+            theme::chip_kv(ui, "EEG", theme::text_muted(), &format!("{} ch", data.n_channels), theme::text_muted())
+                .on_hover_text(format!("Picked channels ({}):\n{}", view.roi.label(), data.ch_names.join(", ")));
         });
 
-        // Inline self-diagnosing hints with 1-click filter presets so misconfigurations are never silent.
-        if no_filter || (imbalanced && view.decoder != BciDecoderKind::XdawnRiemann) || min_cls_n < 5 {
+        if !is_transfer && r.fold_accuracies.len() >= 2 {
+            ui::bci::draw_fold_bars(ui, &r.fold_accuracies, chance);
+        }
+
+        // Show ALL applicable preflight diagnostics independently (never swallowed by `else if`).
+        if no_filter {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
-                if no_filter {
-                    ui.label(egui::RichText::new(
-                        "Tip: No filter active — apply a bandpass preset or open Tools → Filters:"
-                    ).small().color(theme::warn()));
-                    if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None)
-                        .on_hover_text("Apply 8–30 Hz sensorimotor rhythm bandpass + mains notch")
-                        .clicked()
-                    {
-                        apply_band = Some((8.0, 30.0));
-                    }
-                    if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None)
-                        .on_hover_text("Apply 0.5–15 Hz evoked ERP bandpass + mains notch")
-                        .clicked()
-                    {
-                        apply_band = Some((0.5, 15.0));
-                    }
-                } else if imbalanced && view.decoder != BciDecoderKind::XdawnRiemann {
-                    ui.label(egui::RichText::new(format!(
-                        "Note: Skewed classes ({min_cls_n}–{max_cls_n} tr) — watch Balanced Accuracy; try xDAWN + RG for P300/ERP."
-                    )).small().color(theme::text_muted()));
-                } else if min_cls_n < 5 {
-                    ui.label(egui::RichText::new(format!(
-                        "Note: Only {min_cls_n} trials in smallest class — CV estimates have high variance."
-                    )).small().color(theme::warn()));
+                ui.label(egui::RichText::new("No filter active:").small().color(theme::warn()));
+                if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None)
+                    .on_hover_text("Apply 8–30 Hz sensorimotor rhythm bandpass + mains notch")
+                    .clicked()
+                {
+                    apply_band = Some((8.0, 30.0));
+                }
+                if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None)
+                    .on_hover_text("Apply 0.5–15 Hz evoked ERP bandpass + mains notch")
+                    .clicked()
+                {
+                    apply_band = Some((0.5, 15.0));
                 }
             });
+        }
+        if !is_transfer && overlapping && view.cv_scheme == CvScheme::Stratified {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Overlapping epochs (min ISI {:.2}s < {:.2}s win) — shuffled CV leaks shared samples:",
+                        data.min_isi_s.unwrap_or(0.0), win_len_s
+                    ))
+                    .small()
+                    .color(theme::warn()),
+                );
+                if theme::chip_toggle(ui, "Switch to Block CV", false, None).clicked() {
+                    view.cv_scheme = CvScheme::Block;
+                }
+            });
+        }
+        if imbalanced && view.decoder != BciDecoderKind::XdawnRiemann {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Skewed classes ({min_cls_n}–{max_cls_n} tr) — watch Balanced Acc & AUC:"
+                    ))
+                    .small()
+                    .color(theme::text_muted()),
+                );
+                if theme::chip_toggle(ui, "Try xDAWN + RG", false, None).clicked() {
+                    view.decoder = BciDecoderKind::XdawnRiemann;
+                }
+            });
+        }
+        if min_cls_n < 5 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Low trial count: only {min_cls_n} trials in smallest class — CV estimates have high variance."
+                ))
+                .small()
+                .color(theme::warn()),
+            );
+        }
+        if !is_transfer && view.align != BciAlignKind::None {
+            ui.label(
+                egui::RichText::new(
+                    "Note: AIRM distance is affine-invariant on a single recording — switch Eval → Transfer to test cross-session EA/RPA."
+                )
+                .small()
+                .color(theme::text_faint()),
+            );
         }
     });
     if let Some(band) = apply_band {
         let sfreq = doc.decode_source().map_or(0.0, |s| s.sfreq() as f64);
         if sfreq > 0.0 {
-            let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(50.0);
+            let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(mains_hz);
             let specs = crate::dsp::band_preset(band, mains, sfreq);
             doc.commit(|e| e.set_filters(specs));
         }
     }
 
+    // ── Confusion Matrix & optional xDAWN Spatial Patterns (side-by-side when wide) ─
     egui::Frame::none()
         .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::XS))
         .show(ui, |ui| {
-            egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+            let has_xd = data.xdawn_vis.is_some();
+            if has_xd && ui.available_width() >= 760.0 {
+                ui.columns(2, |cols| {
+                    egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
+                        .default_open(true)
+                        .show(&mut cols[0], |ui| {
+                            ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+                        });
+                    if let Some(ref vis) = data.xdawn_vis {
+                        egui::CollapsingHeader::new(egui::RichText::new("xDAWN Spatial Patterns & Prototypes").small().color(theme::text_muted()))
+                            .default_open(true)
+                            .show(&mut cols[1], |ui| {
+                                ui::bci::draw_xdawn_patterns(ui, vis, doc.electrodes.as_deref());
+                            });
+                    }
                 });
+            } else {
+                egui::CollapsingHeader::new(egui::RichText::new("Confusion Matrix").small().color(theme::text_muted()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui::bci::draw_confusion_matrix(ui, &data.class_names, &r.confusion);
+                    });
+                if let Some(ref vis) = data.xdawn_vis {
+                    egui::CollapsingHeader::new(egui::RichText::new("xDAWN Spatial Patterns & Prototypes").small().color(theme::text_muted()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui::bci::draw_xdawn_patterns(ui, vis, doc.electrodes.as_deref());
+                        });
+                }
+            }
         });
 
-    // ── Sliding-window decoded class probability timeline ─────────────────────
+    // Transparent timeline caption explaining in-sample curve vs out-of-fold markers.
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, 0.0))
+        .show(ui, |ui| {
+            let cap = if let Some(ref tgt_name) = data.transfer_target_name {
+                format!("Transfer probability timeline on {tgt_name} · circles = correct trials, × = errors")
+            } else {
+                "Sliding curve = in-sample full fit · dots = unbiased out-of-fold CV trials (× = error)".into()
+            };
+            ui.label(egui::RichText::new(cap).size(theme::text::MICRO).color(theme::text_faint()));
+        });
+
+    // ── Sliding-window decoded class probability timeline + OOF markers ──────
     let resp = ui::bci::draw_prob_timeline(
-        ui, &data.timeline_t, &data.class_names, &data.timeline_probs, &data.event_onsets, nav,
+        ui,
+        &data.timeline_t,
+        &data.class_names,
+        &data.timeline_probs,
+        &data.event_onsets,
+        &data.oof_points,
+        is_transfer,
+        nav,
     );
     let nav_used = analysis_nav_overlay(
         ui, resp.rect, ui.id().with("bcinav"), &mut view.pending_nav, true);
     resp.clicked() || resp.dragged() || nav_used
 }
 
+/// FNV-1a fingerprint of the live signal-processing pipeline & ROI so mid-session
+/// changes surface a recalibration warning instead of silently mixing features.
+fn live_pipeline_sig(doc: &Document, roi: BciChannelRoi, src_ptr: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, doc.edits.ch_kinds_sig());
+    mix(&mut h, src_ptr as u64);
+    mix(&mut h, roi as u64);
+    mix(&mut h, doc.edits.filter_scope as u64);
+    mix(&mut h, doc.edits.filters.len() as u64);
+    for f in &doc.edits.filters {
+        mix(&mut h, f.enabled as u64);
+        if let Ok(s) = serde_json::to_string(&f.kind) {
+            mix(&mut h, s.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)));
+        }
+    }
+    if let Ok(s) = serde_json::to_string(&doc.edits.montage) {
+        mix(&mut h, s.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)));
+    }
+    mix(&mut h, doc.edits.interp.as_ref().map_or(0, |i| i.bad.len() as u64));
+    mix(&mut h, doc.edits.ica.as_ref().map_or(0, |i| i.rejected.len() as u64));
+    h
+}
+
 /// Live / Replay online Riemannian BCI Decoder (`Collecting → Decoding Live`),
 /// painting exact calibration windows and the live sliding decode bracket directly
 /// onto the main EEG plot (`doc.bci_overlays`) so every step is unmistakable.
-fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document) -> bool {
+fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Document, mains_hz: f64) -> bool {
     use crate::bci::{BciAlignKind, BciDecoderKind};
     use crate::linalg::cov_lwf;
 
@@ -2315,9 +2901,10 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     };
     let fs  = src.sfreq() as f64;
     let dur = src.duration_s();
-    let m_slice = doc.montage.as_deref().map(Vec::as_slice);
+    let src_ptr = std::sync::Arc::as_ptr(&src) as *const () as usize;
+    let cur_sig = live_pipeline_sig(doc, view.roi, src_ptr);
 
-    // ── Control bar: Decoder · Alignment · Epoch · Target trials · Manual cues ─
+    // ── Control bar: Decoder · Alignment · Epoch · ROI · Target trials · Manual cues ─
     let mut need_refit = false;
     theme::pane_bar(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2374,13 +2961,46 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                     need_refit = true;
                 }
             }
+            if view.align == BciAlignKind::Euclidean {
+                let is_ema = view.live.ea_ema_alpha.is_some();
+                if let Some(i) = theme::segmented_tips(
+                    ui,
+                    &[
+                        ("Exp", "Expanding arithmetic mean R̄_t (equal weight to all past trials)"),
+                        ("EMA", "Exponential forgetting (α = 0.10) — tracks long-session drift"),
+                    ],
+                    if is_ema { 1 } else { 0 },
+                ) {
+                    let next = if i == 1 { Some(0.10) } else { None };
+                    if next != view.live.ea_ema_alpha {
+                        view.live.ea_ema_alpha = next;
+                        need_refit = true;
+                    }
+                }
+            }
 
             theme::bar_divider(ui);
             ui.label(egui::RichText::new("Epoch").small().color(theme::text_muted()));
-            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=1.0).fixed_decimals(2).suffix(" s"));
+            ui.add(egui::DragValue::new(&mut view.pre_s).speed(0.05).range(-1.0..=2.0).fixed_decimals(2).suffix(" s"));
             ui.label(egui::RichText::new("to").small().color(theme::text_faint()));
-            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=4.0).fixed_decimals(2).suffix(" s"));
+            ui.add(egui::DragValue::new(&mut view.post_s).speed(0.05).range(0.1..=6.0).fixed_decimals(2).suffix(" s"));
             if view.post_s < view.pre_s + 0.1 { view.post_s = view.pre_s + 0.1; }
+
+            theme::bar_divider(ui);
+            ui.label(egui::RichText::new("ROI").small().color(theme::text_muted()));
+            egui::ComboBox::from_id_salt(ui.id().with("bci_live_roi"))
+                .selected_text(view.roi.label())
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for roi in BciChannelRoi::ALL {
+                        if ui.selectable_label(view.roi == roi, roi.label())
+                            .on_hover_text(roi.tooltip())
+                            .clicked()
+                        {
+                            view.roi = roi;
+                        }
+                    }
+                });
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -2399,6 +3019,17 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                     .clicked()
                 {
                     view.live.reset(dur);
+                }
+                let ev_cur = if view.live.event_locked_only { 1 } else { 0 };
+                if let Some(i) = theme::segmented_tips(
+                    ui,
+                    &[
+                        ("Continuous", "Slide decoder every 100 ms across the live stream (Motor Imagery / workload)"),
+                        ("Event-locked", "Decode only on incoming event cues (recommended for phase-locked P300 / xDAWN)"),
+                    ],
+                    ev_cur,
+                ) {
+                    view.live.event_locked_only = i == 1;
                 }
             } else {
                 let (btn_ic, btn_lbl) = if view.live.collecting {
@@ -2426,28 +3057,52 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
             }
         });
 
-        // ── Manual live cue bar (lets you calibrate marker-free files or raw LSL!) ─
+        // ── Manual live cue bar (`CONTROL_H` aligned, never mutates `label_colors` while typing) ─
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
             ui.label(egui::RichText::new("Manual cue").small().color(theme::text_muted()))
                 .on_hover_text("Drop a live marker right at the current stream head to capture a calibration window or test live decoding");
-            ui.add(egui::TextEdit::singleline(&mut view.live.cue_a).desired_width(68.0));
-            let col_a = theme::categorical(view.live.color_for(&view.live.cue_a.clone()));
-            if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_a)).color(col_a))
-                .on_hover_text("Insert this class marker at the live head right now")
+            ui.add(
+                egui::TextEdit::singleline(&mut view.live.cue_a)
+                    .vertical_align(egui::Align::Center)
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H))
+                    .desired_width(72.0),
+            );
+            let col_a = view.live.existing_color(view.live.cue_a.trim())
+                .map(theme::categorical)
+                .unwrap_or_else(theme::accent);
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(format!("+ {}", view.live.cue_a)).color(col_a))
+                        .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                )
+                .on_hover_text("Insert this class marker at the live head right now (undoable)")
                 .clicked()
                 && !view.live.cue_a.trim().is_empty()
             {
-                doc.edits.add_annotation(dur, view.live.cue_a.trim().to_string());
+                let lbl = view.live.cue_a.trim().to_string();
+                doc.commit(|e| { e.add_annotation(dur, lbl); });
             }
-            ui.add(egui::TextEdit::singleline(&mut view.live.cue_b).desired_width(68.0));
-            let col_b = theme::categorical(view.live.color_for(&view.live.cue_b.clone()));
-            if ui.button(egui::RichText::new(format!("+ {}", view.live.cue_b)).color(col_b))
-                .on_hover_text("Insert this class marker at the live head right now")
+            ui.add(
+                egui::TextEdit::singleline(&mut view.live.cue_b)
+                    .vertical_align(egui::Align::Center)
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H))
+                    .desired_width(72.0),
+            );
+            let col_b = view.live.existing_color(view.live.cue_b.trim())
+                .map(theme::categorical)
+                .unwrap_or_else(theme::accent);
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(format!("+ {}", view.live.cue_b)).color(col_b))
+                        .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                )
+                .on_hover_text("Insert this class marker at the live head right now (undoable)")
                 .clicked()
                 && !view.live.cue_b.trim().is_empty()
             {
-                doc.edits.add_annotation(dur, view.live.cue_b.trim().to_string());
+                let lbl = view.live.cue_b.trim().to_string();
+                doc.commit(|e| { e.add_annotation(dur, lbl); });
             }
         });
     });
@@ -2455,35 +3110,57 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         view.live.fit_now(view.decoder, view.align);
     }
 
-    // Helper: pick scalp-EEG channels once (capped to 32 for fast <2 ms live eigen).
-    let ensure_picked = |picked: &mut Vec<usize>, cache: &PlotCache| {
+    // Warn cleanly if filters/montage/ROI changed after calibration began.
+    if view.live.pipeline_sig.is_some_and(|s| s != cur_sig) {
+        theme::pane_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} Signal pipeline or ROI changed since calibration — features may be mismatched.",
+                        icon::WARNING
+                    ))
+                    .small()
+                    .color(theme::warn()),
+                );
+                if theme::chip_toggle(ui, "Recalibrate now", false, None).clicked() {
+                    view.live.reset(dur);
+                }
+            });
+        });
+    }
+
+    // Surface `fit_now` failure clearly if any.
+    if let Some(ref err_msg) = view.live.fit_error {
+        theme::pane_card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!("{} {err_msg}", icon::WARNING))
+                    .small()
+                    .color(theme::error()),
+            );
+        });
+    }
+
+    // Helper: pick scalp-EEG channels once using `doc.bci_eligible_channels` + `view.roi`.
+    let m_slice = doc.montage.as_deref().map(Vec::as_slice);
+    let roi = view.roi;
+    let ensure_picked = |picked: &mut Vec<usize>, picked_names: &mut Vec<String>, cache: &PlotCache| {
         if !picked.is_empty() { return; }
         let proj = doc.edits.channel_projection(&cache.channel_names);
-        let eeg: Vec<usize> = proj.iter()
-            .filter(|(_, n)| {
-                crate::signal::ChannelMeta::resolve_file(n, "uV").kind
-                    == crate::signal::ChannelKind::Eeg
-            })
-            .map(|(i, _)| *i)
-            .collect();
-        let pool = if eeg.len() >= 2 { eeg } else { proj.iter().map(|(i, _)| *i).collect() };
-        const MAX_CH: usize = 32;
-        *picked = if pool.len() <= MAX_CH {
-            pool
-        } else {
-            (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
-        };
+        let eligible = doc.bci_eligible_channels(&cache.channel_names, Some(&proj));
+        let sel = roi.select_channels(&eligible);
+        *picked = sel.iter().map(|(i, _)| *i).collect();
+        *picked_names = sel.into_iter().map(|(_, n)| n).collect();
     };
 
     // Helper: extract uniformly sampled epoch `seg[c][t]` over [t0, t1] from the live stream.
-    let extract_seg = |t0: f64, t1: f64, picked: &mut Vec<usize>| -> Option<Vec<Vec<f64>>> {
+    let extract_seg = |t0: f64, t1: f64, picked: &mut Vec<usize>, picked_names: &mut Vec<String>| -> Option<Vec<Vec<f64>>> {
         if t0 < 0.0 || t1 > dur || t1 <= t0 + 0.05 || fs <= 0.0 { return None; }
         let times = crate::dsp::epoch::grid(0.0, t1 - t0, fs);
         if times.len() < 4 { return None; }
         let wsamp  = ((t1 - t0) * fs).ceil() as usize;
         let target = (wsamp.saturating_mul(8)).max(65_536);
         let cache  = src.decode_view(t0, t1, target, None, m_slice, doc.chain.as_deref(), doc.montage_fast.as_ref());
-        ensure_picked(picked, &cache);
+        ensure_picked(picked, picked_names, &cache);
         if picked.len() < 2 { return None; }
         let seg: Vec<Vec<f64>> = picked.iter()
             .map(|&ci| times.iter().map(|&tr| cache.value_at(ci, t0 + tr).unwrap_or(0.0)).collect())
@@ -2491,17 +3168,16 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         Some(seg)
     };
 
-    // ── Ingest any newly completed event markers from the live stream ─────────
+    // ── Ingest any newly completed non-BAD event markers from the live stream ─
     let pre_s = view.pre_s;
     let post_s = view.post_s;
     let win_len = (post_s - pre_s).max(0.25);
 
-    // Find in-progress windows currently filling (marker arrived after calib_start_s,
-    // waiting for onset + post_s).
     let calib_floor = view.live.calib_start_s;
     let mut filling_now: Vec<(f64, f64, String, f32)> = Vec::new();
     if view.live.model.is_none() && view.live.collecting {
         for a in &doc.edits.annotations {
+            if a.text.trim().is_empty() || ui::annotations::is_bad_label(&a.text) { continue; }
             if a.onset_s < calib_floor || view.live.seen_ann_ids.contains(&a.id) { continue; }
             let w0 = (a.onset_s + pre_s).max(0.0);
             let w1 = a.onset_s + post_s;
@@ -2514,7 +3190,9 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
 
     let completed_anns: Vec<(u64, f64, String)> = doc.edits.annotations.iter()
         .filter(|a| {
-            a.onset_s >= calib_floor
+            !a.text.trim().is_empty()
+                && !ui::annotations::is_bad_label(&a.text)
+                && a.onset_s >= calib_floor
                 && !view.live.seen_ann_ids.contains(&a.id)
                 && dur >= a.onset_s + post_s
         })
@@ -2527,12 +3205,15 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         let w1 = onset_s + post_s;
         if view.live.model.is_none() {
             if !view.live.collecting { continue; }
-            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch) else {
+            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch, &mut view.live.picked_names) else {
                 continue;
             };
             let Some(raw_cov) = cov_lwf(&seg) else {
                 continue;
             };
+            if view.live.pipeline_sig.is_none() {
+                view.live.pipeline_sig = Some(cur_sig);
+            }
             view.live.color_for(&label);
             view.live.captured_windows.push(super::bci_view::CapturedWindow {
                 start_s: w0,
@@ -2550,7 +3231,7 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 view.live.fit_now(view.decoder, view.align);
             }
         } else if let Ok(true_ci) = view.live.classes.binary_search(&label) {
-            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch) else {
+            let Some(seg) = extract_seg(w0, w1, &mut view.live.picked_ch, &mut view.live.picked_names) else {
                 continue;
             };
             let Some(raw_cov) = view.live.featurize_window(&seg) else {
@@ -2564,7 +3245,13 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
             } else {
                 raw_cov
             };
-            if let Some(pred_ci) = view.live.model.as_ref().and_then(|m| m.predict(&aligned_cov)) {
+            if let Some(probs) = view.live.model.as_ref().and_then(|m| m.predict_proba(&aligned_cov)) {
+                let pvec: Vec<f64> = (0..view.live.classes.len())
+                    .map(|ci| probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p))
+                    .collect();
+                let (pred_ci, conf) = pvec.iter().enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or((0, 0.0), |(i, &p)| (i, p));
                 let ok = pred_ci == true_ci;
                 view.live.online_total += 1;
                 if ok { view.live.online_correct += 1; }
@@ -2573,7 +3260,19 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                     if ok { slot.0 += 1; }
                 }
                 let pred_lbl = view.live.classes.get(pred_ci).cloned().unwrap_or_default();
-                view.live.last_verdict = Some((label, pred_lbl, ok));
+                view.live.last_verdict = Some((label.clone(), pred_lbl.clone(), ok));
+                view.live.verdict_log.push_front((onset_s, label, pred_lbl, ok, conf));
+                while view.live.verdict_log.len() > 8 {
+                    view.live.verdict_log.pop_back();
+                }
+                if view.live.event_locked_only {
+                    view.live.latest_probs = pvec.clone();
+                    view.live.history.push_back((dur, pvec));
+                    let cutoff = dur - 20.0;
+                    while view.live.history.front().is_some_and(|&(t, _)| t < cutoff) {
+                        view.live.history.pop_front();
+                    }
+                }
                 if let Some(ev_vec) = view.live.recent_events.get_mut(true_ci) {
                     ev_vec.push(onset_s);
                     let cutoff = dur - 25.0;
@@ -2585,7 +3284,6 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
 
     // ── Publish exact shaded bands & live bracket onto the main EEG plot ──────
     let mut overlays = Vec::new();
-    // 1. Captured calibration windows (keep those within the last 60 s for plot clarity).
     for cw in &view.live.captured_windows {
         if cw.end_s >= dur - 60.0 {
             let ci = view.live.color_of(&cw.label);
@@ -2598,7 +3296,6 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
             });
         }
     }
-    // 2. Currently filling calibration windows (bright active band!).
     for &(w0, w_cur, ref lbl, pct) in &filling_now {
         let ci = view.live.color_for(lbl);
         overlays.push(ui::plot::BciOverlaySpan {
@@ -2610,7 +3307,6 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
         });
     }
 
-    // Build rolling calibration spans for the always-visible live timeline plot.
     let x_hi = dur.max(20.0);
     let x_lo = (x_hi - 20.0).max(0.0);
     let mut plot_calib_spans: Vec<(f64, f64, usize, bool)> = Vec::new();
@@ -2650,7 +3346,6 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 )).small().monospace().color(theme::text_muted()));
             });
 
-            // Compact segmented calibration-slot meter (1 slot per target trial, hoverable).
             let slot_captured: Vec<(f64, f64, &str, usize)> = view.live.captured_windows.iter()
                 .map(|cw| (cw.start_s, cw.end_s, cw.label.as_str(), view.live.color_of(&cw.label)))
                 .collect();
@@ -2658,7 +3353,6 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 .map(|&(_, _, ref lbl, pct)| (pct, view.live.color_of(lbl), lbl.as_str()));
             ui::bci::draw_calib_slots(ui, target, &slot_captured, slot_filling);
 
-            // Single clean summary row: per-class counts + live capture status.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
                 if view.live.calib_counts.is_empty() && filling_now.is_empty() {
@@ -2684,47 +3378,54 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
             });
             let no_filter = !doc.edits.filters.iter().any(|f| f.enabled);
             let mut live_apply_band: Option<(f64, f64)> = None;
-            if no_filter || view.live.calib_counts.len() > 4 {
+            if view.live.calib_counts.len() > 4 {
+                ui.label(egui::RichText::new(format!(
+                    "Note: Saw {} distinct event labels — BCI works best with 2–4 clean class labels.",
+                    view.live.calib_counts.len()
+                )).small().color(theme::warn()));
+            }
+            if no_filter {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
-                    if view.live.calib_counts.len() > 4 {
-                        ui.label(egui::RichText::new(format!(
-                            "Note: Saw {} distinct event labels — BCI works best with 2–4 clean class labels.",
-                            view.live.calib_counts.len()
-                        )).small().color(theme::warn()));
-                    } else if no_filter {
-                        ui.label(egui::RichText::new(
-                            "Tip: No filter active — apply a preset or open Tools → Filters:"
-                        ).small().color(theme::warn()));
-                        if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None).clicked() {
-                            live_apply_band = Some((8.0, 30.0));
-                        }
-                        if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None).clicked() {
-                            live_apply_band = Some((0.5, 15.0));
-                        }
+                    ui.label(egui::RichText::new(
+                        "No filter active (applying resets partial calibration):"
+                    ).small().color(theme::warn()));
+                    if theme::chip_toggle(ui, "Apply MI 8–30 Hz", false, None).clicked() {
+                        live_apply_band = Some((8.0, 30.0));
+                    }
+                    if theme::chip_toggle(ui, "Apply P300 0.5–15 Hz", false, None).clicked() {
+                        live_apply_band = Some((0.5, 15.0));
                     }
                 });
             }
             if let Some(band) = live_apply_band {
                 if fs > 0.0 {
-                    let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(50.0);
+                    let mains = doc.info.as_ref().and_then(|i| i.power_line_hz).unwrap_or(mains_hz);
                     let specs = crate::dsp::band_preset(band, mains, fs);
                     doc.commit(|e| e.set_filters(specs));
+                    if !view.live.calib_covs.is_empty() {
+                        view.live.reset(dur);
+                    }
                 }
             }
         });
-        // Always-visible live timeline graph even during calibration!
         let nav = view.pending_nav.take();
         let resp = ui::bci::draw_live_prob_timeline(
-            ui, (x_lo, x_hi), dur, &plot_calib_spans, &[], &[], &[], &[], nav,
+            ui, (x_lo, x_hi), dur, &plot_calib_spans, &[], &[], &[], &[], nav, &mut view.live_follow,
         );
-        return resp.clicked() || resp.dragged();
+        let nav_used = bci_nav_overlay(
+            ui, resp.rect, ui.id().with("bcilivenav_cal"), &mut view.pending_nav, &mut view.live_follow, true,
+        );
+        return resp.clicked() || resp.dragged() || nav_used;
     }
 
-    // ── Phase 2: Decoding Live (sliding window every 100 ms) ──────────────────
-    if dur >= win_len && (dur - view.live.last_eval_t >= 0.10 || view.live.last_eval_t > dur) {
+    // ── Phase 2: Decoding Live (sliding window every 100 ms unless Event-locked) ─
+    if !view.live.event_locked_only
+        && dur >= win_len
+        && (dur - view.live.last_eval_t >= 0.10 || view.live.last_eval_t > dur)
+    {
         view.live.last_eval_t = dur;
-        if let Some(raw_cov) = extract_seg(dur - win_len, dur, &mut view.live.picked_ch)
+        if let Some(raw_cov) = extract_seg(dur - win_len, dur, &mut view.live.picked_ch, &mut view.live.picked_names)
             .and_then(|seg| view.live.featurize_window(&seg))
         {
             let aligned = if let Some(ea) = &view.live.ea {
@@ -2764,30 +3465,40 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     }
     doc.bci_overlays = overlays;
 
-    // ── Status, model quality (δ_R separation) & online hit-rate strip ────────
+    // ── Status, model quality (δ_R separation) & online hit-rate strip (`chip_kv`) ─
     theme::pane_card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::space::SM;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("{}  DECODING LIVE", icon::CIRCLE))
-                .strong().color(theme::asr_clean()));
-            ui.label(egui::RichText::new(format!(
-                "·  trained on {} win · {} EEG ch",
-                view.live.captured_windows.len(), view.live.picked_ch.len()
-            )).small().monospace().color(theme::text_faint()));
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::GAP);
+            // Painted filled dot + DECODING LIVE (no hollow icon::CIRCLE).
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::SM;
+                let (drect, _) = ui.allocate_exact_size(egui::vec2(10.0, theme::CHIP_H), egui::Sense::hover());
+                ui.painter().circle_filled(drect.center(), 4.0, theme::asr_clean());
+                ui.label(egui::RichText::new("DECODING LIVE").strong().color(theme::asr_clean()));
+            });
+            theme::chip_kv(
+                ui,
+                "Calib",
+                theme::text_muted(),
+                &format!("{} win · {} ch", view.live.captured_windows.len(), view.live.picked_ch.len()),
+                theme::text_primary(),
+            )
+            .on_hover_text(format!("Picked channels ({}):\n{}", view.roi.label(), view.live.picked_names.join(", ")));
             if let Some(sep) = view.live.class_separation {
                 let (qual, qcol) = if sep >= 0.8 {
                     ("strong", theme::asr_clean())
                 } else if sep >= 0.3 {
-                    ("moderate", theme::accent())
+                    ("mod", theme::accent())
                 } else {
                     ("low", theme::warn())
                 };
-                ui.label(egui::RichText::new(format!("·  δ_R = {sep:.2} ({qual})"))
-                    .small().monospace().color(qcol))
-                    .on_hover_text("Mean pairwise AIRM Riemannian geodesic distance between calibrated class Karcher means (higher = better class separation)");
+                theme::chip_kv(ui, "δ_R", theme::text_muted(), &format!("{sep:.2} ({qual})"), qcol)
+                    .on_hover_text("Mean pairwise AIRM geodesic distance between calibrated class Karcher means (higher = better separation)");
             }
             if let Some(ea) = &view.live.ea {
-                ui.label(egui::RichText::new(format!("·  EA ({} tr)", ea.count()))
-                    .small().monospace().color(theme::text_muted()));
+                let mode = if view.live.ea_ema_alpha.is_some() { "EMA" } else { "Exp" };
+                theme::chip_kv(ui, "EA", theme::text_muted(), &format!("{mode} · {} tr", ea.count()), theme::text_muted());
             }
             if view.live.online_total > 0 {
                 let acc = 100.0 * view.live.online_correct as f64 / view.live.online_total as f64;
@@ -2800,17 +3511,11 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                 } else {
                     None
                 };
-                let label_str = match bal_opt {
-                    Some(bal) => format!(
-                        "·  Online: {acc:.0}% (bal {bal:.0}%, {}/{})",
-                        view.live.online_correct, view.live.online_total
-                    ),
-                    None => format!(
-                        "·  Online: {acc:.0}% ({}/{})",
-                        view.live.online_correct, view.live.online_total
-                    ),
+                let val_str = match bal_opt {
+                    Some(bal) => format!("{acc:.0}% · bal {bal:.0}% ({}/{})", view.live.online_correct, view.live.online_total),
+                    None      => format!("{acc:.0}% ({}/{})", view.live.online_correct, view.live.online_total),
                 };
-                ui.label(egui::RichText::new(label_str).small().strong().color(theme::accent()));
+                theme::chip_kv(ui, "Online", theme::text_muted(), &val_str, theme::accent());
                 if view.live.online_total >= 4 {
                     let k_cls = view.live.classes.len().max(2);
                     let maj = view.live.online_per_cls.iter().map(|&(_, t)| t).max().unwrap_or(0) as f64
@@ -2820,19 +3525,25 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
                         view.live.online_correct, view.live.online_total, p0,
                     );
                     let (st, sc) = if pval < 0.05 {
-                        (format!("above chance (p={pval:.3})"), theme::asr_clean())
+                        (format!("p={pval:.3} · sig"), theme::asr_clean())
                     } else {
-                        (format!("not above chance (p={pval:.2})"), theme::warn())
+                        (format!("p={pval:.2} · n.s."), theme::warn())
                     };
-                    ui.label(egui::RichText::new(format!("·  {st}")).small().color(sc));
+                    theme::chip_badge(ui, &st, sc);
                 }
             }
-            if let Some((ref t_lbl, ref p_lbl, ok)) = view.live.last_verdict {
-                let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
-                ui.label(egui::RichText::new(format!("·  {mark} {p_lbl} (true: {t_lbl})"))
-                    .small().color(col));
-            }
         });
+        if !view.live.verdict_log.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::SM);
+                ui.label(egui::RichText::new("Recent trials").small().color(theme::text_faint()));
+                for &(t_s, ref t_lbl, ref p_lbl, ok, conf) in view.live.verdict_log.iter().take(6) {
+                    let (mark, col) = if ok { (icon::CHECK, theme::asr_clean()) } else { (icon::X, theme::error()) };
+                    theme::chip_badge(ui, &format!("{mark} {p_lbl}"), col)
+                        .on_hover_text(format!("t = {t_s:.2} s\nTrue: {t_lbl}\nPred: {p_lbl} ({:.0}%)", conf * 100.0));
+                }
+            });
+        }
         if view.live.min_calib_class > 0 && view.live.min_calib_class < 5 {
             ui.label(egui::RichText::new(format!(
                 "Note: Only {} calibration trial(s) in smallest class — collect ≥ 5–10/class for stable live decoding.",
@@ -2844,11 +3555,9 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     egui::Frame::none()
         .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::XS))
         .show(ui, |ui| {
-            // Clean instrument-grade live class-probability readout cards.
             ui::bci::draw_live_prob_readout(ui, &view.live.classes, &view.live.latest_probs);
         });
 
-    // Rolling 20-second class probability timeline with incoming event ticks.
     let times: Vec<f64> = view.live.history.iter().map(|(t, _)| *t).collect();
     let k = view.live.classes.len();
     let probs_per_cls: Vec<Vec<f64>> = (0..k).map(|ci| {
@@ -2857,9 +3566,12 @@ fn render_bci_decoder_live(ui: &mut egui::Ui, view: &mut BciView, doc: &mut Docu
     let nav = view.pending_nav.take();
     let resp = ui::bci::draw_live_prob_timeline(
         ui, (x_lo, x_hi), dur, &plot_calib_spans,
-        &times, &view.live.classes, &probs_per_cls, &view.live.recent_events, nav,
+        &times, &view.live.classes, &probs_per_cls, &view.live.recent_events, nav, &mut view.live_follow,
     );
-    resp.clicked() || resp.dragged()
+    let nav_used = bci_nav_overlay(
+        ui, resp.rect, ui.id().with("bcilivenav_dec"), &mut view.pending_nav, &mut view.live_follow, true,
+    );
+    resp.clicked() || resp.dragged() || nav_used
 }
 
 /// Render an ICA review pane: a grid of component scalp maps (click to select),

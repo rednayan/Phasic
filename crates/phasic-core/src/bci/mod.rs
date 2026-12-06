@@ -17,9 +17,10 @@ pub mod riemann;
 pub mod xdawn;
 
 pub use align::{EuclideanAligner, RiemannProcrustes};
-pub use echt::{Echt, EchtConfig, EchtSample, EchtStream, PhaseTrigger};
+pub use echt::{safe_hop_for_band, Echt, EchtConfig, EchtSample, EchtStream, PhaseTrigger};
 pub use riemann::{
-    binomial_p_value, cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport,
-    RiemannMdm, TangentSpaceLda,
+    binary_roc_auc, binomial_p_value, cohen_kappa, cross_validate, cross_validate_with,
+    evaluate_transfer, wolpaw_itr_bits_per_trial, BciAlignKind, BciDecoder, BciDecoderKind,
+    CvReport, CvScheme, RiemannMdm, TangentSpaceLda,
 };
 pub use xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};

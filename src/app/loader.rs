@@ -939,7 +939,7 @@ impl Document {
     /// The processing signature that determines the whole-recording PSD (filters,
     /// montage, and — when no montage — the visible-channel projection), matching
     /// the export pipeline so the spectrum reflects what the plot shows.
-    fn spectrum_key(&self, method: crate::dsp::SpectrumMethod) -> super::SpectrumKey {
+    pub(crate) fn spectrum_key(&self, method: crate::dsp::SpectrumMethod) -> super::SpectrumKey {
         let montage = self.edits.montage.clone();
         let interp = self.edits.interp.clone().filter(|s| !s.is_empty());
         let ica = self.edits.ica.clone().filter(|s| !s.is_empty());
@@ -1667,28 +1667,24 @@ impl Document {
     }
 
     /// Ensure a fresh Riemannian BCI cross-validation + probability timeline is
-    /// built (or building) for the chosen event classes and decoder settings.
-    #[allow(clippy::too_many_arguments)]
+    /// Ensure the Riemannian BCI CV (or Cross-Recording Transfer) + timeline cache
+    /// is built (or building) for the chosen event classes and decoder settings.
     pub(crate) fn ensure_bci(
         &mut self,
-        ctx:     &egui::Context,
-        classes: &[String],
-        decoder: crate::bci::BciDecoderKind,
-        align:   crate::bci::BciAlignKind,
-        pre_s:   f64,
-        post_s:  f64,
-        n_folds: usize,
+        ctx:      &egui::Context,
+        req:      &super::BciRequest,
+        transfer: Option<super::TransferSnapshot>,
     ) {
         if self.is_live() { return; }
         let Some(src) = self.decode_source() else { return };
-        if classes.len() < 2 || post_s <= pre_s + 0.05 { return; }
+        if req.classes.len() < 2 || req.post_s <= req.pre_s + 0.05 { return; }
 
-        let mut sorted_classes = classes.to_vec();
+        let mut sorted_classes = req.classes.clone();
         sorted_classes.sort();
         sorted_classes.dedup();
         if sorted_classes.len() < 2 { return; }
 
-        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig: _, method: _ } =
+        let super::SpectrumKey { filters, filter_scope, montage, interp, ica, proj, ch_kinds_sig, method: _ } =
             self.spectrum_key(crate::dsp::SpectrumMethod::Welch);
         let events: Vec<(usize, f64)> = self.edits.annotations.iter()
             .filter_map(|a| {
@@ -1697,16 +1693,58 @@ impl Document {
             .collect();
         if events.len() < 4 { return; }
 
+        let bad_spans: Vec<(f64, f64)> = if req.reject_bad {
+            self.edits.annotations.iter()
+                .filter(|a| crate::ui::annotations::is_bad_label(&a.text))
+                .map(|a| (a.onset_s, a.onset_s + a.duration_s.max(0.0)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bad_bits: Vec<(u64, u64)> = bad_spans.iter().map(|&(a, b)| (a.to_bits(), b.to_bits())).collect();
+        let src_ptr = Arc::as_ptr(&src) as *const () as usize;
+
         let key = super::BciKey {
-            classes: sorted_classes, events, decoder, align, pre_s, post_s, n_folds,
-            filters, filter_scope, montage, interp, ica, proj,
+            classes: sorted_classes,
+            events,
+            decoder: req.decoder,
+            align: req.align,
+            pre_s: req.pre_s,
+            post_s: req.post_s,
+            n_folds: req.n_folds,
+            roi: req.roi,
+            cv_scheme: req.cv_scheme,
+            reject_bad: req.reject_bad,
+            bad_spans: bad_bits,
+            filters,
+            filter_scope,
+            montage,
+            interp,
+            ica,
+            proj,
+            ch_kinds_sig,
+            src_ptr,
+            transfer: transfer.as_ref().map(|t| t.key.clone()),
         };
         if self.bci.is_current(&key) { return; }
+
+        if let Some(prev) = self.bci_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.bci_cancel = Some(Arc::clone(&cancel));
 
         let names = src.channel_names().to_vec();
         let (montage_c, fast) = self.compile_channel_plan(&names);
         let filter_mask = self.filter_mask(&names, montage_c.as_deref());
-        let super::BciKey { classes, events, decoder, align, pre_s, post_s, n_folds, filters, proj, .. } = key.clone();
+        let disp_names: Vec<String> = match montage_c.as_deref() {
+            Some(m) => m.iter().map(|c| c.name.clone()).collect(),
+            None    => names,
+        };
+        let eligible_channels = self.bci_eligible_channels(&disp_names, key.proj.as_deref());
+        let super::BciKey {
+            classes, events, decoder, align, pre_s, post_s, n_folds, roi, cv_scheme, reject_bad, filters, ..
+        } = key.clone();
         let sfreq = src.sfreq();
         let dur   = src.duration_s();
 
@@ -1714,19 +1752,25 @@ impl Document {
         self.bci.begin(key, rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
             use rayon::prelude::*;
             use crate::bci::{
-                cross_validate, BciAlignKind, BciDecoder, BciDecoderKind, CvReport,
-                EuclideanAligner, RiemannProcrustes, Xdawn, DEFAULT_XDAWN_FILTERS,
+                cross_validate_with, evaluate_transfer, BciAlignKind, BciDecoder, BciDecoderKind,
+                CvReport, EuclideanAligner, RiemannProcrustes, Xdawn, DEFAULT_XDAWN_FILTERS,
             };
             use crate::dsp::epoch;
             use crate::linalg::cov_lwf;
 
             let fail = |msg: &str| {
+                if cancel.load(Ordering::Relaxed) { return; }
                 let empty_report = CvReport {
                     classes: Vec::new(),
                     accuracy: 0.0,
                     balanced_accuracy: 0.0,
+                    cohen_kappa: 0.0,
+                    fold_sd: 0.0,
+                    roc_auc: None,
+                    oof_probs: Vec::new(),
                     confusion: Vec::new(),
                     fold_accuracies: Vec::new(),
                     n_trials: 0,
@@ -1737,47 +1781,28 @@ impl Document {
                     timeline_t: Vec::new(),
                     timeline_probs: Vec::new(),
                     event_onsets: Vec::new(),
+                    oof_points: Vec::new(),
                     n_channels: 0,
+                    ch_names: Vec::new(),
                     n_epochs: 0,
+                    min_isi_s: None,
+                    median_interval_s: None,
+                    rejected_bad_n: 0,
+                    xdawn_vis: None,
+                    transfer_target_name: None,
                     error: Some(msg.to_string()),
                 });
                 ctx.request_repaint();
             };
 
-            let fs      = sfreq as f64;
-            let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
-            let m_slice = montage_c.as_deref();
-            let times   = epoch::grid(pre_s, post_s, fs);
-            if times.len() < 8 {
-                fail("Epoch window is too short for the current sample rate");
-                return;
-            }
-
-            // Pick up to 32 evenly-spaced scalp-EEG channels once from a cache header.
-            let pick_channels = |cache: &crate::data::PlotCache| -> Vec<usize> {
-                let display: Vec<(usize, String)> = match &proj {
-                    Some(p) => p.clone(),
-                    None => cache.channel_names.iter().enumerate()
-                        .map(|(i, n)| (i, n.clone())).collect(),
-                };
-                let eeg_disp: Vec<usize> = display.iter()
-                    .filter(|(_, n)| {
-                        crate::signal::ChannelMeta::resolve_file(n, "uV").kind
-                            == crate::signal::ChannelKind::Eeg
-                    })
-                    .map(|(i, _)| *i)
-                    .collect();
-                let pool = if eeg_disp.len() >= 2 { eeg_disp } else {
-                    display.iter().map(|(i, _)| *i).collect()
-                };
-                // Cap to 20 evenly-spaced scalp-EEG channels (~full 10-20 coverage) so
-                // SPD eigendecompositions stay fast and well-conditioned on 30–100 trials.
-                const MAX_CH: usize = 20;
-                if pool.len() <= MAX_CH {
-                    pool
-                } else {
-                    (0..MAX_CH).map(|k| pool[k * pool.len() / MAX_CH]).collect()
-                }
+            let overlaps_bad = |w0: f64, w1: f64, spans: &[(f64, f64)]| -> bool {
+                spans.iter().any(|&(b0, b1)| {
+                    if b1 <= b0 {
+                        b0 >= w0 && b0 <= w1
+                    } else {
+                        w0 < b1 && b0 < w1
+                    }
+                })
             };
 
             // Monotonic O(M) timestamp index lookup shared across all channels of a window.
@@ -1808,43 +1833,340 @@ impl Document {
                 }).collect()
             };
 
-            // Single continuous true-raw decode for typical recordings (≤ 400k samples/ch),
-            // eliminating ~190 repeated EDF/BDF window reads across epochs + sliding timeline.
-            let total_samples = (dur * fs).ceil() as usize;
+            let build_xdawn_vis = |xd: &Xdawn, cls_names: &[String], ch_names: &[String], times_s: &[f64]| -> super::XdawnVis {
+                let patterns: Vec<Vec<Vec<f32>>> = xd.patterns.iter().map(|pat| {
+                    (0..xd.n_filters).map(|f| {
+                        (0..xd.n_channels).map(|c| pat.get(c, f) as f32).collect()
+                    }).collect()
+                }).collect();
+                let prototypes: Vec<Vec<Vec<f64>>> = xd.prototypes.iter().map(|proto| {
+                    (0..xd.n_filters).map(|f| {
+                        (0..xd.n_times).map(|t| proto.get(f, t)).collect()
+                    }).collect()
+                }).collect();
+                super::XdawnVis {
+                    class_names: cls_names.to_vec(),
+                    ch_names: ch_names.to_vec(),
+                    times_s: times_s.to_vec(),
+                    patterns,
+                    prototypes,
+                }
+            };
+
+            let fs_src = sfreq as f64;
+            let fs_common = match &transfer {
+                Some(tgt) => fs_src.min(tgt.sfreq as f64),
+                None      => fs_src,
+            };
+            let times = epoch::grid(pre_s, post_s, fs_common);
+            if times.len() < 8 {
+                fail("Epoch window is too short for the current sample rate");
+                return;
+            }
+
+            let src_selected = roi.select_channels(&eligible_channels);
+            if src_selected.len() < 2 {
+                fail("Need at least 2 eligible scalp-EEG channels to compute SPD covariances");
+                return;
+            }
+
+            let chain = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
+            let m_slice = montage_c.as_deref();
+
+            // Collect chronologically sorted in-bounds source events, optionally rejecting BAD_*.
+            let mut in_bounds_src: Vec<(usize, f64)> = events.iter().copied()
+                .filter(|&(_, onset)| onset + pre_s >= 0.0 && onset + post_s <= dur)
+                .collect();
+            in_bounds_src.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let mut valid_events = Vec::with_capacity(in_bounds_src.len());
+            let mut rejected_bad_n = 0usize;
+            for (ci, onset) in in_bounds_src {
+                if reject_bad && overlaps_bad(onset + pre_s, onset + post_s, &bad_spans) {
+                    rejected_bad_n += 1;
+                } else {
+                    valid_events.push((ci, onset));
+                }
+            }
+            if valid_events.len() < 4 {
+                if rejected_bad_n > 0 {
+                    fail("Fewer than 4 clean trials remain after rejecting BAD_* epochs");
+                } else {
+                    fail("Fewer than 4 in-bounds trials for the selected classes and epoch window");
+                }
+                return;
+            }
+
+            // Compute inter-trial intervals for overlapping-epoch detection & Wolpaw ITR/min.
+            let compute_intervals = |evs: &[(usize, f64)]| -> (Option<f64>, Option<f64>) {
+                if evs.len() < 2 { return (None, None); }
+                let mut gaps: Vec<f64> = evs.windows(2)
+                    .map(|w| (w[1].1 - w[0].1).max(0.0))
+                    .filter(|&g| g > 1e-6)
+                    .collect();
+                if gaps.is_empty() { return (None, None); }
+                gaps.sort_by(f64::total_cmp);
+                let min_g = gaps[0];
+                let med_g = gaps[gaps.len() / 2];
+                (Some(min_g), Some(med_g))
+            };
+
+            if let Some(tgt) = transfer {
+                // ── Cross-Recording Transfer (`Train on source → Test on target`) ──
+                let mut src_idx = Vec::new();
+                let mut tgt_idx = Vec::new();
+                let mut shared_names = Vec::new();
+                let mut used_tgt = std::collections::HashSet::new();
+                for (si, sname) in &src_selected {
+                    let sk = crate::topo::match_key(sname);
+                    if let Some(&(ti, _)) = tgt.eligible_channels.iter()
+                        .find(|(ti, tn)| !used_tgt.contains(ti) && crate::topo::match_key(tn) == sk)
+                    {
+                        used_tgt.insert(ti);
+                        src_idx.push(*si);
+                        tgt_idx.push(ti);
+                        shared_names.push(sname.clone());
+                    }
+                }
+                if shared_names.len() < 2 {
+                    fail("Fewer than 2 shared scalp-EEG channel names between source and target recordings");
+                    return;
+                }
+
+                let mut tgt_in_bounds: Vec<(usize, f64)> = tgt.key.events.iter().copied()
+                    .filter(|&(_, onset)| onset + pre_s >= 0.0 && onset + post_s <= tgt.dur)
+                    .collect();
+                tgt_in_bounds.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mut tgt_valid = Vec::with_capacity(tgt_in_bounds.len());
+                for (ci, onset) in tgt_in_bounds {
+                    if reject_bad && overlaps_bad(onset + pre_s, onset + post_s, &tgt.bad_spans) {
+                        rejected_bad_n += 1;
+                    } else {
+                        tgt_valid.push((ci, onset));
+                    }
+                }
+
+                // Keep only classes present in both source (≥ 2 trials) and target (≥ 1 trial).
+                let mut active_old_cls: Vec<usize> = Vec::new();
+                for ci in 0..classes.len() {
+                    let n_s = valid_events.iter().filter(|&&(c, _)| c == ci).count();
+                    let n_t = tgt_valid.iter().filter(|&&(c, _)| c == ci).count();
+                    if n_s >= 2 && n_t >= 1 {
+                        active_old_cls.push(ci);
+                    }
+                }
+                if active_old_cls.len() < 2 {
+                    fail("Need at least 2 shared event classes (≥ 2 source trials, ≥ 1 target trial each)");
+                    return;
+                }
+                let shared_classes: Vec<String> = active_old_cls.iter().map(|&ci| classes[ci].clone()).collect();
+                let remap_ev = |evs: &[(usize, f64)]| -> Vec<(usize, f64)> {
+                    evs.iter().filter_map(|&(ci, t)| {
+                        active_old_cls.iter().position(|&old| old == ci).map(|ni| (ni, t))
+                    }).collect()
+                };
+                let src_evs = remap_ev(&valid_events);
+                let tgt_evs = remap_ev(&tgt_valid);
+
+                let (min_isi_s, median_interval_s) = compute_intervals(&tgt_evs);
+                if cancel.load(Ordering::Relaxed) { return; }
+
+                // Decode source trials.
+                let src_total = (dur * fs_src).ceil() as usize;
+                let src_full = (src_total > 0 && src_total <= 400_000).then(|| {
+                    let target = (src_total.saturating_mul(8)).max(65_536);
+                    src.decode_view(0.0, dur, target, None, m_slice, Some(&chain), fast.as_ref())
+                });
+                let src_trials: Vec<Vec<Vec<f64>>> = if let Some(fc) = &src_full {
+                    src_evs.par_iter().map(|&(_, o)| slice_from_cache(fc, &src_idx, o, &times)).collect()
+                } else {
+                    let wsamp = ((post_s - pre_s) * fs_src).ceil() as usize;
+                    let target = (wsamp.saturating_mul(8)).max(65_536);
+                    src_evs.par_iter().map(|&(_, o)| {
+                        let c = src.decode_view(o + pre_s, o + post_s, target, None, m_slice, Some(&chain), fast.as_ref());
+                        slice_from_cache(&c, &src_idx, o, &times)
+                    }).collect()
+                };
+                let src_labels: Vec<usize> = src_evs.iter().map(|&(ci, _)| ci).collect();
+
+                if cancel.load(Ordering::Relaxed) { return; }
+
+                // Decode target trials.
+                let fs_tgt = tgt.sfreq as f64;
+                let tgt_chain = crate::dsp::FilterChain::design(&tgt.filters, tgt.sfreq).with_mask(tgt.filter_mask);
+                let tgt_m = tgt.montage_c.as_deref();
+                let tgt_total = (tgt.dur * fs_tgt).ceil() as usize;
+                let tgt_full = (tgt_total > 0 && tgt_total <= 400_000).then(|| {
+                    let target = (tgt_total.saturating_mul(8)).max(65_536);
+                    tgt.src.decode_view(0.0, tgt.dur, target, None, tgt_m, Some(&tgt_chain), tgt.fast.as_ref())
+                });
+                let tgt_trials: Vec<Vec<Vec<f64>>> = if let Some(fc) = &tgt_full {
+                    tgt_evs.par_iter().map(|&(_, o)| slice_from_cache(fc, &tgt_idx, o, &times)).collect()
+                } else {
+                    let wsamp = ((post_s - pre_s) * fs_tgt).ceil() as usize;
+                    let target = (wsamp.saturating_mul(8)).max(65_536);
+                    tgt_evs.par_iter().map(|&(_, o)| {
+                        let c = tgt.src.decode_view(o + pre_s, o + post_s, target, None, tgt_m, Some(&tgt_chain), tgt.fast.as_ref());
+                        slice_from_cache(&c, &tgt_idx, o, &times)
+                    }).collect()
+                };
+                let tgt_labels: Vec<usize> = tgt_evs.iter().map(|&(ci, _)| ci).collect();
+                if cancel.load(Ordering::Relaxed) { return; }
+
+                let Some(report) = evaluate_transfer(&src_trials, &src_labels, &tgt_trials, &tgt_labels, decoder, align) else {
+                    fail("Cross-recording transfer fit failed on the shared channels & classes");
+                    return;
+                };
+
+                let mut event_onsets = vec![Vec::<f64>::new(); shared_classes.len()];
+                for &(ci, onset) in &tgt_evs {
+                    event_onsets[ci].push(onset);
+                }
+                let oof_points: Vec<(f64, usize, usize, f64)> = report.oof_probs.iter().filter_map(|(i, pvec)| {
+                    let &(true_ci, onset) = tgt_evs.get(*i)?;
+                    let pred_ci = pvec.iter().enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map_or(true_ci, |(ci, _)| ci);
+                    let p_true = pvec.get(true_ci).copied().unwrap_or(0.0);
+                    Some((onset, true_ci, pred_ci, p_true))
+                }).collect();
+
+                // Fit source model + unsupervised target aligner for target sliding timeline + xDAWN vis.
+                let (xdawn_opt, ea_tgt_raw, model_opt, ea_tgt_cov, rpa_tgt_cov) = if decoder == BciDecoderKind::XdawnRiemann {
+                    let (src_ep, tgt_ep, ea_t_raw) = if align == BciAlignKind::Euclidean {
+                        let Some(ea_s) = EuclideanAligner::fit(&src_trials, true) else { fail("Source EA fit failed"); return; };
+                        let Some(ea_t) = EuclideanAligner::fit(&tgt_trials, true) else { fail("Target EA fit failed"); return; };
+                        let Some(s) = src_trials.iter().map(|tr| ea_s.align_trial(tr)).collect::<Option<Vec<_>>>() else { fail("Source EA align failed"); return; };
+                        let Some(t) = tgt_trials.iter().map(|tr| ea_t.align_trial(tr)).collect::<Option<Vec<_>>>() else { fail("Target EA align failed"); return; };
+                        (s, t, Some(ea_t))
+                    } else {
+                        (src_trials.clone(), tgt_trials.clone(), None)
+                    };
+                    let Some(xd) = Xdawn::fit(&src_ep, &src_labels, DEFAULT_XDAWN_FILTERS) else { fail("xDAWN fit failed"); return; };
+                    let mut sc = vec![0usize; shared_classes.len()];
+                    for &y in &src_labels { sc[y] += 1; }
+                    let Some(src_c) = src_ep.par_iter().zip(&src_labels).map(|(tr, &y)| xd.super_trial_cov_loo(tr, y, sc[y])).collect::<Option<Vec<_>>>() else { fail("xDAWN cov failed"); return; };
+                    let Some(tgt_c) = tgt_ep.par_iter().map(|tr| xd.super_trial_cov(tr)).collect::<Option<Vec<_>>>() else { fail("Target xDAWN cov failed"); return; };
+                    let (fit_c, rpa_t) = if align == BciAlignKind::RiemannProcrustes {
+                        let Some(rpa_s) = RiemannProcrustes::fit(&src_c, true) else { fail("Source RPA failed"); return; };
+                        let Some(rpa_t) = RiemannProcrustes::fit(&tgt_c, true) else { fail("Target RPA failed"); return; };
+                        let Some(sa) = src_c.par_iter().map(|c| rpa_s.transform(c)).collect::<Option<Vec<_>>>() else { fail("Source RPA transform failed"); return; };
+                        (sa, Some(rpa_t))
+                    } else {
+                        (src_c, None)
+                    };
+                    let m = BciDecoder::fit(decoder, &fit_c, &src_labels);
+                    (Some(xd), ea_t_raw, m, None, rpa_t)
+                } else {
+                    let Some(src_c) = src_trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>() else { fail("Source covariance failed"); return; };
+                    let Some(tgt_c) = tgt_trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>() else { fail("Target covariance failed"); return; };
+                    let (fit_c, ea_t, rpa_t) = match align {
+                        BciAlignKind::None => (src_c, None, None),
+                        BciAlignKind::Euclidean => {
+                            let mut ea_s = EuclideanAligner::new(src_c[0].rows, None);
+                            for c in &src_c { if ea_s.update_cov(c).is_none() { fail("Source EA failed"); return; } }
+                            let mut ea_t = EuclideanAligner::new(tgt_c[0].rows, None);
+                            for c in &tgt_c { if ea_t.update_cov(c).is_none() { fail("Target EA failed"); return; } }
+                            let Some(sa) = src_c.par_iter().map(|c| ea_s.align_cov(c)).collect::<Option<Vec<_>>>() else { fail("Source EA align failed"); return; };
+                            (sa, Some(ea_t), None)
+                        }
+                        BciAlignKind::RiemannProcrustes => {
+                            let Some(rpa_s) = RiemannProcrustes::fit(&src_c, true) else { fail("Source RPA failed"); return; };
+                            let Some(rpa_t) = RiemannProcrustes::fit(&tgt_c, true) else { fail("Target RPA failed"); return; };
+                            let Some(sa) = src_c.par_iter().map(|c| rpa_s.transform(c)).collect::<Option<Vec<_>>>() else { fail("Source RPA transform failed"); return; };
+                            (sa, None, Some(rpa_t))
+                        }
+                    };
+                    let m = BciDecoder::fit(decoder, &fit_c, &src_labels);
+                    (None, None, m, ea_t, rpa_t)
+                };
+                let Some(model) = model_opt else { fail("Transfer model fit failed"); return; };
+                let xdawn_vis = xdawn_opt.as_ref().map(|xd| build_xdawn_vis(xd, &shared_classes, &shared_names, &times));
+
+                const TIMELINE_STEPS: usize = 120;
+                let win_len_s = (post_s - pre_s).max(0.2);
+                let win_grid = epoch::grid(0.0, win_len_s, fs_common);
+                let mut timeline_t = Vec::with_capacity(TIMELINE_STEPS);
+                let mut timeline_probs = vec![Vec::<f64>::with_capacity(TIMELINE_STEPS); shared_classes.len()];
+                if tgt.dur > win_len_s && !cancel.load(Ordering::Relaxed) {
+                    let wsamp = (win_len_s * fs_tgt).ceil() as usize;
+                    let target = (wsamp.saturating_mul(8)).max(65_536);
+                    let step_rows: Vec<Option<(f64, Vec<f64>)>> = (0..TIMELINE_STEPS).into_par_iter().map(|step| {
+                        if cancel.load(Ordering::Relaxed) { return None; }
+                        let t0 = (tgt.dur - win_len_s) * (step as f64) / ((TIMELINE_STEPS - 1) as f64);
+                        let t1 = t0 + win_len_s;
+                        let mut seg = if let Some(fc) = &tgt_full {
+                            slice_from_cache(fc, &tgt_idx, t0, &win_grid)
+                        } else {
+                            let c = tgt.src.decode_view(t0, t1, target, None, tgt_m, Some(&tgt_chain), tgt.fast.as_ref());
+                            slice_from_cache(&c, &tgt_idx, t0, &win_grid)
+                        };
+                        if let Some(ea_raw) = &ea_tgt_raw {
+                            seg = ea_raw.align_trial(&seg)?;
+                        }
+                        let mut cov = if let Some(xd) = &xdawn_opt {
+                            xd.super_trial_cov(&seg)?
+                        } else {
+                            cov_lwf(&seg)?
+                        };
+                        if let Some(ea) = &ea_tgt_cov {
+                            cov = ea.align_cov(&cov)?;
+                        } else if let Some(rpa) = &rpa_tgt_cov {
+                            cov = rpa.transform(&cov)?;
+                        }
+                        let probs = model.predict_proba(&cov)?;
+                        let row: Vec<f64> = (0..shared_classes.len())
+                            .map(|ci| probs.iter().find(|&&(c, _)| c == ci).map_or(0.0, |&(_, p)| p))
+                            .collect();
+                        Some((t0 + 0.5 * win_len_s, row))
+                    }).collect();
+                    for entry in step_rows.into_iter().flatten() {
+                        timeline_t.push(entry.0);
+                        for (ci, p_vec) in timeline_probs.iter_mut().enumerate() {
+                            p_vec.push(entry.1[ci]);
+                        }
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) { return; }
+
+                let _ = tx.send(super::BciData {
+                    class_names: shared_classes,
+                    report,
+                    timeline_t,
+                    timeline_probs,
+                    event_onsets,
+                    oof_points,
+                    n_channels: shared_names.len(),
+                    ch_names: shared_names,
+                    n_epochs: tgt_trials.len(),
+                    min_isi_s,
+                    median_interval_s,
+                    rejected_bad_n,
+                    xdawn_vis,
+                    transfer_target_name: Some(tgt.name),
+                    error: None,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            // ── Single-Recording Stratified / Block K-fold CV ─────────────────
+            let (min_isi_s, median_interval_s) = compute_intervals(&valid_events);
+            let picked_idx: Vec<usize> = src_selected.iter().map(|(i, _)| *i).collect();
+            let picked_names: Vec<String> = src_selected.iter().map(|(_, n)| n.clone()).collect();
+
+            let total_samples = (dur * fs_src).ceil() as usize;
             let full_cache = (total_samples > 0 && total_samples <= 400_000).then(|| {
                 let target = (total_samples.saturating_mul(8)).max(65_536);
                 src.decode_view(0.0, dur, target, None, m_slice, Some(&chain), fast.as_ref())
             });
-
-            let valid_events: Vec<(usize, f64)> = events.iter().copied()
-                .filter(|&(_, onset)| onset + pre_s >= 0.0 && onset + post_s <= dur)
-                .collect();
-            if valid_events.len() < 4 {
-                fail("Fewer than 4 in-bounds trials for the selected classes and epoch window");
-                return;
-            }
-
-            let picked_idx: Vec<usize> = if let Some(fc) = &full_cache {
-                pick_channels(fc)
-            } else {
-                let (_, o0) = valid_events[0];
-                let wsamp = ((post_s - pre_s) * fs).ceil() as usize;
-                let target = (wsamp.saturating_mul(8)).max(65_536);
-                let probe = src.decode_view(
-                    o0 + pre_s, o0 + post_s, target, None, m_slice, Some(&chain), fast.as_ref());
-                pick_channels(&probe)
-            };
-            if picked_idx.len() < 2 {
-                fail("Need at least 2 EEG channels to compute SPD covariances");
-                return;
-            }
+            if cancel.load(Ordering::Relaxed) { return; }
 
             let trials: Vec<Vec<Vec<f64>>> = if let Some(fc) = &full_cache {
                 valid_events.par_iter()
                     .map(|&(_, onset)| slice_from_cache(fc, &picked_idx, onset, &times))
                     .collect()
             } else {
-                let wsamp = ((post_s - pre_s) * fs).ceil() as usize;
+                let wsamp = ((post_s - pre_s) * fs_src).ceil() as usize;
                 let target = (wsamp.saturating_mul(8)).max(65_536);
                 valid_events.par_iter().map(|&(_, onset)| {
                     let cache = src.decode_view(
@@ -1852,16 +2174,28 @@ impl Document {
                     slice_from_cache(&cache, &picked_idx, onset, &times)
                 }).collect()
             };
+            if cancel.load(Ordering::Relaxed) { return; }
+
             let labels: Vec<usize> = valid_events.iter().map(|&(ci, _)| ci).collect();
             let mut event_onsets = vec![Vec::<f64>::new(); classes.len()];
             for &(ci, onset) in &valid_events {
                 event_onsets[ci].push(onset);
             }
 
-            let Some(report) = cross_validate(&trials, &labels, decoder, align, n_folds) else {
+            let Some(report) = cross_validate_with(&trials, &labels, decoder, align, n_folds, cv_scheme, Some(&cancel)) else {
                 fail("Could not cross-validate — ensure ≥ 2 in-bounds trials per class with non-flat signal");
                 return;
             };
+            if cancel.load(Ordering::Relaxed) { return; }
+
+            let oof_points: Vec<(f64, usize, usize, f64)> = report.oof_probs.iter().filter_map(|(i, pvec)| {
+                let &(true_ci, onset) = valid_events.get(*i)?;
+                let pred_ci = pvec.iter().enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map_or(true_ci, |(ci, _)| ci);
+                let p_true = pvec.get(true_ci).copied().unwrap_or(0.0);
+                Some((onset, true_ci, pred_ci, p_true))
+            }).collect();
 
             // Fit final decoder + alignment on all trials to score a sliding-window
             // posterior probability timeline over the recording.
@@ -1874,6 +2208,8 @@ impl Document {
             } else {
                 None
             };
+            let xdawn_vis = xdawn_opt.as_ref().map(|xd| build_xdawn_vis(xd, &classes, &picked_names, &times));
+
             let raw_covs: Option<Vec<_>> = if let Some(xd) = &xdawn_opt {
                 let mut cls_counts = vec![0usize; classes.len()];
                 for &y in &labels { cls_counts[y] += 1; }
@@ -1925,13 +2261,14 @@ impl Document {
 
             const TIMELINE_STEPS: usize = 120;
             let win_len_s = (post_s - pre_s).max(0.2);
-            let win_grid = epoch::grid(0.0, win_len_s, fs);
+            let win_grid = epoch::grid(0.0, win_len_s, fs_src);
             let mut timeline_t = Vec::with_capacity(TIMELINE_STEPS);
             let mut timeline_probs = vec![Vec::<f64>::with_capacity(TIMELINE_STEPS); classes.len()];
-            if dur > win_len_s {
-                let wsamp = (win_len_s * fs).ceil() as usize;
+            if dur > win_len_s && !cancel.load(Ordering::Relaxed) {
+                let wsamp = (win_len_s * fs_src).ceil() as usize;
                 let target = (wsamp.saturating_mul(8)).max(65_536);
                 let step_rows: Vec<Option<(f64, Vec<f64>)>> = (0..TIMELINE_STEPS).into_par_iter().map(|step| {
+                    if cancel.load(Ordering::Relaxed) { return None; }
                     let t0 = (dur - win_len_s) * (step as f64) / ((TIMELINE_STEPS - 1) as f64);
                     let t1 = t0 + win_len_s;
                     let seg: Vec<Vec<f64>> = if let Some(fc) = &full_cache {
@@ -1964,6 +2301,7 @@ impl Document {
                     }
                 }
             }
+            if cancel.load(Ordering::Relaxed) { return; }
 
             let _ = tx.send(super::BciData {
                 class_names: classes,
@@ -1971,8 +2309,15 @@ impl Document {
                 timeline_t,
                 timeline_probs,
                 event_onsets,
+                oof_points,
                 n_channels: picked_idx.len(),
+                ch_names: picked_names,
                 n_epochs: trials.len(),
+                min_isi_s,
+                median_interval_s,
+                rejected_bad_n,
+                xdawn_vis,
+                transfer_target_name: None,
                 error: None,
             });
             ctx.request_repaint();
@@ -2709,6 +3054,9 @@ impl Document {
             c.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.ica.invalidate();
+        if let Some(c) = self.bci_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.bci.invalidate();
     }
 

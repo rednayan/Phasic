@@ -32,7 +32,10 @@ mod view;
 
 pub(crate) use badchan::{BadChanData, BadChanKey};
 pub(crate) use batch::{Batch, BatchJob, BatchMsg, OutputLayout};
-pub(crate) use bci_view::{BciData, BciKey, BciTab, BciView};
+pub(crate) use bci_view::{
+    BciChannelRoi, BciData, BciKey, BciRequest, BciTab, BciView, TransferKey, TransferSnapshot,
+    XdawnVis,
+};
 pub(crate) use document::Document;
 pub(crate) use erp_view::{ArStats, CompareMode, ErpData, ErpKey, ErpView};
 pub(crate) use ica_view::{IcaData, IcaKey, IcaView};
@@ -618,10 +621,8 @@ impl App {
             std::collections::HashMap::new();
         let mut want_erp: std::collections::HashMap<DocId, (String, Option<String>, f64, f64, Option<(f64, f64)>, bool)> =
             std::collections::HashMap::new();
-        let mut want_bci: std::collections::HashMap<
-            DocId,
-            (Vec<String>, crate::bci::BciDecoderKind, crate::bci::BciAlignKind, f64, f64, usize),
-        > = std::collections::HashMap::new();
+        let mut want_bci: std::collections::HashMap<DocId, BciRequest> =
+            std::collections::HashMap::new();
         // Live docs with a Band-mode topomap on screen — their recent-window PSD is refreshed
         // in place (a live band map, distinct from the frozen whole-recording aggregate).
         let mut want_live_band: std::collections::HashSet<DocId> = std::collections::HashSet::new();
@@ -639,8 +640,8 @@ impl App {
                 Some(DataNeed::Ica(d, n_comp, method))  => { want_ica.insert(d, (n_comp, method)); }
                 Some(DataNeed::Spectrogram(d, ch, m, w)) => { want_spectrogram.insert(d, (ch, m, w)); }
                 Some(DataNeed::Erp(d, e, cmp, pre, post, bl, ar)) => { want_erp.insert(d, (e, cmp, pre, post, bl, ar)); }
-                Some(DataNeed::Bci(d, cls, dec, aln, pre, post, nf)) => {
-                    want_bci.insert(d, (cls, dec, aln, pre, post, nf));
+                Some(DataNeed::Bci(req)) => {
+                    want_bci.insert(req.doc, req);
                 }
                 None => {}
             }
@@ -651,6 +652,35 @@ impl App {
             if self.show_badchannels { self.focused_doc_id() } else { None };
         let mut pending_applies = std::mem::take(&mut self.pending_recipe_applies);
         let mut recipe_notices: Vec<String> = Vec::new();
+        // Build read-only Cross-Recording Transfer snapshots before taking `&mut doc`
+        // below so we never double-borrow `self.documents`.
+        let mut transfer_snaps: std::collections::HashMap<DocId, TransferSnapshot> =
+            std::collections::HashMap::new();
+        let mut transfer_pending: std::collections::HashSet<DocId> =
+            std::collections::HashSet::new();
+        for (src_id, req) in &want_bci {
+            if let Some(tgt_id) = req.transfer_target {
+                if tgt_id != *src_id {
+                    if let Some(tgt_doc) = self.documents.iter_mut().find(|d| d.id == tgt_id) {
+                        if !tgt_doc.annotations_done {
+                            tgt_doc.ensure_annotations();
+                            transfer_pending.insert(*src_id);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        let mut sorted_cls = req.classes.clone();
+                        sorted_cls.sort();
+                        sorted_cls.dedup();
+                        if let Some(snap) = tgt_doc.build_transfer_snapshot(&sorted_cls, req.reject_bad) {
+                            transfer_snaps.insert(*src_id, snap);
+                        } else {
+                            transfer_pending.insert(*src_id);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
         // Documents whose active decode source changed this frame (ASR built,
         // rebuilt, or toggled off) — their plot views must re-decode.
         let mut asr_dirty: Vec<DocId> = Vec::new();
@@ -831,8 +861,11 @@ impl App {
             if let Some(&(n_comp, method)) = want_ica.get(&doc.id) {
                 doc.ensure_ica(ctx, n_comp, method, self.mains_hz);
             }
-            if let Some((cls, dec, aln, pre, post, nf)) = want_bci.get(&doc.id) {
-                doc.ensure_bci(ctx, cls, *dec, *aln, *pre, *post, *nf);
+            if let Some(req) = want_bci.get(&doc.id) {
+                if !transfer_pending.contains(&doc.id) {
+                    let snap = transfer_snaps.remove(&doc.id);
+                    doc.ensure_bci(ctx, req, snap);
+                }
             }
         }
         // Drop any pending apply whose document was closed.
@@ -2047,6 +2080,8 @@ impl App {
         let mut export_svg_req: Option<(crate::io::svg_export::SvgPlotSpec, String)> = None;
         let mut calibrate_asr_req: Option<DocId> = None;
         let mut open_bci_req: Option<DocId> = None;
+        let mut open_annotations_req = false;
+        let mut start_replay_req: Option<DocId> = None;
         let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
@@ -2103,6 +2138,8 @@ impl App {
                     hide_overlay,
                     calibrate_asr: &mut calibrate_asr_req,
                     open_bci: &mut open_bci_req,
+                    open_annotations: &mut open_annotations_req,
+                    start_replay_doc: &mut start_replay_req,
                     wgpu,
                     mains_hz,
                     new_focus: None,
@@ -2166,6 +2203,13 @@ impl App {
         }
         if let Some(doc_id) = open_bci_req {
             self.add_bci_pane(doc_id);
+        }
+        if open_annotations_req {
+            self.show_annotations = true;
+            self.tool_sections.promote_and_focus(crate::ui::tools_panel::ToolId::Annotations);
+        }
+        if let Some(doc_id) = start_replay_req {
+            self.start_replay(doc_id, ctx);
         }
         if let Some(doc_id) = calibrate_asr_req {
             // One button toggles the calibration bracket: start recording the clean

@@ -11,6 +11,7 @@
 //! - [`cross_validate`]: Leakage-free stratified K-fold cross-validation
 //!   supporting MDM / TSM+LDA and optional Euclidean Alignment or RPA.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 use crate::bci::align::{EuclideanAligner, RiemannProcrustes};
 use crate::bci::xdawn::{Xdawn, DEFAULT_XDAWN_FILTERS};
@@ -280,7 +281,18 @@ impl BciDecoder {
     }
 }
 
-/// Summary of a stratified K-fold cross-validation run.
+/// Cross-validation folding strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CvScheme {
+    /// Deterministic stratified shuffle across classes (distributes slow drift evenly).
+    #[default]
+    Stratified,
+    /// Per-class contiguous chronological blocks (prevents overlapping-epoch leakage
+    /// when inter-stimulus interval is shorter than the epoch window).
+    Block,
+}
+
+/// Summary of a cross-validation or cross-recording transfer evaluation.
 #[derive(Clone, Debug)]
 pub struct CvReport {
     /// Sorted unique class labels corresponding to confusion-matrix rows/columns.
@@ -289,6 +301,15 @@ pub struct CvReport {
     pub accuracy:          f64,
     /// Macro-averaged recall (balanced accuracy) in `[0, 1]`.
     pub balanced_accuracy: f64,
+    /// Cohen's kappa `(p_o − p_e) / (1 − p_e)` in `[-1, 1]` (canonical BCI Competition metric).
+    pub cohen_kappa:       f64,
+    /// Population standard deviation across `fold_accuracies` (`0.0` for single transfer split).
+    pub fold_sd:           f64,
+    /// Exact Wilcoxon–Mann–Whitney ROC-AUC for binary (`K == 2`) tasks, `None` for multiclass.
+    pub roc_auc:           Option<f64>,
+    /// Out-of-fold (or target-domain) class probabilities `(trial_idx, probs[0..K])`,
+    /// sorted ascending by `trial_idx`.
+    pub oof_probs:         Vec<(usize, Vec<f64>)>,
     /// `K × K` confusion matrix: `confusion[true_idx][pred_idx]`.
     pub confusion:         Vec<Vec<usize>>,
     /// Per-fold accuracies.
@@ -298,17 +319,27 @@ pub struct CvReport {
 }
 
 /// Leakage-free stratified K-fold cross-validation over multichannel epochs
-/// `trials[i][c][t]` and integer `labels[i]`.
-///
-/// Any alignment (`Euclidean` or `RiemannProcrustes`) is fitted strictly inside
-/// each fold (unsupervised on the fold's data or training split) so validation
-/// accuracy is unbiased.
+/// `trials[i][c][t]` and integer `labels[i]` (thin wrapper over [`cross_validate_with`]).
 pub fn cross_validate(
     trials:  &[Vec<Vec<f64>>],
     labels:  &[usize],
     decoder: BciDecoderKind,
     align:   BciAlignKind,
     n_folds: usize,
+) -> Option<CvReport> {
+    cross_validate_with(trials, labels, decoder, align, n_folds, CvScheme::Stratified, None)
+}
+
+/// Leakage-free K-fold cross-validation supporting [`CvScheme::Stratified`] and
+/// [`CvScheme::Block`] (chronological contiguous blocks) plus cooperative cancellation.
+pub fn cross_validate_with(
+    trials:  &[Vec<Vec<f64>>],
+    labels:  &[usize],
+    decoder: BciDecoderKind,
+    align:   BciAlignKind,
+    n_folds: usize,
+    scheme:  CvScheme,
+    cancel:  Option<&AtomicBool>,
 ) -> Option<CvReport> {
     let n = trials.len();
     if n != labels.len() || n < 4 {
@@ -322,16 +353,12 @@ pub fn cross_validate(
         return None;
     }
 
-    // Precompute per-trial covariances once for plain covariance decoders (zero
-    // cross-trial leakage); for xDAWN super-trials, xDAWN MUST be fitted strictly
-    // inside each training fold so evoked prototypes never leak validation labels.
     let plain_covs: Option<Vec<Matrix>> = if decoder == BciDecoderKind::XdawnRiemann {
         None
     } else {
         Some(trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?)
     };
 
-    // Ensure every class has at least 2 trials; clamp fold count to min class count.
     let min_per_cls = classes.iter()
         .map(|&cls| labels.iter().filter(|&&y| y == cls).count())
         .min()
@@ -340,44 +367,52 @@ pub fn cross_validate(
         return None;
     }
     let k_folds = n_folds.clamp(2, min_per_cls);
-    let folds = stratified_folds(labels, &classes, k_folds);
+    let folds = match scheme {
+        CvScheme::Stratified => stratified_folds(labels, &classes, k_folds),
+        CvScheme::Block      => block_folds(labels, &classes, k_folds),
+    };
 
-    // Evaluate all K stratified folds in parallel (each fold is strictly leakage-free
-    // and independent), then aggregate deterministically in fold order.
-    let fold_results: Option<Vec<(Vec<(usize, usize)>, usize, usize)>> = folds.par_iter().map(|val_idx| {
-        let (tr_covs, tr_lbls, va_covs, va_lbls) = if let Some(covs) = plain_covs.as_ref() {
+    // Evaluate all K folds in parallel (each fold is strictly leakage-free and
+    // independent), then aggregate deterministically in fold order.
+    type FoldOut = (Vec<(usize, usize, usize, Vec<f64>)>, usize, usize);
+    let fold_results: Option<Vec<FoldOut>> = folds.par_iter().map(|val_idx| {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let (tr_covs, tr_lbls, va_covs, va_lbls, va_orig) = if let Some(covs) = plain_covs.as_ref() {
             let mut tr_c = Vec::with_capacity(n - val_idx.len());
             let mut tr_l = Vec::with_capacity(n - val_idx.len());
             let mut va_c = Vec::with_capacity(val_idx.len());
             let mut va_l = Vec::with_capacity(val_idx.len());
+            let mut va_o = Vec::with_capacity(val_idx.len());
             for i in 0..n {
                 if val_idx.contains(&i) {
                     va_c.push(covs[i].clone());
                     va_l.push(labels[i]);
+                    va_o.push(i);
                 } else {
                     tr_c.push(covs[i].clone());
                     tr_l.push(labels[i]);
                 }
             }
-            (tr_c, tr_l, va_c, va_l)
+            (tr_c, tr_l, va_c, va_l, va_o)
         } else {
-            // Leakage-free fold-local xDAWN fit on training epochs only.
             let mut tr_ep = Vec::with_capacity(n - val_idx.len());
             let mut tr_l  = Vec::with_capacity(n - val_idx.len());
             let mut va_ep = Vec::with_capacity(val_idx.len());
             let mut va_l  = Vec::with_capacity(val_idx.len());
+            let mut va_o  = Vec::with_capacity(val_idx.len());
             for i in 0..n {
                 if val_idx.contains(&i) {
                     va_ep.push(trials[i].clone());
                     va_l.push(labels[i]);
+                    va_o.push(i);
                 } else {
                     tr_ep.push(trials[i].clone());
                     tr_l.push(labels[i]);
                 }
             }
             let xd = Xdawn::fit(&tr_ep, &tr_l, DEFAULT_XDAWN_FILTERS)?;
-            // Use leave-one-out prototypes on training epochs so small training sets
-            // never overfit in-sample self-correlation.
             let mut tr_counts = vec![0usize; classes.len()];
             for &y in &tr_l {
                 if let Ok(ci) = classes.binary_search(&y) { tr_counts[ci] += 1; }
@@ -389,10 +424,13 @@ pub fn cross_validate(
                 })
                 .collect::<Option<Vec<_>>>()?;
             let va_c = va_ep.iter().map(|ep| xd.super_trial_cov(ep)).collect::<Option<Vec<_>>>()?;
-            (tr_c, tr_l, va_c, va_l)
+            (tr_c, tr_l, va_c, va_l, va_o)
         };
 
-        // Fit alignment on training fold only and transform both train and val.
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+
         let (tr_aligned, va_aligned) = match align {
             BciAlignKind::None => (tr_covs, va_covs),
             BciAlignKind::Euclidean => {
@@ -413,47 +451,289 @@ pub fn cross_validate(
         };
 
         let model = BciDecoder::fit(decoder, &tr_aligned, &tr_lbls)?;
-        let mut pairs = Vec::with_capacity(va_lbls.len());
+        let mut preds = Vec::with_capacity(va_lbls.len());
         let mut fold_ok = 0usize;
-        for (c, &y_true) in va_aligned.iter().zip(&va_lbls) {
+        for ((c, &y_true), &orig_i) in va_aligned.iter().zip(&va_lbls).zip(&va_orig) {
             let y_pred = model.predict(c)?;
+            let prob_pairs = model.predict_proba(c)?;
+            let pvec: Vec<f64> = classes.iter()
+                .map(|&cls| prob_pairs.iter().find(|&&(k, _)| k == cls).map_or(0.0, |&(_, p)| p))
+                .collect();
             let ti = classes.binary_search(&y_true).ok()?;
             let pi = classes.binary_search(&y_pred).ok()?;
-            pairs.push((ti, pi));
+            preds.push((orig_i, ti, pi, pvec));
             if ti == pi {
                 fold_ok += 1;
             }
         }
-        Some((pairs, fold_ok, va_lbls.len()))
+        Some((preds, fold_ok, va_lbls.len()))
     }).collect();
 
     let mut confusion = vec![vec![0usize; k_cls]; k_cls];
     let mut fold_accuracies = Vec::with_capacity(k_folds);
+    let mut oof_probs = Vec::with_capacity(n);
     let mut total_correct = 0usize;
     let mut total_eval = 0usize;
-    for (pairs, fold_ok, n_va) in fold_results? {
-        for (ti, pi) in pairs {
+    for (preds, fold_ok, n_va) in fold_results? {
+        for (orig_i, ti, pi, pvec) in preds {
             confusion[ti][pi] += 1;
+            oof_probs.push((orig_i, pvec));
         }
         fold_accuracies.push(fold_ok as f64 / n_va.max(1) as f64);
         total_correct += fold_ok;
         total_eval += n_va;
     }
+    oof_probs.sort_unstable_by_key(|(i, _)| *i);
 
     let accuracy = total_correct as f64 / total_eval.max(1) as f64;
     let balanced_accuracy = (0..k_cls).map(|ci| {
         let row_sum: usize = confusion[ci].iter().sum();
         if row_sum > 0 { confusion[ci][ci] as f64 / row_sum as f64 } else { 0.0 }
     }).sum::<f64>() / k_cls as f64;
+    let kappa = cohen_kappa(&confusion);
+    let fold_mean = fold_accuracies.iter().sum::<f64>() / fold_accuracies.len().max(1) as f64;
+    let fold_sd = if fold_accuracies.len() >= 2 {
+        (fold_accuracies.iter().map(|&a| (a - fold_mean).powi(2)).sum::<f64>()
+            / fold_accuracies.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+    let roc_auc = if k_cls == 2 {
+        let y_pos: Vec<bool> = oof_probs.iter().map(|&(i, _)| labels[i] == classes[1]).collect();
+        let scores: Vec<f64> = oof_probs.iter().map(|(_, p)| p[1]).collect();
+        binary_roc_auc(&y_pos, &scores)
+    } else {
+        None
+    };
 
     Some(CvReport {
         classes,
         accuracy,
         balanced_accuracy,
+        cohen_kappa: kappa,
+        fold_sd,
+        roc_auc,
+        oof_probs,
         confusion,
         fold_accuracies,
         n_trials: total_eval,
     })
+}
+
+/// Cross-recording / cross-subject transfer evaluation (`Train on source → Test on target`)
+/// with **unsupervised** target-domain alignment (He & Wu 2020 EA; Rodrigues et al. 2019 RPA).
+///
+/// Target labels are used **strictly** for scoring after prediction, never for fitting
+/// alignment or the decoder.
+pub fn evaluate_transfer(
+    src_trials: &[Vec<Vec<f64>>],
+    src_labels: &[usize],
+    tgt_trials: &[Vec<Vec<f64>>],
+    tgt_labels: &[usize],
+    decoder:    BciDecoderKind,
+    align:      BciAlignKind,
+) -> Option<CvReport> {
+    if src_trials.len() != src_labels.len()
+        || tgt_trials.len() != tgt_labels.len()
+        || src_trials.len() < 4
+        || tgt_trials.len() < 2
+    {
+        return None;
+    }
+    let mut classes: Vec<usize> = src_labels.to_vec();
+    classes.sort_unstable();
+    classes.dedup();
+    let k_cls = classes.len();
+    if k_cls < 2 {
+        return None;
+    }
+
+    let (src_aligned, tgt_aligned) = if decoder == BciDecoderKind::XdawnRiemann {
+        let (src_ep, tgt_ep) = if align == BciAlignKind::Euclidean {
+            let ea_src = EuclideanAligner::fit(src_trials, true)?;
+            let ea_tgt = EuclideanAligner::fit(tgt_trials, true)?;
+            let s: Vec<_> = src_trials.iter().map(|tr| ea_src.align_trial(tr)).collect::<Option<Vec<_>>>()?;
+            let t: Vec<_> = tgt_trials.iter().map(|tr| ea_tgt.align_trial(tr)).collect::<Option<Vec<_>>>()?;
+            (s, t)
+        } else {
+            (src_trials.to_vec(), tgt_trials.to_vec())
+        };
+        let xd = Xdawn::fit(&src_ep, src_labels, DEFAULT_XDAWN_FILTERS)?;
+        let mut src_counts = vec![0usize; k_cls];
+        for &y in src_labels {
+            if let Ok(ci) = classes.binary_search(&y) { src_counts[ci] += 1; }
+        }
+        let src_c: Vec<Matrix> = src_ep.iter().zip(src_labels)
+            .map(|(ep, &y)| {
+                let cnt = classes.binary_search(&y).map_or(0, |ci| src_counts[ci]);
+                xd.super_trial_cov_loo(ep, y, cnt)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let tgt_c: Vec<Matrix> = tgt_ep.iter()
+            .map(|ep| xd.super_trial_cov(ep))
+            .collect::<Option<Vec<_>>>()?;
+        if align == BciAlignKind::RiemannProcrustes {
+            let rpa_src = RiemannProcrustes::fit(&src_c, true)?;
+            let rpa_tgt = RiemannProcrustes::fit(&tgt_c, true)?;
+            let sa = src_c.iter().map(|c| rpa_src.transform(c)).collect::<Option<Vec<_>>>()?;
+            let ta = tgt_c.iter().map(|c| rpa_tgt.transform(c)).collect::<Option<Vec<_>>>()?;
+            (sa, ta)
+        } else {
+            (src_c, tgt_c)
+        }
+    } else {
+        let src_c: Vec<Matrix> = src_trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?;
+        let tgt_c: Vec<Matrix> = tgt_trials.par_iter().map(|tr| cov_lwf(tr)).collect::<Option<Vec<_>>>()?;
+        match align {
+            BciAlignKind::None => (src_c, tgt_c),
+            BciAlignKind::Euclidean => {
+                let mut ea_src = EuclideanAligner::new(src_c[0].rows, None);
+                for c in &src_c { ea_src.update_cov(c)?; }
+                let mut ea_tgt = EuclideanAligner::new(tgt_c[0].rows, None);
+                for c in &tgt_c { ea_tgt.update_cov(c)?; }
+                let sa = src_c.iter().map(|c| ea_src.align_cov(c)).collect::<Option<Vec<_>>>()?;
+                let ta = tgt_c.iter().map(|c| ea_tgt.align_cov(c)).collect::<Option<Vec<_>>>()?;
+                (sa, ta)
+            }
+            BciAlignKind::RiemannProcrustes => {
+                let rpa_src = RiemannProcrustes::fit(&src_c, true)?;
+                let rpa_tgt = RiemannProcrustes::fit(&tgt_c, true)?;
+                let sa = src_c.iter().map(|c| rpa_src.transform(c)).collect::<Option<Vec<_>>>()?;
+                let ta = tgt_c.iter().map(|c| rpa_tgt.transform(c)).collect::<Option<Vec<_>>>()?;
+                (sa, ta)
+            }
+        }
+    };
+
+    let model = BciDecoder::fit(decoder, &src_aligned, src_labels)?;
+    let mut confusion = vec![vec![0usize; k_cls]; k_cls];
+    let mut oof_probs = Vec::with_capacity(tgt_labels.len());
+    let mut correct = 0usize;
+    for (i, (c, &y_true)) in tgt_aligned.iter().zip(tgt_labels).enumerate() {
+        let y_pred = model.predict(c)?;
+        let prob_pairs = model.predict_proba(c)?;
+        let pvec: Vec<f64> = classes.iter()
+            .map(|&cls| prob_pairs.iter().find(|&&(k, _)| k == cls).map_or(0.0, |&(_, p)| p))
+            .collect();
+        let ti = classes.binary_search(&y_true).ok()?;
+        let pi = classes.binary_search(&y_pred).ok()?;
+        confusion[ti][pi] += 1;
+        if ti == pi { correct += 1; }
+        oof_probs.push((i, pvec));
+    }
+
+    let n_eval = tgt_labels.len();
+    let accuracy = correct as f64 / n_eval.max(1) as f64;
+    let balanced_accuracy = (0..k_cls).map(|ci| {
+        let row_sum: usize = confusion[ci].iter().sum();
+        if row_sum > 0 { confusion[ci][ci] as f64 / row_sum as f64 } else { 0.0 }
+    }).sum::<f64>() / k_cls as f64;
+    let kappa = cohen_kappa(&confusion);
+    let roc_auc = if k_cls == 2 {
+        let y_pos: Vec<bool> = tgt_labels.iter().map(|&y| y == classes[1]).collect();
+        let scores: Vec<f64> = oof_probs.iter().map(|(_, p)| p[1]).collect();
+        binary_roc_auc(&y_pos, &scores)
+    } else {
+        None
+    };
+
+    Some(CvReport {
+        classes,
+        accuracy,
+        balanced_accuracy,
+        cohen_kappa: kappa,
+        fold_sd: 0.0,
+        roc_auc,
+        oof_probs,
+        confusion,
+        fold_accuracies: vec![accuracy],
+        n_trials: n_eval,
+    })
+}
+
+/// Cohen's kappa `(p_o − p_e) / (1 − p_e)` computed from a `K × K` confusion matrix.
+pub fn cohen_kappa(confusion: &[Vec<usize>]) -> f64 {
+    let k = confusion.len();
+    if k == 0 {
+        return 0.0;
+    }
+    let mut total = 0usize;
+    let mut diag = 0usize;
+    let mut row_sums = vec![0usize; k];
+    let mut col_sums = vec![0usize; k];
+    for (r, row) in confusion.iter().enumerate() {
+        for (c, &cnt) in row.iter().enumerate() {
+            if c < k {
+                total += cnt;
+                row_sums[r] += cnt;
+                col_sums[c] += cnt;
+                if r == c {
+                    diag += cnt;
+                }
+            }
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let nf = total as f64;
+    let p_o = diag as f64 / nf;
+    let p_e: f64 = row_sums.iter().zip(&col_sums)
+        .map(|(&r, &c)| (r as f64 / nf) * (c as f64 / nf))
+        .sum();
+    let denom = 1.0 - p_e;
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        ((p_o - p_e) / denom).clamp(-1.0, 1.0)
+    }
+}
+
+/// Exact Wilcoxon–Mann–Whitney ROC-AUC for binary classification.
+pub fn binary_roc_auc(y_true: &[bool], scores: &[f64]) -> Option<f64> {
+    if y_true.len() != scores.len() || y_true.len() < 2 {
+        return None;
+    }
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+    for (&y, &s) in y_true.iter().zip(scores) {
+        if !s.is_finite() {
+            continue;
+        }
+        if y { pos.push(s); } else { neg.push(s); }
+    }
+    if pos.is_empty() || neg.is_empty() {
+        return None;
+    }
+    let mut wins = 0.0f64;
+    for &sp in &pos {
+        for &sn in &neg {
+            if sp > sn {
+                wins += 1.0;
+            } else if (sp - sn).abs() <= 1e-15 {
+                wins += 0.5;
+            }
+        }
+    }
+    Some(wins / (pos.len() as f64 * neg.len() as f64))
+}
+
+/// Wolpaw et al. (2002) Information Transfer Rate in **bits per trial** for `k`
+/// classes and classification accuracy `acc ∈ [0, 1]`.  Returns `0.0` at or below
+/// chance (`1 / k`).
+pub fn wolpaw_itr_bits_per_trial(k: usize, acc: f64) -> f64 {
+    if k < 2 || !acc.is_finite() {
+        return 0.0;
+    }
+    let kf = k as f64;
+    let p = acc.clamp(0.0, 1.0);
+    if p <= 1.0 / kf {
+        return 0.0;
+    }
+    if p >= 1.0 - 1e-12 {
+        return kf.log2();
+    }
+    (kf.log2() + p * p.log2() + (1.0 - p) * ((1.0 - p) / (kf - 1.0)).log2()).max(0.0)
 }
 
 /// Exact Ledoit–Wolf analytical shrinkage `(alpha, mu0)` for `S = (1/N) Rᵀ R`
@@ -614,6 +894,23 @@ pub fn binomial_p_value(k: usize, n: usize, p0: f64) -> f64 {
     sum.clamp(0.0, 1.0)
 }
 
+/// Per-class contiguous chronological block folds — keeps overlapping adjacent
+/// trials inside the same fold while preserving class stratification.
+fn block_folds(labels: &[usize], classes: &[usize], k: usize) -> Vec<Vec<usize>> {
+    let mut folds = vec![Vec::new(); k];
+    for &cls in classes {
+        let idx: Vec<usize> = labels.iter().enumerate()
+            .filter_map(|(i, &y)| (y == cls).then_some(i))
+            .collect();
+        let m = idx.len().max(1);
+        for (pos, sample_idx) in idx.into_iter().enumerate() {
+            let f = (pos * k / m).min(k - 1);
+            folds[f].push(sample_idx);
+        }
+    }
+    folds
+}
+
 /// Deterministic stratified K-fold split preserving class balance across folds.
 fn stratified_folds(labels: &[usize], classes: &[usize], k: usize) -> Vec<Vec<usize>> {
     let mut folds = vec![Vec::new(); k];
@@ -754,5 +1051,76 @@ mod tests {
                 assert!((a - b).abs() < 1e-7, "AIRM MDM distance must be congruence-invariant: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn metrics_kappa_auc_and_wolpaw_itr_match_textbook_values() {
+        // Perfect 2-class confusion -> kappa = 1.0, ITR(2, 1.0) = 1.0 bit/trial.
+        assert!((cohen_kappa(&[vec![20, 0], vec![0, 20]]) - 1.0).abs() < 1e-12);
+        // Chance 2-class confusion -> kappa = 0.0, ITR(2, 0.5) = 0.0.
+        assert!(cohen_kappa(&[vec![10, 10], vec![10, 10]]).abs() < 1e-12);
+        assert_eq!(wolpaw_itr_bits_per_trial(2, 0.5), 0.0);
+        assert_eq!(wolpaw_itr_bits_per_trial(4, 0.2), 0.0);
+        assert!((wolpaw_itr_bits_per_trial(2, 1.0) - 1.0).abs() < 1e-12);
+        assert!((wolpaw_itr_bits_per_trial(4, 1.0) - 2.0).abs() < 1e-12);
+        assert!((wolpaw_itr_bits_per_trial(2, 0.8) - 0.2780719051126377).abs() < 1e-6);
+
+        // Exact Wilcoxon-Mann-Whitney ROC-AUC with ties.
+        let y = [false, false, true, true];
+        let s = [0.1, 0.4, 0.35, 0.8];
+        // Pairs (pos, neg): (0.35>0.1)=1, (0.35<0.4)=0, (0.8>0.1)=1, (0.8>0.4)=1 -> 3/4 = 0.75.
+        assert!((binary_roc_auc(&y, &s).unwrap() - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn block_cv_keeps_per_class_indices_chronological_and_reports_oof_probs() {
+        let (trials, labels) = synthetic_mi_dataset(12, 4, 256);
+        let folds = block_folds(&labels, &[0, 1], 4);
+        assert_eq!(folds.len(), 4);
+        // For class 0 (indices 0..12), fold 0 gets 0..3, fold 1 gets 3..6, etc.
+        let mut c0_f0: Vec<usize> = folds[0].iter().copied().filter(|&i| labels[i] == 0).collect();
+        c0_f0.sort_unstable();
+        assert_eq!(c0_f0, vec![0, 1, 2]);
+
+        let rep = cross_validate_with(
+            &trials, &labels, BciDecoderKind::TangentSpaceLda, BciAlignKind::None, 4, CvScheme::Block, None,
+        ).unwrap();
+        assert_eq!(rep.oof_probs.len(), trials.len());
+        assert!(rep.roc_auc.is_some_and(|a| a > 0.90), "expected high binary AUC, got {:?}", rep.roc_auc);
+        assert!(rep.cohen_kappa > 0.75, "expected high kappa, got {}", rep.cohen_kappa);
+    }
+
+    #[test]
+    fn transfer_alignment_ea_and_rpa_recover_accuracy_under_spatial_shift() {
+        let (src_trials, src_labels) = synthetic_mi_dataset(14, 4, 256);
+        let (tgt_raw, tgt_labels)    = synthetic_mi_dataset(14, 4, 256);
+
+        // Strong non-isotropic channel gain / covariance shift on the target session
+        // (simulating electrode impedance & cap shift across subjects/sessions).
+        let gains = [6.0, 5.5, 0.2, 0.25];
+        let tgt_shifted: Vec<Vec<Vec<f64>>> = tgt_raw.iter().map(|tr| {
+            tr.iter().enumerate().map(|(c, ch)| ch.iter().map(|&v| v * gains[c]).collect()).collect()
+        }).collect();
+
+        let rep_none = evaluate_transfer(
+            &src_trials, &src_labels, &tgt_shifted, &tgt_labels, BciDecoderKind::Mdm, BciAlignKind::None,
+        ).unwrap();
+        let rep_ea = evaluate_transfer(
+            &src_trials, &src_labels, &tgt_shifted, &tgt_labels, BciDecoderKind::Mdm, BciAlignKind::Euclidean,
+        ).unwrap();
+        let rep_rpa = evaluate_transfer(
+            &src_trials, &src_labels, &tgt_shifted, &tgt_labels, BciDecoderKind::Mdm, BciAlignKind::RiemannProcrustes,
+        ).unwrap();
+
+        assert!(
+            rep_ea.balanced_accuracy >= 0.85 && rep_ea.balanced_accuracy > rep_none.balanced_accuracy,
+            "EA transfer ({:.2}) should strongly outperform unaligned ({:.2})",
+            rep_ea.balanced_accuracy, rep_none.balanced_accuracy
+        );
+        assert!(
+            rep_rpa.balanced_accuracy >= 0.85 && rep_rpa.balanced_accuracy > rep_none.balanced_accuracy,
+            "RPA transfer ({:.2}) should strongly outperform unaligned ({:.2})",
+            rep_rpa.balanced_accuracy, rep_none.balanced_accuracy
+        );
     }
 }

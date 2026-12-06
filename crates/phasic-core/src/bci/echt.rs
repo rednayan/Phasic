@@ -305,6 +305,19 @@ pub fn wrap_pi(mut rad: f64) -> f64 {
     rad
 }
 
+/// Choose a step size (`hop >= 1` samples) for causal ecHT tracing that keeps
+/// `≥ 20` evaluations per cycle of `high_hz` (preventing high-frequency `β`/`γ`
+/// phase crossings from skipping past `PhaseTrigger`'s `0.75π` branch-cut guard)
+/// while targeting `~600` plotted points.
+pub fn safe_hop_for_band(fs: f64, high_hz: f64, sig_len: usize) -> usize {
+    if !fs.is_finite() || fs <= 0.0 || !high_hz.is_finite() || high_hz <= 0.0 {
+        return 1;
+    }
+    let max_freq_hop = (fs / (20.0 * high_hz)).floor().max(1.0) as usize;
+    let density_hop = (sig_len / 600).max(1);
+    density_hop.min(max_freq_hop).clamp(1, 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +424,13 @@ mod tests {
         );
         let mean_err = fired_phases.iter().sum::<f64>() / fired_phases.len() as f64;
         assert!(mean_err < 12.0, "trigger firing error too large: {mean_err:.2}°");
+    }
+
+    #[test]
+    fn safe_hop_prevents_high_freq_phase_aliasing() {
+        assert_eq!(safe_hop_for_band(160.0, 40.0, 640), 1);
+        assert_eq!(safe_hop_for_band(2048.0, 12.5, 8192), 8);
+        assert_eq!(safe_hop_for_band(256.0, 10.0, 1024), 1);
+        assert_eq!(safe_hop_for_band(512.0, 45.0, 2048), 1);
     }
 }
