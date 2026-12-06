@@ -2420,16 +2420,31 @@ fn run_blocking(
     let stamp   = |p: &Progress| p.elapsed_ms.store(ms(), Relaxed);
 
     let super::document::ExportPlan {
-        source, asr_clean, interp, montage, is_csd, proj, filters, filter_scope, resample_hz, normalize,
+        source, asr_clean, interp, montage, is_csd, proj, filters, filter_scope,
+        resample_hz, normalize, preprocess, kind_overrides,
     } = plan;
 
     progress.set_phase(Phase::Bake, ms());
     ctx.request_repaint();
-    let data = crate::io::bake::bake(
+    let data = crate::io::bake::bake_with_options(
         &*source,
-        asr_clean.as_ref().map(|c| c.channels.as_slice()),
-        interp.as_deref(), montage.as_deref(), is_csd,
-        &filters, filter_scope, resample_hz, normalize, proj.as_deref(),
+        &crate::io::bake::BakeOptions {
+            asr_channels:    asr_clean.as_ref().map(|c| c.channels.as_slice()),
+            interp:          interp.as_deref(),
+            montage:         montage.as_deref(),
+            is_csd,
+            detrend:         preprocess.detrend,
+            detrend_scope:   preprocess.detrend_scope,
+            filters:         &filters,
+            filter_scope,
+            resample_hz:     preprocess.resample_hz,
+            normalize:       preprocess.normalize,
+            normalize_scope: preprocess.normalize_scope,
+            normalize_clamp: preprocess.normalize_clamp,
+            proj:            proj.as_deref(),
+            kind_overrides:  Some(&kind_overrides),
+            channel_scales:  None,
+        },
     ).map_err(|e| format!("bake failed: {e}"))?;
 
     use crate::io::ChannelRefs;

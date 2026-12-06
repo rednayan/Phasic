@@ -209,7 +209,7 @@ pub fn show(
         _ => StageStatus::Off,
     };
     let prep_status = match preprocess_view.as_ref() {
-        Some(p) if p.resample_hz.is_some() || p.normalize.is_on() => StageStatus::On,
+        Some(p) if p.detrend != crate::dsp::DetrendMode::Off || p.resample_hz.is_some() || p.normalize.is_on() => StageStatus::On,
         _ => StageStatus::Off,
     };
 
