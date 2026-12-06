@@ -452,15 +452,19 @@ impl Edits {
     }
 
     pub fn set_crop_start(&mut self, id: u64, start: f64, duration: f64) {
+        let min_span = 0.01_f64.min(duration.max(0.0));
         if let Some(c) = self.crops.iter_mut().find(|c| c.id == id) {
-            c.start_s = start.clamp(0.0, c.end_s.min(duration));
+            let max_start = (c.end_s.min(duration) - min_span).max(0.0);
+            c.start_s = start.clamp(0.0, max_start);
         }
         self.sort_crops();
     }
 
     pub fn set_crop_end(&mut self, id: u64, end: f64, duration: f64) {
+        let min_span = 0.01_f64.min(duration.max(0.0));
         if let Some(c) = self.crops.iter_mut().find(|c| c.id == id) {
-            c.end_s = end.clamp(c.start_s, duration);
+            let min_end = (c.start_s + min_span).min(duration);
+            c.end_s = end.clamp(min_end, duration);
         }
         self.sort_crops();
     }
@@ -546,6 +550,16 @@ impl Edits {
 
     // ── Preprocessing ─────────────────────────────────────────────────────────
 
+    /// Set the per-channel detrend mode applied on export.
+    pub fn set_detrend(&mut self, mode: crate::dsp::DetrendMode) {
+        self.preprocess.detrend = mode;
+    }
+
+    /// Set which channel modalities export detrending applies to.
+    pub fn set_detrend_scope(&mut self, scope: crate::dsp::FilterScope) {
+        self.preprocess.detrend_scope = scope;
+    }
+
     /// Set (or clear) the export resample target rate in Hz.
     pub fn set_resample(&mut self, hz: Option<f32>) {
         self.preprocess.resample_hz = hz;
@@ -554,6 +568,16 @@ impl Edits {
     /// Set the per-channel normalization mode applied on export.
     pub fn set_normalize(&mut self, mode: crate::io::Normalize) {
         self.preprocess.normalize = mode;
+    }
+
+    /// Set which channel modalities export normalization applies to.
+    pub fn set_normalize_scope(&mut self, scope: crate::dsp::FilterScope) {
+        self.preprocess.normalize_scope = scope;
+    }
+
+    /// Set the symmetric post-normalization clamp bound (`None` = unclamped).
+    pub fn set_normalize_clamp(&mut self, clamp: Option<f32>) {
+        self.preprocess.normalize_clamp = clamp;
     }
 
     /// Whether a montage — or active ICA cleaning — replaces the display channel set.

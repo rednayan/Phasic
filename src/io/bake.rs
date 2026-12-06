@@ -142,7 +142,16 @@ pub fn bake_with_options(source: &dyn FiniteSource, opts: &BakeOptions<'_>) -> R
                     dst.name, src_ch.len(), dst.samples.len(),
                 );
             }
-            dst.samples.clone_from(src_ch);
+            // `asr_channels` comes from `read_raw()` in display space (µV — multiplied
+            // by `uv_factor`). Convert back to the channel's native physical unit (e.g.
+            // mV ECG or V auxiliary) so `samples` and `dst.unit` agree.
+            let k = crate::signal::uv_factor(&dst.unit) as f32;
+            if k != 1.0 && k != 0.0 {
+                dst.samples = src_ch.iter().map(|&v| v / k).collect();
+            } else {
+                dst.samples.clone_from(src_ch);
+            }
+            dst.bdf = None;
         }
     }
     if let Some(scales) = opts.channel_scales {
@@ -347,5 +356,49 @@ mod tests {
         ).unwrap();
         assert!(out.channels[0].samples[100].abs() < 1.0, "EEG channel should be high-passed");
         assert!((out.channels[1].samples[100] - 500.0).abs() < 1e-4, "Misc channel must pass through untouched");
+    }
+
+    #[test]
+    fn asr_overwrite_converts_display_uv_back_to_native_mv_unit() {
+        struct MvSrc;
+        impl SignalSource for MvSrc {
+            fn duration_s(&self) -> f64 { 0.04 }
+            fn sfreq(&self) -> f32 { 100.0 }
+            fn channel_names(&self) -> &[String] {
+                static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                NAMES.get_or_init(|| vec!["Fp1".into(), "ECG".into()])
+            }
+            fn format(&self) -> &'static str { "TEST" }
+            fn start_time(&self) -> Option<String> { None }
+            fn n_samples(&self) -> usize { 4 }
+            fn read_raw(&self, _: usize, _: usize) -> Vec<Vec<f32>> {
+                vec![vec![10.0; 4], vec![1500.0; 4]] // display space (µV)
+            }
+            fn window_bytes(&self, _: f64, _: f64) -> usize { 0 }
+            fn decode_view_fast(&self, _: f64, _: f64, _: usize, _: Option<f64>) -> PlotCache {
+                unimplemented!()
+            }
+        }
+        impl FiniteSource for MvSrc {
+            fn file_size(&self) -> u64 { 0 }
+            fn export(&self) -> ExportData {
+                ExportData {
+                    channels: vec![
+                        ExportChannel { name: "Fp1".into(), unit: "uV".into(), kind: crate::signal::ChannelKind::Eeg, samples: vec![10.0; 4], bdf: None },
+                        ExportChannel {
+                            name: "ECG".into(), unit: "mV".into(), kind: crate::signal::ChannelKind::Ecg,
+                            samples: vec![1.5; 4],
+                            bdf: Some(crate::io::BdfEncoding { phys_min: -6.0, phys_max: 6.0, dig_min: -32768, dig_max: 32767 }),
+                        },
+                    ],
+                    sfreq: 100.0, samples_per_record: 100, record_duration_s: 1.0, start: None, n_samples: 4,
+                }
+            }
+        }
+        let asr_display_uv = vec![vec![8.0; 4], vec![1500.0; 4]];
+        let out = bake(&MvSrc, Some(&asr_display_uv), None, None, false, &[], FilterScope::All, None, crate::io::Normalize::Off, None).unwrap();
+        assert!((out.channels[0].samples[0] - 8.0).abs() < 1e-4);
+        assert!((out.channels[1].samples[0] - 1.5).abs() < 1e-4, "ECG must convert 1500 µV → 1.5 mV, got {}", out.channels[1].samples[0]);
+        assert!(out.channels[1].bdf.is_none());
     }
 }

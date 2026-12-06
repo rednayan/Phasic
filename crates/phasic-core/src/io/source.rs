@@ -580,6 +580,26 @@ pub struct ExportData {
 /// so every existing `io::Normalize` path keeps resolving.
 pub use crate::dsp::Normalize;
 
+/// Choose a clean BDF `(samples_per_record, record_duration_s)` pair near ~1 s
+/// whose ratio equals `sfreq` without 8-char header truncation drift.
+pub fn bdf_record_geometry(sfreq: f64) -> (usize, f64) {
+    if !(sfreq.is_finite() && sfreq > 0.0) {
+        return (1, 1.0);
+    }
+    let rounded = sfreq.round();
+    if (sfreq - rounded).abs() < 1e-6 && rounded >= 1.0 && rounded <= 1e7 {
+        return (rounded as usize, 1.0);
+    }
+    for d in [1usize, 2, 4, 5, 8, 10, 20] {
+        let n = (sfreq * d as f64).round();
+        if n >= 1.0 && n <= 1_000_000.0 && (sfreq * d as f64 - n).abs() < 1e-6 {
+            return (n as usize, d as f64);
+        }
+    }
+    let n_per = sfreq.round().max(1.0) as usize;
+    (n_per, n_per as f64 / sfreq)
+}
+
 impl ExportData {
     /// Apply a channel projection `(source_index, display_name)` — selecting,
     /// reordering, and renaming channels — by moving channels into the new order
@@ -692,6 +712,9 @@ impl ExportData {
             for (dst, v) in ch.samples.iter_mut().zip(buf) {
                 *dst = v as f32;
             }
+            // Filtering can overshoot original physical bounds and should upgrade
+            // 16-bit EDF sources to full 24-bit on BDF export.
+            ch.bdf = None;
         });
     }
 
@@ -707,6 +730,8 @@ impl ExportData {
                 return;
             }
             crate::dsp::detrend::apply(&mut ch.samples, mode);
+            // Reclaim dynamic range after removing large DC offsets.
+            ch.bdf = None;
         });
     }
 
@@ -743,13 +768,30 @@ impl ExportData {
         if fs_out <= 0.0 || fs_in <= 0.0 || (fs_in - fs_out64).abs() < 1e-6 {
             return;
         }
+        // Demean in f64 before zero-padded polyphase FIR resampling and restore the
+        // mean afterward so large raw DC offsets (~50 mV BioSemi) do not cause
+        // boundary-ringing transients.
         self.channels.par_iter_mut().for_each(|ch| {
-            let x: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
+            if ch.samples.is_empty() {
+                return;
+            }
+            let mut sum = 0.0_f64;
+            let mut count = 0usize;
+            for &v in &ch.samples {
+                if v.is_finite() {
+                    sum += v as f64;
+                    count += 1;
+                }
+            }
+            let mean = if count > 0 { sum / count as f64 } else { 0.0 };
+            let x: Vec<f64> = ch.samples.iter().map(|&v| v as f64 - mean).collect();
             let y = crate::dsp::resample(&x, fs_in, fs_out64);
-            ch.samples = y.into_iter().map(|v| v as f32).collect();
+            ch.samples = y.into_iter().map(|v| (v + mean) as f32).collect();
+            ch.bdf = None;
         });
-        // Preserve each record's duration by rescaling the per-record sample
-        // count to the new rate (BDF only; other sources carry no record granularity).
+        // Keep the source BDF record duration only when `rec_dur * fs_out` is an
+        // exact integer; otherwise choose an exact ~1 s geometry so BDF export
+        // never introduces silent sample-rate drift (e.g. 0.125 s × 250 Hz = 31.25).
         let rec_dur = if self.record_duration_s > 0.0 {
             self.record_duration_s
         } else if self.samples_per_record > 0 {
@@ -757,9 +799,17 @@ impl ExportData {
         } else {
             0.0
         };
-        if rec_dur > 0.0 {
+        let exact_per = rec_dur * fs_out64;
+        if rec_dur > 0.0
+            && exact_per >= 1.0
+            && (exact_per - exact_per.round()).abs() < 1e-6
+        {
             self.record_duration_s = rec_dur;
-            self.samples_per_record = (rec_dur * fs_out64).round().max(1.0) as usize;
+            self.samples_per_record = exact_per.round() as usize;
+        } else {
+            let (n_per, dur) = bdf_record_geometry(fs_out64);
+            self.samples_per_record = n_per;
+            self.record_duration_s = dur;
         }
         self.sfreq = fs_out;
         self.n_samples = self.channels.first().map_or(0, |c| c.samples.len());
@@ -801,10 +851,11 @@ impl ExportData {
                     .fold(0.0_f64, |m, &v| m.max((v as f64).abs()))
                     .max(1.0)
             };
-            let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
             ch.unit = String::new();
+            // Always use the full 24-bit signed digital range so normalized 16-bit
+            // EDF channels don't throw away 8 bits of resolution in BDF exports.
             ch.bdf = Some(BdfEncoding {
-                phys_min: -bound, phys_max: bound, dig_min: dmin, dig_max: dmax,
+                phys_min: -bound, phys_max: bound, dig_min: -8_388_608, dig_max: 8_388_607,
             });
         });
     }
@@ -849,7 +900,13 @@ fn montage_encoding(
         bound += w.abs() * b.phys_min.abs().max(b.phys_max.abs());
         dig.get_or_insert((b.dig_min, b.dig_max));
     }
-    let (dig_min, dig_max) = dig?;
+    let (mut dig_min, mut dig_max) = dig?;
+    let is_passthrough = mc.terms.len() == 1 && (mc.terms[0].1 - 1.0).abs() <= 1e-12;
+    if !is_passthrough {
+        // Derived/re-referenced channels upgrade to full 24-bit digital resolution.
+        dig_min = -8_388_608;
+        dig_max =  8_388_607;
+    }
     let bound = if bound > 0.0 { bound } else { 1.0 };
     Some(BdfEncoding { phys_min: -bound, phys_max: bound, dig_min, dig_max })
 }
@@ -1150,5 +1207,50 @@ mod export_filter_tests {
         assert_eq!(data.channels[1].samples, trig, "masked normalize must leave Status untouched");
         assert!(data.channels[0].samples[99] > 100.0, "unclamped robust must preserve spike > 16");
         assert!(data.channels[0].bdf.unwrap().phys_max >= data.channels[0].samples[99] as f64 - 1.0);
+    }
+
+    #[test]
+    fn resample_preserves_large_dc_without_edge_ringing_and_exact_record_rate() {
+        // Real BioSemi / EDF edge case: +50,000 µV DC offset and 0.125 s records (2048 Hz)
+        // resampled to 250 Hz (0.125 * 250 = 31.25 is non-integer!).
+        let n = 2048;
+        let mut data = ExportData {
+            channels: vec![ExportChannel {
+                name: "Fp1".into(),
+                unit: "uV".into(),
+                kind: crate::signal::ChannelKind::Eeg,
+                samples: vec![50_000.0_f32; n],
+                bdf: Some(BdfEncoding {
+                    phys_min: -262_144.0,
+                    phys_max: 262_143.0,
+                    dig_min: -8_388_608,
+                    dig_max: 8_388_607,
+                }),
+            }],
+            sfreq: 2048.0,
+            samples_per_record: 256,
+            record_duration_s: 0.125,
+            start: None,
+            n_samples: n,
+        };
+        data.resample(250.0);
+        // Must switch to exact 250/1.0 geometry instead of rounding 31.25 → 31 (248 Hz drift).
+        assert_eq!(data.samples_per_record, 250);
+        assert!((data.record_duration_s - 1.0).abs() < 1e-9);
+        assert!(data.channels[0].bdf.is_none());
+        // Edge samples must stay flat at +50,000 µV (no zero-pad ringing transient).
+        for &v in &data.channels[0].samples {
+            assert!((v - 50_000.0).abs() < 1.0, "DC edge ringing detected: {v}");
+        }
+    }
+
+    #[test]
+    fn bdf_record_geometry_is_exact_for_integer_and_fractional_rates() {
+        assert_eq!(bdf_record_geometry(256.0), (256, 1.0));
+        assert_eq!(bdf_record_geometry(128.5), (257, 2.0));
+        assert_eq!(bdf_record_geometry(250.25), (1001, 4.0));
+        let (n, d) = bdf_record_geometry(128.333);
+        assert_eq!(n, 128);
+        assert!(((n as f64 / d) - 128.333).abs() < 1e-6);
     }
 }

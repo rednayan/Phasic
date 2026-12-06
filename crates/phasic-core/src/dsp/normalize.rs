@@ -51,20 +51,50 @@ impl<'de> serde::Deserialize<'de> for Normalize {
     }
 }
 
+/// Linear-interpolated percentile of an unsorted slice of finite values in `O(n)`
+/// expected time via `select_nth_unstable_by` (matching numpy / scikit-learn's
+/// default linear interpolation).
+fn percentile_select(buf: &mut [f32], q: f64) -> f64 {
+    match buf.len() {
+        0 => 0.0,
+        1 => buf[0] as f64,
+        n => {
+            let pos = q * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = pos.ceil() as usize;
+            buf.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
+            let v_lo = buf[lo] as f64;
+            if hi <= lo {
+                v_lo
+            } else {
+                let v_hi = buf[lo + 1..]
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.total_cmp(b))
+                    .unwrap_or(buf[lo]) as f64;
+                v_lo + (v_hi - v_lo) * (pos - lo as f64)
+            }
+        }
+    }
+}
+
 /// Robust normalisation (scikit-learn's `RobustScaler`): subtract the median and divide
 /// by the inter-quartile range (Q3−Q1), then clamp to `[-clamp, clamp]`.  Matches the
 /// DANCE preprocessing (`clamp = 16`).  A flat channel (IQR ≈ 0) is only centred, not
-/// scaled, to avoid dividing by zero.
+/// scaled, to avoid dividing by zero.  Non-finite samples (`NaN` / `±Inf`) are ignored
+/// when computing quartiles and left untouched.
 pub fn robust(x: &mut [f32], clamp: f32) {
-    if x.is_empty() { return; }
-    let mut sorted = x.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = percentile(&sorted, 0.5);
-    let iqr = percentile(&sorted, 0.75) - percentile(&sorted, 0.25);
+    let mut finite: Vec<f32> = x.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() { return; }
+    let median = percentile_select(&mut finite, 0.5);
+    let q75 = percentile_select(&mut finite, 0.75);
+    let q25 = percentile_select(&mut finite, 0.25);
+    let iqr = q75 - q25;
     let scale = if iqr.abs() > 1e-12 { iqr } else { 1.0 };
     let do_clamp = clamp.is_finite() && clamp > 0.0;
     for v in x.iter_mut() {
-        let s = (*v - median) / scale;
+        if !v.is_finite() { continue; }
+        let s = ((*v as f64 - median) / scale) as f32;
         *v = if do_clamp { s.clamp(-clamp, clamp) } else { s };
     }
 }
@@ -73,17 +103,32 @@ pub fn robust(x: &mut [f32], clamp: f32) {
 /// (population, `N`), then clamp to `[-clamp, clamp]`.  Like [`robust`] this discards
 /// physical units, but standardises on mean/std rather than median/IQR (the contract
 /// SleepFM and similar foundation models expect).  A flat channel (std ≈ 0) is only
-/// centred, not scaled, so it can never divide by zero.
+/// centred, not scaled, so it can never divide by zero.  Non-finite samples (`NaN` /
+/// `±Inf`) are ignored when computing statistics and left untouched.
 pub fn zscore(x: &mut [f32], clamp: f32) {
-    if x.is_empty() { return; }
-    let n = x.len() as f64;
-    let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
-    let var  = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n;
-    let std  = var.sqrt();
-    let (mean, scale) = (mean as f32, if std > 1e-12 { std as f32 } else { 1.0 });
+    let mut count = 0usize;
+    let mut sum = 0.0_f64;
+    for &v in x.iter() {
+        if v.is_finite() {
+            sum += v as f64;
+            count += 1;
+        }
+    }
+    if count == 0 { return; }
+    let mean = sum / count as f64;
+    let mut var_sum = 0.0_f64;
+    for &v in x.iter() {
+        if v.is_finite() {
+            let d = v as f64 - mean;
+            var_sum += d * d;
+        }
+    }
+    let std = (var_sum / count as f64).sqrt();
+    let scale = if std > 1e-12 { std } else { 1.0 };
     let do_clamp = clamp.is_finite() && clamp > 0.0;
     for v in x.iter_mut() {
-        let s = (*v - mean) / scale;
+        if !v.is_finite() { continue; }
+        let s = ((*v as f64 - mean) / scale) as f32;
         *v = if do_clamp { s.clamp(-clamp, clamp) } else { s };
     }
 }
@@ -165,5 +210,41 @@ mod tests {
         let mut y = vec![1.0, 2.0, 3.0];
         apply(&mut y, Normalize::Off, 16.0);
         assert_eq!(y, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn robust_and_zscore_ignore_non_finite_samples() {
+        let mut r = vec![1.0, 2.0, f32::NAN, 3.0, 4.0, f32::INFINITY, 5.0];
+        robust(&mut r, 16.0);
+        assert!(r[2].is_nan());
+        assert!(r[5].is_infinite());
+        assert!((r[3] - 0.0).abs() < 1e-6, "median of [1..5] is 3 → 0, got {}", r[3]);
+        assert!((r[6] - 1.0).abs() < 1e-6, "(5 - 3) / 2 = 1, got {}", r[6]);
+
+        let mut z = vec![2.0, 4.0, f32::NAN, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0];
+        zscore(&mut z, 16.0);
+        assert!(z[2].is_nan());
+        let finite: Vec<f32> = z.iter().copied().filter(|v| v.is_finite()).collect();
+        let mean = finite.iter().sum::<f32>() / finite.len() as f32;
+        let var = finite.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / finite.len() as f32;
+        assert!(mean.abs() < 1e-6, "mean {mean}");
+        assert!((var - 1.0).abs() < 1e-5, "var {var}");
+    }
+
+    #[test]
+    fn robust_selection_matches_sorted_percentile_on_odd_and_even_lengths() {
+        for n in [6usize, 7, 16, 17, 100, 101] {
+            let src: Vec<f32> = (0..n).map(|i| ((i * 37 + 13) % 97) as f32 * 1.3 - 40.0).collect();
+            let mut sorted = src.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let want_med = percentile(&sorted, 0.5) as f64;
+            let want_iqr = (percentile(&sorted, 0.75) - percentile(&sorted, 0.25)) as f64;
+            let mut got = src.clone();
+            robust(&mut got, 16.0);
+            for (v_orig, v_got) in src.iter().zip(&got) {
+                let want = ((*v_orig as f64 - want_med) / want_iqr).clamp(-16.0, 16.0) as f32;
+                assert!((v_got - want).abs() < 1e-5, "n={n}: got {v_got}, want {want}");
+            }
+        }
     }
 }

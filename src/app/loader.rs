@@ -7,27 +7,65 @@ use super::{Document, LoadMsg};
 /// Most-recent-files list cap.
 const RECENT_MAX: usize = 10;
 
-/// Remap annotations onto a concatenation of `regions` (each `(start, end)`):
-/// onset becomes the summed length of prior regions plus its offset within its
-/// region; annotations in no region are dropped.  Empty `regions` = unchanged.
-pub(crate) fn remap_annotations(anns: &[Annotation], regions: &[(f64, f64)]) -> Vec<Annotation> {
+/// Remap annotations onto a concatenation of `regions` (each `(start, end)`),
+/// snapping region endpoints to integer sample boundaries at `sfreq` (when
+/// provided) so remapped timestamps stay aligned with
+/// [`crate::io::ExportData::with_regions`].  Spanning duration annotations are
+/// clipped to every intersecting region; annotations outside all regions are
+/// dropped.  Empty `regions` = unchanged.
+pub(crate) fn remap_annotations_at_rate(
+    anns:    &[Annotation],
+    regions: &[(f64, f64)],
+    sfreq:   Option<f64>,
+) -> Vec<Annotation> {
     if regions.is_empty() {
         return anns.to_vec();
     }
-    anns.iter().filter_map(|a| {
+    let snapped: Vec<(f64, f64)> = regions
+        .iter()
+        .map(|&(s, e)| {
+            if let Some(sf) = sfreq.filter(|&f| f.is_finite() && f > 0.0) {
+                let i0 = (s * sf).round();
+                let i1 = (e * sf).round().max(i0);
+                (i0 / sf, i1 / sf)
+            } else {
+                (s, e.max(s))
+            }
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    for a in anns {
         let mut base = 0.0;
-        for &(s, e) in regions {
-            if a.onset_s >= s && a.onset_s <= e {
-                return Some(Annotation {
-                    onset_s:    base + (a.onset_s - s),
-                    duration_s: a.duration_s.min(e - a.onset_s).max(0.0),
+        let mut point_emitted = false;
+        for &(rs, re) in &snapped {
+            if re <= rs {
+                continue;
+            }
+            if a.duration_s > 0.0 {
+                let a_end = a.onset_s + a.duration_s;
+                let ov_s = a.onset_s.max(rs);
+                let ov_e = a_end.min(re);
+                if ov_e > ov_s {
+                    out.push(Annotation {
+                        onset_s:    base + (ov_s - rs),
+                        duration_s: ov_e - ov_s,
+                        text:       a.text.clone(),
+                    });
+                }
+            } else if !point_emitted && a.onset_s >= rs && a.onset_s <= re {
+                out.push(Annotation {
+                    onset_s:    base + (a.onset_s - rs),
+                    duration_s: 0.0,
                     text:       a.text.clone(),
                 });
+                point_emitted = true;
             }
-            base += e - s;
+            base += re - rs;
         }
-        None
-    }).collect()
+    }
+    out.sort_by(|a, b| a.onset_s.total_cmp(&b.onset_s));
+    out
 }
 
 /// Merge overlapping or touching `(start, end)` ranges into disjoint ones, in
@@ -490,14 +528,24 @@ impl super::App {
         for (label, e) in &others {
             dialog = dialog.add_filter(*label, &[*e]);
         }
-        let Some(path) = dialog.save_file() else {
+        let Some(mut path) = dialog.save_file() else {
             return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(ext);
+        }
+        // Guard against `PerRegion` when there are no crop regions (would otherwise
+        // loop 0 times and silently write nothing while reporting success).
+        let mode = if matches!(mode, super::ExportMode::PerRegion) && !regions.is_empty() {
+            super::ExportMode::PerRegion
+        } else {
+            super::ExportMode::Single
         };
 
         let ok_msg = match mode {
-            super::ExportMode::PerRegion if !regions.is_empty() =>
+            super::ExportMode::PerRegion =>
                 format!("Exported {} region files", regions.len()),
-            _ => {
+            super::ExportMode::Single => {
                 let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 format!("Exported {fname}")
             }
@@ -538,7 +586,7 @@ impl super::App {
                     // no duplicated samples and matches the plot.
                     let ranges = merge_ranges(regions.iter().map(|(s, e, _)| (*s, *e)).collect());
                     let out = if ranges.is_empty() { data } else { data.with_regions(&ranges) };
-                    let anns = remap_annotations(&annotations, &ranges);
+                    let anns = remap_annotations_at_rate(&annotations, &ranges, Some(out.sfreq as f64));
                     crate::io::writer::write(&path, &out, &anns).map_err(|e| e.to_string())
                 }
                 super::ExportMode::PerRegion => {
@@ -546,7 +594,11 @@ impl super::App {
                     for (i, (s, e, name)) in regions.iter().enumerate() {
                         let one = [(*s, *e)];
                         let out = data.with_regions(&one);
-                        let anns = remap_annotations(&annotations, &one);
+                        if out.n_samples == 0 {
+                            result = Err(format!("Region '{}' is empty (0 samples)", name));
+                            break;
+                        }
+                        let anns = remap_annotations_at_rate(&annotations, &one, Some(out.sfreq as f64));
                         let p = region_path(&path, i + 1, name);
                         if let Err(err) = crate::io::writer::write(&p, &out, &anns) {
                             result = Err(format!("{}: {err}", p.display()));
@@ -559,7 +611,7 @@ impl super::App {
             let _ = tx.send(res);
         });
         self.save_error = None;
-        self.saving = Some((id, ok_msg, rx));
+        self.saving = Some((vec![id], ok_msg, rx));
     }
 
     /// Unique documents making up the session `sid` (its `link_group`), in pane order.  A
@@ -609,7 +661,7 @@ impl super::App {
 
         // One bake job per stream.
         let mut jobs: Vec<(super::document::ExportPlan, f64, String)> = Vec::new();
-        let mut lead_id: Option<super::DocId> = None;
+        let mut exported_ids: Vec<super::DocId> = Vec::new();
         for id in &doc_ids {
             let Some(doc) = self.documents.iter().find(|d| d.id == *id) else { continue };
             if doc.is_live() {
@@ -620,9 +672,9 @@ impl super::App {
             let origin = plan.source.time_origin_s();
             let name = doc.file_name.clone().unwrap_or_else(|| format!("stream {id}"));
             jobs.push((plan, origin, name));
-            lead_id.get_or_insert(*id);
+            exported_ids.push(*id);
         }
-        let Some(lead_id) = lead_id else { return };
+        let Some(&lead_id) = exported_ids.first() else { return };
 
         // Markers are session-global — the anchor's marker stream is fanned identically onto
         // *every* stream's overlay — so take them from ONE stream, not all.  Unioning across
@@ -651,7 +703,7 @@ impl super::App {
                 format!("{stem}-session.xdf")
             })
             .unwrap_or_else(|| "session.xdf".into());
-        let Some(path) = rfd::FileDialog::new()
+        let Some(mut path) = rfd::FileDialog::new()
             .set_title("Export session to a new file")
             .set_file_name(&default_name)
             .add_filter("XDF", &["xdf"])
@@ -659,6 +711,9 @@ impl super::App {
         else {
             return;
         };
+        if path.extension().is_none() {
+            path.set_extension("xdf");
+        }
 
         let ok_msg = format!(
             "Exported {}",
@@ -700,21 +755,23 @@ impl super::App {
             let _ = tx.send(res);
         });
         self.save_error = None;
-        self.saving = Some((lead_id, ok_msg, rx));
+        self.saving = Some((exported_ids, ok_msg, rx));
     }
 
-    /// Poll the in-flight export; on success, clear the document's dirty flag and
-    /// surface a confirmation toast.
+    /// Poll the in-flight export; on success, clear the dirty flag on every exported
+    /// document and surface a confirmation toast.
     pub(crate) fn poll_save(&mut self, ctx: &eframe::egui::Context) {
-        let Some((id, ok_msg, rx)) = self.saving.as_ref() else { return };
+        let Some((ids, ok_msg, rx)) = self.saving.as_ref() else { return };
         match rx.try_recv() {
             Ok(result) => {
-                let id = *id;
+                let ids = ids.clone();
                 let ok_msg = ok_msg.clone();
                 match result {
                     Ok(()) => {
-                        if let Some(d) = self.documents.iter_mut().find(|d| d.id == id) {
-                            d.dirty = false;
+                        for id in ids {
+                            if let Some(d) = self.documents.iter_mut().find(|d| d.id == id) {
+                                d.dirty = false;
+                            }
                         }
                         self.notice = Some((ok_msg, std::time::Instant::now()));
                     }
@@ -2912,4 +2969,29 @@ fn spawn_live_asr(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod crop_remap_tests {
+    use super::*;
+
+    #[test]
+    fn remap_annotations_clips_spanning_duration_across_single_and_multi_regions() {
+        let anns = vec![
+            Annotation { onset_s: 10.0, duration_s: 30.0, text: "Sleep stage N2".into() },
+            Annotation { onset_s: 25.0, duration_s: 0.0,  text: "Spindle".into() },
+            Annotation { onset_s: 55.0, duration_s: 0.0,  text: "Outside".into() },
+        ];
+        // Two disjoint regions: [20, 30] and [35, 50] both intersect [10, 40].
+        let remapped = remap_annotations_at_rate(&anns, &[(20.0, 30.0), (35.0, 50.0)], Some(200.0));
+        assert_eq!(remapped.len(), 3, "expected 2 clipped stage slices + 1 spindle: {remapped:?}");
+        assert_eq!(remapped[0].text, "Sleep stage N2");
+        assert!((remapped[0].onset_s - 0.0).abs() < 1e-9);
+        assert!((remapped[0].duration_s - 10.0).abs() < 1e-9);
+        assert_eq!(remapped[1].text, "Spindle");
+        assert!((remapped[1].onset_s - 5.0).abs() < 1e-9);
+        assert_eq!(remapped[2].text, "Sleep stage N2");
+        assert!((remapped[2].onset_s - 10.0).abs() < 1e-9);
+        assert!((remapped[2].duration_s - 5.0).abs() < 1e-9);
+    }
 }

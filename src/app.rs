@@ -244,6 +244,7 @@ pub struct App {
     pub(crate) asr_calib_auto_buf: bool,
     /// Pending resample rate (Hz) in the preprocess panel's editor.
     pub(crate) preprocess_rate_buf: f64,
+    pub(crate) preprocess_buf_for: Option<(DocId, Option<f32>)>,
     /// Filter inline-edit state (which filter + cut-off/order buffers).
     pub(crate) filter_selected: Option<usize>,
     pub(crate) filter_buf_for: Option<(DocId, usize, crate::dsp::FilterKind)>,
@@ -282,7 +283,7 @@ pub struct App {
     /// Pre-export summary & format confirmation dialog, when open.
     pub(crate) export_dialog: Option<ExportDialog>,
     /// In-flight export: (document being saved, success notice message, result receiver).
-    pub(crate) saving: Option<(DocId, String, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    pub(crate) saving: Option<(Vec<DocId>, String, std::sync::mpsc::Receiver<Result<(), String>>)>,
     /// Last export error, shown until the next save.
     pub(crate) save_error: Option<String>,
     /// The single working processing recipe (a document-independent template
@@ -417,6 +418,7 @@ impl Default for App {
             asr_calib_start_buf: 0.0,
             asr_calib_auto_buf: true,
             preprocess_rate_buf: 128.0,
+            preprocess_buf_for: None,
             montage_pair_a: 0,
             montage_pair_b: 1,
             montage_ref_filter: String::new(),
@@ -2014,6 +2016,7 @@ impl App {
         let mut stop_session_req: Option<SessionId> = None;
         let mut record_toggle_req: Option<SessionId> = None;
         let mut export_png_req: Option<(egui::Rect, String)> = None;
+        let mut export_svg_req: Option<(crate::io::svg_export::SvgPlotSpec, String)> = None;
         let mut calibrate_asr_req: Option<DocId> = None;
         let mut open_bci_req: Option<DocId> = None;
         let hide_overlay = self.plot_screenshot.is_some();
@@ -2064,6 +2067,7 @@ impl App {
                     session_multi: &session_multi,
                     session_rec_s: &session_rec_s,
                     export_png: &mut export_png_req,
+                    export_svg: &mut export_svg_req,
                     hide_overlay,
                     calibrate_asr: &mut calibrate_asr_req,
                     open_bci: &mut open_bci_req,
@@ -2089,6 +2093,28 @@ impl App {
         if let Some((rect, stem)) = export_png_req {
             self.plot_screenshot = Some((rect, stem, false));
             ctx.request_repaint();
+        }
+        if let Some((spec, stem)) = export_svg_req {
+            if let Some(mut dst) = rfd::FileDialog::new()
+                .set_title("Export plot as SVG")
+                .set_file_name(format!("{stem}.svg"))
+                .add_filter("SVG vector image", &["svg"])
+                .save_file()
+            {
+                if dst.extension().is_none() {
+                    dst.set_extension("svg");
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let svg = crate::io::svg_export::render_svg(&spec);
+                    let res = match std::fs::write(&dst, svg) {
+                        Ok(()) => Ok(Some(dst)),
+                        Err(e) => Err(format!("SVG export failed: {e}")),
+                    };
+                    let _ = tx.send(res);
+                });
+                self.png_saving.push(rx);
+            }
         }
         self.poll_plot_screenshot(ctx);
         if let Some(sid) = record_toggle_req {
@@ -2349,22 +2375,86 @@ impl App {
         let dur_s = src.duration_s();
         let total_ch = src.channel_names().len();
         let disp_ch = doc.display_channel_names().len();
-        let resample_hz = doc.edits.preprocess.resample_hz;
-        let norm_lbl = match doc.edits.preprocess.normalize {
-            crate::io::Normalize::Off    => "Off",
-            crate::io::Normalize::Robust => "Robust (median / IQR)",
-            crate::io::Normalize::ZScore => "Z-score",
+        let pp = doc.edits.preprocess;
+        let resample_hz = pp.resample_hz;
+        let out_hz = resample_hz.map_or(src_hz, |h| h as f64);
+        let fmt_hz = |hz: f64| -> String {
+            if (hz - hz.round()).abs() < 1e-3 {
+                format!("{:.0} Hz", hz.round())
+            } else if (hz * 10.0 - (hz * 10.0).round()).abs() < 1e-3 {
+                format!("{hz:.1} Hz")
+            } else {
+                format!("{hz:.2} Hz")
+            }
         };
-        let n_anns = doc.edits.annotations.len();
+        let fmt_dur = |s: f64| -> String {
+            let s = s.max(0.0);
+            if s >= 3600.0 {
+                let total = s.floor() as u64;
+                format!("{}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+            } else if s >= 60.0 {
+                let m = (s / 60.0).floor() as u64;
+                format!("{m}:{:04.1}", s - (m * 60) as f64)
+            } else {
+                format!("{s:.2} s")
+            }
+        };
+        let scope_tag = |s: crate::dsp::FilterScope| match s {
+            crate::dsp::FilterScope::Eeg  => "EEG",
+            crate::dsp::FilterScope::Exg  => "ExG",
+            crate::dsp::FilterScope::All  => "All",
+            crate::dsp::FilterScope::Eog  => "EOG",
+            crate::dsp::FilterScope::Emg  => "EMG",
+            crate::dsp::FilterScope::Ecg  => "ECG",
+            crate::dsp::FilterScope::Resp => "Resp",
+        };
+        let detrend_lbl = match pp.detrend {
+            crate::dsp::DetrendMode::Off    => None,
+            crate::dsp::DetrendMode::Mean   => Some(format!("Mean · {}", scope_tag(pp.detrend_scope))),
+            crate::dsp::DetrendMode::Median => Some(format!("Median · {}", scope_tag(pp.detrend_scope))),
+            crate::dsp::DetrendMode::Linear => Some(format!("Linear · {}", scope_tag(pp.detrend_scope))),
+        };
+        let norm_lbl = match pp.normalize {
+            crate::io::Normalize::Off => "Off".to_string(),
+            mode => {
+                let m = match mode {
+                    crate::io::Normalize::Robust => "Robust",
+                    crate::io::Normalize::ZScore => "Z-score",
+                    crate::io::Normalize::Off    => unreachable!(),
+                };
+                let clamp = match pp.normalize_clamp {
+                    Some(c) if c.is_finite() && c > 0.0 => format!("±{c:.0}"),
+                    _ => "unclamped".to_string(),
+                };
+                format!("{m} · {} · {clamp}", scope_tag(pp.normalize_scope))
+            }
+        };
+        let anns_io = doc.edits.annotations_io();
+        let n_anns = anns_io.len();
         let n_crops = doc.edits.crops.len();
-        let kept_s: f64 = doc.edits.crops.iter().map(|c| (c.end_s - c.start_s).max(0.0)).sum();
+        let raw_ranges: Vec<(f64, f64)> = doc.edits.crops.iter().map(|c| (c.start_s, c.end_s)).collect();
+        let merged_ranges = loader::merge_ranges(raw_ranges.clone());
+        let raw_kept_s: f64 = raw_ranges.iter().map(|(s, e)| (e - s).max(0.0)).sum();
+        let merged_kept_s: f64 = merged_ranges.iter().map(|(s, e)| (e - s).max(0.0)).sum();
+        let surviving_anns = if n_crops > 0 && !self.export_per_region {
+            loader::remap_annotations_at_rate(&anns_io, &merged_ranges, Some(out_hz))
+        } else {
+            anns_io.clone()
+        };
+        let has_duration_anns = surviving_anns.iter().any(|a| a.duration_s > 0.0);
+        let ann_str = if n_crops > 0 && !self.export_per_region {
+            format!("{} / {n_anns} events (after crop)", surviving_anns.len())
+        } else {
+            format!("{n_anns} events")
+        };
 
+        let cleaning_busy = doc.asr_rx.is_some();
         let mut stages: Vec<String> = Vec::new();
-        if doc.edits.asr.is_some_and(|s| s.enabled) {
-            stages.push("ASR".into());
-        }
         if doc.edits.zapline.is_some_and(|s| s.enabled) {
-            stages.push("ZapLine".into());
+            stages.push(if cleaning_busy { "ZapLine (computing…)".into() } else { "ZapLine".into() });
+        }
+        if doc.edits.asr.is_some_and(|s| s.enabled) {
+            stages.push(if cleaning_busy { "ASR (computing…)".into() } else { "ASR".into() });
         }
         if let Some(interp) = doc.edits.interp.as_ref().filter(|s| !s.is_empty()) {
             stages.push(format!("Bad ch ({})", interp.bad.len()));
@@ -2377,6 +2467,9 @@ impl App {
                 crate::montage::MontageSpec::Bipolar { .. }  => "Bipolar",
             };
             stages.push(m_lbl.into());
+        }
+        if pp.detrend.is_on() {
+            stages.push("Detrend".into());
         }
         let n_flt = doc.edits.filters.iter().filter(|f| f.enabled).count();
         if n_flt > 0 {
@@ -2406,25 +2499,25 @@ impl App {
             format!("{total_ch} ch")
         };
         let rate_str = match resample_hz {
-            Some(hz) => format!("{src_hz:.0} → {hz:.0} Hz"),
-            None     => format!("{src_hz:.0} Hz"),
+            Some(hz) => format!("{} → {}", fmt_hz(src_hz), fmt_hz(hz as f64)),
+            None     => fmt_hz(src_hz),
         };
         let range_str = if n_crops == 0 {
-            let mins = (dur_s / 60.0).floor() as u64;
-            let secs = dur_s - mins as f64 * 60.0;
-            if mins > 0 {
-                format!("Whole recording ({mins}:{secs:04.1})")
-            } else {
-                format!("Whole recording ({dur_s:.1} s)")
-            }
+            format!("Whole recording ({})", fmt_dur(dur_s))
         } else {
             let noun = if n_crops == 1 { "region" } else { "regions" };
-            format!("{n_crops} {noun} · keep {kept_s:.2} s")
+            let overlap = !self.export_per_region && merged_kept_s + 1e-3 < raw_kept_s;
+            let kept = if self.export_per_region { raw_kept_s } else { merged_kept_s };
+            if overlap {
+                format!("{n_crops} {noun} · keep {} (merged)", fmt_dur(kept))
+            } else {
+                format!("{n_crops} {noun} · keep {}", fmt_dur(kept))
+            }
         };
 
         let mut open = true;
         let mut proceed = false;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut chosen_fmt = self.export_dialog.as_ref().map_or(ExportFormat::Bdf, |d| d.format);
 
         egui::Window::new("Export recording")
@@ -2433,7 +2526,7 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_min_width(430.0);
+                ui.set_min_width(470.0);
                 ui.spacing_mut().item_spacing.y = theme::space::MD;
 
                 // Header: filename + source format badge.
@@ -2460,13 +2553,21 @@ impl App {
                 });
                 let fmt_note = match chosen_fmt {
                     ExportFormat::Bdf =>
-                        "24-bit lossless integer — best compatibility with EEGLAB / MNE (EDF exports as BDF)",
+                        "24-bit fixed-point — best compatibility with MNE / EEGLAB (EDF exports as BDF)",
                     ExportFormat::Xdf =>
                         "32-bit float — preserves exact floating-point amplitude and timestamps",
                     ExportFormat::BrainVision =>
                         "3-file set (.vhdr / .vmrk / .eeg) — standard for BrainVision & BIDS",
                 };
                 ui.label(egui::RichText::new(fmt_note).small().color(theme::text_muted()));
+
+                if chosen_fmt == ExportFormat::Xdf && has_duration_anns {
+                    ui.label(
+                        egui::RichText::new("Note: XDF marker streams store point onsets only — annotation durations are not written.")
+                            .small()
+                            .color(theme::warn()),
+                    );
+                }
 
                 // Summary card.
                 theme::card(ui, |ui| {
@@ -2482,12 +2583,24 @@ impl App {
                     row(ui, "Channels", &ch_str, theme::text_primary());
                     row(ui, "Sample rate", &rate_str,
                         if resample_hz.is_some() { theme::accent_active() } else { theme::text_primary() });
-                    row(ui, "Normalize", norm_lbl, theme::text_primary());
-                    row(ui, "Annotations", &format!("{n_anns} events"), theme::text_primary());
+                    if let Some(ref d) = detrend_lbl {
+                        row(ui, "Detrend", d, theme::accent_active());
+                    }
+                    row(ui, "Normalize", &norm_lbl,
+                        if pp.normalize.is_on() { theme::accent_active() } else { theme::text_primary() });
+                    row(ui, "Annotations", &ann_str, theme::text_primary());
                     row(ui, "Time range", &range_str, theme::text_primary());
                     row(ui, "Pipeline", &pipeline_str,
                         if stages.is_empty() { theme::text_muted() } else { theme::accent_active() });
                 });
+
+                if cleaning_busy {
+                    ui.label(
+                        egui::RichText::new("ASR / ZapLine is still computing — wait for it to finish before exporting.")
+                            .small()
+                            .color(theme::warn()),
+                    );
+                }
 
                 // Inline crop output mode switch when crop regions exist.
                 if n_crops > 0 {
@@ -2503,9 +2616,11 @@ impl App {
                 ui.add_space(theme::space::XS);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = theme::space::MD;
-                    if ui.primary_button(format!("{}  Export…", icon::EXPORT)).clicked() {
-                        proceed = true;
-                    }
+                    ui.add_enabled_ui(!cleaning_busy, |ui| {
+                        if ui.primary_button(format!("{}  Export…", icon::EXPORT)).clicked() {
+                            proceed = true;
+                        }
+                    });
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
@@ -2519,7 +2634,11 @@ impl App {
             self.export_dialog = None;
         } else if proceed {
             self.export_dialog = None;
-            let mode = if self.export_per_region { ExportMode::PerRegion } else { ExportMode::Single };
+            let mode = if self.export_per_region && n_crops > 0 {
+                ExportMode::PerRegion
+            } else {
+                ExportMode::Single
+            };
             self.do_export(mode, chosen_fmt);
         }
     }

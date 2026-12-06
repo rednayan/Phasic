@@ -490,9 +490,12 @@ mod tests {
         // so pin it for *every* kind rather than the two the other tests happen to use — a new
         // modality whose name doesn't infer would otherwise silently record as Misc.
         use ChannelKind::*;
-        for kind in [Eeg, Eog, Ecg, Emg, Accel, Gyro, Mag, Quat, Euler, Audio, Ppg, Eda, Resp] {
+        for kind in [
+            Eeg, Eog, Ecg, Emg, Accel, Gyro, Mag, Quat, Euler, Audio, Ppg, Eda, Resp,
+            Spo2, Position, Snore, Temp, Misc,
+        ] {
             let hint = format!("{kind:?}");
-            let got = crate::signal::ChannelKind::infer("", &hint, "ch1");
+            let got = crate::signal::ChannelKind::infer("Eeg", &hint, "ch1");
             assert_eq!(got, kind, "the <type> we write for {kind:?} reads back as {got:?}");
         }
     }

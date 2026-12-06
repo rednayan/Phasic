@@ -183,6 +183,7 @@ impl ChannelKind {
             ("loc", ChannelKind::Eog),   ("roc", ChannelKind::Eog),
             ("abd", ChannelKind::Resp),  ("chest", ChannelKind::Resp),
             ("status", ChannelKind::Misc), ("trig", ChannelKind::Misc),
+            ("misc", ChannelKind::Misc), ("other", ChannelKind::Misc),
         ];
         if let Some(&(_, k)) = SHORT.iter().find(|(s, _)| *s == h) {
             return Some(k);

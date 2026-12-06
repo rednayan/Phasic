@@ -905,22 +905,8 @@ pub(crate) fn execute_pipeline(
             StepKind::Resample(r) => {
                 let fs_in = st.data.sfreq as f64;
                 let fs_out = r.target_hz as f64;
-                if fs_in > 0.0 && fs_out > 0.0 && (fs_out - fs_in).abs() > 0.5 {
-                    use rayon::prelude::*;
-                    // Demean in f64 before polyphase FIR resampling and restore mean afterward
-                    // so large DC offsets (~50 mV BioSemi) never produce edge-ringing transients.
-                    st.data.channels.par_iter_mut().for_each(|ch| {
-                        if ch.samples.is_empty() { return; }
-                        let mean = ch.samples.iter().map(|&v| v as f64).sum::<f64>() / ch.samples.len() as f64;
-                        let x: Vec<f64> = ch.samples.iter().map(|&v| v as f64 - mean).collect();
-                        let y = crate::dsp::resample(&x, fs_in, fs_out);
-                        ch.samples = y.into_iter().map(|v| (v + mean) as f32).collect();
-                        ch.bdf = None;
-                    });
-                    st.data.sfreq = r.target_hz;
-                    st.data.n_samples = st.data.channels.first().map_or(0, |c| c.samples.len());
-                    st.data.samples_per_record = 0;
-                    st.data.record_duration_s = 0.0;
+                if fs_in > 0.0 && fs_out > 0.0 && (fs_out - fs_in).abs() > 1e-3 {
+                    st.data.resample(r.target_hz);
                     if !st.saw_spatial_step && r.target_hz < st.qc.sfreq_in {
                         st.qc.early_resampled = true;
                     }
@@ -958,7 +944,9 @@ pub(crate) fn execute_pipeline(
                     let regions = crate::interp::segments::subtract_ranges((0.0, cur_dur), &bad_spans);
                     if !regions.is_empty() {
                         st.data = st.data.with_regions(&regions);
-                        st.anns = crate::app::loader::remap_annotations(&st.anns, &regions);
+                        st.anns = crate::app::loader::remap_annotations_at_rate(
+                            &st.anns, &regions, Some(st.data.sfreq as f64),
+                        );
                     } else {
                         st.qc.warnings.push("Bad-segment excision would remove entire recording — kept untrimmed".into());
                     }
@@ -1033,7 +1021,9 @@ pub(crate) fn execute_pipeline(
                 }
                 if trimmed {
                     st.data = st.data.with_regions(&[keep_span]);
-                    st.anns = crate::app::loader::remap_annotations(&st.anns, &[keep_span]);
+                    st.anns = crate::app::loader::remap_annotations_at_rate(
+                        &st.anns, &[keep_span], Some(st.data.sfreq as f64),
+                    );
                 }
             }
         }

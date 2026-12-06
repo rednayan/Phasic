@@ -56,6 +56,9 @@ impl App {
         if show_filters {
             self.sync_filter_buffers();
         }
+        if show_preprocess {
+            self.sync_preprocess_buffers();
+        }
         if show_ann {
             self.sync_ann_buffers();
         }
@@ -231,18 +234,14 @@ impl App {
             })
             .unwrap_or((false, false, 0, None, 0, 0, false, 0, None, None, false));
 
-        // Preprocess snapshot: the source rate + the committed resample/normalize.
-        let (pp_source_hz, pp_resample, pp_normalize) = self
+        // Preprocess snapshot: source rate + committed detrend/resample/normalize settings.
+        let (pp_source_hz, pp_spec) = self
             .focused_doc()
             .map(|d| {
                 let hz = d.source.as_ref().map_or(0.0, |s| s.sfreq() as f64);
-                (
-                    hz,
-                    d.edits.preprocess.resample_hz,
-                    d.edits.preprocess.normalize,
-                )
+                (hz, d.edits.preprocess)
             })
-            .unwrap_or((0.0, None, crate::io::Normalize::Off));
+            .unwrap_or((0.0, super::edits::Preprocess::default()));
 
         let crop_rows: Vec<crate::ui::crop::CropRow> = crop_owned
             .iter()
@@ -354,9 +353,13 @@ impl App {
                     },
                     show_preprocess,
                     preprocess: crate::ui::preprocess::PreprocessView {
-                        source_hz: pp_source_hz,
-                        resample_hz: pp_resample,
-                        normalize: pp_normalize,
+                        source_hz:       pp_source_hz,
+                        detrend:         pp_spec.detrend,
+                        detrend_scope:   pp_spec.detrend_scope,
+                        resample_hz:     pp_spec.resample_hz,
+                        normalize:       pp_spec.normalize,
+                        normalize_scope: pp_spec.normalize_scope,
+                        normalize_clamp: pp_spec.normalize_clamp,
                     },
                     show_annotations: show_ann,
                     ann_rows: &ann_rows,
@@ -418,13 +421,40 @@ impl App {
         }
     }
 
+    /// Reseed the resample rate buffer when the focused document or committed
+    /// resample target changes (e.g. Undo/Redo or tab switch), without clobbering
+    /// an active drag.
+    fn sync_preprocess_buffers(&mut self) {
+        let cur = self.focused_doc().map(|d| (d.id, d.edits.preprocess.resample_hz));
+        if cur == self.preprocess_buf_for {
+            return;
+        }
+        self.preprocess_buf_for = cur;
+        if let Some((_, Some(hz))) = cur {
+            self.preprocess_rate_buf = hz as f64;
+        }
+    }
+
     /// Apply the preprocess section's actions to the focused document (undoable).
     /// These only affect the exported file, so no re-decode is triggered.
     fn apply_preprocess_actions(&mut self, res: crate::ui::preprocess::PreprocessResult) {
+        let mut synced_rate: Option<(super::DocId, Option<f32>)> = None;
         if let Some(doc) = self.focused_doc_mut() {
+            if let Some(mode) = res.set_detrend {
+                if doc.edits.preprocess.detrend != mode {
+                    doc.commit(|e| e.set_detrend(mode));
+                }
+            }
+            if let Some(scope) = res.set_detrend_scope {
+                if doc.edits.preprocess.detrend_scope != scope {
+                    doc.commit(|e| e.set_detrend_scope(scope));
+                }
+            }
             if let Some(hz) = res.set_resample {
                 if doc.edits.preprocess.resample_hz != hz {
+                    let id = doc.id;
                     doc.commit(|e| e.set_resample(hz));
+                    synced_rate = Some((id, hz));
                 }
             }
             if let Some(on) = res.set_normalize {
@@ -432,6 +462,19 @@ impl App {
                     doc.commit(|e| e.set_normalize(on));
                 }
             }
+            if let Some(scope) = res.set_normalize_scope {
+                if doc.edits.preprocess.normalize_scope != scope {
+                    doc.commit(|e| e.set_normalize_scope(scope));
+                }
+            }
+            if let Some(clamp) = res.set_normalize_clamp {
+                if doc.edits.preprocess.normalize_clamp != clamp {
+                    doc.commit(|e| e.set_normalize_clamp(clamp));
+                }
+            }
+        }
+        if let Some(sr) = synced_rate {
+            self.preprocess_buf_for = Some(sr);
         }
         if res.export {
             self.request_export();
@@ -529,14 +572,21 @@ impl App {
         if let Some(id) = res.select {
             doc.crop_selected = Some(id);
         }
+        let mut resync_bounds: Option<(f64, f64)> = None;
         if let Some((id, s)) = res.set_start {
             if doc.edits.crops.iter().any(|c| c.id == id && c.start_s != s) {
                 doc.commit(|e| e.set_crop_start(id, s, duration));
+            }
+            if let Some(c) = doc.edits.crops.iter().find(|c| c.id == id) {
+                resync_bounds = Some((c.start_s, c.end_s));
             }
         }
         if let Some((id, e2)) = res.set_end {
             if doc.edits.crops.iter().any(|c| c.id == id && c.end_s != e2) {
                 doc.commit(|e| e.set_crop_end(id, e2, duration));
+            }
+            if let Some(c) = doc.edits.crops.iter().find(|c| c.id == id) {
+                resync_bounds = Some((c.start_s, c.end_s));
             }
         }
         if let Some((id, name)) = res.set_name {
@@ -552,6 +602,10 @@ impl App {
         }
         if let Some(start) = res.jump_to {
             view.view_x0 = start - view.view_width * 0.5;
+        }
+        if let Some((s, e2)) = resync_bounds {
+            self.crop_start_buf = s;
+            self.crop_end_buf = e2;
         }
         if res.export {
             self.request_export();

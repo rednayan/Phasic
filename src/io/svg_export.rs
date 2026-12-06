@@ -79,6 +79,27 @@ fn fmt_scale_value(v: f64, unit: &str) -> String {
     }
 }
 
+fn fmt_svg_time(t: f64, long_recording: bool, fractional: bool) -> String {
+    if long_recording {
+        let sign = if t < 0.0 { "-" } else { "" };
+        let abs = t.abs();
+        let total_s = abs.floor() as u64;
+        let h = total_s / 3600;
+        let m = (total_s % 3600) / 60;
+        let s = total_s % 60;
+        if fractional {
+            let frac = abs - total_s as f64;
+            format!("{sign}{h}:{m:02}:{:04.1}", s as f64 + frac)
+        } else {
+            format!("{sign}{h}:{m:02}:{s:02}")
+        }
+    } else if fractional {
+        format!("{t:.2} s")
+    } else {
+        format!("{t:.0} s")
+    }
+}
+
 /// Render `spec` into a self-contained publication-grade SVG string.
 pub fn render_svg(spec: &SvgPlotSpec) -> String {
     let n_ch = spec.channels.len().max(1);
@@ -119,6 +140,7 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
   <rect class="bg" width="100%" height="100%" />"#
     );
 
+    let long_rec = x1 >= 3600.0;
     // Header title + time window
     let _ = writeln!(
         svg,
@@ -127,8 +149,10 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
     );
     let _ = writeln!(
         svg,
-        r#"  <text class="sub" x="{:.1}" y="24" text-anchor="end">{x0:.2} s – {x1:.2} s ({span:.2} s)</text>"#,
+        r#"  <text class="sub" x="{:.1}" y="24" text-anchor="end">{} – {} ({span:.2} s)</text>"#,
         margin_left + plot_w,
+        fmt_svg_time(x0, long_rec, true),
+        fmt_svg_time(x1, long_rec, true),
     );
 
     // Vertical time gridlines + bottom ticks
@@ -143,7 +167,7 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
                 r#"  <line class="grid" x1="{px:.2}" y1="{margin_top:.1}" x2="{px:.2}" y2="{:.1}" />"#,
                 margin_top + plot_h,
             );
-            let label = if step >= 1.0 { format!("{t:.0} s") } else { format!("{t:.2} s") };
+            let label = fmt_svg_time(t, long_rec, step < 1.0);
             let _ = writeln!(
                 svg,
                 r#"  <text class="tick" x="{px:.2}" y="{:.1}" text-anchor="middle">{label}</text>"#,
@@ -159,8 +183,21 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
         r##"  <rect fill="none" stroke="#c8d4de" stroke-width="1" x="{margin_left:.1}" y="{margin_top:.1}" width="{plot_w:.1}" height="{plot_h:.1}" />"##
     );
 
-    // Annotations inside [x0, x1]
+    // Annotations overlapping [x0, x1] (shade duration spans + draw onset markers)
     for a in &spec.annotations {
+        if a.duration_s > 0.0 {
+            let a_end = a.onset_s + a.duration_s;
+            let ov0 = a.onset_s.max(x0);
+            let ov1 = a_end.min(x1);
+            if ov1 > ov0 {
+                let rx = time_to_x(ov0);
+                let rw = (time_to_x(ov1) - rx).max(1.0);
+                let _ = writeln!(
+                    svg,
+                    r##"  <rect fill="#d97706" fill-opacity="0.10" x="{rx:.2}" y="{margin_top:.1}" width="{rw:.2}" height="{plot_h:.1}" />"##
+                );
+            }
+        }
         if a.onset_s >= x0 && a.onset_s <= x1 {
             let px = time_to_x(a.onset_s);
             let _ = writeln!(
@@ -237,36 +274,46 @@ pub fn render_svg(spec: &SvgPlotSpec) -> String {
         );
     }
 
-    // Physical scale bar on right margin (from first channel's row height)
-    if let Some(first) = spec.channels.first() {
-        if first.row_height.is_finite() && first.row_height > 0.0 {
-            let bar_h = step_y * 0.85;
-            let bx = margin_left + plot_w + 18.0;
-            let by0 = margin_top + step_y * 0.5 - bar_h * 0.5;
-            let by1 = by0 + bar_h;
-            let _ = writeln!(
-                svg,
-                r#"  <line class="scale-bar" x1="{bx:.1}" y1="{by0:.2}" x2="{bx:.1}" y2="{by1:.2}" />"#
-            );
-            let _ = writeln!(
-                svg,
-                r#"  <line class="scale-bar" x1="{:.1}" y1="{by0:.2}" x2="{:.1}" y2="{by0:.2}" />"#,
-                bx - 4.0, bx + 4.0,
-            );
-            let _ = writeln!(
-                svg,
-                r#"  <line class="scale-bar" x1="{:.1}" y1="{by1:.2}" x2="{:.1}" y2="{by1:.2}" />"#,
-                bx - 4.0, bx + 4.0,
-            );
-            let lbl = fmt_scale_value(first.row_height, &first.unit);
-            let _ = writeln!(
-                svg,
-                r#"  <text class="scale-lbl" x="{:.1}" y="{:.2}" dominant-baseline="middle">{}</text>"#,
-                bx + 8.0,
-                (by0 + by1) * 0.5,
-                xml_escape(&lbl),
-            );
+    // Per-modality physical scale bars on right margin (drawn on the first channel
+    // of each distinct `(unit, row_height)` group so multimodal PSG figures label
+    // EEG, Resp, SpO2, and ECG separately).
+    let mut seen_scales: Vec<(String, i64)> = Vec::new();
+    for (idx, ch) in spec.channels.iter().enumerate() {
+        if !(ch.row_height.is_finite() && ch.row_height > 0.0) {
+            continue;
         }
+        let key = (ch.unit.trim().to_string(), (ch.row_height * 1000.0).round() as i64);
+        if seen_scales.contains(&key) {
+            continue;
+        }
+        seen_scales.push(key);
+        let bar_h = step_y * 0.85;
+        let bx = margin_left + plot_w + 18.0;
+        let cy = margin_top + (idx as f64 + 0.5) * step_y;
+        let by0 = cy - bar_h * 0.5;
+        let by1 = by0 + bar_h;
+        let _ = writeln!(
+            svg,
+            r#"  <line class="scale-bar" x1="{bx:.1}" y1="{by0:.2}" x2="{bx:.1}" y2="{by1:.2}" />"#
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <line class="scale-bar" x1="{:.1}" y1="{by0:.2}" x2="{:.1}" y2="{by0:.2}" />"#,
+            bx - 4.0, bx + 4.0,
+        );
+        let _ = writeln!(
+            svg,
+            r#"  <line class="scale-bar" x1="{:.1}" y1="{by1:.2}" x2="{:.1}" y2="{by1:.2}" />"#,
+            bx - 4.0, bx + 4.0,
+        );
+        let lbl = fmt_scale_value(ch.row_height, &ch.unit);
+        let _ = writeln!(
+            svg,
+            r#"  <text class="scale-lbl" x="{:.1}" y="{:.2}" dominant-baseline="middle">{}</text>"#,
+            bx + 8.0,
+            cy,
+            xml_escape(&lbl),
+        );
     }
 
     // Bottom-right Phasic logo + wordmark branding
@@ -336,5 +383,26 @@ mod tests {
         assert!(out.contains(r#"class="trace""#));
         assert!(out.contains(">Phasic</text>"));
         assert!(out.trim_end().ends_with("</svg>"));
+    }
+
+    #[test]
+    fn render_svg_shades_duration_annotations_uses_multimodal_scale_bars_and_hms_ticks() {
+        let spec = SvgPlotSpec {
+            title: "tr03-0005.edf".into(),
+            x0: 7200.0,
+            width_s: 10.0,
+            timestamps: vec![7200.0, 7205.0, 7210.0],
+            valid: vec![],
+            channels: vec![
+                SvgChannel { name: "F3-M2".into(), unit: "µV".into(), samples: vec![0.0, 20.0, -10.0], row_height: 100.0 },
+                SvgChannel { name: "SaO2".into(),  unit: "%".into(),  samples: vec![0.0, 1.0, -1.0],   row_height: 2.0 },
+                SvgChannel { name: "ECG".into(),   unit: "mV".into(), samples: vec![0.0, 0.5, -0.2],   row_height: 1.0 },
+            ],
+            annotations: vec![Annotation { onset_s: 7198.0, duration_s: 6.0, text: "Stage N2".into() }],
+        };
+        let out = render_svg(&spec);
+        assert!(out.contains(r##"fill="#d97706" fill-opacity="0.10""##), "duration annotation must be shaded");
+        assert!(out.contains("100 µV") && out.contains("2 %") && out.contains("1 mV"), "all modality scale bars must appear");
+        assert!(out.contains("2:00:00"), "multi-hour ticks must format as H:MM:SS");
     }
 }

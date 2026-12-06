@@ -253,6 +253,8 @@ pub(crate) struct PaneBehavior<'a> {
     pub session_rec_s: &'a std::collections::HashMap<SessionId, f64>,
     /// Set when the user clicks the Export PNG button on a plot pane: `(plot_body_rect, stem)`.
     pub export_png:    &'a mut Option<(egui::Rect, String)>,
+    /// Set when the user clicks the Export SVG button on a plot pane: `(spec, stem)`.
+    pub export_svg:    &'a mut Option<(crate::io::svg_export::SvgPlotSpec, String)>,
     /// `true` during the single clean screenshot frame so floating overlays are hidden.
     pub hide_overlay:  bool,
     /// Set to the live document whose "Calibrate now" (live ASR) button was pressed; `App`
@@ -304,7 +306,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
                                 self.stop_live, self.stop_session, self.record_toggle,
                                 self.session_multi, self.session_rec_s,
-                                self.export_png, self.hide_overlay,
+                                self.export_png, self.export_svg, self.hide_overlay,
                                 self.calibrate_asr, self.open_bci, self.wgpu, self.mains_hz)),
             Pane::Topo(view) => {
                 let input = self.analysis.get(&view.doc);
@@ -3798,6 +3800,7 @@ fn render_pane(
     session_multi: &HashSet<SessionId>,
     session_rec_s: &std::collections::HashMap<SessionId, f64>,
     export_png:    &mut Option<(egui::Rect, String)>,
+    export_svg:    &mut Option<(crate::io::svg_export::SvgPlotSpec, String)>,
     hide_overlay:  bool,
     calibrate_asr: &mut Option<DocId>,
     open_bci:      &mut Option<DocId>,
@@ -4454,7 +4457,7 @@ fn render_pane(
                     let base_row = (row_height_uv / view.amplitude.max(1e-6)).max(1e-6);
                     let channels: Vec<crate::io::svg_export::SvgChannel> = (start..end)
                         .filter_map(|ci| {
-                            let samples = cache.trace(ci)?.to_vec();
+                            let mut samples = cache.trace(ci)?.to_vec();
                             let name = cache.channel_names.get(ci)
                                 .cloned()
                                 .unwrap_or_else(|| format!("Ch{}", ci + 1));
@@ -4462,11 +4465,22 @@ fn render_pane(
                                 .map(|m| m.unit.clone())
                                 .unwrap_or_else(|| "µV".into());
                             let gain = doc.ch_gain.get(ci).copied().unwrap_or(1.0).max(1e-6);
+                            // Convert both samples and row_height from display space (µV)
+                            // into the channel's declared unit (e.g. mV → ÷1000) so scale
+                            // bar labels and trace amplitudes stay consistent.
+                            let uv_fac = crate::signal::uv_factor(&unit);
+                            let row_height = if uv_fac != 1.0 && uv_fac != 0.0 {
+                                let inv = 1.0 / uv_fac as f32;
+                                for v in &mut samples { *v *= inv; }
+                                (base_row / gain) / uv_fac
+                            } else {
+                                base_row / gain
+                            };
                             Some(crate::io::svg_export::SvgChannel {
                                 name,
                                 unit,
                                 samples,
-                                row_height: base_row / gain,
+                                row_height,
                             })
                         })
                         .collect();
@@ -4479,17 +4493,7 @@ fn render_pane(
                         channels,
                         annotations: doc.edits.annotations_io(),
                     };
-                    std::thread::spawn(move || {
-                        let svg = crate::io::svg_export::render_svg(&spec);
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Export plot as SVG")
-                            .set_file_name(format!("{stem}.svg"))
-                            .add_filter("SVG vector image", &["svg"])
-                            .save_file()
-                        {
-                            let _ = std::fs::write(&path, svg);
-                        }
-                    });
+                    *export_svg = Some((spec, stem));
                 }
                 hit = true;
             }

@@ -195,16 +195,23 @@ pub fn write_session(path: &Path, streams: &[SessionStream], annotations: &[Anno
 fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Result<()> {
     let n_sig = data.channels.len();
     if n_sig == 0 { bail!("nothing to write (no channels)"); }
-    let _ = check_uniform_len(data)?;
-    let n_per = data.samples_per_record.max(1);
-    let rec_dur = if data.record_duration_s > 0.0 {
-        data.record_duration_s
-    } else if data.sfreq > 0.0 {
-        n_per as f64 / data.sfreq as f64
+    let n_samples = check_uniform_len(data)?;
+    if n_samples == 0 { bail!("nothing to write (0 samples)"); }
+
+    let (n_per, rec_dur) = if data.samples_per_record == 0 {
+        crate::io::bdf_record_geometry(data.sfreq as f64)
     } else {
-        1.0
+        let n_per = data.samples_per_record;
+        let rec_dur = if data.record_duration_s > 0.0 {
+            data.record_duration_s
+        } else if data.sfreq > 0.0 {
+            n_per as f64 / data.sfreq as f64
+        } else {
+            1.0
+        };
+        (n_per, rec_dur)
     };
-    let n_records = data.n_samples.div_ceil(n_per);
+    let n_records = n_samples.div_ceil(n_per);
 
     // Build each record's annotation-channel text (timekeeping TAL + any markers
     // whose onset falls in that record), then size the annotation channel to the
@@ -212,21 +219,21 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     let mut rec_anno: Vec<Vec<u8>> = (0..n_records).map(|r| {
         let mut tal = Vec::new();
         let start = r as f64 * rec_dur;
-        // Mandatory per-record timekeeping TAL: "+<start>\x14\x14\0".
-        tal.extend_from_slice(format!("+{}", trim_num(start)).as_bytes());
+        // Mandatory per-record timekeeping TAL: "+<start>\x14\x14\0" (no 8-char limit).
+        tal.extend_from_slice(fmt_tal_onset(start).as_bytes());
         tal.extend_from_slice(&[0x14, 0x14, 0x00]);
         tal
     }).collect();
     for a in annotations {
         let r = ((a.onset_s / rec_dur).floor() as isize).clamp(0, n_records as isize - 1) as usize;
         let tal = &mut rec_anno[r];
-        tal.extend_from_slice(format!("+{}", trim_num(a.onset_s)).as_bytes());
+        tal.extend_from_slice(fmt_tal_onset(a.onset_s).as_bytes());
         if a.duration_s > 0.0 {
             tal.push(0x15);
-            tal.extend_from_slice(trim_num(a.duration_s).as_bytes());
+            tal.extend_from_slice(fmt_tal_num(a.duration_s).as_bytes());
         }
         tal.push(0x14);
-        tal.extend_from_slice(a.text.as_bytes());
+        tal.extend_from_slice(sanitize_tal_text(&a.text).as_bytes());
         tal.extend_from_slice(&[0x14, 0x00]);
     }
     let anno_bytes = rec_anno.iter().map(|t| t.len()).max().unwrap_or(3).max(3);
@@ -235,31 +242,64 @@ fn write_bdf(path: &Path, data: &ExportData, annotations: &[Annotation]) -> Resu
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut w = BufWriter::new(file);
 
-    // Per-channel digital encoders (annotation channel uses the default grid).
-    // When `bdf` is `None` (e.g. XDF, BrainVision, or live LSL exported to BDF),
-    // derive a clean symmetric physical range covering the channel's actual samples
-    // so signals larger than ±1.0 are never clipped, and round it to match the
-    // 8-byte ASCII BDF header field exactly.
+    // Per-channel digital encoders. Parse back the exact 8-char ASCII header bounds
+    // so `write_bdf_header` and `encode_dig` always agree to the last digit.
     let encoders: Vec<(f64, f64, i32, i32)> = (0..n_sig).map(|i| {
-        if let Some(b) = data.channels[i].bdf {
-            (b.phys_min, b.phys_max, b.dig_min, b.dig_max)
+        let samples = &data.channels[i].samples[..n_samples];
+        let mut d_lo = f64::INFINITY;
+        let mut d_hi = f64::NEG_INFINITY;
+        for &v in samples {
+            if v.is_finite() {
+                let vf = v as f64;
+                if vf < d_lo { d_lo = vf; }
+                if vf > d_hi { d_hi = vf; }
+            }
+        }
+        let has_finite = d_lo.is_finite() && d_hi.is_finite();
+        let (mut raw_min, mut raw_max, dmin, dmax) = if let Some(b) = data.channels[i].bdf {
+            let valid_grid = b.phys_min.is_finite() && b.phys_max.is_finite()
+                && b.phys_max > b.phys_min && b.dig_max > b.dig_min;
+            let fits = !has_finite || (d_lo >= b.phys_min && d_hi <= b.phys_max);
+            if valid_grid && fits {
+                (b.phys_min, b.phys_max, b.dig_min, b.dig_max)
+            } else {
+                // Processed signal exceeded original grid — expand with 5% headroom
+                // and upgrade to full 24-bit digital resolution.
+                let lo = if has_finite { d_lo.min(b.phys_min) } else { -1.0 };
+                let hi = if has_finite { d_hi.max(b.phys_max) } else { 1.0 };
+                let max_abs = lo.abs().max(hi.abs());
+                let bound = if max_abs <= 1e-6 { 1.0 } else { max_abs * 1.05 };
+                (-bound, bound, ANNO_DMIN, ANNO_DMAX)
+            }
         } else {
-            let max_abs = data.channels[i].samples.iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .map(|v| (v as f64).abs())
-                .fold(0.0f64, f64::max);
+            let max_abs = if has_finite { d_lo.abs().max(d_hi.abs()) } else { 0.0 };
             let bound = if max_abs <= 1e-6 {
                 1.0
             } else if max_abs >= 0.5 {
                 (max_abs * 1.05).ceil()
             } else {
-                // Keep small-amplitude channels (e.g. Volts) exact within 8 ASCII chars.
-                let s = format!("{:.5}", max_abs * 1.05);
-                s.parse::<f64>().unwrap_or(1.0).max(1e-5)
+                max_abs * 1.05
             };
             (-bound, bound, ANNO_DMIN, ANNO_DMAX)
+        };
+        if !(raw_max > raw_min) {
+            raw_min = -1.0;
+            raw_max = 1.0;
         }
+        let mut pmin = trim_num(raw_min).parse::<f64>().unwrap_or(raw_min);
+        let mut pmax = trim_num(raw_max).parse::<f64>().unwrap_or(raw_max);
+        if has_finite && (pmin > d_lo || pmax < d_hi) {
+            let span = (d_hi - d_lo).abs().max(1e-4);
+            let w_min = d_lo.min(pmin) - span * 0.02;
+            let w_max = d_hi.max(pmax) + span * 0.02;
+            pmin = trim_num(w_min).parse::<f64>().unwrap_or(w_min);
+            pmax = trim_num(w_max).parse::<f64>().unwrap_or(w_max);
+        }
+        if !(pmax > pmin) {
+            pmin = -1.0;
+            pmax = 1.0;
+        }
+        (pmin, pmax, dmin, dmax)
     }).collect();
     let units: Vec<&str> = data.channels.iter().map(|c| c.unit.as_str()).collect();
     let names: Vec<&str> = data.channels.iter().map(|c| c.name.as_str()).collect();
@@ -334,10 +374,10 @@ pub(crate) fn write_bdf_header(w: &mut impl Write, h: &BdfHeader) -> std::io::Re
         if i < n_sig { h.encoders[i] } else { (-1.0, 1.0, ANNO_DMIN, ANNO_DMAX) }
     };
     let mut shdr: Vec<u8> = Vec::with_capacity(256 * ns);
-    for &name in h.names { push_field(&mut shdr, 16, name); }   // labels (16)
+    for &name in h.names { push_field(&mut shdr, 16, &bdf_ascii(name)); }   // labels (16)
     push_field(&mut shdr, 16, "BDF Annotations");
-    for _ in 0..ns { push_field(&mut shdr, 80, ""); }          // transducer (80)
-    for &unit in h.units { push_field(&mut shdr, 8, unit); }    // physical dim (8)
+    for _ in 0..ns { push_field(&mut shdr, 80, ""); }                       // transducer (80)
+    for &unit in h.units { push_field(&mut shdr, 8, &bdf_ascii(unit)); }    // physical dim (8)
     push_field(&mut shdr, 8, "");
     for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).0)); }   // phys min
     for i in 0..ns { push_field(&mut shdr, 8, &trim_num(enc(i).1)); }   // phys max
@@ -354,7 +394,11 @@ pub(crate) fn write_bdf_header(w: &mut impl Write, h: &BdfHeader) -> std::io::Re
 /// `(phys_min, phys_max, dig_min, dig_max)`.
 pub(crate) fn encode_dig(phys: f32, enc: (f64, f64, i32, i32)) -> i32 {
     let (pmin, pmax, dmin, dmax) = enc;
-    let gain = (pmax - pmin) / ((dmax - dmin) as f64).max(1e-30);
+    let pspan = pmax - pmin;
+    if !phys.is_finite() || !pspan.is_finite() || pspan.abs() < 1e-30 || dmax <= dmin {
+        return ((dmin as i64 + dmax as i64) / 2) as i32;
+    }
+    let gain = pspan / ((dmax - dmin) as f64);
     let dig  = (dmin as f64 + (phys as f64 - pmin) / gain).round() as i32;
     dig.clamp(dmin, dmax)
 }
@@ -379,17 +423,101 @@ pub(crate) fn push_field(out: &mut Vec<u8>, width: usize, s: &str) {
     out.extend_from_slice(&f);
 }
 
-/// Format a number compactly to fit an 8-char header field.
+/// Format a number compactly to fit an 8-byte ASCII BDF header field.
+/// Never overflows 8 bytes, never ends with a bare `.`, and falls back to
+/// scientific notation for very large or very small magnitudes.
 pub(crate) fn trim_num(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e8 {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    let v = if v == 0.0 { 0.0 } else { v }; // normalize -0.0
+    if v == v.trunc() && v >= -9_999_999.0 && v <= 99_999_999.0 {
         return format!("{}", v as i64);
     }
-    let mut s = format!("{v:.6}");
-    while s.contains('.') && (s.ends_with('0') || s.ends_with('.')) {
-        s.pop();
+    // Fixed-point for moderate magnitudes (avoid rounding tiny non-zero values to "0").
+    if v.abs() >= 1e-4 && v >= -9_999_999.0 && v <= 99_999_999.0 {
+        for prec in (0..=6).rev() {
+            let mut s = format!("{v:.prec$}");
+            if s.contains('.') {
+                while s.ends_with('0') { s.pop(); }
+                if s.ends_with('.') { s.pop(); }
+            }
+            if s == "-0" { s = "0".to_string(); }
+            if s.len() <= 8 {
+                return s;
+            }
+        }
     }
-    if s.len() > 8 { s.truncate(8); }
-    s
+    // Compact scientific notation for large (e.g. -1e7) or tiny (e.g. 1e-6) values.
+    for prec in (0..=5).rev() {
+        let raw = format!("{v:.prec$e}");
+        let s = if let Some((m, e)) = raw.split_once('e') {
+            let mut m = m.to_string();
+            if m.contains('.') {
+                while m.ends_with('0') { m.pop(); }
+                if m.ends_with('.') { m.pop(); }
+            }
+            format!("{m}e{e}")
+        } else {
+            raw
+        };
+        if s.len() <= 8 {
+            return s;
+        }
+    }
+    "0".to_string()
+}
+
+/// Format an unlimited-width decimal number for BDF+ TAL timestamps (no 8-char cap).
+fn fmt_tal_num(v: f64) -> String {
+    if !v.is_finite() || v == 0.0 {
+        return "0".to_string();
+    }
+    let mut s = format!("{v:.6}");
+    if s.contains('.') {
+        while s.ends_with('0') { s.pop(); }
+        if s.ends_with('.') { s.pop(); }
+    }
+    if s == "-0" { "0".to_string() } else { s }
+}
+
+/// Format a signed BDF+ TAL onset (`+<secs>` or `-<secs>`, never `+-`).
+fn fmt_tal_onset(v: f64) -> String {
+    if !v.is_finite() || v == 0.0 {
+        "+0".to_string()
+    } else if v < 0.0 {
+        format!("-{}", fmt_tal_num(-v))
+    } else {
+        format!("+{}", fmt_tal_num(v))
+    }
+}
+
+/// Strip TAL control delimiters (`0x00`, `0x14`, `0x15`, CR, LF) from annotation text.
+fn sanitize_tal_text(s: &str) -> String {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x00 | 0x14 | 0x15 | 0x0A | 0x0D => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Convert a string to printable 7-bit ASCII for BDF/EDF+ fixed-width header fields.
+fn bdf_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'µ' | 'μ' => out.push('u'),
+            '²'       => out.push('2'),
+            '³'       => out.push('3'),
+            '°'       => out.push_str("deg"),
+            '·'       => out.push('.'),
+            '–' | '—' => out.push('-'),
+            c if c.is_ascii() && (0x20..=0x7E).contains(&(c as u8)) => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 /// Split a "YYYY-MM-DD HH:MM:SS" start string into BDF dd.mm.yy / hh.mm.ss.
@@ -632,6 +760,107 @@ mod tests {
         for (&a, &b) in samples.iter().zip(&got[0]) {
             assert!((a - b).abs() < 1e-3, "clipped or mis-scaled: wrote {a}, read {b}");
         }
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    #[test]
+    fn trim_num_always_fits_8_bytes_and_never_overflows_negative_integers() {
+        let cases = [
+            -10_000_000.0, -8_388_608.0, 99_999_999.0, 100_000_000.0,
+            123456.789, -123456.789, 1e-6, -1e-6, -0.0, 0.0,
+        ];
+        for v in cases {
+            let s = trim_num(v);
+            assert!(s.len() <= 8, "trim_num({v}) = {s:?} exceeds 8 bytes");
+            assert!(!s.ends_with('.'), "trim_num({v}) = {s:?} ends with bare dot");
+            let parsed: f64 = s.parse().unwrap_or_else(|_| panic!("unparseable {s:?}"));
+            if v.abs() > 0.0 {
+                let rel = (parsed - v).abs() / v.abs();
+                assert!(rel < 0.02, "trim_num({v}) = {s:?} parsed to {parsed} (rel err {rel})");
+            } else {
+                assert_eq!(parsed, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn bdf_export_with_zero_samples_per_record_uses_1s_records_and_exact_rate() {
+        let n = 512;
+        let data = ExportData {
+            channels: vec![ExportChannel {
+                name: "Fp1".into(),
+                unit: "µV".into(),
+                kind: ChannelKind::Eeg,
+                samples: (0..n).map(|i| (i as f32 * 0.05).sin() * 50.0).collect(),
+                bdf: None,
+            }],
+            sfreq: 256.0,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: None,
+            n_samples: n,
+        };
+        let pb = std::env::temp_dir().join(format!("phasic_bdf_1s_{}.bdf", std::process::id()));
+        write(&pb, &data, &[]).expect("write bdf");
+        let r = BdfReader::open(&pb).expect("reopen");
+        assert_eq!(r.n_records, 2, "512 samples @ 256 Hz must be 2 × 1 s records, not 512 records");
+        assert!((SignalSource::sfreq(&r) - 256.0).abs() < 1e-6);
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    #[test]
+    fn bdf_export_rejects_zero_samples_without_panicking() {
+        let data = ExportData {
+            channels: vec![ExportChannel {
+                name: "Fp1".into(), unit: "uV".into(), kind: ChannelKind::Eeg,
+                samples: vec![], bdf: None,
+            }],
+            sfreq: 256.0, samples_per_record: 256, record_duration_s: 1.0,
+            start: None, n_samples: 0,
+        };
+        let anns = vec![crate::io::Annotation { onset_s: 0.5, duration_s: 0.0, text: "x".into() }];
+        let pb = std::env::temp_dir().join(format!("phasic_bdf_zero_{}.bdf", std::process::id()));
+        assert!(write(&pb, &data, &anns).is_err(), "0-sample BDF must return Err, not panic");
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    #[test]
+    fn bdf_export_auto_expands_stale_bounds_sanitizes_ascii_and_preserves_long_tal_precision() {
+        let data = ExportData {
+            channels: vec![ExportChannel {
+                name: "Temp°C".into(),
+                unit: "µV/m²".into(),
+                kind: ChannelKind::Eeg,
+                // Exceeds stale [-100, 100] bound → must auto-expand instead of clipping.
+                samples: vec![-500.0, 0.0, 750.0, 250.0],
+                bdf: Some(BdfEncoding {
+                    phys_min: -100.0, phys_max: 100.0,
+                    dig_min: -32768, dig_max: 32767, // 16-bit EDF legacy range
+                }),
+            }],
+            sfreq: 4.0, samples_per_record: 4, record_duration_s: 1.0,
+            start: None, n_samples: 4,
+        };
+        let anns = vec![
+            crate::io::Annotation { onset_s: 25735.123456, duration_s: 0.5, text: "stage\x14N2".into() },
+        ];
+        let pb = std::env::temp_dir().join(format!("phasic_bdf_expand_{}.bdf", std::process::id()));
+        write(&pb, &data, &anns).expect("write bdf");
+
+        // Header bytes must be 7-bit printable ASCII in label & dimension fields.
+        let raw_bytes = std::fs::read(&pb).unwrap();
+        let shdr = &raw_bytes[256..256 * 3];
+        assert!(shdr.iter().all(|&b| (0x20..=0x7E).contains(&b)), "BDF signal header must be 7-bit ASCII");
+
+        let r = BdfReader::open(&pb).expect("reopen");
+        let got = r.read_raw(0, 4);
+        assert!((got[0][0] - (-500.0)).abs() < 1e-2, "must not clip -500: {}", got[0][0]);
+        assert!((got[0][2] - 750.0).abs() < 1e-2, "must not clip +750: {}", got[0][2]);
+
+        let ra = SignalSource::annotations(&r);
+        assert_eq!(ra.len(), 1);
+        assert!((ra[0].onset_s - 25735.123456).abs() < 1e-6, "multi-hour TAL onset lost precision: {}", ra[0].onset_s);
+        assert_eq!(ra[0].text, "stage N2", "TAL control byte must be sanitized");
         let _ = std::fs::remove_file(&pb);
     }
 }

@@ -9,7 +9,7 @@ pub mod bdf;
 pub mod xdf;
 
 pub use source::{Annotation, BdfEncoding, ExportChannel, ExportData, FiniteSource, Normalize,
-                 SignalSource};
+                 SignalSource, bdf_record_geometry};
 // Reached from the app's own readers (`io/mem.rs`, `io/xdf/`) and live plumbing, so these are
 // `pub` rather than crate-visible — the four names the crate boundary forced open.
 pub use source::{decode_ram_fast, sample_range, view_timestamps, view_valid};

@@ -678,12 +678,9 @@ impl FiniteSource for XdfStream {
                     unit: meta.map(|m| m.unit.clone()).unwrap_or_else(|| "uV".into()),
                     kind: meta.map(|m| m.kind).unwrap_or_default(),
                     samples,
-                    // XDF stores f32, so it has no encoding grid of its own — but a BDF
-                    // export needs one, and `write_bdf` falls back to ±1.0 without it, which
-                    // would clip µV-scale EEG into oblivion. Derive it from the channel's
-                    // semantics, exactly as the live BDF spool used to before XDF replaced
-                    // it: a range wide enough for the kind, tight enough to spend the bits
-                    // on signal.
+                    // XDF stores f32 with no native encoding grid; seed a semantics-based
+                    // 24-bit BDF range (`±m.phys_range()`). `write_bdf` auto-expands this
+                    // if actual samples exceed the range, so large DC offsets never clip.
                     bdf: meta.map(|m| {
                         let r = m.phys_range();
                         crate::io::BdfEncoding {

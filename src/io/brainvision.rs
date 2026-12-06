@@ -55,11 +55,34 @@ pub struct BrainVisionReader {
     warnings:    Vec<String>,
 }
 
+/// Read a BrainVision `.vhdr` or `.vmrk` text file as UTF-8, falling back to
+/// Windows-1252 / ISO-8859-1 when legacy BrainProducts `Codepage=ANSI` files
+/// contain raw `0xB5` (`µ`) or similar Latin-1 bytes.
+fn read_text_utf8_or_latin1(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => Ok(e.into_bytes().into_iter().map(win1252_char).collect()),
+    }
+}
+
+fn win1252_char(b: u8) -> char {
+    match b {
+        0x80 => '€', 0x82 => '‚', 0x83 => 'ƒ', 0x84 => '„', 0x85 => '…',
+        0x86 => '†', 0x87 => '‡', 0x88 => 'ˆ', 0x89 => '‰', 0x8A => 'Š',
+        0x8B => '‹', 0x8C => 'Œ', 0x8E => 'Ž', 0x91 => '‘', 0x92 => '’',
+        0x93 => '“', 0x94 => '”', 0x95 => '•', 0x96 => '–', 0x97 => '—',
+        0x98 => '˜', 0x99 => '™', 0x9A => 'š', 0x9B => '›', 0x9C => 'œ',
+        0x9E => 'ž', 0x9F => 'Ÿ',
+        _ => b as char,
+    }
+}
+
 impl BrainVisionReader {
     /// Open a BrainVision recording from its `.vhdr` header path.
     pub fn open(vhdr_path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(vhdr_path)
-            .with_context(|| format!("reading {}", vhdr_path.display()))?;
+        let text = read_text_utf8_or_latin1(vhdr_path)?;
         let dir = vhdr_path.parent().unwrap_or_else(|| Path::new("."));
 
         let mut section = String::new();
@@ -145,6 +168,8 @@ impl BrainVisionReader {
         let sfreq = (1_000_000.0 / dt_us) as f32;
 
         // Resolve channel names, resolutions, and units in 0..n_ch order.
+        // Per BrainVision Core Data Format, an omitted/blank 4th field defaults to µV,
+        // while an explicit dimensionless tag ("n/a", "1", "unitless", "none") stays empty.
         let mut names: Vec<String> = (0..n_ch).map(|i| format!("Ch{}", i + 1)).collect();
         let mut resolutions = vec![1.0f64; n_ch];
         let mut units = vec![String::from("µV"); n_ch];
@@ -156,7 +181,7 @@ impl BrainVisionReader {
             }
         }
         let meta: Vec<ChannelMeta> = names.iter().zip(&units)
-            .map(|(n, u)| ChannelMeta::resolve(n, "EEG", "", u))
+            .map(|(n, u)| ChannelMeta::resolve_file(n, u))
             .collect();
         // Match Phasic's display space: EEG/voltage channels scale into µV via `uv_factor`.
         let scales: Vec<f32> = resolutions.iter().zip(&meta)
@@ -188,7 +213,7 @@ impl BrainVisionReader {
 
         // Optional `.vmrk` marker file.
         let (annotations, start_time) = match resolve_companion(dir, vhdr_path, marker_file.as_deref(), "vmrk") {
-            Some(vmrk_path) => match std::fs::read_to_string(&vmrk_path) {
+            Some(vmrk_path) => match read_text_utf8_or_latin1(&vmrk_path) {
                 Ok(vmrk_txt) => parse_vmrk(&vmrk_txt, sfreq as f64),
                 Err(e) => {
                     warnings.push(format!("Could not read marker file {}: {e}", vmrk_path.display()));
@@ -356,7 +381,7 @@ impl FiniteSource for BrainVisionReader {
             sfreq: self.sfreq,
             samples_per_record: 0,
             record_duration_s: 0.0,
-            start: None,
+            start: self.start_time.clone(),
             n_samples: self.n_samples,
         }
     }
@@ -389,9 +414,13 @@ fn unescape_bv(s: &str) -> String {
 }
 
 fn normalize_unit(u: &str) -> String {
-    match u.trim() {
-        "" | "µV" | "μV" | "uV" | "UV" => "µV".to_string(),
-        other => other.to_string(),
+    match u.trim().to_ascii_lowercase().as_str() {
+        "" | "µv" | "μv" | "uv"              => "µV".to_string(),
+        // Keep an explicit dimensionless marker ("n/a") so `ChannelMeta::resolve_file`
+        // treats the unit as declared and canonicalises it to `""` rather than falling
+        // back to `Misc`'s default `"a.u."`.
+        "n/a" | "1" | "unitless" | "none"    => "n/a".to_string(),
+        _                                    => u.trim().to_string(),
     }
 }
 
@@ -529,7 +558,9 @@ pub fn write(vhdr_path: &Path, data: &ExportData, annotations: &[Annotation]) ->
         writeln!(w, "; Each entry: Ch<Channel number>=<Name>,<Reference channel name>,<Resolution in \"Unit\">,<Unit>")?;
         for (i, ch) in data.channels.iter().enumerate() {
             let name = bv_escape(&ch.name);
-            let unit = if ch.unit.trim().is_empty() { "µV" } else { ch.unit.trim() };
+            // BrainVision treats an empty 4th field as µV, so write explicit "n/a"
+            // for dimensionless/normalized channels to preserve unitlessness on reopen.
+            let unit = if ch.unit.trim().is_empty() { "n/a" } else { ch.unit.trim() };
             writeln!(w, "Ch{}={},,1,{}", i + 1, name, bv_escape(unit))?;
         }
         w.flush()?;
@@ -724,6 +755,53 @@ Ch2=O2,,2.0,µV
         assert_eq!(back_anns[0].text, "Stimulus: S 1");
         assert!((back_anns[0].onset_s - 0.01).abs() < 1e-6);
         assert_eq!(back_anns[1].text, "Comment: Blink, eye");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trip_preserves_multimodal_kinds_unitless_channels_start_time_and_latin1() {
+        use crate::signal::ChannelKind;
+        let dir = tmp_dir("multimodal_latin1");
+        let vhdr = dir.join("psg.vhdr");
+
+        let data = ExportData {
+            channels: vec![
+                ExportChannel { name: "Fp1".into(), unit: "µV".into(), kind: ChannelKind::Eeg, samples: vec![10.0, -10.0], bdf: None },
+                ExportChannel { name: "ECG".into(), unit: "mV".into(), kind: ChannelKind::Ecg, samples: vec![0.5, -0.5], bdf: None },
+                ExportChannel { name: "SaO2".into(), unit: "%".into(), kind: ChannelKind::Spo2, samples: vec![98.0, 97.0], bdf: None },
+                ExportChannel { name: "ZNorm".into(), unit: "".into(), kind: ChannelKind::Misc, samples: vec![1.5, -1.5], bdf: None },
+            ],
+            sfreq: 200.0,
+            n_samples: 2,
+            samples_per_record: 0,
+            record_duration_s: 0.0,
+            start: Some("2026-12-06 10:20:30".into()),
+        };
+        write(&vhdr, &data, &[]).unwrap();
+
+        let r = BrainVisionReader::open(&vhdr).unwrap();
+        let meta = r.channel_meta().unwrap();
+        assert_eq!(meta[0].kind, ChannelKind::Eeg);
+        assert_eq!(meta[1].kind, ChannelKind::Ecg, "ECG must not be coerced to EEG");
+        assert_eq!(meta[2].kind, ChannelKind::Spo2, "SaO2 must not be coerced to EEG");
+        assert_eq!(meta[3].unit, "", "normalized unitless channel must not become µV");
+        let exp = r.export();
+        assert_eq!(exp.start.as_deref(), Some("2026-12-06 10:20:30"), "export() must preserve start_time");
+
+        // Verify legacy BrainProducts Latin-1 / Windows-1252 (0xB5 = µ) `.vhdr` opens cleanly.
+        let vhdr_l1 = dir.join("latin1.vhdr");
+        let mut l1_bytes = b"Brain Vision Data Exchange Header File Version 1.0\n\
+            [Common Infos]\nDataFile=psg.eeg\nDataFormat=BINARY\nDataOrientation=MULTIPLEXED\n\
+            NumberOfChannels=4\nSamplingInterval=5000\n\
+            [Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n\
+            [Channel Infos]\nCh1=Fp1,,1,".to_vec();
+        l1_bytes.push(0xB5); // Latin-1 'µ'
+        l1_bytes.extend_from_slice(b"V\nCh2=ECG,,1,mV\nCh3=SaO2,,1,%\nCh4=ZNorm,,1,n/a\n");
+        std::fs::write(&vhdr_l1, &l1_bytes).unwrap();
+        let rl1 = BrainVisionReader::open(&vhdr_l1).expect("Latin-1 .vhdr must open");
+        assert_eq!(rl1.channel_meta().unwrap()[0].unit, "µV");
+        assert_eq!(rl1.channel_meta().unwrap()[3].unit, "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

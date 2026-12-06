@@ -46,7 +46,63 @@ pub struct CropResult {
     pub export:    bool,
 }
 
-const TIME_W: f32 = 80.0;
+const TIME_W: f32 = 66.0;
+const DUR_W:  f32 = 54.0;
+const DEL_W:  f32 = 22.0;
+
+fn fmt_crop_time(s: f64, duration: f64) -> String {
+    let s = s.max(0.0);
+    if duration >= 3600.0 {
+        let total = s.floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let sec = total % 60;
+        format!("{h}:{m:02}:{sec:02}")
+    } else if duration >= 600.0 {
+        let total = s.floor() as u64;
+        let m = total / 60;
+        let sec = s - (m * 60) as f64;
+        format!("{m}:{sec:04.1}")
+    } else {
+        format!("{s:.2}s")
+    }
+}
+
+fn fmt_dur(s: f64) -> String {
+    let s = s.max(0.0);
+    if s >= 3600.0 {
+        let total = s.floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let sec = total % 60;
+        format!("{h}:{m:02}:{sec:02}")
+    } else if s >= 60.0 {
+        let m = (s / 60.0).floor() as u64;
+        let sec = s - (m * 60) as f64;
+        format!("{m}:{sec:04.1}")
+    } else {
+        format!("{s:.2}s")
+    }
+}
+
+fn merged_keep_duration(rows: &[CropRow<'_>]) -> f64 {
+    let mut ranges: Vec<(f64, f64)> = rows
+        .iter()
+        .filter(|r| r.end_s > r.start_s)
+        .map(|r| (r.start_s, r.end_s))
+        .collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => {
+                if e > last.1 { last.1 = e; }
+            }
+            _ => merged.push((s, e)),
+        }
+    }
+    merged.into_iter().map(|(s, e)| (e - s).max(0.0)).sum()
+}
 
 /// Render the crop section into `ui`.  `duration` bounds the number fields;
 /// `per_region` is the current export mode (one file per region vs. concatenate).
@@ -108,11 +164,25 @@ pub fn body(
                     if rows.is_empty() {
                         ui.muted_label("0 regions");
                     } else {
-                        let kept: f64 = rows
+                        let raw_sum: f64 = rows
                             .iter()
                             .fold(0.0_f64, |acc, r| acc + (r.end_s - r.start_s).max(0.0));
+                        let merged = merged_keep_duration(rows);
+                        let overlap = !per_region && merged + 1e-3 < raw_sum;
+                        let kept = if per_region { raw_sum } else { merged };
                         let noun = if rows.len() == 1 { "region" } else { "regions" };
-                        ui.muted_label(format!("{} {noun} · keep {:.2} s", rows.len(), kept));
+                        let label = if overlap {
+                            format!("{} {noun} · keep {} (merged)", rows.len(), fmt_dur(kept))
+                        } else {
+                            format!("{} {noun} · keep {}", rows.len(), fmt_dur(kept))
+                        };
+                        let resp = ui.muted_label(label);
+                        if overlap {
+                            resp.on_hover_text(format!(
+                                "Overlapping regions are merged on Concatenate export (raw sum: {}, merged: {})",
+                                fmt_dur(raw_sum), fmt_dur(merged)
+                            ));
+                        }
                     }
                 });
             });
@@ -123,7 +193,7 @@ pub fn body(
                     ui.muted_label("No crop — whole recording exported.  Add a region, or \
                                     toggle Crop in the toolbar and drag on the plot.");
                 } else {
-                    table(ui, rows, selected, &mut res);
+                    table(ui, rows, selected, duration, &mut res);
                 }
             });
         });
@@ -132,7 +202,13 @@ pub fn body(
 }
 
 /// Full-width region table; clicking a row selects + jumps to its start.
-fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &mut CropResult) {
+fn table(
+    ui:       &mut egui::Ui,
+    rows:     &[CropRow<'_>],
+    selected: Option<u64>,
+    duration: f64,
+    res:      &mut CropResult,
+) {
     let mono = egui::FontId::monospace(theme::text::SMALL);
     let body = egui::FontId::proportional(theme::text::BODY);
     let head = egui::FontId::proportional(theme::text::SMALL);
@@ -143,18 +219,31 @@ fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &m
     let cy = hrect.center().y;
     for (label, x) in [("Start", hrect.left() + 4.0),
                        ("End",   hrect.left() + TIME_W),
-                       ("Name",  hrect.left() + TIME_W * 2.0)] {
+                       ("Dur",   hrect.left() + TIME_W * 2.0),
+                       ("Name",  hrect.left() + TIME_W * 2.0 + DUR_W)] {
         ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, label,
             head.clone(), theme::text_muted());
     }
 
     for (idx, row) in rows.iter().enumerate() {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
+        let del_rect = egui::Rect::from_min_max(
+            egui::pos2((rect.right() - DEL_W).max(rect.left()), rect.top()),
+            rect.right_bottom(),
+        );
+        let row_rect = egui::Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2(del_rect.left(), rect.bottom()),
+        );
+        let del_resp = ui.interact(del_rect, ui.id().with(("crop_del", row.id)), egui::Sense::click());
+        let row_resp = ui.interact(row_rect, ui.id().with(("crop_row", row.id)), egui::Sense::click());
+
         let sel = selected == Some(row.id);
+        let hovered = row_resp.hovered() || del_resp.hovered();
         if sel {
             ui.painter().rect_filled(rect, 2.0, theme::accent_weak());
-        } else if resp.hovered() {
+        } else if hovered {
             ui.painter().rect_filled(rect, 2.0, theme::bg());
         } else if idx % 2 == 1 {
             ui.painter().rect_filled(rect, 0.0, theme::panel());
@@ -164,16 +253,38 @@ fn table(ui: &mut egui::Ui, rows: &[CropRow<'_>], selected: Option<u64>, res: &m
         let cy = rect.center().y;
         let left = rect.left();
         p.text(egui::pos2(left + 4.0, cy), egui::Align2::LEFT_CENTER,
-            format!("{:.2}s", row.start_s), mono.clone(), theme::text_primary());
+            fmt_crop_time(row.start_s, duration), mono.clone(), theme::text_primary());
         p.text(egui::pos2(left + TIME_W, cy), egui::Align2::LEFT_CENTER,
-            format!("{:.2}s", row.end_s), mono.clone(), theme::text_primary());
+            fmt_crop_time(row.end_s, duration), mono.clone(), theme::text_primary());
+        p.text(egui::pos2(left + TIME_W * 2.0, cy), egui::Align2::LEFT_CENTER,
+            fmt_dur(row.end_s - row.start_s), mono.clone(), theme::text_muted());
+        let name_left = left + TIME_W * 2.0 + DUR_W;
         let name_rect = egui::Rect::from_min_max(
-            egui::pos2(left + TIME_W * 2.0, rect.top()), rect.right_bottom());
+            egui::pos2(name_left, rect.top()),
+            egui::pos2(del_rect.left().max(name_left), rect.bottom()),
+        );
         p.with_clip_rect(name_rect).text(
             egui::pos2(name_rect.left(), cy), egui::Align2::LEFT_CENTER,
             row.name, body.clone(), theme::text_primary());
 
-        if resp.clicked() {
+        let del_col = if del_resp.hovered() {
+            theme::error()
+        } else if hovered || sel {
+            theme::text_muted()
+        } else {
+            theme::text_muted().gamma_multiply(0.55)
+        };
+        p.text(
+            del_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon::X,
+            egui::FontId::proportional(theme::text::SMALL),
+            del_col,
+        );
+
+        if del_resp.clicked() {
+            res.delete = Some(row.id);
+        } else if row_resp.clicked() {
             res.select  = Some(row.id);
             res.jump_to = Some(row.start_s);
         }

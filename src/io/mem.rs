@@ -95,6 +95,7 @@ pub struct BakedSource {
     names:              Vec<String>,
     samples:            Vec<Vec<f32>>,
     units:              Vec<String>,
+    to_display:         Vec<f32>,
     kinds:              Vec<crate::signal::ChannelKind>,
     bdfs:               Vec<Option<crate::io::BdfEncoding>>,
     meta:               Vec<crate::signal::ChannelMeta>,
@@ -128,10 +129,15 @@ impl BakedSource {
             kinds.push(ch.kind);
             bdfs.push(ch.bdf);
         }
+        let to_display: Vec<f32> = units
+            .iter()
+            .map(|u| crate::signal::uv_factor(u) as f32)
+            .collect();
         Self {
             names,
             samples,
             units,
+            to_display,
             kinds,
             bdfs,
             meta,
@@ -171,7 +177,14 @@ impl crate::io::SignalSource for BakedSource {
     fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
         let i0 = i0.min(self.n_samples);
         let i1 = i1.clamp(i0, self.n_samples);
-        self.samples.iter().map(|c| c[i0..i1].to_vec()).collect()
+        self.samples.iter().enumerate().map(|(ci, c)| {
+            let k = self.to_display.get(ci).copied().unwrap_or(1.0);
+            if k != 1.0 {
+                c[i0..i1].iter().map(|&v| v * k).collect()
+            } else {
+                c[i0..i1].to_vec()
+            }
+        }).collect()
     }
 
     fn decode_view_fast(
@@ -181,10 +194,31 @@ impl crate::io::SignalSource for BakedSource {
         target_points: usize,
         fixed_row_height: Option<f64>,
     ) -> PlotCache {
-        crate::io::decode_ram_fast(
-            &self.names, &self.samples, self.sfreq, self.duration_s,
-            self.n_samples, t_start, t_end, target_points, fixed_row_height,
-        )
+        if self.to_display.iter().all(|&k| (k - 1.0).abs() < 1e-6) {
+            return crate::io::decode_ram_fast(
+                &self.names, &self.samples, self.sfreq, self.duration_s,
+                self.n_samples, t_start, t_end, target_points, fixed_row_height,
+            );
+        }
+        // Only scale the requested `[i0..i1]` slice so multi-hour recordings do not
+        // clone the entire channel buffer into RAM just to render a short window.
+        let (i0, i1) = crate::io::sample_range(self.sfreq, self.n_samples, t_start, t_end);
+        let win_len = i1.saturating_sub(i0);
+        if win_len == 0 {
+            let rh = fixed_row_height.unwrap_or(100.0);
+            return crate::data::empty_cache(&self.names, self.sfreq, self.duration_s, rh);
+        }
+        let inv_sf = if self.sfreq > 0.0 { 1.0 / self.sfreq as f64 } else { 0.0 };
+        let t_base = i0 as f64 * inv_sf;
+        let scaled = self.read_raw(i0, i1);
+        let mut cache = crate::io::decode_ram_fast(
+            &self.names, &scaled, self.sfreq, self.duration_s,
+            win_len, 0.0, win_len as f64 * inv_sf, target_points, fixed_row_height,
+        );
+        for t in &mut cache.timestamps {
+            *t += t_base;
+        }
+        cache
     }
 }
 
