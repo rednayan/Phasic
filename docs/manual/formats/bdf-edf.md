@@ -75,7 +75,7 @@ channel decodes flat, rather than at the roughly 1e30 scaling the header literal
 The affected channels are named in **File information**:
 
 ```
-⚠ 1 channel declares a degenerate digital range in the header and decodes flat: Fp1
+⚠ 1 channel declare a degenerate digital range in the header and decode flat: Fp1
 ```
 
 This matters because a flattened channel is otherwise indistinguishable from one that
@@ -127,13 +127,21 @@ because the format requires its timekeeping entries.
 The writer emits **BDF+C only** — always continuous, always 24-bit, regardless of what the
 source was. Reading an EDF and saving it produces a BDF.
 
-Two details are worth knowing:
+Details worth knowing:
 
-**Patient and recording identification are written as a literal `X`.** No subject metadata is
-carried into the saved file.
+- **Patient and recording identification** are written as a literal `X` (header labels and
+  units are sanitized to 7-bit printable ASCII; 0-sample exports are refused with
+  `nothing to write (0 samples)`).
+- **Header numbers** fit the format's fixed 8-byte fields with scientific-notation fallback
+  (never ending in a bare `.`), and the parsed-back header bounds feed the digital encoder so
+  header and samples agree to the last digit.
+- **Record geometry & 24-bit scaling:** Exact ~1 s `bdf_record_geometry` is used when
+  `samples_per_record == 0` or on fractional resampled `rec_dur × fs_out`; processed/derived
+  channels or values exceeding original bounds auto-expand with 5% headroom and upgrade to
+  full 24-bit digital range.
+- **TAL annotations:** Timestamps use unlimited-width signed decimals (no 8-character cap)
+  with control-byte sanitization.
 
-**Header numbers are truncated to eight characters** to fit the format's fixed-width fields,
-so a record duration with a long fractional part loses precision.
-
-A recording written to BDF and read back returns the same physical values in microvolts;
-this round-trip is covered by the test suite.
+A recording written to BDF and read back returns the same physical values in its native
+physical units (`µV`, `mV`, `V`, `%`, `uV/m2`, etc.); this round-trip is covered by the test
+suite.

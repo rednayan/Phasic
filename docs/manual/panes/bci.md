@@ -1,26 +1,27 @@
 ---
 title: BCI pane
-description: Real-time causal phase tracking (ecHT) and Riemannian geometry BCI decoding (MDM, TSM + Shrinkage LDA, EA, RPA).
+description: Real-time causal phase tracking (ecHT) and Riemannian geometry BCI decoding (MDM, TSM + Shrinkage LDA, xDAWN + RG, EA, RPA, Cross-Recording Transfer).
 ---
 
 # BCI pane
 
 ```
-Tab:        BCI · file name
+Tab:        BCI (or BCI · <stem> when multiple recordings are open)
 Opened by:  + View ▸ BCI, or automatically on Replay, or BCI in the live bar
 Requires:   a scalp-EEG channel; no feature flag (pure Rust, zero ONNX)
-Applies to: scalp EEG channels (up to 20 evenly-spaced channels for Riemannian covariances)
+Applies to: eligible scalp EEG channels (ChannelKind::Eeg, excluding un-interpolated bad channels) via ROI presets
 ```
 
 The BCI pane hosts Phasic's deterministic, zero-ONNX brain-computer interface algorithms in
-two tabs:
+two tabs, alongside a collapsible **`? Guide`** concept card and a **`Follow`** toggle in the
+mode bar:
 
 1. **Phase Tracker (ecHT)** — real-time causal instantaneous phase and amplitude envelope
    estimation with a polar phase dial and target-phase trigger detector.
-2. **Riemannian Decoder** — SPD-manifold classification (**MDM** and **Tangent Space Mapping
-   + Shrinkage LDA**) with unsupervised cross-session alignment (**Euclidean Alignment** and
-   **Riemannian Procrustes Analysis**), running both as offline stratified cross-validation
-   and as an online live/replay decoder.
+2. **Riemannian Decoder** — SPD-manifold classification (**MDM**, **TSM + Shrinkage LDA**,
+   and **xDAWN + RG**) with unsupervised alignment (**Euclidean Alignment** and **Riemannian
+   Procrustes Analysis**), supporting offline Stratified/Block K-fold CV, **Cross-Recording
+   Transfer**, and online live/replay decoding.
 
 ---
 
@@ -58,15 +59,20 @@ error at band centre).
 
 | Control | Purpose |
 |---|---|
-| **Ch** | Channel to track (defaults to `Oz` / `O1` / `Pz` / `Cz` when present) |
-| **Band presets & edges** | `θ 4–8`, `α 8–12.5`, `β 13–30`, `γ 30–45 Hz`, or custom `[low, high]` Hz |
-| **Target** | Desired trigger phase (`Peak 0°`, `90°`, `Trough 180°`, `-90°`, or custom angle) |
-| **Gate (µV)** | Minimum instantaneous amplitude `A` required to arm a trigger (suppresses noise triggers during flat/low-power stretches) |
-| **Refract (ms)** | Minimum refractory interval between consecutive triggers |
-| **Triggers** | Show or hide target-phase trigger markers on the band-signal chart |
+| **Ch** | Channel to track (auto-picks `Oz` / `O1` / `O2` / `POz` / `Pz` / `Cz` via normalized 10–20 lookup, stripping trailing dots like `Oz..`) |
+| **Band presets & edges** | `θ 4–8`, `α 8–12.5` *(default)*, `β 13–30`, `γ 30–45 Hz`, or custom `[low, high]` Hz |
+| **Target** | Desired trigger phase (`Peak 0°` *(default)*, `90°`, `Trough 180°`, `-90°`, or custom angle) |
+| **Gate** | Minimum instantaneous amplitude `A` (default `2.0` in the channel's true display unit: `µV`, `µV/m²` under CSD, or `a.u.`) required to arm a trigger |
+| **Refract** | Minimum refractory interval between consecutive triggers (default `80 ms`) |
+| **Triggers** | Show or hide target-phase trigger markers on the band-signal chart (on by default) |
+| **Follow** | Mode-bar toggle & floating chart overlay button pinning the graph to the live edge (or offline plot cursor); dragging/scrolling pauses it, zooming keeps it active, and clicking `Follow` or double-clicking snaps back |
 
-On a live LSL stream or [Live Replay](../live/#live-replay), the polar phase dial tracks the
-live stream head continuously; on a static file, it follows the plot cursor.
+The ecHT trace uses band-aware hop sizing (`safe_hop_for_band`) to prevent beta/gamma phase
+aliasing, and warns inline if an active IIR filter attenuates or clips the selected ecHT band.
+On a live LSL stream or [Live Replay](../live/#live-replay), the polar phase dial (`Peak 0°` /
+`Trough 180°` cues + readout card showing `Phase`, `Envelope`, `Triggers (Hz)`, `Cursor`, and
+`FFT N`) tracks the live stream edge continuously; on a static file, it scrubs across the 4 s
+window with `±0.45 s` hysteresis so hovering inside the window requires zero FFT recomputation.
 
 ---
 
@@ -118,36 +124,65 @@ manifold of Symmetric Positive-Definite (`SPD(C)`) matrices.
 
 **On a static recording (offline):**
 
-- Select two or more event classes (at least 2 trials each), choose the epoch window,
-  decoder, alignment, and fold count.
-- Phasic runs leakage-free **stratified K-fold cross-validation** in the background (fitting
-  alignment strictly inside each training fold) and reports **Accuracy**, **Balanced
-  Accuracy**, **Chance**, a color-coded **Confusion Matrix**, and a whole-recording sliding
-  **Class Probability Timeline**.
+- When fewer than two non-`BAD_*` event classes have `≥ 2` trials, an empty-state card offers
+  direct **`Open Annotations`** and **`Start Live Replay`** actions.
+- On first open, Phasic auto-seeds **Motor Imagery** vs. **P300** defaults from annotation
+  names, inter-stimulus intervals, and class ratios, and provides one-click **`Preset`** chips:
+  **`MI`** (`TSM + LDA`, `0.50–3.50 s`, `Motor ROI`) and **`P300`** (`xDAWN + RG`,
+  `0.00–0.80 s`, `P300 ROI`).
+- Choose **`ROI`** (`10-20 Auto` ≤20 ch, `Motor ROI` ≤24 ch, `P300 ROI` ≤24 ch, `Visual ROI`
+  ≤20 ch, or `All EEG (≤32)` — strictly `ChannelKind::Eeg`, excluding un-interpolated bad
+  channels), **`CV`** scheme (**`Strat`** stratified or **`Block`** contiguous chronological
+  per-class blocks to prevent overlapping-epoch leakage) with `2–10f` folds, and **`Reject
+  BAD_*`** (on by default).
+- Choose **`Eval`**: **`Single CV`** for leakage-free K-fold cross-validation, or
+  **Cross-Recording Transfer (`→ <target file>`)** when a second recording is open (fits on
+  this recording and evaluates on the target with separate unsupervised source/target `EA` or
+  `RPA` alignment over matched channels and shared classes).
+- Reports **`Balanced`** accuracy, **`Acc`** (`± fold SD`), **Cohen's `κ`**, exact binary
+  **`AUC`** (Wilcoxon–Mann–Whitney on out-of-fold probabilities), **Wolpaw `ITR`** (bits/trial;
+  bits/min on hover), exact one-sided binomial **`p`** badge, **`Trials`** (`−N BAD` when
+  rejected), **`EEG N ch`** (picked names on hover), **per-fold accuracy bars**, a
+  high-contrast **Confusion Matrix**, and (for `xDAWN + RG`) a collapsible **`xDAWN Spatial
+  Patterns & Prototypes`** panel with smooth `Tps2D` Haufe scalp topomaps and evoked prototype
+  waveforms `E_k`.
+- Simultaneous preflight hints surface missing filters (`Apply MI 8–30 Hz` / `Apply P300
+  0.5–15 Hz`), overlapping epochs (`Switch to Block CV`), skewed classes (`Try xDAWN + RG`),
+  low trial counts (`< 5`), and single-recording AIRM invariance.
+- The **Class Probability Timeline** overlays unbiased **out-of-fold (OOF) trial dots** (`×` =
+  error; target trials in Transfer mode) on top of the in-sample `(fit)` sliding curve.
 
 **On a live LSL stream or Live Replay:**
 
-The decoder runs an explicit **Calibrate → Decode Live** loop:
+The decoder runs an explicit **Calibrate → Decode Live** loop with a **`Follow`** toggle (in
+both the mode bar and the floating graph overlay) and **`ROI`** selector:
 
 1. **Calibration (`CALIBRATING`):**
-   - Incoming event windows `[onset + pre_s .. onset + post_s]` are shaded directly onto the
-     main EEG trace (`CAPTURING · <class>` while filling, `CAL · <class>` once captured) and
-     onto the rolling 20-second timeline below.
+   - Incoming event windows `[onset + pre_s .. onset + post_s]` (skipping `BAD_*` spans) are
+     shaded directly onto the main EEG trace in staggered 2-lane badges (`CAPTURING · <class>
+     <pct>%` while filling, `CAL · <class>` once captured) and onto the rolling 20-second
+     timeline below.
    - A compact **segmented calibration-slot meter** tracks captured trials in each class's
      color (hover any slot for its exact timestamp).
-   - Use **Pause calib / Start calib**, **Auto-fit at N tr**, **Fit model**, or **Clear** to
-     control collection. On marker-free recordings or raw LSL headsets, use the **Manual cue**
-     buttons (`+ Rest`, `+ Task`, editable names) to drop live markers at the stream head.
+   - Use **`Pause calib / Start calib`**, **`Auto-fit at 12 tr`** (`4–100`), **`Fit model`**,
+     or the trash icon to control collection, and choose **`Exp | EMA`** (`α = 0.10`) when
+     `Align = EA`. Applying a filter preset resets partial calibration cleanly; fit failures
+     surface in an explicit banner.
+   - On marker-free recordings or raw LSL headsets, use the **Manual cue** buttons (`+ Rest`,
+     `+ Task`, editable names) to commit undoable live annotations at the stream head.
 2. **Live decoding (`● DECODING LIVE`):**
-   - Displays the learned **class separation** `δ_R` (mean pairwise AIRM geodesic distance
-     between class Karcher means), compact numeric class probability tiles, and the rolling
-     probability curve.
-   - Paints a live green **`DECODE`** bracket `[head − win_len .. head]` on the main EEG
-     trace showing the exact slice currently feeding the classifier.
-   - Whenever a new post-calibration marker completes, updates the running **Online** hit
-     rate and `✓ / ✗` verdict.
-   - Clicking **Recalibrate** anchors `calib_start_s` at the current stream time so past
-     history is ignored and only brand-new windows are collected.
+   - Switch between **`Continuous`** (100 ms sliding window) and **`Event-locked`** (decode
+     only on incoming cues — ideal for P300).
+   - Displays the learned **class separation** `δ_R`, compact numeric class probability tiles,
+     and the rolling probability curve.
+   - Paints a live **`DECODE · <class> <pct>%`** bracket `[head − win_len .. head]` on the
+     main EEG trace.
+   - Whenever a new post-calibration marker completes, updates the running **`Online`** hit
+     rate + balanced accuracy, binomial `p` badge (`≥ 4` trials), and **`Recent trials`**
+     verdict chip log (hover for timestamp, true/predicted labels, and confidence).
+   - If filters, montage, or ROI change after calibration, a staleness banner offers
+     **`Recalibrate now`**; clicking **Recalibrate** anchors `calib_start_s` at the current
+     stream time so only brand-new windows are collected.
 
 ### Paradigm note
 

@@ -12,34 +12,35 @@ document, and much of it is hidden entirely until a recording has finished loadi
 
 | Control | Action |
 |---|---|
-| **Inspector toggle** | Show or hide the left panel |
-| **Open File…** | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
+| **Inspector toggle** (`Ctrl/⌘+B`) | Show or hide the left panel |
+| **Open File…** (`Ctrl/⌘+O`) | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
 | **BIDS** | Open a BIDS dataset folder |
+| **Recipe** | Standalone button shown when a BIDS dataset is open with **no files loaded** |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
 | **LSL** | Browse for and connect a live LSL stream |
-| **Replay** | Stream the focused offline file through the live engine and open BCI Studio |
+| **Replay** | Stream the focused offline file through the live engine and open BCI Studio (disabled on live streams) |
 | **File information** | Show the file's details in the tools panel |
 | **Channel types** | Label a stream's channels — accelerometer, gyroscope, EEG and so on |
 
-The last three appear only when a recording is loaded (**Live Replay** is shown for offline files).
+**Replay**, **File information**, and **Channel types** appear once a recording is loaded.
 
 ## Right group
 
 | Control | Action | Available when |
 |---|---|---|
-| **Annotations** | Show the annotation list | Annotations have finished parsing |
-| **Annotate mode** | Click or drag on the plot to create markers | Annotations ready |
-| **Crop mode** | Drag on the plot to select a region to keep | A file is open |
+| **Annotations** (`[ / ]`, `M`) | Show the expert Annotations drawer | Annotations have finished parsing |
+| **Annotate mode** (`A`) | Click or drag on the plot to create, move, or resize markers | Annotations ready |
+| **Crop mode** (`C`) | Drag on the plot to select a region to keep | A file is open |
 | **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
 | **+ View** | Open an analysis pane | A file is open |
-| **Undo** / **Redo** | Step through the edit history | There is something to undo or redo |
-| **Export** | Open the Export recording confirmation dialog and save with edits applied | A file is open |
+| **Undo** / **Redo** (`Ctrl/⌘+Z`, `Ctrl/⌘+Shift+Z`) | Step through the edit history | There is something to undo or redo |
+| **Export** (`Ctrl/⌘+S`) | Open the Export recording confirmation dialog and save with edits applied | A file is open |
 | **Export session** | Write every stream of a session as one aligned XDF | A multi-stream session is focused **and stopped** |
+| **`?` (Shortcuts)** (`?` / `F1`) | Open the two-column **Keyboard shortcuts** modal | always |
 | **Theme** | Cycle Auto → Light → Dark | always |
 
-While annotations are still parsing, the annotation controls are replaced by a disabled
-button with a spinner. While an export runs, the Export button is likewise replaced by a
-spinner.
+While annotations are still parsing or an export is running, a spinner is shown alongside the
+disabled **Annotations** / **Export** button.
 
 The Export label is tinted in the accent colour when the document has unsaved edits.
 

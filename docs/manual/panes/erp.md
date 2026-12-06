@@ -6,28 +6,34 @@ description: Averaged response time-locked to an event, with editable epoch/base
 # ERP pane
 
 ```
-Tab:        ERP · file name
+Tab:        ERP (or ERP · <stem> when multiple recordings are open)
 Opened by:  + View ▸ ERP
 Requires:   the recording must contain annotations; no feature flag
-Applies to: all displayed channels
+Applies to: scalp EEG by default on mixed-modality files (toggle EEG off for all displayed channels)
 ```
 
 Averages the signal around every occurrence of a chosen event, so that activity
 time-locked to the event survives and unrelated activity averages away.
 
-The result is drawn as a butterfly plot — every channel's average overlaid.
+The result is drawn as a butterfly plot on a **`Latency (ms)`** axis (with an explicit `0 µV`
+horizontal reference line and dashed `t = 0` onset marker), optionally paired with a live
+**Latency Scalp Topomap**.
 
 ## Controls
 
 | Control | Options |
 |---|---|
 | **Event** | Each distinct annotation label, with its count, most frequent first |
+| **vs** & **`Overlay \| A − B`** | Optional comparison event (when `≥ 2` labels exist): **`A − B`** *(default)* plots the difference wave with combined `±SEM = √(SEM_A² + SEM_B²)`; **`Overlay`** draws condition A solid and B dashed |
 | **Channels** | `All`, or pick one or more channels (also toggleable from the scrollable right-hand legend) |
-| **Window** | Editable pre-stimulus (`pre`, default `−0.2 s`) and post-stimulus (`post`, default `+0.8 s`) bounds |
-| **Baseline** | Toggle baseline subtraction on/off and adjust the baseline interval (default `−0.2 s` to `0.0 s`) |
-| **Autoreject** | Automatically repair bad single-trial channels and reject corrupted epochs |
-| **±SEM** | Overlay shaded `±1` standard-error confidence bands around selected channels |
+| **EEG** | Shown on mixed-modality files (on by default); scopes butterfly, GFP, and topomap to scalp EEG |
+| **Window** | Editable pre-stimulus (`pre`: `−2.00..=0.00 s`, default `−0.2 s`) and post-stimulus (`post`: `0.05..=5.00 s`, default `+0.8 s`) bounds |
+| **Baseline** | Toggle baseline subtraction on/off and adjust the baseline interval (default `−0.2 s` to `0.0 s`); applied **before** Autoreject |
+| **Autoreject** | Automatically repair bad single-trial scalp-EEG channels and reject corrupted epochs |
+| **±SEM** | Overlay shaded `±1` standard-error confidence bands (on by default; drawn when 1–6 channels are selected) |
 | **GFP** | Overlay Global Field Power — the spatial spread across channels |
+| **Topomap** | Toggle the live right-hand **Latency Scalp Topomap** (on by default; hidden under bipolar montages; smooth `Tps2D` disc + 5 contours + colorbar; tracks post-stimulus GFP peak, live hover, or **`Shift + click`** to pin with **`Unpin`**) |
+| **−Up** | Plot negative voltages upward while keeping **GFP** oriented upward (off by default) |
 | **Legend** | Show or hide the scrollable right-hand channel key (with an `All` chip) |
 
 The most frequent event label is selected automatically when the pane opens.
@@ -40,11 +46,13 @@ you can compare specific electrodes without cluttering a 64-channel butterfly pl
 An **Epochs** pill in the control bar reports how many trials entered the average, with suffixes
 when epochs are excluded or repaired (full breakdown on hover):
 
+- `vs M` — included trial count of the comparison event when `vs` is active.
 - `M OOB` — occurrences that fell too close to the start or end of the recording to yield
   a full epoch.
 - `R rep · K rej` (when **Autoreject** is enabled) — how many epochs had one or more
-  corrupted channels locally interpolated, and how many were dropped because too many channels
-  were corrupted simultaneously.
+  corrupted channels locally interpolated, and how many were dropped; hover the pill for
+  `ρ*`, `κ*`, `median τ`, and total `ch·ep repaired` (shows an amber **`AR needs ≥4 epochs`**
+  badge if fewer than 4 epochs are available).
 
 **Check this number.** An average over very few epochs is noise, and the count is the only
 indication.
@@ -62,8 +70,10 @@ A single noisy trial — an eye blink or electrode pop on one channel — can di
 ERP average, yet throwing away every trial with a single bad channel wastes most of a short
 recording.
 
-When **Autoreject** is enabled, Phasic runs the cross-validated data-driven algorithm of
-Jas et al. (2017) directly on the extracted epochs:
+When **Autoreject** is enabled, Phasic applies baseline correction first and then runs the
+cross-validated data-driven algorithm of Jas et al. (2017) strictly on **scalp EEG** channels
+(with per-channel static DC centering so `Baseline = Off` stays invariant, an empirical
+quantile Stage 1 threshold grid, and `κ` candidates including `0.0`; skipped if `< 4` epochs):
 
 1. **Per-channel thresholds (`τ_c`):** For each channel independently, `K`-fold
    cross-validation searches candidate peak-to-peak amplitude thresholds and picks the `τ_c`
@@ -94,7 +104,7 @@ result is keyed on the event's onsets as well as its label.
 | Message | Meaning |
 |---|---|
 | *No events in this file to average* | No annotations. The control bar is not shown either |
-| *Computing ERP…* | In progress, or the event changed |
+| *Computing ERP…* / *Running Autoreject + ERP…* | In progress, or the event / settings changed |
 | *No "<label>" epochs fit the recording* | Every occurrence was too close to an edge |
 
 ## Not gated on EEG

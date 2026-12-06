@@ -63,9 +63,10 @@ file as it arrives.
 session — a crash, a power loss — leaves a readable recording of everything up to that point.
 Streams may start and stop independently while the file continues.
 
-When you click **Stop rec**, Phasic prompts for a save location off-thread, saves the XDF
-file, and reopens it as an ordinary recording so you move directly from monitoring to
-analysis.
+When you click **Stop rec**, Phasic spools any manual annotations added during the live
+session into a late-declared **`PhasicMarkers`** stream, prompts for a save location
+off-thread, saves the XDF file, and reopens it as an ordinary recording so you move directly
+from monitoring to analysis.
 
 See [XDF](../formats/xdf.md#recording-xdf) for what the written file contains — in particular
 that Phasic deliberately writes no clock-offset chunks, because its inputs are already
@@ -73,13 +74,14 @@ corrected as they arrive.
 
 ## Connect live stream browser
 
-Clicking **LSL** scans the network off-thread and groups discovered sources deterministically
-into **Signal streams** (sorted alphabetically; a sole available signal stream is selected
-automatically so **Connect 1 stream** works in one click) and **Marker streams** (attached
-automatically to the session). Clicking anywhere on a stream card toggles its selection, and
-streams already active in a live session show a **Connected** badge to prevent duplicates.
-When no LSL streams are found and an offline recording is open, the empty state offers a
-direct **Replay** shortcut.
+Clicking **LSL** scans the network off-thread (`Escape` dismisses the modal) and groups
+discovered sources deterministically into **Signal streams** (sorted alphabetically, showing
+adaptive rate and `source_id`; a sole available signal stream is selected automatically so
+**Connect 1 stream** works in one click) and **Marker streams** (attached automatically to
+the session). Connecting automatically enables the causal viewing filter whenever any channel
+is EEG. Clicking anywhere on a stream card toggles its selection, and streams already active
+in a live session show a **Connected** badge to prevent duplicates. When no LSL streams are
+found and an offline recording is open, the empty state offers a direct **Replay** shortcut.
 
 ## Encrypted streams (`enc/1`)
 
@@ -99,13 +101,17 @@ montage, filters, envelopes, spectral views.
 
 Two differences from a file:
 
-**Filters run causally.** A single forward pass, introducing the filter's phase delay,
-because the backward pass of zero-phase filtering needs samples that have not arrived. See
-[Filters](../processing/filters.md#zero-phase-on-a-file-causal-on-a-live-stream).
+**Filters run causally (gap-safe).** A single forward pass, introducing the filter's phase
+delay, because the backward pass of zero-phase filtering needs samples that have not arrived.
+Across dropped-packet gaps, the live sweep holds each channel's last valid sample into the
+filter state (while keeping gap bins marked invalid) so DC offsets never ring across gaps.
+See [Filters](../processing/filters.md#zero-phase-on-a-file-causal-on-a-live-stream).
 
-**ASR must be calibrated first.** It learns a covariance model from a clean stretch before it
-can clean anything. Calibrate on an artifact-free period, then enable it. You can hot-swap
-between Euclidean ASR and Riemannian **`rASR`** directly from the live control bar.
+**ASR must be calibrated first.** It defaults to **`20.0 σ`**, learns a covariance model from
+a clean stretch (`(rec ≥15s)` guidance), caches up to `120 s` of trailing reference data so
+cutoff and Euclidean/`rASR` hot-swaps survive after the 5-minute ring rolls over, and
+invalidates on bad-channel edits. Live spectrum and Band topomaps sync with the active
+decode source, viewing filter, and channel-preserving montage.
 
 **Live BCI mode.** Any live LSL stream or Live Replay carrying scalp EEG can open the
 [BCI pane](../panes/bci.md) directly from the **`BCI`** button in the live bar for real-time
@@ -117,10 +123,12 @@ The live control bar reports connection health, electrode quality, and view cont
 
 | Readout / Control | Meaning |
 |---|---|
-| **● LIVE** | Solid red indicator and elapsed duration (total sample count on hover) |
-| **Stream** | Measured delivery rate, transport (`SHM`/`UDP`/`TCP`), and link health (**warned** if rate drifts > 10% or samples drop) |
-| **Electrodes** | Passive signal quality across all channels (`meta/1` hardware impedance on hover) |
-| **`↔ {W} s` / `☰ {N} ch`** | Time window width (`1–60 s`) and visible channels per page (`8 / 16 / 32 / All` up to 64) |
+| **● LIVE** | Solid red indicator and elapsed duration (`H:MM:SS` for `≥ 1 hr`; total sample count on hover) |
+| **Stream** | Measured delivered (`n − lost`) rate, transport (`SHM`/`UDP`/`TCP`), `ENC`, `{N} lost` / `{N} recovered`, and link health (**warned** if rate drifts > 10% or samples drop) |
+| **Electrodes** | Passive signal quality scoped to **scalp EEG** (Hann-windowed Goertzel excluding packet gaps, preventing false ECG mains-hum flags; `meta/1` hardware impedance on hover) |
+| **Meta (N)** | Shown when in-band `meta/1` metadata is present |
+| **`↔ {W} s` / `☰ {N} ch`** | Time window width (`1–60 s`, default `6 s`) and visible channels per page (`8 / 16 / 32 / All` up to 64) |
+| **Filter / Trail / Fit / Auto / ASR / BCI** | Causal viewing filter, phosphor persistence, scaling, online ASR/rASR, and split BCI Studio |
 | **Reset view** | Shown only when drifted from the default live follow/window/scale |
 | **Record / Stop rec** | Start or finalize XDF capture; **Disconnect** ends the stream |
 
@@ -151,11 +159,12 @@ stream that file back through Phasic's real-time engine.
   streaming `LiveRing` / `LiveSource` pipeline as an LSL stream. Your original offline file,
   its undo stack, and its edits remain completely untouched.
 - **Raw samples + causal edit carryover:** The replay worker streams the original file's raw
-  samples in ~20 ms chunks. Compatible causal edits currently active on the offline document —
-  **filters**, **montage / CSD**, **bad-channel interpolation**, **channel types**, **channel
-  selection**, and **ASR / rASR** — are carried over automatically, with filters running
-  causally (single forward pass). Offline-only acausal stages (**ZapLine-plus**, **ICA**, and
-  **crops**) are intentionally omitted so replay reflects an authentic real-time pipeline.
+  samples in ~20 ms chunks (closing the LSL browser modal if open). Compatible causal edits
+  currently active on the offline document — **filters + `filter_scope`**, **montage / CSD**,
+  **bad-channel interpolation**, **channel types**, **channel selection**, and **ASR /
+  rASR** — are carried over automatically, with filters running causally (single forward
+  pass). Offline-only acausal stages (**ZapLine-plus**, **ICA**, and **crops**) are
+  intentionally omitted so replay reflects an authentic real-time pipeline.
 - **Timed event markers:** Annotations from the offline file are emitted on the live clock as
   playback reaches each marker's onset (and re-emitted on subsequent loops), automatically
   feeding live BCI calibration windows.
@@ -170,7 +179,7 @@ stream that file back through Phasic's real-time engine.
 | **Play / Pause** | Pause or resume sample streaming without losing state |
 | **Speed** | Stream at `0.25×`, `0.5×`, `1×`, `2×`, or `4×` real-time |
 | **Loop** | Wrap back to the start of the recording at EOF (re-emitting markers) |
-| **Seek** | Scrub directly to any timestamp (`cur / total s`) |
+| **Seek** | Scrub directly to any timestamp (`cur / total`, formatted `M:SS` or `H:MM:SS` for long files) |
 | **`rASR`** | Hot-swap Euclidean ASR and Riemannian `rASR` live |
 | **`BCI`** | Open or focus the split BCI Studio pane |
 | **Stop replay** | End the replay worker and freeze the live buffer |

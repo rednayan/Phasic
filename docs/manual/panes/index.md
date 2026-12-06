@@ -5,8 +5,9 @@ description: The nine pane types, how they are opened and arranged, and what eac
 
 # Panes
 
-The central area is a tiling workspace. Each tile is a **pane**, and every pane targets
-exactly one open recording.
+The central area is a tiling workspace. Each tile is a **pane**, and every pane except
+**Recipe** targets one open recording (**Recipe** also works standalone with zero files open
+and can retarget via its `Target` picker).
 
 Several panes can target the same recording — two plot views of one file scroll
 independently — and panes for different recordings can sit side by side.
@@ -20,12 +21,12 @@ independently — and panes for different recordings can sit side by side.
 | [ERP](erp.md) | Averaged response time-locked to an event | no |
 | [ICA](ica.md) | Independent components and artifact rejection | **yes** |
 | [BCI](bci.md) | Causal phase tracking (ecHT) & Riemannian BCI decoding | **yes** |
-| [Recipe](recipe.md) | The processing pipeline as a node graph | no |
+| [Recipe](recipe.md) | Ordered multi-step processing pipeline workbench (Recipe v4) | no |
 | [Inference](inference.md) | Model predictions — only in a build with the `onnx` feature | no |
 
-Pane tabs are prefixed by type — `◐` topomap, `∿` spectrum, `▦` spectrogram, `⎍` ERP,
-`⧉` ICA, `◎` BCI, `⚗` recipe, `◈` inference — so a recording's analysis tabs stay distinguishable
-from its plot tab. A plot tab shows the bare filename, with a leading `●` when the document
+Analysis pane tabs show a Phosphor icon plus the pane name (`Topomap`, `Spectrum`,
+`Spectrogram`, `ERP`, `ICA`, `BCI`, `Recipe`, `Model`), appending `· <stem>` when more than
+one recording is open. A plot tab shows the filename, with a leading `* ` when the document
 has unsaved edits.
 
 ## Opening and placement
@@ -47,7 +48,8 @@ Every pane can be closed individually. Closing a recording's last pane only hide
 document stays open and remains in the side panel.
 
 **Panes act on the focused document.** The **+ View** menu applies to whichever document has
-focus, and the whole menu is unavailable when nothing is open.
+focus and is disabled when nothing is open (when a **BIDS dataset** is open with no files
+loaded, a standalone **Recipe** button appears directly on the toolbar).
 
 ## Some panes need a plot pane open
 
@@ -66,9 +68,10 @@ No decoded data yet — open this file in a plot pane
 Whole-recording and live scopes read the document's own caches and are unaffected. No other
 pane has this dependency.
 
-**These panes also follow the plot's pan and zoom silently.** Moving or hovering the plot
-changes the topomap's sample time and the current-view spectrum's window — with nothing in
-the analysis pane indicating that it is being driven from elsewhere.
+**These panes follow the plot's pan and zoom automatically.** Moving or hovering the plot
+updates the topomap's sample time (shown inline as `t = X.XX s · hover plot to scrub`), the
+BCI Phase Tracker's cursor window (`Cursor X.XX s · hover plot to scrub`, with a `Follow`
+toggle), and the current-view spectrum's window.
 
 There is a second form of the same dependency. When the plot is zoomed far out, its cache
 holds a min/max envelope rather than true samples, which cannot support these analyses:
@@ -89,22 +92,24 @@ single line of muted text explaining why, without a spinner.
 These are real differences between panes rather than documentation gaps, recorded here so
 they are not mistaken for faults in your recording.
 
-**Which panes require scalp EEG is not consistent.** Topomap, Spectrum and ICA are gated on
-the recording containing a scalp EEG channel; Spectrogram, ERP, Plot, Recipe and Inference
-are not. The Spectrum and Spectrogram panes run the same estimator, so on an ECG-only
-recording you can open a spectrogram but not a spectrum.
+**Which panes require scalp EEG is not consistent.** Topomap, Spectrum, ICA, and BCI are
+gated on the recording containing a scalp EEG channel; Spectrogram, ERP, Plot, Recipe and
+Inference are not. The Spectrum and Spectrogram panes run the same estimator, so on an
+ECG-only recording you can open a spectrogram but not a spectrum.
 
 **The gate is not quite the condition the panes need.** Topomap and ICA are gated on a
 channel being typed as EEG, but what they actually require is *scalp positions*. An EEG
 recording with non-standard channel names passes the gate and then reports that it has no
 positioned channels.
 
-**Navigation controls differ between panes.** Spectrum, Spectrogram and ERP carry the same
-floating cluster of fit, zoom and pan buttons. The ICA pane has **none**, although its charts
-respond to the same mouse gestures. The 2D topomap has no overlay; the 3D view has its own.
+**Navigation controls differ between panes.** Spectrum, Spectrogram, ERP, and BCI carry a
+floating cluster of fit, zoom, and pan buttons (BCI Phase Tracker and Live Decoder also
+include a **`Follow`** button). The ICA pane has **none**, although its charts respond to the
+same mouse gestures. The 2D topomap has no overlay; the 3D view has its own.
 
 **The frequency-range control means different things.** In the Spectrum pane it sets the
 initial fit and you can zoom beyond it. In the Spectrogram pane it clips the data.
 
-**Legends behave differently.** The spectrum legend is clickable to hide a series; the ERP
-legend is deliberately inert, so it cannot compete with clicking a trace to select a channel.
+**Spectrum and ERP share the same interactive legend.** Clicking any channel row in the
+scrollable right-hand legend (or a curve on the plot) isolates/toggles that channel into the
+comparison set; clicking **`All`** or empty plot space restores all channels.

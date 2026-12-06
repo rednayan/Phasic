@@ -95,7 +95,7 @@ nav:
       - Montages: processing/montages.md
       - Bad Channels: processing/bad-channels.md
       - ASR Cleaning: processing/asr.md
-      - FastICA: processing/ica.md
+      - ICA (FastICA & Infomax): processing/ica.md
       - Resampling: processing/resampling.md
       - Models & Inference: models/index.md
       - Model Zoo: models/zoo.md

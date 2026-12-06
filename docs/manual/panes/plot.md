@@ -23,14 +23,15 @@ list; clicking a file normally focuses the existing pane instead.
 
 Beyond the traces themselves:
 
-- **Annotations** as markers and spans
+- **Annotations** as markers and spans (with `BAD` / `BAD_*` spans shaded in semantic red across the trace area)
 - **Crop regions**
-- **The ASR calibration band**
+- **The ASR calibration band** (labelled **`ASR REF`** for manual reference windows)
+- **Live BCI overlay bands** (`CAPTURING · <class>`, `CAL · <class>`, `DECODE · <class> <pct>%`) while the live Riemannian Decoder is active
 - **Model predictions** as bars, with a probability lane for detector models
 - **A ghost trace** showing the signal before processing
-- **A scale bar** captioned in the group's own unit
+- **A scale bar** captioned in the group's own unit (including `µV/m²` / `mV/m²` under CSD)
 - **Per-group scale captions** for mixed-modality recordings, beside their own rows
-- **Per-channel signal-quality dots** on live views
+- **Bad-channel gutter dots** on offline non-bipolar views (amber = spline-interpolated, red = flagged un-interpolated) and **per-channel signal-quality dots** on live views
 
 For a recording combining modalities, each group is drawn on its own scale with its own unit
 and its own trace colouring, rather than forcing everything onto one amplitude axis.
@@ -54,43 +55,53 @@ The floating overlay appears **only once data has been decoded**:
 
 Mouse & keyboard: drag to pan, scroll to zoom at the cursor, **Shift + scroll** for amplitude,
 **Alt + scroll** (or scroll over the channel labels / scrollbar) to pan channels, click the
-right scrollbar track to jump, and **`PageUp` / `PageDown`** to page channels.
+right scrollbar track to jump, and use **`← / →`** (`Shift` for full page), **`↑ / ↓`** /
+**`PageUp` / `PageDown`**, **`Home` / `End`**, **`+ / −`**, **`[ / ]`** (prev/next
+annotation), **`A` / `C` / `M` / `1–9`**, **`Delete` / `Backspace`**, **`Esc`**, and **`?` /
+`F1`** (shortcuts cheat-sheet). See [Keyboard shortcuts](../interface/shortcuts.md).
 
-**Any manual navigation turns live-follow off.** The scale buttons also turn off automatic
-scaling.
+**Panning pauses live-follow**, while **zooming keeps `Follow` active** and steps cleanly
+along the discrete live window widths (`1`–`60 s`, default `6 s`). The scale buttons turn off
+automatic scaling.
 
 ## Editing modes
 
-The mode is **global** — it applies to every plot pane at once.
+The mode is **global** — it applies to every plot pane at once. In **Annotate** and **Crop**
+modes, **middle-drag** or **`Shift` + primary-drag** pans the plot without leaving edit mode.
 
 | Mode | Drag | Click |
 |---|---|---|
-| **Normal** | Pan | — |
-| **Annotate** | Create a span | Select a nearby marker, or add one |
+| **Normal** | Pan | Click an annotation in the top ribbon to select it (hover shows tooltip chips for narrow/dense labels) |
+| **Annotate** | Create a span (`≥ 4 px`), move an existing marker/span, or drag start/end handles to resize with live duration preview | Select a nearby marker, or add one |
 | **Crop** | Select a region to keep | — |
 
-In Annotate mode, `Delete` removes the selected annotation.
+Press **`Delete`** or **`Backspace`** to remove the selected annotation (in Annotate mode or
+with the Annotations panel open) or selected crop region (in Crop mode or with Crop regions
+open).
 
 ## Live recordings
 
-A live recording gets a control bar above the plot:
+A live LSL stream or [Live Replay](../live/#live-replay) gets a control bar above the plot
+(Replay swaps `● LIVE` + `Stream` + `Disconnect` for **`REPLAY`**, Play/Pause, speed
+`0.25×`–`4×`, Loop, seek bar, `cur / total`, and **`Stop replay`**):
 
 | Control | Purpose |
 |---|---|
-| **● LIVE** | Solid red live indicator and elapsed duration (total sample count on hover) |
-| **Stream** | Measured delivery rate, transport (`SHM` / `UDP` / `TCP`), and link health (**warned** if rate drifts > 10% or samples drop) |
-| **Electrodes** | Passive signal quality across all channels (per-channel reasons and `meta/1` impedance on hover) |
-| **Follow** | Pin to the live edge. Any pan or zoom pauses it |
-| **`↔ {W} s`** | Live time window width (`1 s` – `60 s`) |
+| **● LIVE** | Solid red live indicator and elapsed duration (`H:MM:SS` for `≥ 1 hr`; total sample count on hover) |
+| **Stream** | Measured delivered (`n − lost`) rate, transport (`SHM` / `UDP` / `TCP`), `ENC` badge, `{N} recovered`, and link health (**warned** if rate drifts > 10% or samples drop) |
+| **Electrodes** | Passive signal quality scoped to **scalp EEG** (Hann-windowed Goertzel excluding packet gaps; per-channel reasons and `meta/1` impedance on hover) |
+| **Meta (N)** | Shown when in-band `meta/1` live metadata is present |
+| **Follow** | Pin to the live edge. Panning pauses it; zooming keeps it active |
+| **`↔ {W} s`** | Live time window width (`1, 2, 3, 4, 6, 8, 10, 15, 20, 30, 45, 60 s`, default `6 s`) |
 | **`☰ {N} ch`** | Visible channels per page (`8 / 16 / 32 / All` up to 64; shown when `> 8` ch) |
 | **Filter** | One-click causal EEG viewing filter (`0.5–40 Hz` + mains notch); raw samples are still recorded to XDF |
 | **Reset view** | Shown only when drifted from default live follow/window/scale |
 | **Trail** | Phosphor persistence — off, subtle or dramatic |
 | **Link** | Synchronise pan and zoom with other panes of a multi-stream session (hidden on single-stream sessions) |
 | **Fit / Auto** | One-shot vertical fit or spike-resistant continuous auto-scale |
-| **ASR** | Toggle online artifact cleaning, `σ` cutoff, Euclidean / `rASR` switch, and calibrate/recalibrate |
+| **ASR** | Toggle online artifact cleaning (`20.0 σ` default, `3.0–50.0 σ`), Euclidean / `rASR` switch, and calibrate/recalibrate (`(rec ≥15s)`, caches trailing `≤ 120 s` across ring rollover) |
 | **Audio** | Level meter with clip indicator, play/mute, volume — **only in `audio` builds** |
-| **Record / Stop rec** | Start or finalize an explicit XDF recording (Save As opens off-thread on stop) |
+| **Record / Stop rec** | Start or finalize an explicit XDF recording (spools manual annotations into a late-declared `PhasicMarkers` stream on stop) |
 | **BCI** | Open or focus the split [BCI pane](bci.md) |
 | **Disconnect** | Disconnect this stream (**Disconnect all** appears for multi-stream sessions) |
 
@@ -108,7 +119,8 @@ on the shared clock, and **Link**.
 | The plot | Data decoded |
 | *Waiting for stream…* | Live, nothing received yet |
 | *Loading* | A load is in flight |
-| *Open a .bdf or .xdf file to get started.* | Idle |
+| *Open a .bdf, .edf, .xdf, or .vhdr file to get started.* | Idle |
 
-Two progress popups can appear over a live plot without blocking it — ASR computation with a
-real percentage, and live-ASR model fitting. **The trace stays interactive underneath both.**
+Non-blocking background progress popups can appear over a plot while computing **ASR /
+ZapLine-plus** (with `%`), **live-ASR model fitting**, **bad-channel detection**, or
+**Auto-ICA**. **The trace stays interactive underneath.**

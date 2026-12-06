@@ -6,26 +6,27 @@ description: Browsing a BIDS-EEG dataset and the sidecar metadata Phasic reads f
 # BIDS datasets
 
 ```
-Reads:      dataset structure + sidecar metadata; recordings in EDF and BDF
-Writes:     nothing — Phasic does not produce BIDS datasets
+Reads:      dataset structure + sidecar metadata; recordings in EDF, BDF, and BrainVision (.vhdr)
+Writes:     BIDS Derivatives 1.8+ batch outputs (.bdf/.vhdr/.xdf + companion sidecars + provenance), plus BIDS _events.tsv export from Annotations
 Requires:   (no feature flag)
 Applies to: all channel kinds
 ```
 
-Point Phasic at a BIDS folder — or at any file inside one — and it finds the dataset root,
-enumerates the recordings, and enriches each one with the metadata its sidecars carry.
+Point Phasic at a BIDS folder (via **BIDS**, drag-and-drop, or a CLI folder argument) — or
+open any standalone recording inside a BIDS tree — and it walks up to find the dataset root,
+enumerates recordings (supporting `recording-`, `space-`, and `split-` entities with natural
+numeric subject sorting), and enriches each recording with its inherited sidecar metadata.
 
-BIDS support resolves **paths and metadata**. The recordings themselves are read by the
-ordinary [BDF and EDF](bdf-edf.md) reader.
+BIDS support resolves **paths and metadata**. The recordings themselves are read by Phasic's
+native [BDF/EDF](bdf-edf.md) and **BrainVision (`.vhdr`)** readers.
 
 ## What can be opened
 
 Recordings are enumerated when their suffix is `eeg` and their extension is one of `.edf`,
 `.bdf`, `.vhdr` or `.set`.
 
-**Only EDF and BDF can actually be opened.** BrainVision (`.vhdr`) and EEGLAB (`.set`)
-recordings are listed in the browser and marked `unsupported`; there is no reader for either
-format. The batch runner skips them.
+**EDF, BDF, and BrainVision (`.vhdr`) can all be opened and batch-processed.** Only **EEGLAB
+(`.set`)** recordings are listed as `unsupported` and skipped by the batch runner.
 
 Companion files — BrainVision's `.vmrk` and `.eeg`, EEGLAB's `.fdt` — are deliberately not
 listed as separate recordings.
@@ -53,17 +54,18 @@ file overrides a more distant one field by field.
 
 | Sidecar | Used for |
 |---|---|
-| `channels.tsv` | Channel display names, types and units |
-| `events.tsv` | Annotations |
-| `electrodes.tsv` | Measured electrode positions for the topomap |
-| `participants.tsv` | Subject metadata |
+| `channels.tsv` | Channel display names, types, units, and **`status = bad`** (auto-seeds baseline bad channels) |
+| `events.tsv` | Annotations (also exportable from the Annotations panel) |
+| `electrodes.tsv` | Measured 3D electrode positions for topomap, bad-channel interpolation, and CSD (4×4 linear least-squares sphere fit) |
+| `participants.tsv` | Subject metadata (shown in subject hover tooltips and matched by `Filter subjects…`) |
 | `dataset_description.json` | Dataset name and BIDS version |
-| `_eeg.json` | Sampling frequency, power line frequency, reference, task name |
+| `_eeg.json` | Sampling frequency, power line frequency (auto-syncs mains Hz & batch `AutoFromBids`), reference, task name, and **Manufacturer** (`"n/a"` filtered out) |
 | `coordsystem.json` | Informational only |
 
-Only those four fields are read from `_eeg.json`; anything else in the file is ignored.
-Coordinate system declarations are read but **not applied** — scalp positions are normalised
-regardless of the declared units.
+Those five fields are read from `_eeg.json` and loaded sidecars are listed under **BIDS
+sidecars** in **File info**; anything else is ignored. Coordinate system declarations are
+read but **not applied** — scalp positions are fitted onto the scalp sphere regardless of
+declared units.
 
 ## `events.tsv` replaces in-file annotations
 

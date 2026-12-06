@@ -35,12 +35,13 @@ This has consequences worth knowing:
 | **Channel map** | Which channels are shown, their order, and their display names |
 | **Channel semantics** | Manual kind and unit overrides, for channels whose type could not be inferred |
 | **Crop regions** | Named regions to keep. Empty means export everything |
-| **Filters** | An ordered chain of filter specifications |
-| **Montage** | The active re-referencing scheme |
+| **Filters** | An ordered chain of filter specifications plus modality `Scope` (`EEG \| ExG \| All`) |
+| **ZapLine-plus** | Offline spatial-spectral 50/60 Hz line-noise removal (good scalp EEG) |
+| **Montage** | The active re-referencing scheme (CAR, custom Ref, Bipolar, CSD) |
 | **Interpolation** | Bad channels to reconstruct from their neighbours |
-| **ICA** | A fitted decomposition plus which components to remove |
-| **ASR** | Artifact cleaning parameters |
-| **Preprocessing** | Resampling and normalization, applied at export |
+| **ICA** | A fitted FastICA / Ext. Infomax decomposition plus which components to remove |
+| **ASR** | Artifact cleaning parameters (Euclidean or `rASR`, default `20.0 σ`) |
+| **Export prep** | Export-time Detrend (+ scope), Resampling, and Normalization (+ scope & optional clamp) |
 
 Channel semantics overrides are **sparse** — only channels that could not resolve on their
 own are stored, so a recording whose channels were all recognised carries none.
@@ -51,28 +52,36 @@ Edits are applied in a fixed order, not the order you added them. This is what b
 and the export use:
 
 ```
-raw → ASR → interpolation → montage → filters → ICA → resample → normalize → channel selection
+raw → ZapLine-plus → ASR → interpolation → montage → ICA → detrend (export) → filters → resample (export) → normalize (export) → channel selection
 ```
+
+*(For arbitrary multi-instance ordering, use [Recipe v4](../panes/recipe.md) with **`Bake to
+tab`** — which opens a non-destructive in-memory `BAKED` tab — or the [BIDS batch
+runner](../batch/).)*
 
 The order is not arbitrary. Each stage is placed where its assumptions hold:
 
-**ASR is applied lowest**, by substituting a cleaned signal for the raw one, so everything
-above sees cleaned data without needing to know that cleaning happened.
+**ZapLine-plus and ASR run lowest** (ZapLine-plus before ASR when both are enabled; both
+exclude flagged bad channels), substituting a cleaned signal for the raw one so everything
+above sees cleaned data.
 
 **Interpolation runs before the montage.** It reconstructs bad channels in place, leaving the
 channel set unchanged, so a montage computed afterwards references repaired channels rather
 than broken ones.
 
-**Montage and ICA own the channel set.** When either is active it determines which channels
-exist, so a separate channel selection is not applied on top.
+**Only channel-replacing montages (non-empty Bipolar) and active ICA own the channel set.**
+Channel-preserving montages (`CAR`, `Ref`, `CSD`, and empty `Bipolar`) keep your `CHANNELS`
+hide/reorder/rename selections applied on top.
 
-**Interpolation and ASR are transparent to the channel set** — same count, same order, same
-names. Only the samples change.
+**Interpolation, ZapLine-plus, and ASR are transparent to the channel set** — same count,
+same order, same names. Only the samples change.
 
 ## Crop regions
 
-A crop does not delete anything. It marks regions to **keep**, and export writes those
-regions concatenated in time order.
+A crop does not delete anything. It marks regions to **keep** (`Start | End | Dur | Name`
+table with `H:MM:SS` formatting and inline `×`). Export writes them either **concatenated**
+in time order (merging overlapping/touching regions and clipping/sample-aligning spanning
+duration annotations) or as **`1 file each`**.
 
 All processing runs on the whole recording *before* any crop is applied, so a filter never
 sees a crop seam and the exported result matches what the plot showed.
@@ -86,6 +95,7 @@ History holds **50 steps**. Beyond that the oldest is discarded. Making a new ed
 undoing clears the redo stack, as usual.
 
 **Loading metadata is not an edit.** Sidecar information from a [BIDS dataset](../formats/bids.md)
-— channel types, events, electrode positions — forms the document's baseline. It is not
-undoable and does not mark the document as modified, because it describes what the recording
-*is* rather than a change you made to it.
+— channel types, `status = bad` flags, `PowerLineFrequency` / `Manufacturer`, events, and
+electrode positions — forms the document's baseline. It is not undoable and does not mark the
+document as modified, because it describes what the recording *is* rather than a change you
+made to it.

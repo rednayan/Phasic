@@ -8,36 +8,45 @@ description: Detecting unusable channels and reconstructing them from their neig
 ```
 Panel:      Tools ▸ Bad channels
 Requires:   (no feature flag)
-Applies to: channels with scalp positions
+Applies to: scalp EEG channels (spline basis restricted to positioned scalp EEG, ≥ 3 good channels)
 ```
 
 A channel may be unusable — a disconnected electrode, one with failing contact, one saturated
-by an artifact. Phasic can flag these and reconstruct them from the surrounding electrodes.
+by an artifact. Phasic can flag these (and auto-seed baseline bad channels from BIDS
+`_channels.tsv` `status = bad`) and reconstruct them from the surrounding electrodes.
 
 **Interpolation is transparent to the channel set.** The channel count, order and names are
-unchanged; only the samples of the flagged channels differ. This is why it runs *before* the
-montage and does not own the displayed channels.
+unchanged; only the samples of the flagged channels differ. Flagged bad channels are also
+excluded from **ZapLine-plus** and **ASR** (and unpositioned bad channels are excluded from
+**CAR**).
 
 ## Detection
 
-Detection uses robust statistics — a channel is judged against the spread of the array, using
-measures that a single extreme artifact cannot distort. Criteria:
+Detection runs on true-raw sampled windows with internal `1 Hz` zero-phase HP detrending
+using PREP-style robust statistics (Bigdely-Shamlo et al., 2015) over **scalp EEG** only:
 
-| Criterion | Meaning |
+| Criterion | Meaning (default threshold) |
 |---|---|
-| **Flat** | Spread far below the array median, or near zero absolutely — a dead, railed or disconnected electrode |
-| **Noisy** | Spread far above the array median — a high-amplitude outlier |
-| **Line noise** | Dominated by mains interference relative to its neighbours |
-| **Uncorrelated** | Poorly correlated with the rest of the array, where genuine brain signal would correlate |
+| **Flat** | Spread far below the array median (`σ < 0.01 µV` or `< 5%` median) — dead, railed, or disconnected |
+| **Noisy** | High-amplitude outlier (`> 5×` median or robust deviation `z > 5.0` with `2.5×` floor) |
+| **Line noise** | Per-window Welch `±1 Hz` mains power fraction `> 40%` |
+| **HF noise** | High-frequency (`≥ 45 Hz` excl. mains vs `1–45 Hz`) noise ratio & z-score |
+| **Uncorrelated** | 1-s windowed max `|r| < 0.4` with 4 nearest neighbors in `> 40%` of windows |
 
-Each has a conservative default threshold. Detection is a **suggestion**: it flags candidates
-and you decide. Nothing is interpolated without being marked bad.
+The drawer shows a summary card (`N EEG · S suggested · I interpolated`), **`Auto-detect`**,
+**`Clear`**, **`Flagged only`** chip, **`Filter channels…`** search, per-row hover tooltips
+(`σ`, `z-dev`, `line %`, `HF`, `1s neighbor r`), **`interp` / `no pos`** badges, and a
+separated **`Non-EEG (excluded from auto-QC)`** list. On the main plot gutter, interpolated
+channels display an **amber** dot and flagged un-interpolated channels display a **red** dot.
+([Recipes](../panes/recipe.md) support tunable thresholds and `Interpolate | Flag only | Drop`
+modes.)
 
 ## Interpolation
 
-A flagged channel is replaced by a **spherical-spline interpolation** of the good channels
-(Perrin, Pernier, Bertrand & Echallier, 1989) — the same method MNE and EEGLAB use, so results
-are comparable with those tools.
+A flagged channel is replaced by a **spherical-spline interpolation** of the good positioned
+scalp-EEG channels (`m = 4`, **50 Legendre terms**, ridge `1e-5`, matching MNE `_calc_g`;
+Perrin et al., 1989). `compile_scoped` ensures positioned non-EEG electrodes (`M1/M2/A1/A2` or
+retyped EOG/ECG) never enter the scalp-EEG spline basis.
 
 The interpolated value is a smooth function over the sphere fitted to the good electrodes.
 Because the fit is linear in the data, it reduces to a fixed weighted sum of the good

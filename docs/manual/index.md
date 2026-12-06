@@ -7,7 +7,7 @@ description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL a
 
 **A fast, GPU-accelerated desktop viewer, editor, and live LSL acquisition workspace for multimodal biosignals — built in Rust.**
 
-[Download v0.1.3](https://github.com/rednayan/Phasic/releases/latest){ .md-button .md-button--primary }
+[Download v0.2.0](https://github.com/rednayan/Phasic/releases/latest){ .md-button .md-button--primary }
 [Installation Guide](installation/index.md){ .md-button }
 [GitHub Repository](https://github.com/rednayan/Phasic){ .md-button }
 
@@ -17,10 +17,10 @@ description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL a
 
 ## Highlights
 
-- **Native multimodal formats:** Read & lossless write for **BDF/BDF+**, **EDF/EDF+** (read), **XDF 1.0** (multi-stream sessions on a shared clock), and **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing.
-- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace pipeline with min/max envelope decimation, phosphor trail mode, time-linked multi-stream panes, spike-resistant log-space auto-scaling, and **PNG & vector SVG** plot export.
-- **Signal processing & analysis:** Montages (CAR, bipolar, reference, 10–20), IIR filters & mains notch, Welch PSD spectrum, spectrogram, 2D & 3D scalp topomaps, ERP averaging, FastICA, bad-channel detection & spherical spline interpolation, offline & live ASR, and reusable batch recipes.
-- **Built-in pure-Rust LSL live streaming:** Powered by [`labstream`](https://rednayan.github.io/labstream/) (`SHM` / `UDP` / `TCP`, `resume/1` dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, optional `enc/1` transport encryption, and `doctor` network diagnostics), with explicit **Record / Stop** XDF capture.
+- **Native multimodal formats:** Read & lossless write for **BDF/BDF+**, **EDF/EDF+** (read), **XDF 1.0** (multi-stream sessions on a shared clock), and **BrainVision** (`.vhdr`/`.eeg`/`.vmrk`), plus **BIDS** dataset browsing and **BIDS Derivatives 1.8+** batch export.
+- **GPU waveform rendering:** Hardware-accelerated `wgpu` trace pipeline opening up to 64 channels simultaneously, phosphor trail mode, time-linked multi-stream panes, spike-resistant log-space auto-scaling, **PNG & vector SVG** plot export, direct on-plot annotation editing, and unified keyboard shortcuts (`?` / `F1`).
+- **Signal processing & analysis:** Modality-scoped IIR filters & **ZapLine-plus**, montages (CAR, custom Ref, bipolar, 50-term spherical-spline **CSD**), PREP bad-channel QC & spline interpolation, offline & live **ASR / rASR**, **FastICA & Extended Infomax** with biophysical IC classification, Welch/Multitaper/Raw FFT spectra with **1/f specparam**, **Inferno** **Superlet** & Multitaper spectrograms, smooth **2D `Tps2D` & 3D Perrin** scalp topomaps, multi-channel **ERP** (`A − B`, **Autoreject**, live latency topomap), and **Recipe v4** ordered multi-instance pipelines with **Bake to tab**.
+- **Built-in pure-Rust LSL live streaming & BCI Studio:** Powered by [`labstream`](https://rednayan.github.io/labstream/) (`SHM` / `UDP` / `TCP`, `resume/1`, `select/1`, `meta/1`, optional `enc/1`, `doctor`), **Live Replay** of offline recordings, explicit **Record / Stop** XDF capture, and real-time **BCI Studio** (causal `ecHT` Phase Tracker + Riemannian Decoder with `MDM`, `TSM+LDA`, `xDAWN+RG`, `Block` CV, Cross-Recording Transfer `EA`/`RPA`, and live `Follow`).
 - **Optional ONNX model inference (`--features onnx`):** Run pretrained biosignal models with a licence-clean on-device "Get models" installer.
 
 ---
@@ -32,10 +32,10 @@ description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL a
 | [About](about.md) | What Phasic is, what it is not, and design principles |
 | [Installation](installation/index.md) | Prebuilt downloads, building from source, [feature flags](installation/feature-flags.md), ONNX runtime, sample data |
 | [Interface](interface/index.md) | Layout, toolbar, inspector, tools panel, shortcuts, theming |
-| [Panes](panes/index.md) | Plot, Topomap, Spectrum, Spectrogram, ERP, ICA, Recipe, Inference |
-| [Data & formats](formats/index.md) | BDF/EDF, XDF 1.0, BIDS datasets, lossless export |
+| [Panes](panes/index.md) | Plot, Topomap, Spectrum, Spectrogram, ERP, ICA, BCI, Recipe, Inference |
+| [Data & formats](formats/index.md) | BDF/EDF, XDF 1.0, BrainVision, BIDS datasets, lossless export |
 | [Editing](editing/index.md) | Non-destructive edits, annotations, channel map, crop, undo |
-| [Processing](processing/index.md) | Filters, montages, bad channels, ASR, FastICA, resampling |
+| [Processing](processing/index.md) | Filters & ZapLine-plus, montages & CSD, bad channels, ASR, ICA (FastICA & Infomax), detrend & resampling |
 | [Models & inference](models/index.md) | ONNX inference contract, model zoo, manifest format, adding a model |
 | [Live & streaming](live/index.md) | LSL ingest, multi-stream sessions, audio monitoring, XDF recording |
 | [Batch & recipes](batch/index.md) | Recipe definition, batch runner, BIDS traversal |

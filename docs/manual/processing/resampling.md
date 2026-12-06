@@ -1,29 +1,35 @@
 ---
-title: Resampling and normalization
-description: Changing the sample rate and rescaling amplitudes, both applied at export.
+title: Detrend, resampling and normalization
+description: Export-time detrending, rational polyphase resampling, and scoped per-channel normalization.
 ---
 
-# Resampling and normalization
+# Detrend, resampling and normalization
 
 ```
 Panel:      Tools ▸ Export prep
 Requires:   (no feature flag)
-Applies to: all channel kinds
+Applies to: Detrend (EEG default | ExG | All); Resample (all channels); Normalize (ExG default | EEG | All)
 ```
 
-These two steps are grouped because they share a purpose: making a recording match what
-something downstream expects — an export target, or a model that requires a fixed sample rate
-and amplitude scale.
+These three stages prepare a recording for downstream analysis, archiving, or model inference
+at export time: **Detrend** runs **before IIR filters**, while **Resampling** and
+**Normalization** run **after** montage and filters.
 
-Both are applied to the **whole recording at export**, after the montage and filters.
+## Detrend
+
+Removes baseline DC offset or slow linear drift in `f64` before IIR filtering: **`Off`**
+*(default)*, **`Mean`**, **`Median`**, or **`Linear`**, scoped by **`Scope`** (**`EEG`**
+*(default)* | `ExG` | `All`).
 
 ## Resampling
 
-Changes the sample rate of the recording.
+Changes the sample rate of the recording (presets **`128 | 200 | 250 | 256 | 500 Hz`**, or
+any rate in `1..=100,000 Hz`).
 
-Phasic uses **rational polyphase resampling** with a Kaiser-windowed sinc filter, mirroring
-`scipy.signal.resample_poly` — the reference implementation in the Python EEG stack — so
-results are comparable with tools built on it.
+Phasic demeans each channel in `f64` (eliminating BioSemi-style DC edge ringing) and uses
+**rational polyphase resampling** with a Kaiser-windowed sinc filter, mirroring
+`scipy.signal.resample_poly`. Fractional `rec_dur × fs_out` rates use exact ~1 s BDF record
+geometry, and processed/derived channels upgrade to full 24-bit BDF digital range.
 
 The target rate is reduced to an integer ratio, the signal is upsampled by the numerator,
 low-pass filtered to prevent aliasing, then decimated by the denominator.
@@ -46,8 +52,12 @@ which typically expects standardised values rather than microvolts.
 | Mode | Definition | Notes |
 |---|---|---|
 | **Off** | No change | The default |
-| **Z-score** | `(x − mean) / standard deviation`, clamped | Per channel. Safe on a zero-variance channel |
-| **Robust** | `(x − median) / IQR`, clamped | Per channel. Equivalent to scikit-learn's `RobustScaler` |
+| **Z-score** | `(x − mean) / standard deviation` | Per channel (`f64`, `NaN`/`Inf`-safe; safe on zero variance) |
+| **Robust** | `(x − median) / IQR` | Per channel (`f64`, `NaN`/`Inf`-safe; equivalent to scikit-learn's `RobustScaler`) |
+
+Normalization includes a **`Scope`** switch (**`ExG`** *(default, protecting `Status`/trigger
+channels)* | `EEG` | `All`) and a selectable **`Clamp`** limit (**`Off` | `±5` | `±10` |
+`±16`** *(default)* **| `±20`**).
 
 **Choose robust when artifacts are present.** A single large transient inflates the standard
 deviation and shrinks everything else; the median and interquartile range are barely affected
@@ -57,8 +67,8 @@ by it.
 they were trained with, and matching it matters more than which is theoretically better —
 feeding a model a differently-scaled input is a silent accuracy loss rather than an error.
 
-Both modes clamp their output, so an extreme sample cannot produce an extreme normalised
-value.
+When clamping is enabled (`±16` by default), extreme outliers cannot produce unbounded
+normalized values; set **`Clamp`** to **`Off`** if you need strictly unclamped z-scores.
 
 **Normalization destroys physical units.** A normalised channel is no longer in microvolts or
 any other unit; the values are dimensionless. This is why it is applied at export rather than

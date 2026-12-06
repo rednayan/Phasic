@@ -6,28 +6,32 @@ description: Power spectral density (Welch, Multitaper DPSS, Raw) and FOOOF / sp
 # Spectrum pane
 
 ```
-Tab:        ∿ file name
+Tab:        Spectrum (or Spectrum · <stem> when multiple recordings are open)
 Opened by:  + View ▸ Spectrum
 Requires:   a scalp-EEG channel; no feature flag
-Applies to: all displayed channels
+Applies to: scalp EEG by default on mixed-modality files (switchable to All channels)
 ```
 
-Shows how power is distributed across frequency — one curve per displayed channel, with a
-clickable legend and optional band shading.
+Shows how power is distributed across frequency — one curve per displayed channel, with an
+interactive scrollable right-hand legend and optional band shading.
 
-**Click a legend entry to hide that series.** With many channels this is the main way to read
-the plot.
+**Click a legend entry (or curve) to isolate/focus that channel** into the comparison set;
+click more rows to compare them side by side, click a selected row again to remove it, or
+click **`All`** (or empty plot space) to restore all channels.
 
 ## Controls
 
 | Control | Options |
 |---|---|
 | **Scope** | `Whole recording` / `Current view` — or `Live (recent)` / `Whole recording` for a live recording |
-| **Method** | `Welch` (averaged Hann windows), `Multitaper` (DPSS / Slepian tapers), or `Raw` (single window) |
-| **Power** | dB or linear |
+| **Channels** | `EEG only` / `All channels` on mixed-modality recordings (or `All`), plus per-channel checkboxes |
+| **Method** | `Welch PSD` (averaged Hann windows), `Multitaper` (DPSS / Slepian tapers), or `Raw FFT` (single-window magnitude spectrum) |
+| **Power** | `dB` *(default)* or `Linear` |
+| **Freq** | `Lin` *(default)* or `Log` (starts at `0.5 Hz` so `1/f` background reads as a straight line) |
 | **Bands** | Shade δ/θ/α/β/γ behind the curves |
-| **1/f Fit** | Toggle FOOOF / `specparam` aperiodic + Gaussian peak decomposition (`Fixed` or `Knee` mode) |
-| **Frequency range** | 0–30, 0–45, 0–60, 0–100 Hz |
+| **1/f Fit** | Toggle FOOOF / `specparam` aperiodic + Gaussian peak decomposition (`Fixed` or `Knee` mode; disabled on `Raw FFT`) |
+| **Legend** | Show or hide the scrollable right-hand channel key (on by default) |
+| **Frequency range** | `0–30`, `0–45` *(default)*, `0–60`, `0–100 Hz` |
 
 The frequency range **seeds the initial fit only** — you can zoom beyond it. (The
 [Spectrogram](spectrogram.md) uses the same control to *clip* its data, which is a real
@@ -38,9 +42,10 @@ plot.
 
 ## Scope
 
-**Whole recording** computes a Welch PSD in the background from a bounded sample spread
-across the recording — up to a few minutes of signal — rather than decoding everything. This
-makes it fast on a multi-hour file and independent of where the plot is looking.
+**Whole recording** computes the selected estimator in the background from a bounded sample
+spread across the recording — up to **`200 s`** (`25 s` windows) for Welch/Multitaper with a
+sample-rate-aware `4 s` target segment (`Δf ≈ 0.20–0.31 Hz`), or a centered **`30 s`** window
+for `Raw FFT` — making it fast on multi-hour files and independent of where the plot is looking.
 
 **Current view** analyses exactly what the plot shows, and therefore **needs a plot pane
 open**. It also follows that plot's pan and zoom.
@@ -57,8 +62,8 @@ open**. It also follows that plot's pan and zoom.
   tapered spectra with Thomson adaptive weighting. Compared to Welch, multitaper achieves
   substantially lower variance and dramatically reduced broadband spectral leakage on short
   EEG segments (e.g., sleep staging epochs or narrowband bursts).
-- **Raw** computes a single-window FFT periodogram with maximum frequency resolution and no
-  averaging.
+- **Raw FFT** computes a single Hann-windowed FFT **magnitude spectrum** (`µV`, or `µV/m²`
+  under CSD, plotted as `20·log₁₀` in dB) with maximum frequency resolution and no averaging.
 
 ## 1/f Fit (FOOOF / `specparam`)
 
@@ -82,14 +87,18 @@ where:
   residual, parameterized by center frequency (Hz), peak height (log power), and bandwidth
   (Hz), then jointly refined with bounded Levenberg–Marquardt optimization.
 
-The pane overlays both the fitted aperiodic curve and the full model, and summarizes
-**offset**, **exponent** (and knee), detected peaks, and goodness-of-fit (`R²` and `MAE`).
+The pane lets you choose the fit target (`Auto · Mean (EEG · N)`, `Mean (all)`, or any single
+channel), overlays both the fitted aperiodic curve and the full model, and summarizes
+**offset**, **exponent** (and knee), detected peak pills (`cf Hz` / `+dB`, with **`Bandwidth
+(2σ)`** and **`FWHM`** on hover), and goodness-of-fit (`R²` and `MAE`). `1/f Fit` requires
+`Welch PSD` or `Multitaper` (it is disabled on `Raw FFT`).
 
 ## States
 
 | Message | Meaning |
 |---|---|
 | *Computing whole-recording spectrum…* | Background PSD in progress |
+| *Waiting for live data…* | Live rolling scope before the first live spectrum arrives |
 | *Recording too short for a spectrum* | Not enough data for the estimator |
 | *No decoded data yet — open this file in a plot pane* | Current-view scope with no plot pane |
 | *Zoom in on the plot to compute the spectrum* | The plot's cache is an envelope, not samples |
@@ -99,8 +108,9 @@ The pane overlays both the fitted aperiodic curve and the full model, and summar
 ## Things to know
 
 **Changing Method recomputes from scratch.** The cached estimate is keyed on the estimator
-along with filters, montage, interpolation and ICA — so switching between Welch and Raw
-triggers a full rebuild. Changing annotations, crops or the viewport does not.
+along with filters, `filter_scope`, channel-kind overrides, montage, interpolation and ICA —
+so switching between Welch, Multitaper, and Raw FFT triggers a full rebuild. Changing
+annotations, crops or the viewport does not.
 
 **The pane requires scalp EEG to open**, even though a PSD is meaningful for any channel. The
 [Spectrogram](spectrogram.md), which runs the same estimator, has no such requirement — so on

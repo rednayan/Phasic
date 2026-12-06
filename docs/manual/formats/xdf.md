@@ -57,7 +57,8 @@ real devices declare zero on every stream, so refusing them would reject working
 
 Timestamps are corrected before anything else uses them.
 
-**Clock offsets** recorded in the file are applied per stream. **Clock resets** — a
+**Clock offsets** recorded in the file are applied per stream using **Huber IRLS robust
+linear regression** (matching `pyxdf`'s outlier-resistant clock fit). **Clock resets** — a
 discontinuity of more than one second in the offset series — are detected, and each side of
 the reset is fitted separately rather than being averaged into one wrong line.
 
@@ -67,16 +68,6 @@ a negative time.
 
 Gaps are segmented on the same thresholds the ecosystem's Python implementation uses: a break
 of more than one second, or more than 500 nominal sample periods, whichever is larger.
-
-### A known limitation
-
-The reference Python implementation fits clock offsets with a robust regression that
-tolerates outliers. Phasic uses ordinary least squares. Clock resets are handled and obvious
-placeholder values are discarded, so what remains unguarded is a clock range containing
-extreme but non-placeholder outliers, which would tilt that range's fit.
-
-A miscorrected timeline is not necessarily obvious: the total span of a recording can look
-entirely plausible while local spacing is wrong.
 
 ## Streams that cannot be opened
 
@@ -129,6 +120,7 @@ these are handled deliberately:
   channel name would be lost
 - A missing or short channel list is padded with generated names
 - A stream with no name is presented as `Stream <id>`
+- Channel type hints `"misc"` / `"other"` are preserved even inside an `EEG`-typed stream
 
 ## Recording XDF
 
@@ -137,7 +129,9 @@ session, and spooling a live recording to disk.
 
 A live recording writes **one file per session**, not per stream. Streams may start and stop
 independently while the file continues, and the file is complete the moment the last write
-lands — no finalisation step is needed, so an interrupted recording is still readable.
+lands — no finalisation step is needed, so an interrupted recording is still readable. Manual
+annotations created during a live recording are spooled into a late-declared
+**`PhasicMarkers`** marker stream on stop.
 
 Two properties of what Phasic writes are worth knowing:
 

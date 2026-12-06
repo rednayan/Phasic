@@ -6,10 +6,10 @@ description: Defining a processing pipeline once and running it across a whole d
 # Batch and recipes
 
 ```
-Recipe pane:  + View ▸ Recipe
-Batch run:    right-click a dataset in the inspector ▸ Run recipe on dataset…
+Recipe pane:  + View ▸ Recipe, or standalone Recipe toolbar button (when a BIDS dataset is open)
+Batch run:    Run BIDS… in Recipe pane, dataset header flask icon, or right-click dataset ▸ Run recipe on dataset…
 Requires:     (no feature flag)
-Applies to:   all channel kinds
+Applies to:   all channel kinds (per-step modality scoping supported)
 ```
 
 A **recipe** is a processing pipeline saved independently of any recording. Define it once,
@@ -33,57 +33,64 @@ healthy electrodes and miss faulty ones.
 recording. A model calibrated on one subject describes that subject's clean data, not
 anyone else's.
 
-**ICA is deliberately excluded from recipes.** Its rejection is a manual judgement about
-specific components, and it carries a per-file fitted decomposition that cannot meaningfully
-be replayed onto a different recording. Until an automatic classifier exists, ICA stays a
-per-recording operation.
+**Auto-ICA is fitted fresh per recording.** Recipes support an **`Auto-ICA`** step (FastICA
+or Extended Infomax with an internal `1 Hz` HP fit copy and canonical biophysical artifact
+classification for `Eye`, `Heart`, `Muscle`, `Line`, and `Noise` plus a `max_reject_frac`
+safety cap), re-decomposed and classified independently on every recording.
 
 ## Building a recipe
 
-Use the [Recipe pane](../panes/recipe.md) to build a pipeline as a node graph, or
-**Extract from current** to capture the processing you have already set up on a recording.
+Use the [Recipe pane](../panes/recipe.md) to build an ordered multi-instance pipeline (**Recipe
+v4**, 14 step kinds, 8 built-in presets), or click **`Extract`** to capture the processing you
+have already set up on a recording.
 
-Extracting is usually the easier path: get one recording right interactively, extract, then
-run it across the dataset.
+Extracting is usually the easiest path: get one recording right interactively — or test a
+multi-pass pipeline with **`Bake to tab`** — then run it across the dataset.
 
-Recipes save and load as JSON.
+Recipes save and load as **v4 JSON** (with automatic migration of v1–v3 recipes), portable
+name-based montages, and **`AutoFromBids`** mains detection from each recording's `_eeg.json`
+`PowerLineFrequency`.
 
 ## Running across a dataset
 
-Right-click a dataset in the inspector and choose **Run recipe on dataset…**
+Click **`Run BIDS…`** in the Recipe pane, click the flask icon on a dataset header, or
+right-click a dataset in the inspector and choose **Run recipe on dataset…**
 
-The run is headless and off the interface thread. For each recording it repeats exactly what
-the interactive application does:
+The **`Run recipe on dataset`** modal (`Escape`-dismissible) lets you review recipe step
+chips, switch **`Presets`** / **`Edit…`** / **`Load…`**, inspect dataset heterogeneity &
+preflight warnings (such as mixed `50 Hz / 60 Hz` mains), filter the recording subset
+(`All` / `None` / `Select…` plus **Task** and **Session** chips), and configure:
 
-1. Open the source
-2. Apply the dataset's sidecar metadata, then the recipe
-3. **Re-fit the per-file steps** against *this* recording — bad-channel detection, ASR
-   calibration
-4. Compile the channel plan
-5. Apply the processing chain
-6. Write the output
+- **Pipeline name** and **Output** layout (**`BIDS derivatives`** writing
+  `derivatives/<pipeline>/sub-*/[ses-*/]eeg/*_desc-<pipeline>_eeg.<ext>`, or **`Flat folder`**)
+- **Format:** **`BDF`** *(default)*, **`BrainVision`**, or **`XDF`**
+- **Existing:** **`Skip`** *(default)* or **`Overwrite`**
+- **Workers:** **`Auto`** (1 worker for heavy spatial steps like ZapLine/ASR/ICA, else ≤2),
+  `1`, `2`, or `4`, with cooperative **Cancel run**, elapsed/ETA readout, result filters
+  (`All` | `Warnings` | `Failed`), **`Retry failed (N)`**, **`Open folder`**, **`Copy QC
+  path`**, and an empty-recipe guard (`Copy raw (N)`).
 
-Step 3 is why a recipe is worth having. Nothing fitted carries between files.
-
-The batch path and the interactive export share the same processing core, so a batch result
-and a manual export of the same recording with the same settings cannot drift apart.
+For every recording, the headless batch runner executes the exact sequential `execute_pipeline`
+engine shared with **`Bake to tab`**, re-fitting per-file steps (bad channels, ZapLine-plus,
+ASR, Auto-ICA) against each recording independently. Every run writes provenance files
+(**`dataset_description.json`**, **`recipe.json`**, **`methods.txt`**, and **`batch_qc.tsv`**)
+and optionally writes BIDS Derivatives 1.8+ companion sidecars (**`_eeg.json`**,
+**`_channels.tsv`**, **`_events.tsv`**).
 
 ## What is processed
 
-Only recordings Phasic can read — **EDF and BDF**. BrainVision and EEGLAB recordings in the
-dataset are skipped, since there is no reader for them. See
-[BIDS](../formats/bids.md#what-can-be-opened).
+All formats Phasic reads in BIDS trees — **EDF, BDF, and BrainVision (`.vhdr`)**. Only EEGLAB
+(`.set`) recordings are skipped. See [BIDS](../formats/bids.md#what-can-be-opened).
 
 ## Things to know
 
-**Check the recipe on one recording first.** A recipe applied across a dataset does the same
-thing everywhere; if a filter is wrong, it is wrong everywhere. Extract-then-run makes this
-natural, because you have necessarily verified one file.
+**Check the recipe on one recording first.** Use **`Bake to tab`** (or **`Apply`**) on a
+single file before batch running across an entire dataset.
 
-**Per-file fitting means per-file variation.** Automatic bad-channel detection will flag
-different channels in different recordings — that is the intent, but it does mean the output
-channel sets are not identical across the dataset.
+**Configurable bad-channel handling.** Recipes let you choose **`Interpolate bad channels`**
+(keeping identical channel sets across subjects), **`Drop bad channels`** (varying channel
+sets), or flag-only detection without removal.
 
-**Applying a recipe interactively is one undoable edit** — with one exception. If the recipe
-requests automatic bad-channel detection, that lands as a **second** undo step when the
-background detector finishes. Undo twice to remove both.
+**Applying a recipe interactively is a single undoable edit.** Deferred background stages
+(bad-channel detection, ZapLine-plus, ASR, Auto-ICA) merge into that same undo step when they
+complete.

@@ -35,12 +35,12 @@ A cold build of the default feature set takes a few minutes and compiles roughly
 | | |
 |---|---|
 | **Rust** | 1.88 or newer (declared as `rust-version`; `rustup update` if older) |
-| **GPU** | Vulkan-capable. Phasic renders traces and the 3D head through `wgpu` |
-| **Display** | X11 or Wayland. Phasic is a windowed application and does not run headless |
+| **GPU** | `wgpu`-compatible GPU — Vulkan on Linux, DirectX 12 / Vulkan on Windows, Metal on macOS |
+| **Display** | Windowed desktop (X11 or Wayland on Linux; native windowing on Windows and macOS) |
 
-At run time the binary loads the system's windowing libraries dynamically — `libX11`,
-`libxkbcommon`, `libwayland-client` and `libEGL`. These are present on any normal desktop
-installation but absent from a minimal container image.
+On Linux, the binary loads the system's windowing libraries dynamically at run time —
+`libX11`, `libxkbcommon`, `libwayland-client`, and `libEGL`. These are present on any normal
+desktop installation but absent from a minimal container image.
 
 None of them are needed to *build*: the windowing dependencies are `dlopen`-based, so no
 development headers are required.
@@ -49,13 +49,12 @@ development headers are required.
 
 | Platform | Status |
 |---|---|
-| **Linux** | Developed and tested here. The full test suite runs on it |
-| **Windows** | Expected to build; **not yet verified**. The ONNX runtime is fetched during the build, so the first build needs network access |
-| **macOS** | Expected to build; **not yet verified**. Same build-time runtime fetch as Windows |
+| **Linux (x86_64)** | Primary development and test platform; full CI checks, test suite, `.deb`, `.AppImage`, and `.tar.gz` built on every release |
+| **Windows (x86_64)** | Built and packaged in CI (`.msi` and `.zip`) on every tagged release (`--features onnx` builds fetch ONNX Runtime at build time) |
+| **macOS (Apple Silicon)** | Built and packaged in CI (`.dmg` and `.tar.gz`) on every tagged release (`--features onnx` builds fetch ONNX Runtime at build time) |
 
-Windows and macOS have no known blocker — the dependency tree is portable and the
-platform-specific paths are written and reviewed — but nobody has yet run a build on either,
-so treat them as untested rather than supported. Reports are welcome.
+Interactive testing is primarily conducted on Linux; reports from Windows and macOS users are
+always welcome.
 
 ## Next steps
 

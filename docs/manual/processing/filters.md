@@ -8,12 +8,17 @@ description: The filter chain, zero-phase vs. causal filtering, and ZapLine-plus
 ```
 Panel:      Tools ▸ Filters
 Requires:   (no feature flag)
-Applies to: all channel kinds
+Applies to: modality-scoped (`EEG` default | `ExG` | `All`; auto-falls back to `All` when no EEG exists)
 ```
 
 Filters are applied as an **ordered chain**. Each entry can be enabled or disabled
 individually without losing its parameters, so you can compare with and without a stage
-rather than deleting and retyping it.
+rather than deleting and retyping it. The drawer provides 1-click presets (**`EEG 0.5–40`**,
+**`ERP 0.1–30`**, **`MI 8–30`**, **`P300 0.5–15`**) paired with a **`50 Hz | 60 Hz`** mains
+toggle (auto-synced from BIDS `PowerLineFrequency`), logarithmic frequency/Q sliders, a
+**`+ Harmonics`** button in the Notch editor (`2f₀, 3f₀, … < 0.95·Nyquist`), and a live
+**Bode magnitude response plot** (`dB` vs log `Hz`, `-6 dB` zero-phase / `-3 dB` causal line,
+with hover readout).
 
 An empty chain is not merely a no-op — it takes an untouched fast path, so an unfiltered
 recording costs nothing to display.
@@ -22,10 +27,13 @@ recording costs nothing to display.
 
 | Kind | Parameters | Removes |
 |---|---|---|
-| **High-pass** | cutoff, order | Frequencies below the cutoff — drift and DC offset |
-| **Low-pass** | cutoff, order | Frequencies above the cutoff — high-frequency noise |
-| **Band-pass** | low, high, order | Everything outside the band. Applied as a high-pass then a low-pass |
-| **Notch** | frequency, Q | A narrow band around the frequency — typically 50 or 60 Hz line noise. Higher Q is a narrower notch |
+| **High-pass** | cutoff, order (`2, 4, 6, 8`) | Frequencies below the cutoff — drift and DC offset |
+| **Low-pass** | cutoff, order (`2, 4, 6, 8`) | Frequencies above the cutoff — high-frequency noise |
+| **Band-pass** | low, high, order (`2, 4, 6, 8`) | Exact bilinear-transformed Butterworth band-pass SOS (matching `scipy.signal.butter`) |
+| **Notch** | frequency, Q | Exact Orfanidis / `scipy.signal.iirnotch` narrow band around 50/60 Hz mains (+ `+ Harmonics`) |
+
+Zero-phase offline filtering uses exact pole-radius `-80 dB` settling warmup (capped at
+`30 s`) so edge transients stay suppressed.
 
 ## Zero-phase on a file, causal on a live stream
 
@@ -47,14 +55,17 @@ live view and the recorded file. The recorded file is the more accurate of the t
 
 ## Filters and other operations
 
-Filters run **after** the montage, so they act on derived channels rather than raw ones.
-Filtering a bipolar derivation filters the difference signal.
+Filters run **after** interpolation, montage, ICA, and export-time **Detrend**, so they act
+on derived channels rather than raw ones. Filtering a bipolar derivation filters the
+difference signal. **ZapLine-plus** runs earlier in the chain — below interpolation/montage
+and **before ASR** when both are enabled (excluding flagged bad channels).
 
 They run **before** resampling and normalization, both of which happen at export.
 
-Filters apply to every channel kind. A low-pass over a recording containing SpO2 filters the
-SpO2 channel too — which is usually what you want, but is worth knowing when a chain was
-designed with EEG in mind.
+On mixed-modality recordings, a **`Scope`** switch (`EEG` *(default)* | `ExG` | `All`)
+leaves non-EEG channels such as Resp, SpO₂, ECG, IMU, and triggers untouched unless you
+widen it. ([Recipes](../panes/recipe.md) also support per-filter `EOG | EMG | ECG | Resp`
+scopes.)
 
 ## ZapLine-plus (spatial-spectral line-noise removal)
 
@@ -69,20 +80,23 @@ channels:
 1. **Spectral split:** A two-pass fractional-period comb filter separates the multichannel
    recording into a smooth spectral component `X_s` (free of the line frequency and its
    harmonics) and a line-frequency residual `X_n = X − X_s`.
-2. **Spatial separation (DSS):** Generalized eigenvalue decomposition (Denoising Source
-   Separation) finds spatial components that carry disproportionately high energy in `X_n`
-   relative to `X`. Only the narrow spatial subspace carrying line interference is projected
-   out of `X_n`, and the cleaned residual is added back to `X_s`. Brain activity at 50/60 Hz
-   whose scalp topography differs from the line noise is preserved.
-3. **Adaptive chunking:** Mains coupling often drifts over long recordings as posture or
-   electrode impedance changes. ZapLine-plus automatically partitions the recording into
-   quasi-stationary chunks (crossfaded smoothly with cosine tapers), detects exact line peaks
-   and harmonics, and chooses how many spatial components to remove per chunk.
+2. **Spatial separation (PCA-whitened DSS):** Rank-truncating PCA whitening (`λ > 1e-10 ·
+   λ_max`) followed by Denoising Source Separation finds spatial components carrying
+   disproportionately high energy in `X_n` relative to `X`, gated by a pre-clean log-PSD
+   presence check, fine-peak tracking (`±0.4 Hz`), and spectral verification (`> 2.5 dB`
+   step-up / `< −1.5 dB` step-back). Only the narrow spatial subspace carrying line
+   interference is projected out of `X_n`, preserving neural 50/60 Hz gamma activity.
+3. **Adaptive chunking & diagnostics:** Toggle **`Adaptive`** (`30 s` cosine-crossfaded
+   chunks) and **`Remove`** (`Auto (spectral)` | `1` / `2` / `3` / `4` / `6 comp`). The card
+   reports before/after dB attenuation (`{hz} Hz: {before} → {after} dB ({delta} dB) · {max}
+   comp · {chunks}` or *"No X Hz line peak detected — signal unchanged"*), surfaces a 1-click
+   **`Switch to {alt} Hz`** warning if the opposite mains peak is stronger, and warns if an
+   IIR **Notch** overlaps ZapLine with a 1-click **`Disable notch`** action.
 
 ### Scope and offline-only note
 
-- **Scoped to scalp EEG** and requires at least **3 scalp-EEG channels** (spatial separation
-  is meaningless on a single channel). Non-EEG channels pass through untouched.
+- **Scoped to good scalp EEG** (`≥ 3` scalp-EEG channels; flagged bad channels and non-EEG
+  channels pass through untouched).
 - **Offline only:** ZapLine-plus runs in offline plots, analysis panes, exports, batch jobs,
   and recipes. Because its two-pass comb split and adaptive chunking require future samples,
   it is omitted on live LSL streams and [Live Replay](../live/index.md#live-replay) — add a
