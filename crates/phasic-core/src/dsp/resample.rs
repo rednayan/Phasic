@@ -151,7 +151,7 @@ fn interp_at(x: &[f64], fs_in: f64, t: f64) -> f64 {
 fn antialias(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
     let cutoff = (fs_out / 2.0).min(fs_in / 2.0);
     let chain = FilterChain::design(
-        &[FilterSpec { kind: FilterKind::LowPass { cutoff_hz: cutoff, order: 4 }, enabled: true }],
+        &[FilterSpec::new(FilterKind::LowPass { cutoff_hz: cutoff, order: 4 })],
         fs_in as f32);
 
     // scipy: `padlen = 3 · (max(len(a), len(b)) − 1)`, and a 4th-order filter has 5

@@ -343,10 +343,14 @@ pub(crate) struct ExportPlan {
     pub(crate) montage:     Option<Vec<crate::montage::MontageChannel>>,
     pub(crate) is_csd:      bool,
     pub(crate) proj:        Option<Vec<(usize, String)>>,
-    pub(crate) filters:      Vec<crate::dsp::FilterSpec>,
-    pub(crate) filter_scope: crate::dsp::FilterScope,
-    pub(crate) resample_hz:  Option<f32>,
-    pub(crate) normalize:   crate::io::Normalize,
+    pub(crate) filters:        Vec<crate::dsp::FilterSpec>,
+    pub(crate) filter_scope:   crate::dsp::FilterScope,
+    #[cfg(feature = "onnx")]
+    pub(crate) resample_hz:    Option<f32>,
+    #[cfg(feature = "onnx")]
+    pub(crate) normalize:      crate::io::Normalize,
+    pub(crate) preprocess:     crate::app::edits::Preprocess,
+    pub(crate) kind_overrides: Vec<crate::signal::ChannelKind>,
 }
 
 /// Live-ASR working state — a **handle** to a background worker.  The online finalizer runs
@@ -772,14 +776,23 @@ impl Document {
             };
             (montage, interp, proj)
         };
+        let kind_overrides: Vec<crate::signal::ChannelKind> = self
+            .source_meta(source.channel_names())
+            .into_iter()
+            .map(|m| m.kind)
+            .collect();
         Some(ExportPlan {
             source, asr_clean, interp, montage,
             is_csd:       self.is_csd_active(),
             proj,
             filters:      self.edits.filters.clone(),
             filter_scope: self.edits.filter_scope,
+            #[cfg(feature = "onnx")]
             resample_hz:  self.edits.preprocess.resample_hz,
+            #[cfg(feature = "onnx")]
             normalize:    self.edits.preprocess.normalize,
+            preprocess:   self.edits.preprocess,
+            kind_overrides,
         })
     }
 
@@ -984,8 +997,17 @@ impl Document {
             self.chain_for    = self.edits.filters.clone();
             self.chain_scope  = self.edits.filter_scope;
             self.chain_ch_sig = ch_sig;
-            let mask = self.filter_mask(names, self.montage.as_deref().map(Vec::as_slice));
-            let compiled = crate::dsp::FilterChain::design(&self.edits.filters, sfreq).with_mask(mask);
+            let disp_names: Vec<String> = self.montage.as_deref()
+                .map(|m| m.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_else(|| names.to_vec());
+            let disp_kinds: Vec<crate::signal::ChannelKind> = self
+                .display_meta(&disp_names)
+                .into_iter()
+                .map(|m| m.kind)
+                .collect();
+            let compiled = crate::dsp::FilterChain::design_for_kinds(
+                &self.edits.filters, self.edits.filter_scope, &disp_kinds, sfreq,
+            );
             self.chain = if compiled.is_empty() { None } else { Some(Arc::new(compiled)) };
             changed = true;
         }

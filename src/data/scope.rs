@@ -338,7 +338,7 @@ mod tests {
         let src  = LiveSource::new(ring.clone());
         ring.lock().unwrap().push(&[vec![100.0f32; 200]]);
         let hp = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }], 100.0);
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })], 100.0);
 
         let mut raw = SweepScope::new();
         raw.update(&src, 2.0, 40, None);
@@ -481,10 +481,7 @@ mod tests {
         let ring = Arc::new(Mutex::new(LiveRing::new(vec!["a".into()], fs, 20.0)));
         let src  = LiveSource::new(ring.clone());
         let bp = FilterChain::design(
-            &[FilterSpec {
-                kind: FilterKind::BandPass { low_hz: 0.5, high_hz: 40.0, order: 4 },
-                enabled: true,
-            }],
+            &[FilterSpec::new(FilterKind::BandPass { low_hz: 0.5, high_hz: 40.0, order: 4 })],
             fs,
         );
 

@@ -14,13 +14,17 @@ use egui::{Sense, Stroke, pos2, vec2};
 use egui_phosphor::regular as icon;
 use crate::app::DocId;
 use crate::app::edits::AsrSpec;
-use crate::dsp::{FilterChain, FilterKind, FilterScope, FilterSpec};
-use crate::ica::IcaMethod;
+use crate::dsp::{DetrendMode, FilterChain, FilterKind, FilterScope, FilterSpec};
+use crate::ica::{IcaMethod, classify::IcThresholds};
+use crate::interp::detect::BadThresholds;
 use crate::recipe::{
-    BadChannelSource, BadChannelStep, BatchFormat, BipolarPreset, ChannelPolicy,
-    IcaRecipeStep, LineFreqMode, OutputStep, Recipe, RecipeMontage, STAGE_COUNT,
-    StageId, ValidationContext, ValidationIssue, ValidationSeverity, ZapLineStep,
+    BadChannelAction, BadChannelSource, BadChannelStep, BadSegmentAction, BadSegmentStep,
+    BatchFormat, BipolarPreset, ChannelPolicy, ChannelSetupStep, IcaRecipeStep, LineFreqMode,
+    OutputStep, Recipe, RecipeMontage, RenameRule, RetypeRule, STAGE_COUNT, ScaleRule, StageId,
+    TrimMode, ValidationContext, ValidationIssue, ValidationSeverity, VirtualBipolar, ZapLineStep,
+    fmt_num,
 };
+use crate::signal::ChannelKind;
 use super::theme::{self, UiExt};
 
 /// Selectable Butterworth orders (matches the interactive Filters panel).
@@ -75,51 +79,96 @@ pub(crate) struct RecipeBuffers<'a> {
     pub ref_input:       &'a mut String,
     pub bip_a_input:     &'a mut String,
     pub bip_b_input:     &'a mut String,
-    pub ica_k_buf:       &'a mut usize,
-    pub zap_k_buf:       &'a mut usize,
+    pub ica_k_buf:          &'a mut usize,
+    pub zap_k_buf:          &'a mut usize,
+    pub retype_pat:         &'a mut String,
+    pub retype_kind:        &'a mut ChannelKind,
+    pub rename_from:        &'a mut String,
+    pub rename_to:          &'a mut String,
+    pub drop_pat:           &'a mut String,
+    pub vbip_name:          &'a mut String,
+    pub vbip_pos:           &'a mut String,
+    pub vbip_neg:           &'a mut String,
+    pub vbip_kind:          &'a mut ChannelKind,
+    pub scale_pat:          &'a mut String,
+    pub scale_factor:       &'a mut f64,
+    pub bad_flat_uv:        &'a mut f64,
+    pub bad_noisy_z:        &'a mut f64,
+    pub bad_noisy_factor:   &'a mut f64,
+    pub bad_hf_z:           &'a mut f64,
+    pub bad_line_ratio:     &'a mut f64,
+    pub bad_corr_bad_frac:  &'a mut f64,
+    pub ica_max_reject_pct: &'a mut f64,
+    pub ic_eog_r:           &'a mut f64,
+    pub ic_ecg_r:           &'a mut f64,
+    pub ic_focal_frac:      &'a mut f64,
+    pub ic_line_peak_db:    &'a mut f64,
+    pub ic_muscle_slope:    &'a mut f64,
+    pub bode_scope:         &'a mut Option<FilterScope>,
+    pub norm_clamp_buf:     &'a mut f64,
+    pub edge_start:         &'a mut f64,
+    pub edge_end:           &'a mut f64,
+    pub ev_start:           &'a mut String,
+    pub ev_end:             &'a mut String,
+    pub ev_pad_before:      &'a mut f64,
+    pub ev_pad_after:       &'a mut f64,
+    pub seg_ptp_uv:         &'a mut f64,
+    pub seg_flat_uv:        &'a mut f64,
+    pub seg_win_s:          &'a mut f64,
+    pub seg_pad_s:          &'a mut f64,
+    pub seg_min_ch:         &'a mut usize,
 }
 
 /// Actions emitted by the Recipe Workbench this frame.
 #[derive(Default)]
 pub(crate) struct RecipeResult {
     // ── Meta / App-level ──────────────────────────────────────────────────────
-    pub set_target:       Option<DocId>,
-    pub undo:             bool,
-    pub redo:             bool,
-    pub extract:          bool,
-    pub apply:            bool,
-    pub apply_all:        bool,
-    pub run_batch:        Option<usize>,
-    pub save:             bool,
-    pub load:             bool,
-    pub load_preset:      Option<Recipe>,
-    pub clear_all:        bool,
-    pub convert_legacy_montage: bool,
+    pub set_target:              Option<DocId>,
+    pub undo:                    bool,
+    pub redo:                    bool,
+    pub extract:                 bool,
+    pub apply:                   bool,
+    pub apply_all:               bool,
+    pub run_batch:               Option<usize>,
+    pub save:                    bool,
+    pub load:                    bool,
+    pub load_preset:             Option<Recipe>,
+    pub clear_all:               bool,
+    pub convert_legacy_montage:  bool,
     // ── Metadata ──────────────────────────────────────────────────────────────
-    pub set_name:         Option<String>,
-    pub set_description:  Option<String>,
-    pub set_author:       Option<String>,
-    pub set_notes:        Option<String>,
+    pub set_name:                Option<String>,
+    pub set_description:         Option<String>,
+    pub set_author:              Option<String>,
+    pub set_notes:               Option<String>,
     // ── Stage edits ───────────────────────────────────────────────────────────
-    pub set_badchan:      Option<BadChannelStep>,
-    pub set_zapline:      Option<ZapLineStep>,
+    pub set_channel_setup:       Option<ChannelSetupStep>,
+    pub set_badchan:             Option<BadChannelStep>,
+    pub set_zapline:             Option<ZapLineStep>,
     pub disable_overlap_notches: Option<f64>,
-    pub set_asr:          Option<AsrSpec>,
-    pub set_montage:      Option<Option<RecipeMontage>>,
-    pub set_ica:          Option<IcaRecipeStep>,
-    pub set_filter_scope: Option<FilterScope>,
-    pub set_notch_auto:   Option<bool>,
-    pub set_filters:      Option<Vec<FilterSpec>>,
-    pub filter_add:       Option<FilterKind>,
-    pub filter_add_harmonics: Option<(f64, f64)>,
-    pub filter_select:    Option<usize>,
-    pub filter_toggle:    Option<usize>,
-    pub filter_delete:    Option<usize>,
-    pub filter_set_kind:  Option<(usize, FilterKind)>,
-    pub filter_reorder:   Option<(usize, usize)>,
-    pub set_resample:     Option<Option<f32>>,
-    pub set_normalize:    Option<crate::io::Normalize>,
-    pub set_output:       Option<OutputStep>,
+    pub set_asr:                 Option<AsrSpec>,
+    pub set_montage:             Option<Option<RecipeMontage>>,
+    pub set_ica:                 Option<IcaRecipeStep>,
+    pub set_detrend:             Option<DetrendMode>,
+    pub set_detrend_scope:       Option<FilterScope>,
+    pub set_filter_scope:        Option<FilterScope>,
+    pub set_notch_auto:          Option<bool>,
+    pub set_filters:             Option<Vec<FilterSpec>>,
+    pub filter_add:              Option<FilterKind>,
+    pub filter_add_harmonics:    Option<(f64, f64)>,
+    pub filter_select:           Option<usize>,
+    pub filter_toggle:           Option<usize>,
+    pub filter_delete:           Option<usize>,
+    pub filter_set_kind:         Option<(usize, FilterKind)>,
+    pub filter_set_scope:        Option<(usize, Option<FilterScope>)>,
+    pub filter_reorder:          Option<(usize, usize)>,
+    pub set_resample:            Option<Option<f32>>,
+    pub set_early_resample:      Option<bool>,
+    pub set_normalize:           Option<crate::io::Normalize>,
+    pub set_normalize_scope:     Option<FilterScope>,
+    pub set_normalize_clamp:     Option<Option<f32>>,
+    pub set_trim:                Option<TrimMode>,
+    pub set_bad_segments:        Option<BadSegmentStep>,
+    pub set_output:              Option<OutputStep>,
 }
 
 /// Render the Recipe Workbench pane.
@@ -439,7 +488,7 @@ fn pipeline_flow(
                 .fill(fill)
                 .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, stroke_col))
                 .rounding(theme::RADIUS)
-                .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
+                .inner_margin(egui::Margin::symmetric(theme::space::MD, 4.0))
                 .show(ui, |ui| {
                     let inner_w = (card_w - 2.0 * theme::space::MD).max(120.0);
                     ui.vertical(|ui| {
@@ -528,28 +577,63 @@ fn pipeline_flow(
         }).inner;
 
         anchors.push((stage, card_rect.center().y, on));
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
-        // Linked spline-interpolation indicator right after ASR so the exact 2-phase
-        // execution (detect first → exclude from ZapLine/ASR → interpolate before Montage)
-        // is completely transparent.
+        // Inline Early-resample link pill right after Channel setup when enabled.
+        if stage == StageId::Channels && recipe.preprocess.early_resample {
+            if let Some(hz) = recipe.preprocess.resample_hz {
+                ui.horizontal(|ui| {
+                    ui.add_space(RAIL_W + 4.0);
+                    let link = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{}  Early resample to {} Hz (from step 8)",
+                                icon::ARROW_ELBOW_DOWN_RIGHT, fmt_num(hz as f64),
+                            ))
+                            .small()
+                            .color(theme::accent()),
+                        ).sense(Sense::click()),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand)
+                     .on_hover_text("Early polyphase downsampling runs here in BIDS batch runs before ZapLine, ASR, and ICA.");
+                    if link.clicked() {
+                        *bufs.selected_stage = StageId::Resample;
+                        *bufs.show_methods = false;
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        // Linked bad-channel handling indicator right after ASR so the exact 2-phase
+        // execution is completely transparent.
         if stage == StageId::Asr && recipe.bad_channels.enabled {
+            let (msg, tip) = match recipe.bad_channels.action {
+                BadChannelAction::Interpolate => (
+                    format!("{}  Spline-interpolate flagged bad channels (from step 2)", icon::ARROW_ELBOW_DOWN_RIGHT),
+                    "Flagged bad channels are excluded from ZapLine & ASR above, then reconstructed here before Montage.",
+                ),
+                BadChannelAction::FlagOnly => (
+                    format!("{}  Flagged bad channels kept excluded (no interpolation)", icon::ARROW_ELBOW_DOWN_RIGHT),
+                    "Flagged bad channels remain excluded from CAR/ICA and are recorded as status = bad in _channels.tsv.",
+                ),
+                BadChannelAction::Drop => (
+                    format!("{}  Flagged bad channels dropped on export", icon::ARROW_ELBOW_DOWN_RIGHT),
+                    "Flagged bad channels are excluded from ZapLine/ASR/CAR/ICA and omitted from exported outputs.",
+                ),
+            };
             ui.horizontal(|ui| {
                 ui.add_space(RAIL_W + 4.0);
                 let link = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{}  Spline-interpolate flagged bad channels (from step 1)", icon::ARROW_ELBOW_DOWN_RIGHT))
-                            .small()
-                            .color(theme::accent()),
-                    ).sense(Sense::click()),
+                    egui::Label::new(egui::RichText::new(msg).small().color(theme::accent()))
+                        .sense(Sense::click()),
                 ).on_hover_cursor(egui::CursorIcon::PointingHand)
-                 .on_hover_text("Flagged bad channels are excluded from ZapLine & ASR above, then reconstructed here before Montage.");
+                 .on_hover_text(tip);
                 if link.clicked() {
                     *bufs.selected_stage = StageId::BadChannels;
                     *bufs.show_methods = false;
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         }
     }
 
@@ -593,9 +677,27 @@ fn stage_summary(stage: StageId, r: &Recipe, ctx: &RecipeContext<'_>) -> String 
                 "Portable template (no file bound)".to_string()
             }
         }
+        StageId::Channels => {
+            if r.channel_setup.is_active() {
+                let mut parts = Vec::new();
+                if !r.channel_setup.retype.is_empty() { parts.push(format!("{} retype", r.channel_setup.retype.len())); }
+                if !r.channel_setup.derive_bipolar.is_empty() { parts.push(format!("{} aux bip", r.channel_setup.derive_bipolar.len())); }
+                if !r.channel_setup.drop.is_empty() { parts.push(format!("{} drop", r.channel_setup.drop.len())); }
+                if !r.channel_setup.rename.is_empty() { parts.push(format!("{} rename", r.channel_setup.rename.len())); }
+                if !r.channel_setup.scale.is_empty() { parts.push(format!("{} scale", r.channel_setup.scale.len())); }
+                parts.join(" · ")
+            } else {
+                "Bypassed".to_string()
+            }
+        }
         StageId::BadChannels => {
             if r.bad_channels.enabled {
-                format!("{} · cap {:.0}%", r.bad_channels.source.label(), r.bad_channels.max_bad_frac * 100.0)
+                format!(
+                    "{} · {} · cap {:.0}%",
+                    r.bad_channels.source.label(),
+                    r.bad_channels.action.label(),
+                    r.bad_channels.max_bad_frac * 100.0,
+                )
             } else {
                 "Bypassed".to_string()
             }
@@ -639,30 +741,58 @@ fn stage_summary(stage: StageId, r: &Recipe, ctx: &RecipeContext<'_>) -> String 
             }
         }
         StageId::Filters => {
-            let active: Vec<String> = r.filters.iter().filter(|f| f.enabled).map(|f| describe(&f.kind)).collect();
-            if active.is_empty() {
-                "Bypassed".to_string()
-            } else {
-                let sc = match r.filter_scope {
-                    FilterScope::Eeg => "EEG",
-                    FilterScope::Exg => "ExG",
-                    FilterScope::All => "All",
-                };
-                format!("{sc} · {}", active.join(" · "))
+            let mut parts: Vec<String> = Vec::new();
+            if r.preprocess.detrend.is_on() {
+                parts.push(format!("Detrend {}", r.preprocess.detrend.label()));
             }
+            let active: Vec<String> = r.filters.iter().filter(|f| f.enabled).map(|f| {
+                match f.scope {
+                    Some(sc) => format!("[{}] {}", sc.label(), describe(&f.kind)),
+                    None     => describe(&f.kind),
+                }
+            }).collect();
+            if !active.is_empty() {
+                let has_per = r.filters.iter().any(|f| f.enabled && f.scope.is_some());
+                if has_per {
+                    parts.push(active.join(" · "));
+                } else {
+                    parts.push(format!("{} · {}", r.filter_scope.label(), active.join(" · ")));
+                }
+            }
+            if parts.is_empty() { "Bypassed".to_string() } else { parts.join(" · ") }
         }
         StageId::Resample => {
             match r.preprocess.resample_hz {
-                Some(hz) => format!("{hz:.0} Hz · polyphase FIR"),
+                Some(hz) if r.preprocess.early_resample => format!("{} Hz · Early (before ZapLine)", fmt_num(hz as f64)),
+                Some(hz) => format!("{} Hz · polyphase FIR", fmt_num(hz as f64)),
                 None     => "Bypassed".to_string(),
             }
         }
         StageId::Normalize => {
+            let clamp_s = match r.preprocess.normalize_clamp {
+                Some(c) => format!("±{}", fmt_num(c as f64)),
+                None    => "unclamped".to_string(),
+            };
             match r.preprocess.normalize {
                 crate::io::Normalize::Off    => "Bypassed (keep µV)".to_string(),
-                crate::io::Normalize::Robust => "Robust (median / IQR)".to_string(),
-                crate::io::Normalize::ZScore => "Z-score (mean / SD)".to_string(),
+                crate::io::Normalize::Robust => format!("{} · Robust · {clamp_s}", r.preprocess.normalize_scope.label()),
+                crate::io::Normalize::ZScore => format!("{} · Z-score · {clamp_s}", r.preprocess.normalize_scope.label()),
             }
+        }
+        StageId::Trim => {
+            let mut parts = Vec::new();
+            match &r.trim {
+                TrimMode::Off => {}
+                TrimMode::Edge { start_s, end_s } if *start_s > 0.0 || *end_s > 0.0 => {
+                    parts.push(format!("Trim {}s / {}s", fmt_num(*start_s), fmt_num(*end_s)));
+                }
+                TrimMode::EventWindow { .. } => parts.push("Event window".into()),
+                _ => {}
+            }
+            if r.bad_segments.enabled {
+                parts.push(format!("BAD segs ({})", r.bad_segments.action.label()));
+            }
+            if parts.is_empty() { "Bypassed".to_string() } else { parts.join(" · ") }
         }
         StageId::Output => {
             let sc = if r.output.write_bids_sidecars { " · BIDS sidecars" } else { "" };
@@ -702,14 +832,16 @@ fn stage_inspector(
 
     match stage {
         StageId::Input       => inspect_input(ui, recipe, ctx_info, bufs, res),
-        StageId::BadChannels => inspect_badchan(ui, recipe, res),
+        StageId::Channels    => inspect_channels(ui, recipe, bufs, res),
+        StageId::BadChannels => inspect_badchan(ui, recipe, bufs, res),
         StageId::ZapLine     => inspect_zapline(ui, recipe, ctx_info, bufs, res),
         StageId::Asr         => inspect_asr(ui, recipe, ctx_info, bufs, res),
         StageId::Montage     => inspect_montage(ui, recipe, ctx_info, bufs, res),
         StageId::Ica         => inspect_ica(ui, recipe, bufs, res),
         StageId::Filters     => inspect_filters(ui, recipe, ctx_info, sel, bufs, res),
         StageId::Resample    => inspect_resample(ui, recipe, ctx_info, bufs, res),
-        StageId::Normalize   => inspect_normalize(ui, recipe, res),
+        StageId::Normalize   => inspect_normalize(ui, recipe, bufs, res),
+        StageId::Trim        => inspect_trim(ui, recipe, bufs, res),
         StageId::Output      => inspect_output(ui, recipe, res),
     }
 
@@ -805,18 +937,244 @@ fn inspect_input(
     });
 }
 
-fn inspect_badchan(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
+fn kind_label(k: ChannelKind) -> &'static str {
+    match k {
+        ChannelKind::Eeg   => "EEG",
+        ChannelKind::Eog   => "EOG",
+        ChannelKind::Emg   => "EMG",
+        ChannelKind::Ecg   => "ECG",
+        ChannelKind::Resp  => "Resp",
+        ChannelKind::Misc  => "Misc",
+        _                  => "Other",
+    }
+}
+
+const CHANNEL_KINDS: [ChannelKind; 6] = [
+    ChannelKind::Eeg,
+    ChannelKind::Eog,
+    ChannelKind::Emg,
+    ChannelKind::Ecg,
+    ChannelKind::Resp,
+    ChannelKind::Misc,
+];
+
+fn inspect_channels(
+    ui:     &mut egui::Ui,
+    recipe: &Recipe,
+    bufs:   &mut RecipeBuffers<'_>,
+    res:    &mut RecipeResult,
+) {
+    let mut step = recipe.channel_setup.clone();
+    let mut changed = false;
+
+    ui.faint_label("Portable per-channel preparation rules resolved by name or * wildcard before bad-channel detection, spatial cleaning, and filtering.");
+    ui.add_space(theme::space::SM);
+
+    // 1. Retype modality rules
+    theme::card(ui, |ui| {
+        ui.muted_label("Retype channel modality (e.g. EXG1 → EOG, EXG5 → ECG)");
+        ui.add_space(theme::space::XS);
+        let mut del = None;
+        for (i, r) in step.retype.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  →  {}", r.pattern, kind_label(r.kind)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(icon::X).frame(false)).clicked() { del = Some(i); }
+                });
+            });
+        }
+        if let Some(i) = del { step.retype.remove(i); changed = true; }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(bufs.retype_pat).desired_width(110.0).hint_text("Pattern (EXG*)…"));
+            egui::ComboBox::from_id_salt("recipe_retype_kind")
+                .width(68.0)
+                .selected_text(kind_label(*bufs.retype_kind))
+                .show_ui(ui, |ui| {
+                    for &k in &CHANNEL_KINDS {
+                        ui.selectable_value(bufs.retype_kind, k, kind_label(k));
+                    }
+                });
+            if ui.button(format!("{}  Add", icon::PLUS)).clicked() && !bufs.retype_pat.trim().is_empty() {
+                step.retype.push(RetypeRule { pattern: bufs.retype_pat.trim().to_string(), kind: *bufs.retype_kind });
+                bufs.retype_pat.clear();
+                changed = true;
+            }
+        });
+    });
+
+    ui.add_space(theme::space::SM);
+
+    // 2. Virtual bipolar auxiliary derivations (appended alongside scalp EEG!)
+    theme::card(ui, |ui| {
+        ui.muted_label("Virtual bipolar aux derivations (appended alongside scalp EEG)");
+        ui.add_space(theme::space::XS);
+        let mut del = None;
+        for (i, v) in step.derive_bipolar.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} = {} − {}  [{}]", v.name, v.pos, v.neg, kind_label(v.kind)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(icon::X).frame(false)).clicked() { del = Some(i); }
+                });
+            });
+        }
+        if let Some(i) = del { step.derive_bipolar.remove(i); changed = true; }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(bufs.vbip_name).desired_width(68.0).hint_text("HEOG"));
+            ui.faint_label("=");
+            ui.add(egui::TextEdit::singleline(bufs.vbip_pos).desired_width(64.0).hint_text("EXG1"));
+            ui.faint_label("−");
+            ui.add(egui::TextEdit::singleline(bufs.vbip_neg).desired_width(64.0).hint_text("EXG2"));
+            egui::ComboBox::from_id_salt("recipe_vbip_kind")
+                .width(62.0)
+                .selected_text(kind_label(*bufs.vbip_kind))
+                .show_ui(ui, |ui| {
+                    for &k in &[ChannelKind::Eog, ChannelKind::Ecg, ChannelKind::Emg, ChannelKind::Eeg] {
+                        ui.selectable_value(bufs.vbip_kind, k, kind_label(k));
+                    }
+                });
+            if ui.button(format!("{}  Add", icon::PLUS)).clicked()
+                && !bufs.vbip_name.trim().is_empty()
+                && !bufs.vbip_pos.trim().is_empty()
+                && !bufs.vbip_neg.trim().is_empty()
+            {
+                step.derive_bipolar.push(VirtualBipolar {
+                    name: bufs.vbip_name.trim().to_string(),
+                    pos:  bufs.vbip_pos.trim().to_string(),
+                    neg:  bufs.vbip_neg.trim().to_string(),
+                    kind: *bufs.vbip_kind,
+                });
+                bufs.vbip_name.clear();
+                bufs.vbip_pos.clear();
+                bufs.vbip_neg.clear();
+                changed = true;
+            }
+        });
+    });
+
+    ui.add_space(theme::space::SM);
+
+    // 3. Drop channels + Rename + Polarity/Gain scale
+    theme::card(ui, |ui| {
+        ui.muted_label("Drop channels by name / wildcard (e.g. Status, GSR*)");
+        ui.add_space(theme::space::XS);
+        if !step.drop.is_empty() {
+            let mut del = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, pat) in step.drop.iter().enumerate() {
+                    if ui.button(format!("{pat}  {}", icon::X)).clicked() { del = Some(i); }
+                }
+            });
+            if let Some(i) = del { step.drop.remove(i); changed = true; }
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(bufs.drop_pat).desired_width(130.0).hint_text("Pattern…"));
+            if ui.button(format!("{}  Add", icon::PLUS)).clicked() && !bufs.drop_pat.trim().is_empty() {
+                step.drop.push(bufs.drop_pat.trim().to_string());
+                bufs.drop_pat.clear();
+                changed = true;
+            }
+        });
+
+        ui.add_space(theme::space::SM);
+        ui.muted_label("Rename channels (e.g. T3 → T7)");
+        let mut del_r = None;
+        for (i, rr) in step.rename.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  →  {}", rr.from, rr.to));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(icon::X).frame(false)).clicked() { del_r = Some(i); }
+                });
+            });
+        }
+        if let Some(i) = del_r { step.rename.remove(i); changed = true; }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(bufs.rename_from).desired_width(76.0).hint_text("From…"));
+            ui.faint_label("→");
+            ui.add(egui::TextEdit::singleline(bufs.rename_to).desired_width(76.0).hint_text("To…"));
+            if ui.button(format!("{}  Add", icon::PLUS)).clicked()
+                && !bufs.rename_from.trim().is_empty()
+                && !bufs.rename_to.trim().is_empty()
+            {
+                step.rename.push(RenameRule {
+                    from: bufs.rename_from.trim().to_string(),
+                    to:   bufs.rename_to.trim().to_string(),
+                });
+                bufs.rename_from.clear();
+                bufs.rename_to.clear();
+                changed = true;
+            }
+        });
+
+        ui.add_space(theme::space::SM);
+        ui.muted_label("Polarity flip / gain scaling (e.g. × -1.0 invert, × 1000 mV→µV)");
+        let mut del_s = None;
+        for (i, sr) in step.scale.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  ×  {}", sr.pattern, fmt_num(sr.factor)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(icon::X).frame(false)).clicked() { del_s = Some(i); }
+                });
+            });
+        }
+        if let Some(i) = del_s { step.scale.remove(i); changed = true; }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(bufs.scale_pat).desired_width(96.0).hint_text("Pattern (* for all)…"));
+            ui.faint_label("×");
+            ui.add(egui::DragValue::new(bufs.scale_factor).speed(0.1).range(-1e6..=1e6));
+            if ui.button(format!("{}  Add", icon::PLUS)).clicked()
+                && !bufs.scale_pat.trim().is_empty()
+                && bufs.scale_factor.is_finite()
+                && *bufs.scale_factor != 0.0
+            {
+                step.scale.push(ScaleRule {
+                    pattern: bufs.scale_pat.trim().to_string(),
+                    factor:  *bufs.scale_factor,
+                });
+                bufs.scale_pat.clear();
+                changed = true;
+            }
+        });
+    });
+
+    if changed {
+        res.set_channel_setup = Some(step);
+    }
+}
+
+fn inspect_badchan(
+    ui:     &mut egui::Ui,
+    recipe: &Recipe,
+    bufs:   &mut RecipeBuffers<'_>,
+    res:    &mut RecipeResult,
+) {
     let mut step = recipe.bad_channels;
     let mut changed = false;
-    if ui.checkbox(&mut step.enabled, "Enable bad-channel detection & spline interpolation").changed() {
+    if ui.checkbox(&mut step.enabled, "Enable bad-channel detection & handling").changed() {
         changed = true;
     }
     ui.add_space(theme::space::XS);
-    ui.faint_label("Two-phase execution: bad channels are flagged first, excluded from ZapLine-plus & ASR covariance estimation, then reconstructed via Perrin spherical-spline interpolation before Montage.");
+    ui.faint_label("Two-phase execution: bad channels are flagged first, excluded from ZapLine-plus & ASR covariance estimation, then interpolated, kept flagged, or dropped.");
     ui.add_space(theme::space::SM);
 
     ui.add_enabled_ui(step.enabled, |ui| {
         theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Action");
+                let cur_a = match step.action {
+                    BadChannelAction::Interpolate => 0,
+                    BadChannelAction::FlagOnly    => 1,
+                    BadChannelAction::Drop        => 2,
+                };
+                if let Some(i) = theme::segmented(ui, &["Interpolate", "Flag only", "Drop"], cur_a) {
+                    step.action = match i {
+                        1 => BadChannelAction::FlagOnly,
+                        2 => BadChannelAction::Drop,
+                        _ => BadChannelAction::Interpolate,
+                    };
+                    changed = true;
+                }
+            });
+            ui.add_space(theme::space::XS);
             ui.horizontal(|ui| {
                 ui.muted_label("Source");
                 let cur = match step.source {
@@ -849,7 +1207,49 @@ fn inspect_badchan(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
                     step.max_bad_frac = (cap_pct / 100.0).clamp(0.05, 1.0);
                     changed = true;
                 }
-                ui.faint_label("Skips auto-interpolation (with warning) if more than this share of EEG channels trips.");
+                ui.faint_label("Skips auto-handling (with warning) if more than this share of EEG channels trips.");
+
+                ui.add_space(theme::space::XS);
+                egui::CollapsingHeader::new("PREP thresholds")
+                    .id_salt("recipe_badchan_thresholds")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut tc = false;
+                        tc |= theme::tick_slider(ui, "Noisy z-score", bufs.bad_noisy_z, 2.0..=15.0, 0.5, " σ");
+                        tc |= theme::tick_slider(ui, "Noisy ×median", bufs.bad_noisy_factor, 2.0..=15.0, 0.5, "×");
+                        tc |= theme::tick_slider(ui, "HF z-score", bufs.bad_hf_z, 2.0..=15.0, 0.5, " σ");
+                        tc |= theme::tick_slider(ui, "Line ratio", bufs.bad_line_ratio, 0.1..=0.9, 0.05, "");
+                        tc |= theme::tick_slider(ui, "Low-corr frac", bufs.bad_corr_bad_frac, 0.1..=0.9, 0.05, "");
+                        ui.horizontal(|ui| {
+                            ui.muted_label("Flat floor");
+                            let r = ui.add(egui::DragValue::new(bufs.bad_flat_uv).speed(0.005).range(1e-4..=5.0).suffix(" µV"));
+                            tc |= r.drag_stopped() || r.lost_focus();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Reset defaults").clicked() {
+                                    let d = BadThresholds::default();
+                                    *bufs.bad_flat_uv       = d.flat_uv;
+                                    *bufs.bad_noisy_z       = d.noisy_z;
+                                    *bufs.bad_noisy_factor  = d.noisy_factor;
+                                    *bufs.bad_hf_z          = d.hf_z;
+                                    *bufs.bad_line_ratio    = d.line_ratio;
+                                    *bufs.bad_corr_bad_frac = d.corr_bad_frac;
+                                    step.thresholds = d;
+                                    changed = true;
+                                }
+                            });
+                        });
+                        if tc {
+                            step.thresholds = BadThresholds {
+                                flat_uv:       *bufs.bad_flat_uv,
+                                noisy_z:       *bufs.bad_noisy_z,
+                                noisy_factor:  *bufs.bad_noisy_factor,
+                                hf_z:          *bufs.bad_hf_z,
+                                line_ratio:    *bufs.bad_line_ratio,
+                                corr_bad_frac: *bufs.bad_corr_bad_frac,
+                            };
+                            changed = true;
+                        }
+                    });
             }
         });
     });
@@ -1076,7 +1476,11 @@ fn inspect_montage(
             res.set_montage = Some(match i {
                 0 => None,
                 1 => Some(RecipeMontage::Average),
-                2 => Some(RecipeMontage::Reference { channels: vec!["M1".into(), "M2".into()] }),
+                2 => Some(RecipeMontage::Reference {
+                    channels: vec!["M1".into(), "M2".into()],
+                    drop_refs: false,
+                    fallback_car: true,
+                }),
                 3 => Some(RecipeMontage::BipolarPreset { preset: BipolarPreset::DoubleBanana }),
                 _ => Some(RecipeMontage::csd_default()),
             });
@@ -1095,7 +1499,8 @@ fn inspect_montage(
                 ui.faint_label("Averages across good/interpolated scalp-EEG channels only; non-EEG & un-interpolatable bad channels pass through untouched.");
             });
         }
-        Some(RecipeMontage::Reference { channels }) => {
+        Some(RecipeMontage::Reference { channels, drop_refs, fallback_car }) => {
+            let (mut dr, mut fc) = (*drop_refs, *fallback_car);
             theme::card(ui, |ui| {
                 ui.muted_label("Named reference electrodes (portable across channel orders)");
                 ui.add_space(theme::space::XS);
@@ -1106,7 +1511,9 @@ fn inspect_montage(
                         ("Cz",      vec!["Cz".to_string()]),
                     ] {
                         if theme::chip_toggle(ui, lbl, *channels == preset, None).clicked() {
-                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: preset }));
+                            res.set_montage = Some(Some(RecipeMontage::Reference {
+                                channels: preset, drop_refs: dr, fallback_car: fc,
+                            }));
                         }
                     }
                 });
@@ -1119,7 +1526,9 @@ fn inspect_montage(
                             if ui.button(format!("{name}  {}", icon::X)).clicked() {
                                 let mut next = channels.clone();
                                 next.remove(idx);
-                                res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                                res.set_montage = Some(Some(RecipeMontage::Reference {
+                                    channels: next, drop_refs: dr, fallback_car: fc,
+                                }));
                             }
                         }
                     });
@@ -1138,7 +1547,9 @@ fn inspect_montage(
                         if !t.is_empty() && !channels.iter().any(|c| c.eq_ignore_ascii_case(&t)) {
                             let mut next = channels.clone();
                             next.push(t);
-                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                            res.set_montage = Some(Some(RecipeMontage::Reference {
+                                channels: next, drop_refs: dr, fallback_car: fc,
+                            }));
                         }
                         bufs.ref_input.clear();
                     }
@@ -1150,7 +1561,9 @@ fn inspect_montage(
                                         if !channels.iter().any(|c| c.eq_ignore_ascii_case(ch)) {
                                             let mut next = channels.clone();
                                             next.push(ch.clone());
-                                            res.set_montage = Some(Some(RecipeMontage::Reference { channels: next }));
+                                            res.set_montage = Some(Some(RecipeMontage::Reference {
+                                                channels: next, drop_refs: dr, fallback_car: fc,
+                                            }));
                                         }
                                         ui.close_menu();
                                     }
@@ -1159,6 +1572,19 @@ fn inspect_montage(
                         });
                     }
                 });
+                ui.add_space(theme::space::SM);
+                let mut opt_changed = false;
+                opt_changed |= ui.checkbox(&mut dr, "Drop reference channels after re-referencing")
+                    .on_hover_text("Excludes the reference electrode(s) from downstream ICA and export (avoids flat-zero Cz − Cz channels)")
+                    .changed();
+                opt_changed |= ui.checkbox(&mut fc, "Fall back to CAR if reference electrodes are missing")
+                    .on_hover_text("Useful on multi-site BIDS cohorts where some sites lack mastoids (M1/M2)")
+                    .changed();
+                if opt_changed {
+                    res.set_montage = Some(Some(RecipeMontage::Reference {
+                        channels: channels.clone(), drop_refs: dr, fallback_car: fc,
+                    }));
+                }
             });
         }
         Some(RecipeMontage::BipolarPreset { preset }) => {
@@ -1327,6 +1753,46 @@ fn inspect_ica(
             changed |= ui.checkbox(&mut step.reject.muscle, "Muscle (flat/rising 7–45 Hz myogenic slope)").changed();
             changed |= ui.checkbox(&mut step.reject.line, "Line (narrowband mains peak ≥ 10 dB)").changed();
             changed |= ui.checkbox(&mut step.reject.channel_noise, "Channel noise (≥ 60% single-electrode focal energy)").changed();
+            ui.add_space(theme::space::SM);
+            if theme::tick_slider(ui, "Max reject cap", bufs.ica_max_reject_pct, 10.0..=100.0, 5.0, "%") {
+                step.max_reject_frac = (*bufs.ica_max_reject_pct / 100.0).clamp(0.05, 1.0);
+                changed = true;
+            }
+            ui.faint_label("Skips auto-rejection (with warning) if more than this share of ICs trips.");
+            ui.add_space(theme::space::XS);
+            egui::CollapsingHeader::new("Classification thresholds")
+                .id_salt("recipe_ica_thresholds")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut tc = false;
+                    tc |= theme::tick_slider(ui, "EOG |r|", bufs.ic_eog_r, 0.20..=0.90, 0.05, "");
+                    tc |= theme::tick_slider(ui, "ECG |r|", bufs.ic_ecg_r, 0.20..=0.90, 0.05, "");
+                    tc |= theme::tick_slider(ui, "Focal energy", bufs.ic_focal_frac, 0.30..=0.95, 0.05, "");
+                    tc |= theme::tick_slider(ui, "Line peak", bufs.ic_line_peak_db, 4.0..=25.0, 1.0, " dB");
+                    tc |= theme::tick_slider(ui, "Muscle slope", bufs.ic_muscle_slope, -1.0..=0.5, 0.05, "");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Reset defaults").clicked() {
+                            let d = IcThresholds::default();
+                            *bufs.ic_eog_r        = d.eog_r;
+                            *bufs.ic_ecg_r        = d.ecg_r;
+                            *bufs.ic_focal_frac   = d.focal_frac;
+                            *bufs.ic_line_peak_db = d.line_peak_db;
+                            *bufs.ic_muscle_slope = d.muscle_slope;
+                            step.thresholds = d;
+                            changed = true;
+                        }
+                    });
+                    if tc {
+                        step.thresholds = IcThresholds {
+                            eog_r:        *bufs.ic_eog_r,
+                            ecg_r:        *bufs.ic_ecg_r,
+                            focal_frac:   *bufs.ic_focal_frac,
+                            line_peak_db: *bufs.ic_line_peak_db,
+                            muscle_slope: *bufs.ic_muscle_slope,
+                        };
+                        changed = true;
+                    }
+                });
         });
     });
 
@@ -1346,14 +1812,52 @@ fn inspect_filters(
 ) {
     let mains = ctx_info.file_line_hz.unwrap_or(ctx_info.mains_hz);
 
-    // Scope + quick paradigm chips + Add menu.
+    // Compact Detrend card (runs before IIR filters; tames DC/ramps without HP phase distortion).
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::XS);
+            ui.muted_label("Detrend");
+            let cur_d = match recipe.preprocess.detrend {
+                DetrendMode::Off    => 0,
+                DetrendMode::Mean   => 1,
+                DetrendMode::Median => 2,
+                DetrendMode::Linear => 3,
+            };
+            if let Some(i) = theme::segmented(ui, &["Off", "Mean", "Median", "Linear"], cur_d) {
+                res.set_detrend = Some(match i {
+                    1 => DetrendMode::Mean,
+                    2 => DetrendMode::Median,
+                    3 => DetrendMode::Linear,
+                    _ => DetrendMode::Off,
+                });
+            }
+            if recipe.preprocess.detrend.is_on() {
+                ui.muted_label("Scope");
+                let cur_ds = match recipe.preprocess.detrend_scope {
+                    FilterScope::Eeg => 0,
+                    FilterScope::Exg => 1,
+                    _                => 2,
+                };
+                if let Some(i) = theme::segmented(ui, &["EEG", "ExG", "All"], cur_ds) {
+                    res.set_detrend_scope = Some(match i {
+                        0 => FilterScope::Eeg,
+                        1 => FilterScope::Exg,
+                        _ => FilterScope::All,
+                    });
+                }
+            }
+        });
+    });
+    ui.add_space(theme::space::SM);
+
+    // Default Scope + quick paradigm chips + Add menu.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(theme::space::GAP, theme::space::XS);
-        ui.muted_label("Scope");
+        ui.muted_label("Default scope");
         let cur_sc = match recipe.filter_scope {
             FilterScope::Eeg => 0,
             FilterScope::Exg => 1,
-            FilterScope::All => 2,
+            _                => 2,
         };
         if let Some(i) = theme::segmented(ui, &["EEG", "ExG", "All"], cur_sc) {
             res.set_filter_scope = Some(match i {
@@ -1384,10 +1888,9 @@ fn inspect_filters(
             ("8–30 MI",   8.0, 30.0),
         ] {
             if ui.small_button(lbl).on_hover_text(format!("Set filter chain to {lo}–{hi} Hz order-4 band-pass")).clicked() {
-                res.set_filters = Some(vec![FilterSpec {
-                    kind: FilterKind::BandPass { low_hz: lo, high_hz: hi, order: 4 },
-                    enabled: true,
-                }]);
+                res.set_filters = Some(vec![FilterSpec::new(
+                    FilterKind::BandPass { low_hz: lo, high_hz: hi, order: 4 },
+                )]);
             }
         }
     });
@@ -1399,6 +1902,17 @@ fn inspect_filters(
     {
         res.set_notch_auto = Some(auto_mains);
     }
+
+    const PER_FILTER_SCOPES: [Option<FilterScope>; 8] = [
+        None,
+        Some(FilterScope::Eeg),
+        Some(FilterScope::Exg),
+        Some(FilterScope::All),
+        Some(FilterScope::Eog),
+        Some(FilterScope::Emg),
+        Some(FilterScope::Ecg),
+        Some(FilterScope::Resp),
+    ];
 
     ui.add_space(theme::space::SM);
     if recipe.filters.is_empty() {
@@ -1417,7 +1931,7 @@ fn inspect_filters(
                     handle.dnd_set_drag_payload(idx);
                     let mut on = f.enabled;
                     if ui.checkbox(&mut on, "").changed() { res.filter_toggle = Some(idx); }
-                    let label_w = (ui.available_width() - 26.0).max(80.0);
+                    let label_w = (ui.available_width() - 96.0).max(80.0);
                     let text = if f.enabled {
                         egui::RichText::new(describe(&f.kind))
                     } else {
@@ -1428,6 +1942,18 @@ fn inspect_filters(
                     {
                         res.filter_select = Some(idx);
                     }
+                    let sc_lbl = f.scope.map_or("Def", FilterScope::label);
+                    egui::ComboBox::from_id_salt(("recipe_flt_scope", idx))
+                        .width(56.0)
+                        .selected_text(sc_lbl)
+                        .show_ui(ui, |ui| {
+                            for &opt in &PER_FILTER_SCOPES {
+                                let lbl = opt.map_or("Default", FilterScope::label);
+                                if ui.selectable_label(f.scope == opt, lbl).clicked() {
+                                    res.filter_set_scope = Some((idx, opt));
+                                }
+                            }
+                        });
                     if ui.add(egui::Button::new(icon::X).frame(false)).on_hover_text("Delete filter").clicked() {
                         res.filter_delete = Some(idx);
                     }
@@ -1460,9 +1986,40 @@ fn inspect_filters(
         // Live composite zero-phase Bode magnitude response preview.
         if recipe.filters.iter().any(|f| f.enabled) {
             ui.add_space(theme::space::SM);
+            let has_mixed_scopes = recipe.filters.iter().any(|f| f.enabled && f.scope.is_some());
+            let bode_specs: Vec<FilterSpec> = if has_mixed_scopes {
+                let mut distinct: Vec<FilterScope> = Vec::new();
+                for f in &recipe.filters {
+                    if f.enabled {
+                        let sc = f.scope.unwrap_or(recipe.filter_scope);
+                        if !distinct.contains(&sc) { distinct.push(sc); }
+                    }
+                }
+                if bufs.bode_scope.is_none_or(|s| !distinct.contains(&s)) {
+                    *bufs.bode_scope = distinct.first().copied();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.muted_label("Bode preview");
+                    for &sc in &distinct {
+                        if theme::chip_toggle(ui, sc.label(), *bufs.bode_scope == Some(sc), None).clicked() {
+                            *bufs.bode_scope = Some(sc);
+                        }
+                    }
+                });
+                let preview = bufs.bode_scope.unwrap_or(FilterScope::Eeg);
+                recipe.filters.iter().copied()
+                    .filter(|f| f.enabled && {
+                        let fs = f.scope.unwrap_or(recipe.filter_scope);
+                        fs == preview || fs == FilterScope::All
+                            || (fs == FilterScope::Exg && matches!(preview, FilterScope::Eeg | FilterScope::Eog | FilterScope::Emg | FilterScope::Ecg))
+                    })
+                    .collect()
+            } else {
+                recipe.filters.clone()
+            };
             let eval_fs = ctx_info.sfreq.unwrap_or(512.0).max(20.0);
-            let chain = FilterChain::design(&recipe.filters, eval_fs as f32);
-            crate::ui::filters::draw_bode_response(ui, &chain, &recipe.filters, eval_fs, false);
+            let chain = FilterChain::design(&bode_specs, eval_fs as f32);
+            crate::ui::filters::draw_bode_response(ui, &chain, &bode_specs, eval_fs, false);
         }
     }
 }
@@ -1514,11 +2071,25 @@ fn inspect_resample(
                     );
                 }
             }
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("Batch timing");
+                let cur_t = if recipe.preprocess.early_resample { 1 } else { 0 };
+                if let Some(i) = theme::segmented(ui, &["Late (after filters)", "Early (before ZapLine/ASR)"], cur_t) {
+                    res.set_early_resample = Some(i == 1);
+                }
+            });
+            ui.faint_label("Early downsampling speeds up ZapLine/ASR/ICA by 4–8× on 2048 Hz recordings (ensure Nyquist stays above line/filter cut-offs).");
         });
     });
 }
 
-fn inspect_normalize(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
+fn inspect_normalize(
+    ui:     &mut egui::Ui,
+    recipe: &Recipe,
+    bufs:   &mut RecipeBuffers<'_>,
+    res:    &mut RecipeResult,
+) {
     use crate::io::Normalize;
     let cur = recipe.preprocess.normalize;
     let modes = [
@@ -1535,10 +2106,193 @@ fn inspect_normalize(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult)
         ui.add_space(theme::space::XS);
         ui.muted_label(modes[sel].2);
         if cur.is_on() {
+            ui.add_space(theme::space::SM);
+            ui.horizontal(|ui| {
+                ui.muted_label("Scope");
+                let cur_s = match recipe.preprocess.normalize_scope {
+                    FilterScope::Eeg => 0,
+                    FilterScope::Exg => 1,
+                    _                => 2,
+                };
+                if let Some(i) = theme::segmented(ui, &["EEG", "ExG", "All"], cur_s) {
+                    res.set_normalize_scope = Some(match i {
+                        0 => FilterScope::Eeg,
+                        1 => FilterScope::Exg,
+                        _ => FilterScope::All,
+                    });
+                }
+            });
             ui.add_space(theme::space::XS);
-            ui.faint_label("Note: outputs are dimensionless (clamped to ±16 for 24-bit integer BDF export; use BrainVision or XDF for float32).");
+            ui.horizontal_wrapped(|ui| {
+                ui.muted_label("Clamp");
+                let cur_c = recipe.preprocess.normalize_clamp;
+                if theme::chip_toggle(ui, "Off", cur_c.is_none(), None).clicked() {
+                    res.set_normalize_clamp = Some(None);
+                }
+                for &v in &[5.0_f32, 10.0, 16.0] {
+                    let active = cur_c.is_some_and(|c| (c - v).abs() < 0.05);
+                    if theme::chip_toggle(ui, &format!("±{v:.0}"), active, None).clicked() {
+                        *bufs.norm_clamp_buf = v as f64;
+                        res.set_normalize_clamp = Some(Some(v));
+                    }
+                }
+                if cur_c.is_some() {
+                    let r = ui.add(egui::DragValue::new(bufs.norm_clamp_buf).speed(0.5).range(1.0..=100.0).prefix("±"));
+                    if r.drag_stopped() || r.lost_focus() {
+                        res.set_normalize_clamp = Some(Some((*bufs.norm_clamp_buf).clamp(1.0, 100.0) as f32));
+                    }
+                }
+            });
+            ui.add_space(theme::space::XS);
+            ui.faint_label("Protects Status/trigger channels when scoped to EEG or ExG. Use BrainVision or XDF for unclipped float32 output.");
         }
     });
+}
+
+fn inspect_trim(
+    ui:     &mut egui::Ui,
+    recipe: &Recipe,
+    bufs:   &mut RecipeBuffers<'_>,
+    res:    &mut RecipeResult,
+) {
+    // Card 1: Portable Time Trim
+    theme::card(ui, |ui| {
+        ui.muted_label("Time trimming / portable crop (runs after filtering & resampling)");
+        ui.add_space(theme::space::XS);
+        let cur = match &recipe.trim {
+            TrimMode::Off             => 0,
+            TrimMode::Edge { .. }     => 1,
+            TrimMode::EventWindow { .. } => 2,
+        };
+        if let Some(i) = theme::segmented(ui, &["Off", "Edge trim", "Event window"], cur) {
+            res.set_trim = Some(match i {
+                1 => TrimMode::Edge { start_s: bufs.edge_start.max(0.0), end_s: bufs.edge_end.max(0.0) },
+                2 => TrimMode::EventWindow {
+                    start_marker: bufs.ev_start.clone(),
+                    end_marker:   bufs.ev_end.clone(),
+                    pad_before_s: *bufs.ev_pad_before,
+                    pad_after_s:  *bufs.ev_pad_after,
+                },
+                _ => TrimMode::Off,
+            });
+        }
+        match &recipe.trim {
+            TrimMode::Off => {
+                ui.add_space(theme::space::XS);
+                ui.faint_label("Keeps the full recording duration.");
+            }
+            TrimMode::Edge { .. } => {
+                ui.add_space(theme::space::SM);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.muted_label("Drop start");
+                    let r1 = ui.add(egui::DragValue::new(bufs.edge_start).speed(0.5).range(0.0..=3600.0).suffix(" s"));
+                    ui.muted_label("Drop end");
+                    let r2 = ui.add(egui::DragValue::new(bufs.edge_end).speed(0.5).range(0.0..=3600.0).suffix(" s"));
+                    changed |= r1.drag_stopped() || r1.lost_focus() || r2.drag_stopped() || r2.lost_focus();
+                });
+                if changed {
+                    res.set_trim = Some(TrimMode::Edge {
+                        start_s: bufs.edge_start.max(0.0),
+                        end_s:   bufs.edge_end.max(0.0),
+                    });
+                }
+            }
+            TrimMode::EventWindow { .. } => {
+                ui.add_space(theme::space::SM);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.muted_label("Start marker");
+                    let r1 = ui.add(egui::TextEdit::singleline(bufs.ev_start).desired_width(110.0).hint_text("(first event)"));
+                    ui.muted_label("End marker");
+                    let r2 = ui.add(egui::TextEdit::singleline(bufs.ev_end).desired_width(110.0).hint_text("(last event)"));
+                    changed |= r1.lost_focus() || r2.lost_focus();
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.muted_label("Pad before");
+                    let r1 = ui.add(egui::DragValue::new(bufs.ev_pad_before).speed(0.1).range(-60.0..=600.0).suffix(" s"));
+                    ui.muted_label("Pad after");
+                    let r2 = ui.add(egui::DragValue::new(bufs.ev_pad_after).speed(0.1).range(-60.0..=600.0).suffix(" s"));
+                    changed |= r1.drag_stopped() || r1.lost_focus() || r2.drag_stopped() || r2.lost_focus();
+                });
+                if changed {
+                    res.set_trim = Some(TrimMode::EventWindow {
+                        start_marker: bufs.ev_start.clone(),
+                        end_marker:   bufs.ev_end.clone(),
+                        pad_before_s: *bufs.ev_pad_before,
+                        pad_after_s:  *bufs.ev_pad_after,
+                    });
+                }
+            }
+        }
+    });
+
+    ui.add_space(theme::space::SM);
+
+    // Card 2: Automatic BAD_segment Detection
+    let mut seg = recipe.bad_segments;
+    let mut sch = false;
+    theme::card(ui, |ui| {
+        if ui.checkbox(&mut seg.enabled, "Enable automatic BAD_segment marking (DC-invariant)").changed() {
+            sch = true;
+        }
+        ui.faint_label("Flags windows exceeding peak-to-peak µV or flat floor on physical-µV scalp EEG before normalization.");
+        ui.add_space(theme::space::XS);
+        ui.add_enabled_ui(seg.enabled, |ui| {
+            ui.horizontal(|ui| {
+                ui.muted_label("Action");
+                let cur_a = if seg.action == BadSegmentAction::Excise { 1 } else { 0 };
+                if let Some(i) = theme::segmented(ui, &["Annotate only (_events.tsv)", "Excise spans"], cur_a) {
+                    seg.action = if i == 1 { BadSegmentAction::Excise } else { BadSegmentAction::AnnotateOnly };
+                    sch = true;
+                }
+            });
+            ui.add_space(theme::space::XS);
+            ui.horizontal_wrapped(|ui| {
+                let mut use_ptp = seg.ptp_max_uv.is_some();
+                if ui.checkbox(&mut use_ptp, "Max ptp").changed() {
+                    seg.ptp_max_uv = use_ptp.then_some((*bufs.seg_ptp_uv).max(1.0));
+                    sch = true;
+                }
+                if use_ptp {
+                    let r = ui.add(egui::DragValue::new(bufs.seg_ptp_uv).speed(5.0).range(10.0..=5000.0).suffix(" µV"));
+                    if r.drag_stopped() || r.lost_focus() {
+                        seg.ptp_max_uv = Some((*bufs.seg_ptp_uv).max(1.0));
+                        sch = true;
+                    }
+                }
+                let mut use_flat = seg.flat_min_uv.is_some();
+                if ui.checkbox(&mut use_flat, "Flat min").changed() {
+                    seg.flat_min_uv = use_flat.then_some((*bufs.seg_flat_uv).max(0.0));
+                    sch = true;
+                }
+                if use_flat {
+                    let r = ui.add(egui::DragValue::new(bufs.seg_flat_uv).speed(0.05).range(0.0..=50.0).suffix(" µV"));
+                    if r.drag_stopped() || r.lost_focus() {
+                        seg.flat_min_uv = Some((*bufs.seg_flat_uv).max(0.0));
+                        sch = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.muted_label("Window");
+                let r1 = ui.add(egui::DragValue::new(bufs.seg_win_s).speed(0.1).range(0.2..=10.0).suffix(" s"));
+                ui.muted_label("Pad ±");
+                let r2 = ui.add(egui::DragValue::new(bufs.seg_pad_s).speed(0.05).range(0.0..=5.0).suffix(" s"));
+                ui.muted_label("Min ch");
+                let r3 = ui.add(egui::DragValue::new(bufs.seg_min_ch).speed(1.0).range(1..=64));
+                if r1.drag_stopped() || r1.lost_focus() || r2.drag_stopped() || r2.lost_focus() || r3.changed() {
+                    seg.window_s = (*bufs.seg_win_s).clamp(0.2, 10.0);
+                    seg.pad_s = (*bufs.seg_pad_s).clamp(0.0, 5.0);
+                    seg.min_bad_ch = (*bufs.seg_min_ch).max(1);
+                    sch = true;
+                }
+            });
+        });
+    });
+    if sch {
+        res.set_bad_segments = Some(seg);
+    }
 }
 
 fn inspect_output(ui: &mut egui::Ui, recipe: &Recipe, res: &mut RecipeResult) {
@@ -1751,6 +2505,7 @@ mod tests {
     #[test]
     fn stage_order_puts_badchan_before_zapline_before_asr_before_montage() {
         let pos = |s: StageId| StageId::ALL.iter().position(|&x| x == s).unwrap();
+        assert!(pos(StageId::Channels) < pos(StageId::BadChannels));
         assert!(pos(StageId::BadChannels) < pos(StageId::ZapLine));
         assert!(pos(StageId::ZapLine) < pos(StageId::Asr));
         assert!(pos(StageId::Asr) < pos(StageId::Montage));
@@ -1758,5 +2513,6 @@ mod tests {
         assert!(pos(StageId::Ica) < pos(StageId::Filters));
         assert!(pos(StageId::Filters) < pos(StageId::Resample));
         assert!(pos(StageId::Resample) < pos(StageId::Normalize));
+        assert!(pos(StageId::Normalize) < pos(StageId::Trim));
     }
 }

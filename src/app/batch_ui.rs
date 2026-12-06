@@ -13,8 +13,8 @@ use egui_tiles::Tile;
 use super::{App, Batch, BatchJob, BatchMsg, DocId, OutputLayout, Pane, batch, panes};
 use crate::app::edits::AsrSpec;
 use crate::recipe::{
-    BadChannelSource, BadChannelStep, BatchFormat, IcaRecipeStep, Recipe, RecipeMontage,
-    ValidationContext, ValidationSeverity, slugify_filename,
+    BadChannelAction, BadChannelSource, BadChannelStep, BatchFormat, IcaRecipeStep, Recipe,
+    RecipeMontage, TrimMode, ValidationContext, ValidationSeverity, glob_match, slugify_filename,
 };
 
 /// Maximum recipe undo history depth.
@@ -188,16 +188,116 @@ impl App {
 
         doc.snapshot();
         let mut warns = Vec::new();
+        let dur_s = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
         doc.apply_live(|e| {
             warns = recipe.apply_to_named(e, &names, file_line_hz, app_mains);
+            // Apply portable ChannelSetup retype / rename / drop to open document edits.
+            if recipe.channel_setup.is_active() && !names.is_empty() {
+                for (i, nm) in names.iter().enumerate() {
+                    for rule in &recipe.channel_setup.retype {
+                        if glob_match(&rule.pattern, nm) {
+                            e.set_channel_kind(i, rule.kind, String::new());
+                        }
+                    }
+                }
+                if !recipe.channel_setup.drop.is_empty() || !recipe.channel_setup.rename.is_empty() {
+                    e.ensure_channels(&names);
+                    if let Some(chs) = &mut e.channels {
+                        for ce in chs.iter_mut() {
+                            if let Some(orig) = names.get(ce.src) {
+                                if recipe.channel_setup.drop.iter().any(|p| glob_match(p, orig)) {
+                                    ce.visible = false;
+                                }
+                                for rr in &recipe.channel_setup.rename {
+                                    if orig.trim().eq_ignore_ascii_case(rr.from.trim()) {
+                                        ce.name = rr.to.trim().to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Drop reference channels after re-referencing if requested.
+            if let Some(RecipeMontage::Reference { drop_refs: true, .. }) = &recipe.montage {
+                let drop_ref_idxs: Vec<usize> = match &e.montage {
+                    Some(crate::montage::MontageSpec::Reference { refs }) => refs.clone(),
+                    _ => Vec::new(),
+                };
+                if !names.is_empty() && !drop_ref_idxs.is_empty() {
+                    e.ensure_channels(&names);
+                    if let Some(chs) = &mut e.channels {
+                        for ce in chs.iter_mut() {
+                            if drop_ref_idxs.contains(&ce.src) {
+                                ce.visible = false;
+                            }
+                        }
+                    }
+                }
+            }
+            // Apply portable Trim as a named `"Recipe trim"` CropRegion on the document.
+            e.crops.retain(|c| c.name != "Recipe trim");
+            match &recipe.trim {
+                TrimMode::Off => {}
+                TrimMode::Edge { start_s, end_s } if (*start_s > 0.0 || *end_s > 0.0) && dur_s > 0.0 => {
+                    let s0 = (*start_s).max(0.0);
+                    let s1 = (dur_s - (*end_s).max(0.0)).max(0.0);
+                    if s1 > s0 + 1e-3 {
+                        e.add_crop(s0, s1, dur_s, "Recipe trim".to_string());
+                    }
+                }
+                TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } if dur_s > 0.0 => {
+                    let t0 = if start_marker.trim().is_empty() {
+                        e.annotations.first().map(|a| a.onset_s)
+                    } else {
+                        e.annotations.iter().find(|a| glob_match(start_marker, &a.text)).map(|a| a.onset_s)
+                    };
+                    let t1 = if end_marker.trim().is_empty() {
+                        e.annotations.last().map(|a| a.onset_s + a.duration_s.max(0.0))
+                    } else {
+                        e.annotations.iter().rev().find(|a| glob_match(end_marker, &a.text))
+                            .map(|a| a.onset_s + a.duration_s.max(0.0))
+                    };
+                    if let (Some(a), Some(b)) = (t0, t1) {
+                        let s0 = (a - *pad_before_s).clamp(0.0, dur_s);
+                        let s1 = (b + *pad_after_s).clamp(0.0, dur_s);
+                        if s1 > s0 + 1e-3 {
+                            e.add_crop(s0, s1, dur_s, "Recipe trim".to_string());
+                        }
+                    } else {
+                        warns.push("Event-window marker(s) not found on target file".into());
+                    }
+                }
+                _ => {}
+            }
             if deferred_asr.is_some() {
                 // Hold back ASR until bad channels settle so ASR runs once on good EEG.
                 e.asr = None;
             }
             if recipe.bad_channels.enabled && recipe.bad_channels.source == BadChannelSource::BidsOnly {
-                // BIDS-only bad channels are already seeded in `edits.interp` on load; keep as-is.
+                if recipe.bad_channels.action == BadChannelAction::FlagOnly {
+                    e.interp = None;
+                } else if recipe.bad_channels.action == BadChannelAction::Drop {
+                    let bad = e.interp.take().map(|s| s.bad).unwrap_or_default();
+                    if !bad.is_empty() && !names.is_empty() {
+                        e.ensure_channels(&names);
+                        if let Some(chs) = &mut e.channels {
+                            for ce in chs.iter_mut() {
+                                if bad.contains(&ce.src) { ce.visible = false; }
+                            }
+                        }
+                    }
+                }
             }
         });
+        if !recipe.channel_setup.derive_bipolar.is_empty()
+            || !recipe.channel_setup.scale.is_empty()
+            || recipe.bad_segments.enabled
+            || recipe.preprocess.early_resample
+            || (recipe.ica.enabled && recipe.ica.thresholds != crate::ica::classify::IcThresholds::default())
+        {
+            warns.push("Batch-only rules (virtual bipolar / scale / early resample / custom ICA thresholds / BAD segments) run on BIDS batch export".into());
+        }
 
         self.pending_recipe_applies.retain(|p| p.doc_id != doc_id);
         let deferred_ica = (recipe.ica.enabled && recipe.ica.reject.any()).then_some(recipe.ica);
@@ -232,7 +332,7 @@ impl App {
                     self.recipe_path = Some(path);
                     self.invalidate_recipe_panes();
                     if migrated {
-                        self.set_notice(format!("Loaded “{name}” (migrated from v1 format)"));
+                        self.set_notice(format!("Loaded “{name}” (migrated to v{} format)", crate::recipe::RECIPE_VERSION));
                     } else {
                         self.set_notice(format!("Loaded recipe “{name}”"));
                     }

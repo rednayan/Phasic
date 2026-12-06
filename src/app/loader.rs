@@ -10,7 +10,7 @@ const RECENT_MAX: usize = 10;
 /// Remap annotations onto a concatenation of `regions` (each `(start, end)`):
 /// onset becomes the summed length of prior regions plus its offset within its
 /// region; annotations in no region are dropped.  Empty `regions` = unchanged.
-fn remap_annotations(anns: &[Annotation], regions: &[(f64, f64)]) -> Vec<Annotation> {
+pub(crate) fn remap_annotations(anns: &[Annotation], regions: &[(f64, f64)]) -> Vec<Annotation> {
     if regions.is_empty() {
         return anns.to_vec();
     }
@@ -33,7 +33,7 @@ fn remap_annotations(anns: &[Annotation], regions: &[(f64, f64)]) -> Vec<Annotat
 /// Merge overlapping or touching `(start, end)` ranges into disjoint ones, in
 /// time order.  Used for concatenate-export so the stitched file matches the
 /// plot (which already merges) and shared samples aren't written twice.
-fn merge_ranges(mut r: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+pub(crate) fn merge_ranges(mut r: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     r.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<(f64, f64)> = Vec::with_capacity(r.len());
     for (s, e) in r {
@@ -480,9 +480,8 @@ impl super::App {
         // The effective processing plan (ASR → interp/montage/ICA → filter → resample/
         // normalize → projection), compiled once and shared with session export.
         let super::document::ExportPlan {
-            asr_clean, interp, montage, is_csd, proj, filters, filter_scope, resample_hz, normalize, ..
+            asr_clean, interp, montage, is_csd, proj, filters, filter_scope, preprocess, kind_overrides, ..
         } = plan;
-        let preprocess = (resample_hz, normalize);
 
         let mut dialog = rfd::FileDialog::new()
             .set_title("Export to a new file")
@@ -509,17 +508,25 @@ impl super::App {
             // The whole-signal bake (ASR → interp → montage → filter → resample →
             // normalize → projection) is the shared core in `io::bake`, so the batch
             // runner produces byte-identical output.  The crop/mode tail stays here.
-            let data = match crate::io::bake::bake(
+            let data = match crate::io::bake::bake_with_options(
                 &*source,
-                asr_clean.as_ref().map(|c| c.channels.as_slice()),
-                interp.as_deref(),
-                montage.as_deref(),
-                is_csd,
-                &filters,
-                filter_scope,
-                preprocess.0,
-                preprocess.1,
-                proj.as_deref(),
+                &crate::io::bake::BakeOptions {
+                    asr_channels:    asr_clean.as_ref().map(|c| c.channels.as_slice()),
+                    interp:          interp.as_deref(),
+                    montage:         montage.as_deref(),
+                    is_csd,
+                    detrend:         preprocess.detrend,
+                    detrend_scope:   preprocess.detrend_scope,
+                    filters:         &filters,
+                    filter_scope,
+                    resample_hz:     preprocess.resample_hz,
+                    normalize:       preprocess.normalize,
+                    normalize_scope: preprocess.normalize_scope,
+                    normalize_clamp: preprocess.normalize_clamp,
+                    proj:            proj.as_deref(),
+                    kind_overrides:  Some(&kind_overrides),
+                    ..Default::default()
+                },
             ) {
                 Ok(d) => d,
                 Err(e) => { let _ = tx.send(Err(e.to_string())); return; }
@@ -663,17 +670,25 @@ impl super::App {
             // one file on their session-clock timestamps.
             let streams: Result<Vec<crate::io::writer::SessionStream>, String> = jobs.into_iter()
                 .map(|(plan, origin_s, name)| {
-                    let data = crate::io::bake::bake(
+                    let data = crate::io::bake::bake_with_options(
                         &*plan.source,
-                        plan.asr_clean.as_ref().map(|c| c.channels.as_slice()),
-                        plan.interp.as_deref(),
-                        plan.montage.as_deref(),
-                        plan.is_csd,
-                        &plan.filters,
-                        plan.filter_scope,
-                        plan.resample_hz,
-                        plan.normalize,
-                        plan.proj.as_deref(),
+                        &crate::io::bake::BakeOptions {
+                            asr_channels:    plan.asr_clean.as_ref().map(|c| c.channels.as_slice()),
+                            interp:          plan.interp.as_deref(),
+                            montage:         plan.montage.as_deref(),
+                            is_csd:          plan.is_csd,
+                            detrend:         plan.preprocess.detrend,
+                            detrend_scope:   plan.preprocess.detrend_scope,
+                            filters:         &plan.filters,
+                            filter_scope:    plan.filter_scope,
+                            resample_hz:     plan.preprocess.resample_hz,
+                            normalize:       plan.preprocess.normalize,
+                            normalize_scope: plan.preprocess.normalize_scope,
+                            normalize_clamp: plan.preprocess.normalize_clamp,
+                            proj:            plan.proj.as_deref(),
+                            kind_overrides:  Some(&plan.kind_overrides),
+                            ..Default::default()
+                        },
                     ).map_err(|e| e.to_string())?;
                     Ok(crate::io::writer::SessionStream { data, origin_s, name })
                 })
@@ -2035,10 +2050,9 @@ impl Document {
             let chain   = crate::dsp::FilterChain::design(&filters, sfreq).with_mask(filter_mask);
             let hp_chain = need_hp.then(|| {
                 crate::dsp::FilterChain::design(
-                    &[crate::dsp::FilterSpec {
-                        kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
-                        enabled: true,
-                    }],
+                    &[crate::dsp::FilterSpec::new(
+                        crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
+                    )],
                     sfreq,
                 )
             });

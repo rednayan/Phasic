@@ -12,8 +12,49 @@
 
 use anyhow::{bail, Result};
 use super::{ExportData, FiniteSource, Normalize};
-use crate::dsp::{FilterChain, FilterScope, FilterSpec};
+use crate::dsp::{DetrendMode, FilterChain, FilterScope, FilterSpec};
 use crate::montage::MontageChannel;
+
+/// Full set of whole-signal bake options shared by interactive export and BIDS batch.
+pub struct BakeOptions<'a> {
+    pub asr_channels:    Option<&'a [Vec<f32>]>,
+    pub channel_scales:  Option<&'a [f64]>,
+    pub interp:          Option<&'a [MontageChannel]>,
+    pub montage:         Option<&'a [MontageChannel]>,
+    pub is_csd:          bool,
+    pub detrend:         DetrendMode,
+    pub detrend_scope:   FilterScope,
+    pub filters:         &'a [FilterSpec],
+    pub filter_scope:    FilterScope,
+    pub resample_hz:     Option<f32>,
+    pub normalize:       Normalize,
+    pub normalize_scope: FilterScope,
+    pub normalize_clamp: Option<f32>,
+    pub proj:            Option<&'a [(usize, String)]>,
+    pub kind_overrides:  Option<&'a [crate::signal::ChannelKind]>,
+}
+
+impl Default for BakeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            asr_channels:    None,
+            channel_scales:  None,
+            interp:          None,
+            montage:         None,
+            is_csd:          false,
+            detrend:         DetrendMode::Off,
+            detrend_scope:   FilterScope::Eeg,
+            filters:         &[],
+            filter_scope:    FilterScope::Eeg,
+            resample_hz:     None,
+            normalize:       Normalize::Off,
+            normalize_scope: FilterScope::Exg,
+            normalize_clamp: Some(16.0),
+            proj:            None,
+            kind_overrides:  None,
+        }
+    }
+}
 
 /// Bake the full processing chain into an `ExportData`.
 ///
@@ -61,16 +102,33 @@ pub fn bake_with_kinds(
     proj:           Option<&[(usize, String)]>,
     kind_overrides: Option<&[crate::signal::ChannelKind]>,
 ) -> Result<ExportData> {
+    bake_with_options(source, &BakeOptions {
+        asr_channels,
+        interp,
+        montage,
+        is_csd,
+        filters,
+        filter_scope,
+        resample_hz,
+        normalize,
+        normalize_scope: FilterScope::All,
+        normalize_clamp: Some(16.0),
+        proj,
+        kind_overrides,
+        ..BakeOptions::default()
+    })
+}
+
+/// Bake the full processing chain using [`BakeOptions`]:
+/// `ASR → scale → interp → montage → detrend → per-filter scoped IIR → resample → scoped normalize → projection`.
+pub fn bake_with_options(source: &dyn FiniteSource, opts: &BakeOptions<'_>) -> Result<ExportData> {
     let mut data = source.export();
-    if let Some(kinds) = kind_overrides {
+    if let Some(kinds) = opts.kind_overrides {
         for (ch, &k) in data.channels.iter_mut().zip(kinds) {
             ch.kind = k;
         }
     }
-    // Bake ASR cleaning first (it sits below everything): overwrite the raw samples
-    // with the materialized cleaned signal, matching the decode path.  Refuse a length
-    // or channel-count mismatch instead of silently leaving raw samples uncleaned.
-    if let Some(clean) = asr_channels {
+    if let Some(clean) = opts.asr_channels {
         if clean.len() != data.channels.len() {
             bail!(
                 "ASR channel count mismatch: cleaned has {} channels, source has {}",
@@ -87,27 +145,35 @@ pub fn bake_with_kinds(
             dst.samples.clone_from(src_ch);
         }
     }
-    // Reconstruct bad channels (spherical-spline interpolation), then re-derive
-    // channels (montage), then filter — all before any crop/projection so processing
-    // never crosses a seam and matches the on-screen (zero-phase) view.  Interpolation
-    // is channel-preserving so the montage's source indices still line up.  Montage
-    // and filter commute; montage first is cheaper.
-    if let Some(i) = interp  { data.apply_montage(i); }
-    if let Some(m) = montage {
+    if let Some(scales) = opts.channel_scales {
+        data.scale_channels(scales);
+    }
+    if let Some(i) = opts.interp {
+        data.apply_montage(i);
+    }
+    if let Some(m) = opts.montage {
         data.apply_montage(m);
-        if is_csd {
+        if opts.is_csd {
             data.stamp_csd_units(m);
         }
     }
-    let mask  = filter_scope.mask_kinds(data.channels.iter().map(|c| c.kind));
-    let chain = FilterChain::design(filters, source.sfreq()).with_mask(mask);
+    let cur_kinds: Vec<crate::signal::ChannelKind> = data.channels.iter().map(|c| c.kind).collect();
+    if opts.detrend.is_on() {
+        let dmask = opts.detrend_scope.mask_kinds(cur_kinds.iter().copied());
+        data.detrend(opts.detrend, Some(&dmask));
+    }
+    let chain = FilterChain::design_for_kinds(opts.filters, opts.filter_scope, &cur_kinds, data.sfreq);
     data.apply_filter(&chain);
-    // Preprocessing on the full signal (before crop/projection): resample first — its
-    // anti-alias low-pass composes with the filter above — then robust-normalize,
-    // matching the DANCE minimal protocol.
-    if let Some(hz) = resample_hz { data.resample(hz); }
-    data.normalize(normalize, 16.0);
-    if let Some(p) = proj { data = data.project_channels(p); }
+    if let Some(hz) = opts.resample_hz {
+        data.resample(hz);
+    }
+    if opts.normalize.is_on() {
+        let nmask = opts.normalize_scope.mask_kinds(cur_kinds.iter().copied());
+        data.normalize_masked(opts.normalize, opts.normalize_clamp, Some(&nmask));
+    }
+    if let Some(p) = opts.proj {
+        data = data.project_channels(p);
+    }
     Ok(data)
 }
 
@@ -273,7 +339,7 @@ mod tests {
             ch: vec![vec![100.0; 200], vec![500.0; 200]],
             sf: 100.0,
         };
-        let hp = [FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }];
+        let hp = [FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })];
         let out = bake_with_kinds(
             &s, None, None, None, false, &hp, FilterScope::Eeg, None,
             crate::io::Normalize::Off, None,

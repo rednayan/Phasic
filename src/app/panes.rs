@@ -3506,33 +3506,69 @@ fn render_recipe(
     };
 
     let res = recipe::body(ui, recipe, &ctx_info, RecipeBuffers {
-        selected_stage:  &mut view.selected_stage,
-        show_methods:    &mut view.show_methods,
-        methods_tab:     &mut view.methods_tab,
-        name:            &mut view.name,
-        description:     &mut view.description,
-        author:          &mut view.author,
-        notes:           &mut view.notes,
-        selected:        &mut view.selected,
-        cutoff:          &mut view.cutoff,
-        low:             &mut view.low,
-        high:            &mut view.high,
-        freq:            &mut view.freq,
-        q:               &mut view.q,
-        order:           &mut view.order,
-        asr_cutoff:      &mut view.asr_cutoff,
-        asr_calib_len:   &mut view.asr_calib_len,
-        asr_calib_start: &mut view.asr_calib_start,
-        resample_rate:   &mut view.resample_rate,
-        csd_lambda_exp:  &mut view.csd_lambda_exp,
-        csd_stiffness:   &mut view.csd_stiffness,
-        csd_legendre:    &mut view.csd_legendre,
-        csd_radius_cm:   &mut view.csd_radius_cm,
-        ref_input:       &mut view.ref_input,
-        bip_a_input:     &mut view.bip_a_input,
-        bip_b_input:     &mut view.bip_b_input,
-        ica_k_buf:       &mut view.ica_k_buf,
-        zap_k_buf:       &mut view.zap_k_buf,
+        selected_stage:     &mut view.selected_stage,
+        show_methods:       &mut view.show_methods,
+        methods_tab:        &mut view.methods_tab,
+        name:               &mut view.name,
+        description:        &mut view.description,
+        author:             &mut view.author,
+        notes:              &mut view.notes,
+        selected:           &mut view.selected,
+        cutoff:             &mut view.cutoff,
+        low:                &mut view.low,
+        high:               &mut view.high,
+        freq:               &mut view.freq,
+        q:                  &mut view.q,
+        order:              &mut view.order,
+        asr_cutoff:         &mut view.asr_cutoff,
+        asr_calib_len:      &mut view.asr_calib_len,
+        asr_calib_start:    &mut view.asr_calib_start,
+        resample_rate:      &mut view.resample_rate,
+        csd_lambda_exp:     &mut view.csd_lambda_exp,
+        csd_stiffness:      &mut view.csd_stiffness,
+        csd_legendre:       &mut view.csd_legendre,
+        csd_radius_cm:      &mut view.csd_radius_cm,
+        ref_input:          &mut view.ref_input,
+        bip_a_input:        &mut view.bip_a_input,
+        bip_b_input:        &mut view.bip_b_input,
+        ica_k_buf:          &mut view.ica_k_buf,
+        zap_k_buf:          &mut view.zap_k_buf,
+        retype_pat:         &mut view.retype_pat,
+        retype_kind:        &mut view.retype_kind,
+        rename_from:        &mut view.rename_from,
+        rename_to:          &mut view.rename_to,
+        drop_pat:           &mut view.drop_pat,
+        vbip_name:          &mut view.vbip_name,
+        vbip_pos:           &mut view.vbip_pos,
+        vbip_neg:           &mut view.vbip_neg,
+        vbip_kind:          &mut view.vbip_kind,
+        scale_pat:          &mut view.scale_pat,
+        scale_factor:       &mut view.scale_factor,
+        bad_flat_uv:        &mut view.bad_flat_uv,
+        bad_noisy_z:        &mut view.bad_noisy_z,
+        bad_noisy_factor:   &mut view.bad_noisy_factor,
+        bad_hf_z:           &mut view.bad_hf_z,
+        bad_line_ratio:     &mut view.bad_line_ratio,
+        bad_corr_bad_frac:  &mut view.bad_corr_bad_frac,
+        ica_max_reject_pct: &mut view.ica_max_reject_pct,
+        ic_eog_r:           &mut view.ic_eog_r,
+        ic_ecg_r:           &mut view.ic_ecg_r,
+        ic_focal_frac:      &mut view.ic_focal_frac,
+        ic_line_peak_db:    &mut view.ic_line_peak_db,
+        ic_muscle_slope:    &mut view.ic_muscle_slope,
+        bode_scope:         &mut view.bode_scope,
+        norm_clamp_buf:     &mut view.norm_clamp_buf,
+        edge_start:         &mut view.edge_start,
+        edge_end:           &mut view.edge_end,
+        ev_start:           &mut view.ev_start,
+        ev_end:             &mut view.ev_end,
+        ev_pad_before:      &mut view.ev_pad_before,
+        ev_pad_after:       &mut view.ev_pad_after,
+        seg_ptp_uv:         &mut view.seg_ptp_uv,
+        seg_flat_uv:        &mut view.seg_flat_uv,
+        seg_win_s:          &mut view.seg_win_s,
+        seg_pad_s:          &mut view.seg_pad_s,
+        seg_min_ch:         &mut view.seg_min_ch,
     });
 
     let mut interacted = false;
@@ -3566,6 +3602,7 @@ fn render_recipe(
     if let Some(desc) = res.set_description { snapshot(recipe); recipe.description = desc; interacted = true; }
     if let Some(auth) = res.set_author      { snapshot(recipe); recipe.author = auth; interacted = true; }
     if let Some(note) = res.set_notes       { snapshot(recipe); recipe.notes = note; interacted = true; }
+    if let Some(cs)   = res.set_channel_setup { snapshot(recipe); recipe.channel_setup = cs; interacted = true; }
     if let Some(b)    = res.set_badchan     { snapshot(recipe); recipe.bad_channels = b; interacted = true; }
     if let Some(z)    = res.set_zapline     { snapshot(recipe); recipe.zapline = z; interacted = true; }
     if let Some(hz)   = res.disable_overlap_notches {
@@ -3609,6 +3646,7 @@ fn render_recipe(
     if let Some(i) = res.filter_select   { view.selected = Some(i); interacted = true; }
     if let Some(i) = res.filter_toggle   { snapshot(recipe); recipe.toggle_filter(i); interacted = true; }
     if let Some((i, k)) = res.filter_set_kind { snapshot(recipe); recipe.set_filter_kind(i, k); interacted = true; }
+    if let Some((i, sc)) = res.filter_set_scope { snapshot(recipe); recipe.set_filter_scope_at(i, sc); interacted = true; }
     if let Some((from, to)) = res.filter_reorder {
         snapshot(recipe);
         recipe.reorder_filter(from, to);
@@ -3621,9 +3659,16 @@ fn render_recipe(
         view.selected = None;
         interacted = true;
     }
-    if let Some(r) = res.set_resample    { snapshot(recipe); recipe.preprocess.resample_hz = r; interacted = true; }
-    if let Some(n) = res.set_normalize   { snapshot(recipe); recipe.preprocess.normalize = n; interacted = true; }
-    if let Some(o) = res.set_output      { snapshot(recipe); recipe.output = o; interacted = true; }
+    if let Some(d)  = res.set_detrend         { snapshot(recipe); recipe.preprocess.detrend = d; interacted = true; }
+    if let Some(ds) = res.set_detrend_scope   { snapshot(recipe); recipe.preprocess.detrend_scope = ds; interacted = true; }
+    if let Some(r)  = res.set_resample        { snapshot(recipe); recipe.preprocess.resample_hz = r; interacted = true; }
+    if let Some(er) = res.set_early_resample  { snapshot(recipe); recipe.preprocess.early_resample = er; interacted = true; }
+    if let Some(n)  = res.set_normalize       { snapshot(recipe); recipe.preprocess.normalize = n; interacted = true; }
+    if let Some(ns) = res.set_normalize_scope { snapshot(recipe); recipe.preprocess.normalize_scope = ns; interacted = true; }
+    if let Some(nc) = res.set_normalize_clamp { snapshot(recipe); recipe.preprocess.normalize_clamp = nc; interacted = true; }
+    if let Some(t)  = res.set_trim            { snapshot(recipe); recipe.trim = t; interacted = true; }
+    if let Some(bs) = res.set_bad_segments    { snapshot(recipe); recipe.bad_segments = bs; interacted = true; }
+    if let Some(o)  = res.set_output          { snapshot(recipe); recipe.output = o; interacted = true; }
 
     // ── Meta actions bubble up (need full `App`) ──────────────────────────────
     if res.undo                    { *meta = Some((view.doc, RecipeMeta::Undo)); interacted = true; }

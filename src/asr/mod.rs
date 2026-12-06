@@ -171,7 +171,7 @@ fn asr_window_samples(window_s: f64, n_ch: usize, fs: f64, max_len: usize) -> us
 /// parallelized across channels.
 fn highpass_rows(rows: &[Vec<f64>], fs: f64) -> Vec<Vec<f64>> {
     let chain = FilterChain::design(
-        &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: HP_HZ, order: 4 }, enabled: true }],
+        &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: HP_HZ, order: 4 })],
         fs as f32,
     );
     rows.par_iter().map(|r| { let mut b = r.clone(); chain.apply_zero_phase_even(&mut b); b }).collect()

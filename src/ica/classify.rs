@@ -123,6 +123,28 @@ fn log_psd_slope(psd: &Psd, mains_hz: f64) -> f64 {
     }
 }
 
+/// Tunable biophysical IC artifact classification thresholds (default = canonical values).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct IcThresholds {
+    pub eog_r:        f64,
+    pub ecg_r:        f64,
+    pub focal_frac:   f64,
+    pub line_peak_db: f64,
+    pub muscle_slope: f64,
+}
+
+impl Default for IcThresholds {
+    fn default() -> Self {
+        Self {
+            eog_r:        0.45,
+            ecg_r:        0.45,
+            focal_frac:   0.60,
+            line_peak_db: 10.0,
+            muscle_slope: -0.30,
+        }
+    }
+}
+
 /// Classify every component of `model` using canonical biophysical features.
 pub fn classify_components(
     model:       &IcaModel,
@@ -132,6 +154,24 @@ pub fn classify_components(
     eog_refs:    &[Vec<f64>],
     ecg_refs:    &[Vec<f64>],
     mains_hz:    f64,
+) -> Vec<IcScore> {
+    classify_components_with(
+        model, activations, spectra, positions, eog_refs, ecg_refs, mains_hz,
+        IcThresholds::default(),
+    )
+}
+
+/// Like [`classify_components`], using custom [`IcThresholds`].
+#[allow(clippy::too_many_arguments)]
+pub fn classify_components_with(
+    model:       &IcaModel,
+    activations: &[Vec<f64>],
+    spectra:     &[Psd],
+    positions:   &[Option<[f32; 2]>],
+    eog_refs:    &[Vec<f64>],
+    ecg_refs:    &[Vec<f64>],
+    mains_hz:    f64,
+    thresh:      IcThresholds,
 ) -> Vec<IcScore> {
     let m = model.n_components();
     let mut out = Vec::with_capacity(m);
@@ -214,18 +254,18 @@ pub fn classify_components(
             (0.0, 0.0, 0.0, -1.0, 0.0, 0.0)
         };
 
-        // Decision cascade (strictly canonical physiological criteria).
-        let (class, reason) = if eog_r.is_some_and(|r| r >= 0.45) {
+        // Decision cascade (canonical physiological criteria with tunable thresholds).
+        let (class, reason) = if eog_r.is_some_and(|r| r >= thresh.eog_r) {
             (IcClass::Eye, format!("EOG |r| = {:.2}", eog_r.unwrap()))
-        } else if ecg_r.is_some_and(|r| r >= 0.45) {
+        } else if ecg_r.is_some_and(|r| r >= thresh.ecg_r) {
             (IcClass::Heart, format!("ECG |r| = {:.2}", ecg_r.unwrap()))
-        } else if n_pos >= 8 && focal_frac >= 0.60 {
+        } else if n_pos >= 8 && focal_frac >= thresh.focal_frac {
             (IcClass::ChannelNoise, format!("Focal {:.0}% on {focal_ch}", focal_frac * 100.0))
-        } else if line_frac >= 0.35 && line_peak_db >= 10.0 {
+        } else if line_frac >= 0.35 && line_peak_db >= thresh.line_peak_db {
             (IcClass::Line, format!("{mains_hz:.0} Hz peak +{line_peak_db:.0} dB"))
         } else if frontal_ratio >= 1.75 && delta_frac >= 0.45 && (kurtosis >= 3.0 || frontal_ratio >= 2.15) {
             (IcClass::Eye, format!("Frontal {frontal_ratio:.1}× · δ {:.0}% · kurt {kurtosis:.1}", delta_frac * 100.0))
-        } else if (hf_slope > -0.30 && hf_frac >= 0.40) || hf_frac >= 0.55 {
+        } else if (hf_slope > thresh.muscle_slope && hf_frac >= 0.40) || hf_frac >= 0.55 {
             (IcClass::Muscle, format!("HF {:.0}% · slope {hf_slope:+.2}", hf_frac * 100.0))
         } else {
             (IcClass::Brain, format!("α {:.0}% · slope {hf_slope:+.2}", alpha_frac * 100.0))

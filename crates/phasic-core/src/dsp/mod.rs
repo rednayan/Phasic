@@ -6,6 +6,7 @@
 mod filter;
 mod resample;
 pub mod dejitter;
+pub mod detrend;
 pub mod multitaper;
 pub mod normalize;
 pub mod specparam;
@@ -13,6 +14,7 @@ pub mod spectrum;
 pub mod superlet;
 pub mod zapline;
 
+pub use detrend::DetrendMode;
 pub use filter::{band_preset, band_preset_mains, eeg_preset, eeg_preset_mains, FilterChain, FilterKind, FilterScope, FilterSpec, FilterState, EEG_PRESET_BAND};
 pub use multitaper::{
     multitaper, multitaper_segmented, DpssTapers, MultitaperScratch, MultitaperWeighting,

@@ -45,6 +45,30 @@ const NEIGHBORS_K: usize = 4;
 /// Default mains frequency (Hz) when none is given by the recording metadata.
 pub const DEFAULT_LINE_HZ: f64 = 50.0;
 
+/// Tunable PREP bad-channel detection thresholds (default = canonical PREP values).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BadThresholds {
+    pub flat_uv:       f64,
+    pub noisy_z:       f64,
+    pub noisy_factor:  f64,
+    pub hf_z:          f64,
+    pub line_ratio:    f64,
+    pub corr_bad_frac: f64,
+}
+
+impl Default for BadThresholds {
+    fn default() -> Self {
+        Self {
+            flat_uv:       FLAT_STD_UV,
+            noisy_z:       NOISY_Z_MIN,
+            noisy_factor:  NOISY_FACTOR,
+            hf_z:          HF_Z_MIN,
+            line_ratio:    LINE_RATIO_MAX,
+            corr_bad_frac: CORR_BAD_FRAC_MAX,
+        }
+    }
+}
+
 /// Selectable PREP bad-channel criteria (all enabled by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BadCriteria {
@@ -112,6 +136,10 @@ pub struct ChannelMetrics {
     pub line_ratio:    f64,
     /// PREP high-frequency / brain-band amplitude ratio (`≥ 45 Hz` excl. mains / `1–45 Hz`).
     pub hf_ratio:      f64,
+    /// PREP high-frequency robust z-score `(hf_ratio - median_hf) / iqr_hf`.
+    pub z_hf:          f64,
+    /// Nyquist frequency (Hz) of the evaluated recording.
+    pub nyq_hz:        f64,
     /// Median 1-second max |Pearson correlation| with the nearest positioned EEG
     /// neighbors; `NaN` when unpositioned or not evaluated.
     pub neighbor_corr: f64,
@@ -182,9 +210,7 @@ pub fn sample_filtered_windows(
         } else {
             let filtered: Vec<Vec<f64>> = raw.par_iter().enumerate().map(|(ci, ch)| {
                 let mut buf: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
-                if chain.should_filter(ci) {
-                    chain.apply_zero_phase(&mut buf);
-                }
+                chain.apply_zero_phase_ch(ci, &mut buf);
                 if buf.len() >= skip + keep {
                     buf[skip..skip + keep].to_vec()
                 } else {
@@ -201,8 +227,13 @@ pub fn sample_filtered_windows(
 }
 
 /// Compute PREP-aligned quality metrics for every channel (parallelized with `rayon`)
-/// and flag suggested-bad scalp EEG channels.
+/// and flag suggested-bad scalp EEG channels using canonical PREP thresholds.
 pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
+    detect_with(input, BadThresholds::default())
+}
+
+/// Like [`detect`], using custom [`BadThresholds`].
+pub fn detect_with(input: &DetectInput, thresh: BadThresholds) -> Vec<ChannelMetrics> {
     let n = input.data.len();
     if n == 0 {
         return Vec::new();
@@ -236,7 +267,7 @@ pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
     // each eligible channel, filtered per contiguous window so no step artifact occurs.
     let hp_chain = (input.fs > 4.0).then(|| {
         FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })],
             input.fs as f32,
         )
     });
@@ -317,6 +348,8 @@ pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
                 z_dev: 0.0,
                 line_ratio: 0.0,
                 hf_ratio: 0.0,
+                z_hf: 0.0,
+                nyq_hz: nyq,
                 neighbor_corr: f64::NAN,
                 low_corr_frac: f64::NAN,
                 line_hz: input.line_hz,
@@ -326,18 +359,19 @@ pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
             };
         }
 
-        let flat = rs < FLAT_STD_UV || (median_std > 0.0 && rs < FLAT_REL * median_std);
+        let flat = rs < thresh.flat_uv || (median_std > 0.0 && rs < FLAT_REL * median_std);
         let z_dev = if iqr_std > 1e-6 * median_std.max(1.0) {
             (rs - median_std) / iqr_std
         } else {
             0.0
         };
         let noisy = median_std > 0.0
-            && (rs > NOISY_FACTOR * median_std || (z_dev > NOISY_Z_MIN && rs > 2.5 * median_std));
+            && (rs > thresh.noisy_factor * median_std
+                || (z_dev > thresh.noisy_z && rs > 2.5 * median_std));
         let z_hf = if iqr_hf > 1e-6 { (hf - median_hf) / iqr_hf } else { 0.0 };
-        let hf_noise = nyq > 55.0 && hf > HF_RATIO_MIN && (z_hf > HF_Z_MIN || hf > HF_RATIO_HARD);
-        let line_noise = lr > LINE_RATIO_MAX;
-        let uncorrelated = !flat && low_frac.is_finite() && low_frac > CORR_BAD_FRAC_MAX;
+        let hf_noise = nyq > 55.0 && hf > HF_RATIO_MIN && (z_hf > thresh.hf_z || hf > HF_RATIO_HARD);
+        let line_noise = lr > thresh.line_ratio;
+        let uncorrelated = !flat && low_frac.is_finite() && low_frac > thresh.corr_bad_frac;
 
         ChannelMetrics {
             index: i,
@@ -346,6 +380,8 @@ pub fn detect(input: &DetectInput) -> Vec<ChannelMetrics> {
             z_dev,
             line_ratio: lr,
             hf_ratio: hf,
+            z_hf,
+            nyq_hz: nyq,
             neighbor_corr: corr,
             low_corr_frac: low_frac,
             line_hz: input.line_hz,
@@ -364,6 +400,40 @@ pub fn suggested_bad(metrics: &[ChannelMetrics]) -> Vec<usize> {
 /// Like [`suggested_bad`], considering only the criteria enabled in `criteria`.
 pub fn suggested_bad_with(metrics: &[ChannelMetrics], criteria: BadCriteria) -> Vec<usize> {
     metrics.iter().filter(|m| m.evaluated && m.flags.matches(criteria)).map(|m| m.index).collect()
+}
+
+/// Re-evaluate cached [`ChannelMetrics`] against custom `criteria` and `thresh`
+/// without re-decoding the recording.
+pub fn suggested_bad_with_thresholds(
+    metrics:  &[ChannelMetrics],
+    criteria: BadCriteria,
+    thresh:   BadThresholds,
+) -> Vec<usize> {
+    if thresh == BadThresholds::default() {
+        return suggested_bad_with(metrics, criteria);
+    }
+    let mut stds: Vec<f64> = metrics.iter()
+        .filter(|m| m.evaluated && m.robust_std.is_finite() && m.robust_std > 0.0)
+        .map(|m| m.robust_std)
+        .collect();
+    let median_std = if stds.is_empty() { 0.0 } else {
+        let mid = stds.len() / 2;
+        *stds.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+    };
+    metrics.iter().filter(|m| {
+        if !m.evaluated { return false; }
+        let rs = m.robust_std;
+        let flat = rs < thresh.flat_uv || (median_std > 0.0 && rs < FLAT_REL * median_std);
+        let noisy = median_std > 0.0
+            && (rs > thresh.noisy_factor * median_std
+                || (m.z_dev > thresh.noisy_z && rs > 2.5 * median_std));
+        let hf_noise = m.nyq_hz > 55.0
+            && m.hf_ratio > HF_RATIO_MIN
+            && (m.z_hf > thresh.hf_z || m.hf_ratio > HF_RATIO_HARD);
+        let line_noise = m.line_ratio > thresh.line_ratio;
+        let uncorrelated = !flat && m.low_corr_frac.is_finite() && m.low_corr_frac > thresh.corr_bad_frac;
+        BadFlags { flat, noisy, hf_noise, line_noise, uncorrelated }.matches(criteria)
+    }).map(|m| m.index).collect()
 }
 
 /// PREP-style 1-second windowed max |Pearson correlation| with the `NEIGHBORS_K`

@@ -126,7 +126,7 @@ pub fn body(
     ];
     let sfreq = nyquist * 2.0;
     let specs: Vec<FilterSpec> =
-        rows.iter().map(|r| FilterSpec { kind: r.kind, enabled: r.enabled }).collect();
+        rows.iter().map(|r| FilterSpec { kind: r.kind, enabled: r.enabled, scope: None }).collect();
     let active_preset: Option<(f64, f64)> = PARADIGMS
         .iter()
         .find(|&&(_, band, _)| crate::dsp::band_preset_mains(&specs, band, sfreq).is_some())
@@ -174,7 +174,7 @@ pub fn body(
                 let cur = match info.scope {
                     FilterScope::Eeg => 0,
                     FilterScope::Exg => 1,
-                    FilterScope::All => 2,
+                    _                => 2,
                 };
                 let tip_eeg = format!(
                     "Filter scalp EEG only ({}/{} ch) — matches MNE raw.filter(picks='data'); leaves Resp, SpO₂, ECG, and trigger channels untouched",

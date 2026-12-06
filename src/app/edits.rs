@@ -178,19 +178,56 @@ pub(crate) struct Edits {
     pub preprocess:  Preprocess,
 }
 
+fn default_normalize_scope() -> crate::dsp::FilterScope {
+    crate::dsp::FilterScope::Exg
+}
+
+fn default_normalize_clamp() -> Option<f32> {
+    Some(16.0)
+}
+
 /// Whole-recording preprocessing applied at export (and, later, as model input).
-/// Order matches the DANCE minimal protocol: (montage → filter →) resample →
+/// Order matches the DANCE minimal protocol: (detrend → montage → filter →) resample →
 /// normalize.  Unlike filters/montage this does not affect the on-screen decode;
 /// it is baked in only when the document is exported.
-#[derive(Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preprocess {
+    /// Per-channel DC offset / linear trend removal applied before IIR filtering.
+    #[serde(default)]
+    pub detrend: crate::dsp::DetrendMode,
+    /// Modality scope for `detrend` (default `Eeg`).
+    #[serde(default)]
+    pub detrend_scope: crate::dsp::FilterScope,
     /// Resample the recording to this rate (Hz); `None` = keep the source rate.
     pub resample_hz: Option<f32>,
-    /// Per-channel normalization mode (clamp ±16); `Off` = none.  Discards physical
-    /// units — intended for model input, and chosen to match a target model's
-    /// contract (robust IQR for DANCE, z-score for SleepFM).  Deserialises from the
-    /// legacy `bool` too, so v1 recipes still load (see [`crate::io::Normalize`]).
-    pub normalize:   crate::io::Normalize,
+    /// When `true` in BIDS batch runs, downsample before ZapLine/ASR/ICA for speed.
+    #[serde(default)]
+    pub early_resample: bool,
+    /// Per-channel normalization mode; `Off` = none.  Discards physical units —
+    /// intended for model input, and chosen to match a target model's contract
+    /// (robust IQR for DANCE, z-score for SleepFM).  Deserialises from the legacy
+    /// `bool` too, so v1 recipes still load (see [`crate::io::Normalize`]).
+    pub normalize: crate::io::Normalize,
+    /// Modality scope for `normalize` (default `Exg`, protecting `Status`/triggers).
+    #[serde(default = "default_normalize_scope")]
+    pub normalize_scope: crate::dsp::FilterScope,
+    /// Symmetric clamp bound `±c` applied after normalization (`None` = unclamped).
+    #[serde(default = "default_normalize_clamp")]
+    pub normalize_clamp: Option<f32>,
+}
+
+impl Default for Preprocess {
+    fn default() -> Self {
+        Self {
+            detrend:         crate::dsp::DetrendMode::Off,
+            detrend_scope:   crate::dsp::FilterScope::Eeg,
+            resample_hz:     None,
+            early_resample:  false,
+            normalize:       crate::io::Normalize::Off,
+            normalize_scope: default_normalize_scope(),
+            normalize_clamp: default_normalize_clamp(),
+        }
+    }
 }
 
 /// A named keep-region with a stable id (survives the start-order re-sort).
@@ -441,7 +478,7 @@ impl Edits {
 
     /// Append a filter (enabled) to the chain.
     pub fn add_filter(&mut self, kind: FilterKind) {
-        self.filters.push(FilterSpec { kind, enabled: true });
+        self.filters.push(FilterSpec::new(kind));
     }
 
     /// Replace the whole filter chain (the one-click EEG preset on / off).

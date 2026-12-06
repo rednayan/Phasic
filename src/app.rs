@@ -689,7 +689,9 @@ impl App {
                 let mut remove = false;
                 if let Some(bc_step) = pending_applies[idx].bad_step {
                     if let Some(data) = doc.badchan.value.as_ref() {
-                        let auto_bad = crate::interp::detect::suggested_bad_with(&data.metrics, bc_step.criteria);
+                        let auto_bad = crate::interp::detect::suggested_bad_with_thresholds(
+                            &data.metrics, bc_step.criteria, bc_step.thresholds,
+                        );
                         let n_eeg = data.metrics.iter().filter(|m| m.evaluated).count();
                         let cap = ((n_eeg as f64) * bc_step.max_bad_frac).ceil() as usize;
                         let mut merged: Vec<usize> = if bc_step.source == crate::recipe::BadChannelSource::AutoAndBids {
@@ -699,7 +701,7 @@ impl App {
                         };
                         if n_eeg > 0 && auto_bad.len() > cap {
                             recipe_notices.push(format!(
-                                "Recipe: auto bad-ch flagged {}/{n_eeg} EEG (exceeds {:.0}% cap) — skipped auto-interp",
+                                "Recipe: auto bad-ch flagged {}/{n_eeg} EEG (exceeds {:.0}% cap) — skipped auto-handling",
                                 auto_bad.len(), bc_step.max_bad_frac * 100.0,
                             ));
                         } else {
@@ -708,10 +710,50 @@ impl App {
                         merged.sort_unstable();
                         merged.dedup();
                         let deferred_asr = pending_applies[idx].deferred_asr.take();
-                        doc.apply_live(|e| {
-                            if merged.is_empty() { e.interp = None; } else { e.set_bad_channels(merged); }
-                            if let Some(asr) = deferred_asr { e.set_asr(asr); }
-                        });
+                        let names: Vec<String> = doc.source.as_ref()
+                            .map(|s| s.channel_names().to_vec())
+                            .unwrap_or_default();
+                        match bc_step.action {
+                            crate::recipe::BadChannelAction::Interpolate => {
+                                doc.apply_live(|e| {
+                                    if merged.is_empty() { e.interp = None; } else { e.set_bad_channels(merged); }
+                                    if let Some(asr) = deferred_asr { e.set_asr(asr); }
+                                });
+                            }
+                            crate::recipe::BadChannelAction::FlagOnly => {
+                                let flagged_names: Vec<String> = merged.iter()
+                                    .filter_map(|&i| names.get(i).cloned())
+                                    .collect();
+                                doc.apply_live(|e| {
+                                    e.interp = None;
+                                    if let Some(asr) = deferred_asr { e.set_asr(asr); }
+                                });
+                                if !flagged_names.is_empty() {
+                                    recipe_notices.push(format!(
+                                        "Bad channels flagged (no interp): {}",
+                                        flagged_names.join(", "),
+                                    ));
+                                }
+                            }
+                            crate::recipe::BadChannelAction::Drop => {
+                                let n_drop = merged.len();
+                                doc.apply_live(|e| {
+                                    e.interp = None;
+                                    if !merged.is_empty() && !names.is_empty() {
+                                        e.ensure_channels(&names);
+                                        if let Some(chs) = &mut e.channels {
+                                            for ce in chs.iter_mut() {
+                                                if merged.contains(&ce.src) { ce.visible = false; }
+                                            }
+                                        }
+                                    }
+                                    if let Some(asr) = deferred_asr { e.set_asr(asr); }
+                                });
+                                if n_drop > 0 {
+                                    recipe_notices.push(format!("Hidden {n_drop} bad channel(s)"));
+                                }
+                            }
+                        }
                         pending_applies[idx].bad_step = None;
                         if pending_applies[idx].deferred_ica.is_none() {
                             remove = true;
@@ -721,20 +763,29 @@ impl App {
                     let mains = pending_applies[idx].mains_hz;
                     doc.ensure_ica(ctx, ica_step.n_components, ica_step.method, mains);
                     if let Some(ica_data) = doc.ica.value.as_ref() {
-                        let rejected: Vec<usize> = ica_data.scores.iter().enumerate()
+                        let n_ic = ica_data.scores.len();
+                        let max_allowed = ((n_ic as f64) * ica_step.max_reject_frac).floor().max(1.0) as usize;
+                        let raw_rejected: Vec<usize> = ica_data.scores.iter().enumerate()
                             .filter(|(_, sc)| ica_step.reject.matches(sc.class))
                             .map(|(i, _)| i)
                             .collect();
-                        let model = std::sync::Arc::clone(&ica_data.model);
-                        let n_rej = rejected.len();
-                        doc.apply_live(|e| {
-                            if rejected.is_empty() {
-                                e.ica = None;
-                            } else {
-                                e.set_ica_reject(model, rejected);
-                            }
-                        });
-                        recipe_notices.push(format!("Auto-ICA rejected {n_rej} artifact component(s)"));
+                        if n_ic > 0 && raw_rejected.len() > max_allowed {
+                            recipe_notices.push(format!(
+                                "Auto-ICA flagged {}/{n_ic} ICs (exceeds {:.0}% safety cap) — skipped auto-rejection",
+                                raw_rejected.len(), ica_step.max_reject_frac * 100.0,
+                            ));
+                        } else {
+                            let model = std::sync::Arc::clone(&ica_data.model);
+                            let n_rej = raw_rejected.len();
+                            doc.apply_live(|e| {
+                                if raw_rejected.is_empty() {
+                                    e.ica = None;
+                                } else {
+                                    e.set_ica_reject(model, raw_rejected);
+                                }
+                            });
+                            recipe_notices.push(format!("Auto-ICA rejected {n_rej} artifact component(s)"));
+                        }
                         pending_applies[idx].deferred_ica = None;
                         remove = true;
                     }

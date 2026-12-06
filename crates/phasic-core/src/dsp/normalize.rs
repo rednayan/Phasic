@@ -62,8 +62,10 @@ pub fn robust(x: &mut [f32], clamp: f32) {
     let median = percentile(&sorted, 0.5);
     let iqr = percentile(&sorted, 0.75) - percentile(&sorted, 0.25);
     let scale = if iqr.abs() > 1e-12 { iqr } else { 1.0 };
+    let do_clamp = clamp.is_finite() && clamp > 0.0;
     for v in x.iter_mut() {
-        *v = ((*v - median) / scale).clamp(-clamp, clamp);
+        let s = (*v - median) / scale;
+        *v = if do_clamp { s.clamp(-clamp, clamp) } else { s };
     }
 }
 
@@ -79,8 +81,10 @@ pub fn zscore(x: &mut [f32], clamp: f32) {
     let var  = x.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() / n;
     let std  = var.sqrt();
     let (mean, scale) = (mean as f32, if std > 1e-12 { std as f32 } else { 1.0 });
+    let do_clamp = clamp.is_finite() && clamp > 0.0;
     for v in x.iter_mut() {
-        *v = ((*v - mean) / scale).clamp(-clamp, clamp);
+        let s = (*v - mean) / scale;
+        *v = if do_clamp { s.clamp(-clamp, clamp) } else { s };
     }
 }
 

@@ -225,6 +225,7 @@ pub fn fit_and_classify_auto(
     method:        IcaMethod,
     n_components:  Option<usize>,
     mains_hz:      f64,
+    thresh:        classify::IcThresholds,
     cancel:        Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<AutoIcaOutcome> {
     use std::sync::atomic::Ordering;
@@ -257,10 +258,9 @@ pub fn fit_and_classify_auto(
     let chain = crate::dsp::FilterChain::design(filters, sfreq).with_mask(filter_mask);
     let hp_chain = (!has_hp).then(|| {
         crate::dsp::FilterChain::design(
-            &[crate::dsp::FilterSpec {
-                kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
-                enabled: true,
-            }],
+            &[crate::dsp::FilterSpec::new(
+                crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
+            )],
             sfreq,
         )
     });
@@ -378,8 +378,8 @@ pub fn fit_and_classify_auto(
         crate::dsp::Psd { freqs: Vec::new(), psd: Vec::new() }
     }).collect();
 
-    let scores = classify::classify_components(
-        &model, &activations, &spectra, fit_positions, &eog_refs, &ecg_refs, mains_hz,
+    let scores = classify::classify_components_with(
+        &model, &activations, &spectra, fit_positions, &eog_refs, &ecg_refs, mains_hz, thresh,
     );
 
     Some(AutoIcaOutcome {

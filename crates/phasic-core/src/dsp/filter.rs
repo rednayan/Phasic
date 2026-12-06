@@ -28,55 +28,108 @@ pub enum FilterKind {
     Notch    { freq_hz: f64, q: f64 },
 }
 
-/// A single filter in the chain: its kind plus an enable flag (so it can be
-/// toggled in the UI without losing its parameters).
+/// A single filter in the chain: its kind, enable flag, and optional per-filter
+/// modality scope (`None` inherits the chain's global `FilterScope`).
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FilterSpec {
     pub kind:    FilterKind,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope:   Option<FilterScope>,
 }
 
-/// Which channel modalities a [`FilterChain`] applies to when mixed modalities
-/// are present (e.g. clinical PSG with EEG + Resp + SpO₂, or BIDS BioSemi with
-/// EEG + Status trigger).
+impl FilterSpec {
+    pub fn new(kind: FilterKind) -> Self {
+        Self { kind, enabled: true, scope: None }
+    }
+
+    pub fn with_scope(kind: FilterKind, scope: FilterScope) -> Self {
+        Self { kind, enabled: true, scope: Some(scope) }
+    }
+}
+
+/// Which channel modalities a [`FilterChain`] or [`FilterSpec`] applies to when mixed
+/// modalities are present (e.g. clinical PSG with EEG + EOG + EMG + ECG + Resp + SpO₂,
+/// or BIDS BioSemi with EEG + Status trigger).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum FilterScope {
     /// Scalp EEG channels only — matches MNE-Python's `raw.filter(picks="data")`.
-    /// Automatically falls back to all channels if the recording contains no EEG channels.
+    /// When used as a global chain scope, falls back to all channels if none are EEG.
     #[default]
     Eeg,
     /// Electrical biopotentials (`EEG`, `EOG`, `EMG`, `ECG`) — protects `Resp`, `SpO₂`,
-    /// IMU, and `Misc`/trigger channels. Falls back to all channels if none match.
+    /// IMU, and `Misc`/trigger channels. Falls back to all channels when global and none match.
     Exg,
     /// Every channel in the recording.
     All,
+    /// Electrooculography channels only (strict — never falls back to EEG when absent).
+    Eog,
+    /// Electromyography channels only (strict — never falls back to EEG when absent).
+    Emg,
+    /// Electrocardiography channels only (strict — never falls back to EEG when absent).
+    Ecg,
+    /// Respiration channels only (strict — never falls back to EEG when absent).
+    Resp,
 }
 
 impl FilterScope {
-    /// Build a per-channel filter mask from channel kinds.  Falls back to all-`true`
-    /// when a scoped mode matches zero channels (e.g. a pure IMU or ECG stream).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eeg  => "EEG",
+            Self::Exg  => "ExG",
+            Self::All  => "All",
+            Self::Eog  => "EOG",
+            Self::Emg  => "EMG",
+            Self::Ecg  => "ECG",
+            Self::Resp => "Resp",
+        }
+    }
+
+    #[inline]
+    fn matches_kind(self, k: crate::signal::ChannelKind) -> bool {
+        use crate::signal::ChannelKind as K;
+        match self {
+            Self::Eeg  => k == K::Eeg,
+            Self::Exg  => matches!(k, K::Eeg | K::Eog | K::Emg | K::Ecg),
+            Self::All  => true,
+            Self::Eog  => k == K::Eog,
+            Self::Emg  => k == K::Emg,
+            Self::Ecg  => k == K::Ecg,
+            Self::Resp => k == K::Resp,
+        }
+    }
+
+    /// Build a per-channel filter mask from channel kinds.  For global `Eeg`/`Exg`
+    /// scopes, falls back to all-`true` when zero channels match (e.g. a pure IMU stream).
+    /// Specific auxiliary scopes (`Eog`/`Emg`/`Ecg`/`Resp`) are always strict.
     pub fn mask_kinds<I>(self, kinds: I) -> Vec<bool>
     where
         I: IntoIterator<Item = crate::signal::ChannelKind>,
     {
-        use crate::signal::ChannelKind as K;
-        let ks: Vec<K> = kinds.into_iter().collect();
+        let ks: Vec<_> = kinds.into_iter().collect();
         if self == Self::All || ks.is_empty() {
             return vec![true; ks.len()];
         }
-        let m: Vec<bool> = ks
-            .iter()
-            .map(|&k| match self {
-                Self::Eeg => k == K::Eeg,
-                Self::Exg => matches!(k, K::Eeg | K::Eog | K::Emg | K::Ecg),
-                Self::All => true,
-            })
-            .collect();
-        if m.iter().any(|&b| b) {
-            m
-        } else {
+        let m: Vec<bool> = ks.iter().map(|&k| self.matches_kind(k)).collect();
+        if matches!(self, Self::Eeg | Self::Exg) && !m.iter().any(|&b| b) {
             vec![true; ks.len()]
+        } else {
+            m
         }
+    }
+
+    /// Strict per-channel mask (no fallback when zero channels match).  Used for
+    /// per-filter modality overrides so a PSG `EMG 10–70 Hz` filter never spills onto
+    /// scalp EEG when a recording has no EMG channels.
+    pub fn mask_kinds_strict<I>(self, kinds: I) -> Vec<bool>
+    where
+        I: IntoIterator<Item = crate::signal::ChannelKind>,
+    {
+        let ks: Vec<_> = kinds.into_iter().collect();
+        if self == Self::All || ks.is_empty() {
+            return vec![true; ks.len()];
+        }
+        ks.iter().map(|&k| self.matches_kind(k)).collect()
     }
 }
 
@@ -137,6 +190,61 @@ pub struct FilterChain {
     /// Optional per-channel filter mask (`true` = filter this channel, `false` =
     /// pass through untouched). `None` = filter every channel.
     mask:     Option<Vec<bool>>,
+    /// Optional per-channel compiled cascades used when individual `FilterSpec`s carry
+    /// distinct modality `scope`s (e.g. clinical PSG: EEG 0.3–35 Hz, EMG 10–70 Hz).
+    per_ch:   Option<Vec<Vec<BiquadCoeffs>>>,
+}
+
+fn run_sections(sections: &[BiquadCoeffs], buf: &mut [f64]) {
+    for c in sections {
+        let Some(&x0) = buf.first() else { return };
+        let mut st = BiquadState::steady(c, x0);
+        for x in buf.iter_mut() {
+            *x = st.step(c, *x);
+        }
+    }
+}
+
+fn apply_zero_phase_sections(sections: &[BiquadCoeffs], warmup: usize, buf: &mut [f64]) {
+    if sections.is_empty() || buf.is_empty() {
+        return;
+    }
+    let n = buf.len();
+    let pad = warmup.min(n - 1);
+    if pad == 0 {
+        run_sections(sections, buf);
+        buf.reverse();
+        run_sections(sections, buf);
+        buf.reverse();
+        return;
+    }
+    let (first, last) = (buf[0], buf[n - 1]);
+    let mut ext = Vec::with_capacity(n + 2 * pad);
+    ext.extend((1..=pad).rev().map(|k| 2.0 * first - buf[k]));
+    ext.extend_from_slice(buf);
+    ext.extend((1..=pad).map(|k| 2.0 * last - buf[n - 1 - k]));
+    run_sections(sections, &mut ext);
+    ext.reverse();
+    run_sections(sections, &mut ext);
+    ext.reverse();
+    buf.copy_from_slice(&ext[pad..pad + n]);
+}
+
+fn compile_spec_sections(spec: &FilterSpec, fs: f64, out: &mut Vec<BiquadCoeffs>) {
+    match spec.kind {
+        FilterKind::HighPass { cutoff_hz, order } => {
+            butterworth(Pass::High, cutoff_hz, order, fs, out);
+        }
+        FilterKind::LowPass { cutoff_hz, order } => {
+            butterworth(Pass::Low, cutoff_hz, order, fs, out);
+        }
+        FilterKind::BandPass { low_hz, high_hz, order } => {
+            butterworth_bandpass(low_hz, high_hz, order, fs, out);
+        }
+        FilterKind::Notch { freq_hz, q } => {
+            out.push(notch_section(freq_hz, q, fs));
+        }
+    }
 }
 
 impl FilterChain {
@@ -150,23 +258,66 @@ impl FilterChain {
             if !spec.enabled {
                 continue;
             }
-            match spec.kind {
-                FilterKind::HighPass { cutoff_hz, order } => {
-                    butterworth(Pass::High, cutoff_hz, order, fs, &mut sections);
-                }
-                FilterKind::LowPass { cutoff_hz, order } => {
-                    butterworth(Pass::Low, cutoff_hz, order, fs, &mut sections);
-                }
-                FilterKind::BandPass { low_hz, high_hz, order } => {
-                    butterworth_bandpass(low_hz, high_hz, order, fs, &mut sections);
-                }
-                FilterKind::Notch { freq_hz, q } => {
-                    sections.push(notch_section(freq_hz, q, fs));
-                }
-            }
+            compile_spec_sections(spec, fs, &mut sections);
         }
         let warmup = compute_warmup_from_sections(&sections, fs);
-        FilterChain { sections, warmup, mask: None }
+        FilterChain { sections, warmup, mask: None, per_ch: None }
+    }
+
+    /// Compile `specs` with per-filter modality scoping against `kinds`.
+    /// Falls back to the single-cascade fast path when no enabled spec overrides `scope`.
+    pub fn design_for_kinds(
+        specs:         &[FilterSpec],
+        default_scope: FilterScope,
+        kinds:         &[crate::signal::ChannelKind],
+        sfreq:         f32,
+    ) -> FilterChain {
+        let has_override = specs.iter().any(|s| s.enabled && s.scope.is_some());
+        if !has_override || kinds.is_empty() {
+            let mask = default_scope.mask_kinds(kinds.iter().copied());
+            return Self::design(specs, sfreq).with_mask(mask);
+        }
+        let fs = sfreq as f64;
+        let default_mask = default_scope.mask_kinds(kinds.iter().copied());
+        let mut per_ch: Vec<Vec<BiquadCoeffs>> = vec![Vec::new(); kinds.len()];
+        let mut all_sections = Vec::new();
+
+        for spec in specs {
+            if !spec.enabled {
+                continue;
+            }
+            let mut spec_secs = Vec::new();
+            compile_spec_sections(spec, fs, &mut spec_secs);
+            if spec_secs.is_empty() {
+                continue;
+            }
+            let ch_mask = match spec.scope {
+                Some(sc) => sc.mask_kinds_strict(kinds.iter().copied()),
+                None     => default_mask.clone(),
+            };
+            let mut any_hit = false;
+            for (ch, &hit) in ch_mask.iter().enumerate() {
+                if hit {
+                    per_ch[ch].extend_from_slice(&spec_secs);
+                    any_hit = true;
+                }
+            }
+            if any_hit {
+                all_sections.extend_from_slice(&spec_secs);
+            }
+        }
+        let warmup = per_ch.iter()
+            .map(|s| compute_warmup_from_sections(s, fs))
+            .max()
+            .unwrap_or(0);
+        let mask: Vec<bool> = per_ch.iter().map(|s| !s.is_empty()).collect();
+        let mask_opt = if mask.iter().all(|&b| b) { None } else { Some(mask) };
+        FilterChain {
+            sections: all_sections,
+            warmup,
+            mask: mask_opt,
+            per_ch: Some(per_ch),
+        }
     }
 
     /// Zero-phase perceptual spectral shaping cascade for ASR detection
@@ -184,7 +335,7 @@ impl FilterChain {
     pub fn asr_shaping(sfreq: f32) -> FilterChain {
         let fs = sfreq as f64;
         if !fs.is_finite() || fs <= 0.0 {
-            return FilterChain { sections: Vec::new(), warmup: 0, mask: None };
+            return FilterChain { sections: Vec::new(), warmup: 0, mask: None, per_ch: None };
         }
         let nyq = 0.5 * fs;
         let mut sections = Vec::with_capacity(3);
@@ -198,7 +349,7 @@ impl FilterChain {
             sections.push(rbj_highshelf(52.0, 4.8, 0.9, fs));
         }
         let warmup = compute_warmup_from_sections(&sections, fs);
-        FilterChain { sections, warmup, mask: None }
+        FilterChain { sections, warmup, mask: None, per_ch: None }
     }
 
     /// Attach a per-channel filter mask (`true` = filter, `false` = passthrough).
@@ -235,49 +386,28 @@ impl FilterChain {
     /// started at **steady state for its first input sample** (scipy's `lfilter_zi`), so a
     /// DC level already present at the start doesn't ring as if it were a step from zero.
     fn run(&self, buf: &mut [f64]) {
-        for c in &self.sections {
-            let Some(&x0) = buf.first() else { return };
-            let mut st = BiquadState::steady(c, x0);
-            for x in buf.iter_mut() {
-                *x = st.step(c, *x);
+        run_sections(&self.sections, buf);
+    }
+
+    /// Zero-phase filtering (filtfilt) for channel `ch`, honoring per-filter modality
+    /// scopes when compiled via [`design_for_kinds`](Self::design_for_kinds).
+    pub fn apply_zero_phase_ch(&self, ch: usize, buf: &mut [f64]) {
+        if let Some(per) = &self.per_ch {
+            if let Some(secs) = per.get(ch) {
+                apply_zero_phase_sections(secs, self.warmup, buf);
             }
+            return;
+        }
+        if self.should_filter(ch) {
+            self.apply_zero_phase(buf);
         }
     }
 
     /// Zero-phase filtering (filtfilt): forward then reverse pass, cancelling
     /// phase distortion at the cost of squaring the magnitude response (so the
     /// effective order is doubled — expected for a viewer).  No-op when empty.
-    ///
-    /// Edges are handled like scipy's `filtfilt(padtype="odd")`: the buffer is extended by
-    /// an odd reflection about each end sample (up to [`warmup_samples`](Self::warmup_samples)
-    /// long), filtered from steady state, and the padding dropped.  Without it a window at
-    /// the very start / end of a recording — where there is no real margin to read — rang
-    /// with the full DC offset (tens of mV on an unfiltered amplifier), which then also set
-    /// the plot's vertical scale.  Callers that *do* pass real margins are unaffected (the
-    /// padding lands in the margin they discard).
     pub fn apply_zero_phase(&self, buf: &mut [f64]) {
-        if self.sections.is_empty() || buf.is_empty() {
-            return;
-        }
-        let n   = buf.len();
-        let pad = self.warmup.min(n - 1);
-        if pad == 0 {
-            self.run(buf);
-            buf.reverse();
-            self.run(buf);
-            buf.reverse();
-            return;
-        }
-        let (first, last) = (buf[0], buf[n - 1]);
-        let mut ext = Vec::with_capacity(n + 2 * pad);
-        ext.extend((1..=pad).rev().map(|k| 2.0 * first - buf[k]));
-        ext.extend_from_slice(buf);
-        ext.extend((1..=pad).map(|k| 2.0 * last - buf[n - 1 - k]));
-        self.run(&mut ext);
-        ext.reverse();
-        self.run(&mut ext);
-        ext.reverse();
-        buf.copy_from_slice(&ext[pad..pad + n]);
+        apply_zero_phase_sections(&self.sections, self.warmup, buf);
     }
 
     /// Zero-phase filtering with **even (symmetric) mirror reflection** at both edges
@@ -587,11 +717,12 @@ pub fn band_preset(band: (f64, f64), mains_hz: f64, sfreq: f64) -> Vec<FilterSpe
     let mut v = vec![FilterSpec {
         kind: FilterKind::BandPass { low_hz: low, high_hz: high, order: 2 },
         enabled: true,
+        scope: None,
     }];
     if mains_hz > 0.0 && mains_hz < nyq * 0.95 {
         // Q 10 rather than the manual notch's 30: everything above the upper pass edge is
         // already attenuated, so the wider notch costs nothing and rings in ~3× faster.
-        v.push(FilterSpec { kind: FilterKind::Notch { freq_hz: mains_hz, q: 10.0 }, enabled: true });
+        v.push(FilterSpec { kind: FilterKind::Notch { freq_hz: mains_hz, q: 10.0 }, enabled: true, scope: None });
     }
     v
 }
@@ -644,7 +775,7 @@ mod tests {
     }
 
     fn hp(cutoff_hz: f64, order: u32) -> FilterSpec {
-        FilterSpec { kind: FilterKind::HighPass { cutoff_hz, order }, enabled: true }
+        FilterSpec::new(FilterKind::HighPass { cutoff_hz, order })
     }
 
     #[test]
@@ -667,7 +798,7 @@ mod tests {
         use std::f64::consts::PI;
         let fs = 250.0;
         let chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }], fs as f32);
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })], fs as f32);
         // DC offset + a 10 Hz tone, so both a slow section and a fast one are exercised.
         let sig: Vec<f64> = (0..1000).map(|i| 5.0 + (2.0 * PI * 10.0 * i as f64 / fs).sin()).collect();
 
@@ -696,7 +827,7 @@ mod tests {
     fn streaming_is_causal_and_distinct_from_zero_phase() {
         let fs = 250.0;
         let chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::LowPass { cutoff_hz: 20.0, order: 4 }, enabled: true }], fs as f32);
+            &[FilterSpec::new(FilterKind::LowPass { cutoff_hz: 20.0, order: 4 })], fs as f32);
         let step: Vec<f64> = (0..500).map(|i| if i < 5 { 0.0 } else { 1.0 }).collect();
 
         let mut causal = step.clone();
@@ -712,7 +843,7 @@ mod tests {
 
     #[test]
     fn disabled_spec_is_identity() {
-        let spec = FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }, enabled: false };
+        let spec = FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 2 }, enabled: false, scope: None };
         let chain = FilterChain::design(&[spec], 256.0);
         assert!(chain.is_empty());
     }
@@ -776,7 +907,41 @@ mod tests {
         assert!(high > 0);
     }
 
-    fn spec(kind: FilterKind) -> FilterSpec { FilterSpec { kind, enabled: true } }
+    fn spec(kind: FilterKind) -> FilterSpec { FilterSpec::new(kind) }
+
+    #[test]
+    fn design_for_kinds_applies_distinct_psg_bands_and_strict_aux() {
+        use crate::signal::ChannelKind as K;
+        let fs = 200.0_f64;
+        // EEG: 0.5–35 Hz; EMG: 10–70 Hz; Resp: absent on this test so strict aux must not touch EEG.
+        let specs = [
+            FilterSpec::with_scope(FilterKind::LowPass  { cutoff_hz: 20.0, order: 4 }, FilterScope::Eeg),
+            FilterSpec::with_scope(FilterKind::HighPass { cutoff_hz: 25.0, order: 4 }, FilterScope::Emg),
+            FilterSpec::with_scope(FilterKind::LowPass  { cutoff_hz:  2.0, order: 4 }, FilterScope::Resp),
+        ];
+        let kinds = [K::Eeg, K::Emg];
+        let chain = FilterChain::design_for_kinds(&specs, FilterScope::Eeg, &kinds, fs as f32);
+
+        // 5 Hz tone: passes EEG LP(20), attenuated by EMG HP(25); Resp LP(2) must NOT affect EEG!
+        let n = 4096;
+        let tone = |f: f64| -> Vec<f64> {
+            (0..n).map(|i| (2.0 * PI * f * i as f64 / fs).sin()).collect()
+        };
+        let mut eeg_5 = tone(5.0);
+        let mut emg_5 = tone(5.0);
+        let mut eeg_40 = tone(40.0);
+        let mut emg_40 = tone(40.0);
+        chain.apply_zero_phase_ch(0, &mut eeg_5);
+        chain.apply_zero_phase_ch(1, &mut emg_5);
+        chain.apply_zero_phase_ch(0, &mut eeg_40);
+        chain.apply_zero_phase_ch(1, &mut emg_40);
+
+        let amp = |b: &[f64]| b[1024..3072].iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+        assert!(amp(&eeg_5) > 0.95, "EEG 5 Hz should pass: {}", amp(&eeg_5));
+        assert!(amp(&emg_5) < 0.05, "EMG 5 Hz should be rejected: {}", amp(&emg_5));
+        assert!(amp(&eeg_40) < 0.05, "EEG 40 Hz should be rejected: {}", amp(&eeg_40));
+        assert!(amp(&emg_40) > 0.90, "EMG 40 Hz should pass: {}", amp(&emg_40));
+    }
 
     /// Amplitude of `freq` (Hz) at the interior of a filtered sine — a crude
     /// magnitude-response probe.

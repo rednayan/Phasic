@@ -245,7 +245,7 @@ fn main() -> anyhow::Result<()> {
 
         // [1] Zero-phase Band-pass (1–40 Hz, order 4) on Oz
         let bp_chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 4 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 4 })],
             fs as f32,
         );
         let mut bp_oz = data[oz].clone();
@@ -255,7 +255,7 @@ fn main() -> anyhow::Result<()> {
 
         // [2] Zero-phase Biquad Notch (60 Hz, Q = 30) on Oz
         let notch_chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::Notch { freq_hz: 60.0, q: 30.0 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::Notch { freq_hz: 60.0, q: 30.0 })],
             fs as f32,
         );
         let mut notch_oz = data[oz].clone();
@@ -568,10 +568,9 @@ fn main() -> anyhow::Result<()> {
 
         // [12] FastICA on 16 channels (0.5–40 Hz CAR, downsampled 8× to 256 Hz) of rc02
         //      rc02 has prominent real human frontal eye blinks on Fp1/AF7!
-        let ica_specs = [FilterSpec {
-            kind: FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 4 },
-            enabled: true,
-        }];
+        let ica_specs = [FilterSpec::new(
+            FilterKind::BandPass { low_hz: 1.0, high_hz: 40.0, order: 4 },
+        )];
         let (_, _, filt_ica, _) = load_and_filter(&src0, &ica_specs, true);
         let mut ica_ch = pick_eeg_channels(&is_eeg0, 16);
         if !ica_ch.contains(&fp1) { ica_ch[0] = fp1; }
@@ -656,10 +655,9 @@ fn main() -> anyhow::Result<()> {
         println!("  [25] Streaming rASR    : chunked vs batch r = {asr_stream_vs_batch_r:.6}");
 
         // [14] Multi-run P300 Epochs (rc02 + rc03 + rc04 → 60 Target / 300 Standard)
-        let p300_specs = [FilterSpec {
-            kind: FilterKind::BandPass { low_hz: 0.5, high_hz: 15.0, order: 4 },
-            enabled: true,
-        }];
+        let p300_specs = [FilterSpec::new(
+            FilterKind::BandPass { low_hz: 0.5, high_hz: 15.0, order: 4 },
+        )];
         let mut p3_trials: Vec<Vec<Vec<f64>>> = Vec::new();
         let mut p3_labels: Vec<usize> = Vec::new();
         let mut p3_rc02_tgt: Vec<Vec<Vec<f64>>> = Vec::new();
@@ -786,10 +784,9 @@ fn main() -> anyhow::Result<()> {
         let mut all_trials_lr  = Vec::new();
         let mut all_labels_lr  = Vec::new();
 
-        let mi_specs = [FilterSpec {
-            kind: FilterKind::BandPass { low_hz: 8.0, high_hz: 30.0, order: 4 },
-            enabled: true,
-        }];
+        let mi_specs = [FilterSpec::new(
+            FilterKind::BandPass { low_hz: 8.0, high_hz: 30.0, order: 4 },
+        )];
         let mut mi_paths = vec![mi1_edf];
         if mi2_edf.exists() { mi_paths.push(mi2_edf); }
 

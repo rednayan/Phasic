@@ -420,7 +420,7 @@ mod decode_tests {
             sfreq:    100.0,
         };
         let chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })],
             100.0,
         );
         assert!(chain.warmup_samples() > 0, "test needs a real warm-up margin");
@@ -688,11 +688,46 @@ impl ExportData {
                 return;
             }
             let mut buf: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
-            chain.apply_zero_phase(&mut buf);
+            chain.apply_zero_phase_ch(idx, &mut buf);
             for (dst, v) in ch.samples.iter_mut().zip(buf) {
                 *dst = v as f32;
             }
         });
+    }
+
+    /// Per-channel DC offset / linear detrending over the full signal, optionally
+    /// restricted by `mask` (`None` = every channel).
+    pub fn detrend(&mut self, mode: crate::dsp::DetrendMode, mask: Option<&[bool]>) {
+        use rayon::prelude::*;
+        if !mode.is_on() {
+            return;
+        }
+        self.channels.par_iter_mut().enumerate().for_each(|(idx, ch)| {
+            if mask.is_some_and(|m| !m.get(idx).copied().unwrap_or(true)) {
+                return;
+            }
+            crate::dsp::detrend::apply(&mut ch.samples, mode);
+        });
+    }
+
+    /// Multiply each channel `i` by `scales[i]` (polarity flip or unit scaling),
+    /// rescaling any BDF digital encoding bounds so re-quantising never clips.
+    pub fn scale_channels(&mut self, scales: &[f64]) {
+        for (ch, &factor) in self.channels.iter_mut().zip(scales) {
+            if !factor.is_finite() || (factor - 1.0).abs() <= 1e-12 {
+                continue;
+            }
+            let f32_fac = factor as f32;
+            for v in &mut ch.samples {
+                *v *= f32_fac;
+            }
+            if let Some(b) = &mut ch.bdf {
+                let p0 = b.phys_min * factor;
+                let p1 = b.phys_max * factor;
+                b.phys_min = p0.min(p1);
+                b.phys_max = p0.max(p1);
+            }
+        }
     }
 
     /// Resample every channel to `fs_out` Hz (polyphase FIR, zero-phase — see
@@ -733,43 +768,50 @@ impl ExportData {
     /// Robust per-channel normalisation — [`dsp::normalize::robust`](crate::dsp::normalize::robust)
     /// over every channel, plus the metadata half only an export cares about.
     pub fn normalize_robust(&mut self, clamp: f32) {
-        self.normalize_each(clamp, crate::dsp::normalize::robust);
+        self.normalize_masked(Normalize::Robust, Some(clamp), None);
     }
 
     /// Per-channel z-score normalisation — [`dsp::normalize::zscore`](crate::dsp::normalize::zscore)
     /// over every channel, plus the export metadata rewrite.
     pub fn normalize_zscore(&mut self, clamp: f32) {
-        self.normalize_each(clamp, crate::dsp::normalize::zscore);
+        self.normalize_masked(Normalize::ZScore, Some(clamp), None);
     }
 
-    /// Run one per-buffer normalisation over every channel in parallel, then re-stamp
-    /// the channel metadata: the samples are now unitless in `[−clamp, clamp]`, so the
-    /// physical unit is cleared and the BDF encoding resized to match (reusing the
-    /// source digital range) — a re-encode then neither clips nor wastes resolution.
-    /// The arithmetic itself is `dsp`'s; only this bookkeeping is export-specific.
-    fn normalize_each(&mut self, clamp: f32, f: fn(&mut [f32], f32)) {
+    /// Run per-channel normalisation on unmasked channels in parallel, optionally
+    /// clamping to `[-c, c]` (when `clamp` is `Some(c)` with `c > 0`) and re-stamping
+    /// unit/BDF encoding only on normalised channels so auxiliary/trigger channels stay intact.
+    pub fn normalize_masked(&mut self, mode: Normalize, clamp: Option<f32>, mask: Option<&[bool]>) {
         use rayon::prelude::*;
-        self.channels.par_iter_mut().for_each(|ch| {
-            if ch.samples.is_empty() {
+        let f: fn(&mut [f32], f32) = match mode {
+            Normalize::Off    => return,
+            Normalize::Robust => crate::dsp::normalize::robust,
+            Normalize::ZScore => crate::dsp::normalize::zscore,
+        };
+        let clamp_arg = clamp.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(f32::INFINITY);
+        self.channels.par_iter_mut().enumerate().for_each(|(idx, ch)| {
+            if ch.samples.is_empty() || mask.is_some_and(|m| !m.get(idx).copied().unwrap_or(true)) {
                 return;
             }
-            f(&mut ch.samples, clamp);
+            f(&mut ch.samples, clamp_arg);
+            let bound = if clamp_arg.is_finite() {
+                clamp_arg as f64
+            } else {
+                ch.samples.iter()
+                    .filter(|v| v.is_finite())
+                    .fold(0.0_f64, |m, &v| m.max((v as f64).abs()))
+                    .max(1.0)
+            };
             let (dmin, dmax) = ch.bdf.map_or((-8_388_608, 8_388_607), |b| (b.dig_min, b.dig_max));
             ch.unit = String::new();
             ch.bdf = Some(BdfEncoding {
-                phys_min: -(clamp as f64), phys_max: clamp as f64, dig_min: dmin, dig_max: dmax,
+                phys_min: -bound, phys_max: bound, dig_min: dmin, dig_max: dmax,
             });
         });
     }
 
-
-    /// Apply the selected [`Normalize`] mode (a no-op for [`Normalize::Off`]).
+    /// Apply the selected [`Normalize`] mode to every channel (a no-op for [`Normalize::Off`]).
     pub fn normalize(&mut self, mode: Normalize, clamp: f32) {
-        match mode {
-            Normalize::Off    => {}
-            Normalize::Robust => self.normalize_robust(clamp),
-            Normalize::ZScore => self.normalize_zscore(clamp),
-        }
+        self.normalize_masked(mode, Some(clamp), None);
     }
 
     /// Rebuild an `ExportData` with new per-channel samples but this one's
@@ -836,7 +878,7 @@ mod export_filter_tests {
     #[test]
     fn apply_filter_high_pass_removes_dc() {
         let chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 1.0, order: 4 })],
             256.0,
         );
         let n = 4096;
@@ -1084,5 +1126,29 @@ mod export_filter_tests {
         assert!(b.phys_max >= 200.0 - 1e-9, "phys_max {} should cover 200", b.phys_max);
         assert!(b.phys_min <= -200.0 + 1e-9);
         assert!((data.channels[0].samples[0] - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn normalize_masked_unclamped_and_detrend_masked_respect_mask() {
+        let mut eeg: Vec<f32> = (0..100).map(|i| 500.0 + i as f32).collect();
+        eeg[99] = 50_000.0; // extreme spike (> 16 sigma when unclamped? actually z~9.9, let's push higher)
+        let mut trig = vec![1024.0_f32; 100];
+        trig[10] = 2048.0;
+        let mut data = ExportData {
+            channels: vec![
+                export_channel("Fp1", eeg, None),
+                export_channel("Status", trig.clone(), None),
+            ],
+            sfreq: 100.0, samples_per_record: 0, record_duration_s: 0.0,
+            start: None, n_samples: 100,
+        };
+        data.detrend(crate::dsp::DetrendMode::Mean, Some(&[true, false]));
+        assert_eq!(data.channels[1].samples, trig, "masked detrend must leave Status untouched");
+
+        // Unclamped robust scaling: huge spike > 16 stays unclipped when clamp == None.
+        data.normalize_masked(Normalize::Robust, None, Some(&[true, false]));
+        assert_eq!(data.channels[1].samples, trig, "masked normalize must leave Status untouched");
+        assert!(data.channels[0].samples[99] > 100.0, "unclamped robust must preserve spike > 16");
+        assert!(data.channels[0].bdf.unwrap().phys_max >= data.channels[0].samples[99] as f64 - 1.0);
     }
 }

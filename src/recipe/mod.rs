@@ -23,22 +23,24 @@
 
 use serde::{Deserialize, Serialize};
 use crate::dsp::{FilterKind, FilterScope, FilterSpec};
-use crate::ica::{IcaMethod, classify::IcClass};
-use crate::interp::detect::BadCriteria;
+use crate::ica::{IcaMethod, classify::{IcClass, IcThresholds}};
+use crate::interp::detect::{BadCriteria, BadThresholds};
 use crate::montage::MontageSpec;
+use crate::signal::ChannelKind;
 use crate::app::edits::{AsrSpec, Edits, Preprocess, ZapLineSpec};
 
-/// Current recipe format version.  v1 recipes migrate automatically via
+/// Current recipe format version.  v1 and v2 recipes migrate automatically via
 /// [`Recipe::from_json_str`]; versions above `RECIPE_VERSION` are rejected.
-pub(crate) const RECIPE_VERSION: u32 = 2;
+pub(crate) const RECIPE_VERSION: u32 = 3;
 
 /// Number of independent editable processing stages counted by `active_stage_count`.
-pub(crate) const STAGE_COUNT: usize = 8;
+pub(crate) const STAGE_COUNT: usize = 10;
 
 /// Identifier for every selectable stage in the Recipe Workbench.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StageId {
     Input,
+    Channels,
     BadChannels,
     ZapLine,
     Asr,
@@ -47,13 +49,15 @@ pub(crate) enum StageId {
     Filters,
     Resample,
     Normalize,
+    Trim,
     Output,
 }
 
 impl StageId {
     /// All stages in canonical execution order.
-    pub const ALL: [StageId; 10] = [
+    pub const ALL: [StageId; 12] = [
         StageId::Input,
+        StageId::Channels,
         StageId::BadChannels,
         StageId::ZapLine,
         StageId::Asr,
@@ -62,35 +66,154 @@ impl StageId {
         StageId::Filters,
         StageId::Resample,
         StageId::Normalize,
+        StageId::Trim,
         StageId::Output,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Input       => "Raw input",
+            Self::Channels    => "Channel setup",
             Self::BadChannels => "Bad channels",
             Self::ZapLine     => "ZapLine-plus",
             Self::Asr         => "ASR cleaning",
             Self::Montage     => "Montage",
             Self::Ica         => "Auto-ICA",
-            Self::Filters     => "IIR Filters",
+            Self::Filters     => "Filters & Detrend",
             Self::Resample    => "Resample",
             Self::Normalize   => "Normalize",
+            Self::Trim        => "Trim & Segments",
             Self::Output      => "Output",
         }
     }
 
     pub fn step_num(self) -> Option<u8> {
         match self {
-            Self::BadChannels => Some(1),
-            Self::ZapLine     => Some(2),
-            Self::Asr         => Some(3),
-            Self::Montage     => Some(4),
-            Self::Ica         => Some(5),
-            Self::Filters     => Some(6),
-            Self::Resample    => Some(7),
-            Self::Normalize   => Some(8),
+            Self::Channels    => Some(1),
+            Self::BadChannels => Some(2),
+            Self::ZapLine     => Some(3),
+            Self::Asr         => Some(4),
+            Self::Montage     => Some(5),
+            Self::Ica         => Some(6),
+            Self::Filters     => Some(7),
+            Self::Resample    => Some(8),
+            Self::Normalize   => Some(9),
+            Self::Trim        => Some(10),
             Self::Input | Self::Output => None,
+        }
+    }
+}
+
+/// Case-insensitive glob matching supporting `*` wildcards (e.g. `EXG*`, `GSR*`, `Status`).
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.trim().to_ascii_lowercase().chars().collect();
+    if p.is_empty() {
+        return false;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Retype channels matching `pattern` (exact name or `*` glob) to `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RetypeRule {
+    pub pattern: String,
+    pub kind:    ChannelKind,
+}
+
+/// Rename a channel from `from` (case-insensitive exact match) to `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RenameRule {
+    pub from: String,
+    pub to:   String,
+}
+
+/// Derive a virtual bipolar auxiliary channel (`name = pos - neg`, e.g. `HEOG = EXG1 - EXG2`)
+/// appended alongside unipolar scalp EEG without replacing the scalp montage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VirtualBipolar {
+    pub name: String,
+    pub pos:  String,
+    pub neg:  String,
+    pub kind: ChannelKind,
+}
+
+/// Multiply matching channels by `factor` (e.g. `-1.0` polarity flip, `1000.0` mV→µV).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ScaleRule {
+    pub pattern: String,
+    pub factor:  f64,
+}
+
+/// Portable pre-processing channel setup rules (Stage 1).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ChannelSetupStep {
+    #[serde(default)]
+    pub retype:         Vec<RetypeRule>,
+    #[serde(default)]
+    pub rename:         Vec<RenameRule>,
+    #[serde(default)]
+    pub drop:           Vec<String>,
+    #[serde(default)]
+    pub derive_bipolar: Vec<VirtualBipolar>,
+    #[serde(default)]
+    pub scale:          Vec<ScaleRule>,
+}
+
+impl ChannelSetupStep {
+    pub fn is_active(&self) -> bool {
+        !self.retype.is_empty()
+            || !self.rename.is_empty()
+            || !self.drop.is_empty()
+            || !self.derive_bipolar.is_empty()
+            || !self.scale.is_empty()
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.retype.len() + self.rename.len() + self.drop.len()
+            + self.derive_bipolar.len() + self.scale.len()
+    }
+}
+
+/// What to do with bad scalp-EEG channels once identified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum BadChannelAction {
+    /// Exclude from ZapLine/ASR, then reconstruct via Perrin spherical-spline interpolation.
+    #[default]
+    Interpolate,
+    /// Exclude from ZapLine/ASR/CAR and mark `status = bad` in BIDS `_channels.tsv` (no spline).
+    FlagOnly,
+    /// Exclude from ZapLine/ASR/CAR and drop from exported output (hide on interactive apply).
+    Drop,
+}
+
+impl BadChannelAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Interpolate => "Interpolate",
+            Self::FlagOnly    => "Flag only",
+            Self::Drop        => "Drop",
         }
     }
 }
@@ -119,17 +242,21 @@ impl BadChannelSource {
 
 fn default_max_bad_frac() -> f64 { 0.25 }
 
-/// Bad-channel detection & spherical-spline interpolation intent.
+/// Bad-channel detection & handling intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BadChannelStep {
     pub enabled: bool,
     #[serde(default)]
     pub source: BadChannelSource,
     #[serde(default)]
+    pub action: BadChannelAction,
+    #[serde(default)]
     pub criteria: BadCriteria,
+    #[serde(default)]
+    pub thresholds: BadThresholds,
     /// Safety cap on the fraction of EEG channels auto-detected as bad (`0.05..=1.0`).
-    /// If auto-detection exceeds this fraction on a recording, auto-interpolation is
-    /// skipped with a warning so a noisy session doesn't over-interpolate the cap.
+    /// If auto-detection exceeds this fraction on a recording, auto-handling is
+    /// skipped with a warning so a noisy session doesn't over-interpolate/drop the cap.
     #[serde(default = "default_max_bad_frac")]
     pub max_bad_frac: f64,
     /// When `enabled == false`, clear any pre-existing `edits.interp` on interactive apply.
@@ -142,7 +269,9 @@ impl Default for BadChannelStep {
         Self {
             enabled:             false,
             source:              BadChannelSource::AutoAndBids,
+            action:              BadChannelAction::Interpolate,
             criteria:            BadCriteria::default(),
+            thresholds:          BadThresholds::default(),
             max_bad_frac:        default_max_bad_frac(),
             clear_when_disabled: false,
         }
@@ -236,7 +365,13 @@ impl BipolarPreset {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum RecipeMontage {
     Average,
-    Reference { channels: Vec<String> },
+    Reference {
+        channels: Vec<String>,
+        #[serde(default)]
+        drop_refs: bool,
+        #[serde(default)]
+        fallback_car: bool,
+    },
     BipolarPreset { preset: BipolarPreset },
     Bipolar { pairs: Vec<(String, String)> },
     Csd {
@@ -268,7 +403,7 @@ impl RecipeMontage {
     pub fn short_label(&self) -> String {
         match self {
             Self::Average => "CAR (EEG)".to_string(),
-            Self::Reference { channels } => {
+            Self::Reference { channels, .. } => {
                 if channels.is_empty() {
                     "Ref (none)".to_string()
                 } else if channels.len() <= 3 {
@@ -300,7 +435,7 @@ impl RecipeMontage {
             MontageSpec::Reference { refs } => {
                 if !names.is_empty() && refs.iter().all(|&i| i < names.len()) {
                     let channels = refs.iter().map(|&i| names[i].trim().to_string()).collect();
-                    Self::Reference { channels }
+                    Self::Reference { channels, drop_refs: false, fallback_car: false }
                 } else {
                     Self::LegacyIndices { spec: spec.clone() }
                 }
@@ -334,7 +469,7 @@ impl RecipeMontage {
             Self::Csd { lambda, stiffness, n_legendre, head_radius } => Some(MontageSpec::Csd {
                 lambda: *lambda, stiffness: *stiffness, n_legendre: *n_legendre, head_radius: *head_radius,
             }),
-            Self::Reference { channels } => {
+            Self::Reference { channels, fallback_car, .. } => {
                 if channels.is_empty() {
                     return (None, warns);
                 }
@@ -348,6 +483,13 @@ impl RecipeMontage {
                     }
                 }
                 if !missing.is_empty() {
+                    if refs.is_empty() && *fallback_car {
+                        warns.push(format!(
+                            "Reference electrode(s) not found ({}) — fell back to CAR",
+                            missing.join(", "),
+                        ));
+                        return (Some(MontageSpec::Average), warns);
+                    }
                     warns.push(format!("Reference electrode(s) not found: {}", missing.join(", ")));
                 }
                 if refs.is_empty() {
@@ -442,16 +584,131 @@ impl IcaRejectClasses {
     }
 }
 
+fn default_max_ica_reject_frac() -> f64 { 0.40 }
+
 /// Automated ICA decomposition + biophysical artifact rejection intent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct IcaRecipeStep {
-    pub enabled:      bool,
+    pub enabled:         bool,
     #[serde(default)]
-    pub method:       IcaMethod,
+    pub method:          IcaMethod,
     #[serde(default)]
-    pub n_components: Option<usize>,
+    pub n_components:    Option<usize>,
     #[serde(default)]
-    pub reject:       IcaRejectClasses,
+    pub reject:          IcaRejectClasses,
+    /// Safety cap on the fraction of ICs auto-rejected (`0.05..=1.0`, default `0.40`).
+    /// When exceeded, auto-rejection is skipped with a warning for manual review.
+    #[serde(default = "default_max_ica_reject_frac")]
+    pub max_reject_frac: f64,
+    #[serde(default)]
+    pub thresholds:      IcThresholds,
+}
+
+impl Default for IcaRecipeStep {
+    fn default() -> Self {
+        Self {
+            enabled:         false,
+            method:          IcaMethod::default(),
+            n_components:    None,
+            reject:          IcaRejectClasses::default(),
+            max_reject_frac: default_max_ica_reject_frac(),
+            thresholds:      IcThresholds::default(),
+        }
+    }
+}
+
+/// Portable time-trimming mode applied after whole-signal filtering/resampling.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) enum TrimMode {
+    #[default]
+    Off,
+    /// Drop the first `start_s` seconds and last `end_s` seconds of each recording.
+    Edge { start_s: f64, end_s: f64 },
+    /// Keep the span between `start_marker` (or first event if empty) and `end_marker`
+    /// (or last event if empty), padded by `pad_before_s` / `pad_after_s`.
+    EventWindow {
+        start_marker: String,
+        end_marker:   String,
+        pad_before_s: f64,
+        pad_after_s:  f64,
+    },
+}
+
+impl TrimMode {
+    pub fn is_on(&self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Edge { start_s, end_s } => *start_s > 0.0 || *end_s > 0.0,
+            Self::EventWindow { .. } => true,
+        }
+    }
+}
+
+/// Action to take on automatically detected bad time segments (`BAD_amp` / `BAD_flat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum BadSegmentAction {
+    /// Append `BAD_amp` / `BAD_flat` spans to BIDS `_events.tsv` without altering signal length.
+    #[default]
+    AnnotateOnly,
+    /// Append annotations and excise flagged spans from exported recordings.
+    Excise,
+}
+
+impl BadSegmentAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnnotateOnly => "Annotate only",
+            Self::Excise       => "Excise spans",
+        }
+    }
+}
+
+fn default_seg_win_s() -> f64 { 1.0 }
+fn default_seg_pad_s() -> f64 { 0.2 }
+fn default_seg_min_ch() -> usize { 1 }
+
+/// Automatic DC-invariant peak-to-peak / flat-segment detection step.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BadSegmentStep {
+    pub enabled:     bool,
+    #[serde(default)]
+    pub ptp_max_uv:  Option<f64>,
+    #[serde(default)]
+    pub flat_min_uv: Option<f64>,
+    #[serde(default = "default_seg_win_s")]
+    pub window_s:    f64,
+    #[serde(default = "default_seg_pad_s")]
+    pub pad_s:       f64,
+    #[serde(default = "default_seg_min_ch")]
+    pub min_bad_ch:  usize,
+    #[serde(default)]
+    pub action:      BadSegmentAction,
+}
+
+impl Default for BadSegmentStep {
+    fn default() -> Self {
+        Self {
+            enabled:     false,
+            ptp_max_uv:  Some(200.0),
+            flat_min_uv: Some(0.5),
+            window_s:    default_seg_win_s(),
+            pad_s:       default_seg_pad_s(),
+            min_bad_ch:  default_seg_min_ch(),
+            action:      BadSegmentAction::AnnotateOnly,
+        }
+    }
+}
+
+impl BadSegmentStep {
+    pub fn to_config(self) -> crate::interp::segments::BadSegmentConfig {
+        crate::interp::segments::BadSegmentConfig {
+            ptp_max_uv:  self.ptp_max_uv,
+            flat_min_uv: self.flat_min_uv,
+            window_s:    self.window_s,
+            pad_s:       self.pad_s,
+            min_bad_ch:  self.min_bad_ch,
+        }
+    }
 }
 
 /// Which channels are retained in batch/derivative exports (when montage preserves channels).
@@ -543,6 +800,8 @@ pub(crate) struct Recipe {
     #[serde(default = "default_phasic_version")]
     pub phasic_version: String,
     #[serde(default)]
+    pub channel_setup: ChannelSetupStep,
+    #[serde(default)]
     pub bad_channels: BadChannelStep,
     #[serde(default)]
     pub zapline:      ZapLineStep,
@@ -563,6 +822,10 @@ pub(crate) struct Recipe {
     #[serde(default)]
     pub preprocess:   Preprocess,
     #[serde(default)]
+    pub trim:         TrimMode,
+    #[serde(default)]
+    pub bad_segments: BadSegmentStep,
+    #[serde(default)]
     pub output:       OutputStep,
 }
 
@@ -575,6 +838,7 @@ impl Default for Recipe {
             author:           String::new(),
             notes:            String::new(),
             phasic_version:   default_phasic_version(),
+            channel_setup:    ChannelSetupStep::default(),
             bad_channels:     BadChannelStep::default(),
             zapline:          ZapLineStep::default(),
             asr:              AsrSpec::default(),
@@ -584,6 +848,8 @@ impl Default for Recipe {
             filter_scope:     FilterScope::default(),
             notch_auto_mains: false,
             preprocess:       Preprocess::default(),
+            trim:             TrimMode::Off,
+            bad_segments:     BadSegmentStep::default(),
             output:           OutputStep::default(),
         }
     }
@@ -635,19 +901,56 @@ impl Recipe {
             None => ZapLineStep::default(),
         };
         let montage = edits.montage.as_ref().map(|m| RecipeMontage::from_spec(m, names));
+        // Extract portable channel setup rules from `edits.ch_kinds` and `edits.channels`.
+        let mut channel_setup = ChannelSetupStep::default();
+        for ck in &edits.ch_kinds {
+            if let Some(nm) = names.get(ck.src) {
+                channel_setup.retype.push(RetypeRule {
+                    pattern: nm.trim().to_string(),
+                    kind:    ck.kind,
+                });
+            }
+        }
+        if let Some(chs) = &edits.channels {
+            for ce in chs {
+                if let Some(orig) = names.get(ce.src) {
+                    if !ce.visible {
+                        channel_setup.drop.push(orig.trim().to_string());
+                    } else if ce.name.trim() != orig.trim() {
+                        channel_setup.rename.push(RenameRule {
+                            from: orig.trim().to_string(),
+                            to:   ce.name.trim().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let ica = if let Some(spec) = &edits.ica {
+            let n_comp = spec.model.unmixing.len();
+            let n_ch = spec.model.cols.len();
+            IcaRecipeStep {
+                enabled: true,
+                n_components: (n_comp > 0 && n_comp < n_ch).then_some(n_comp),
+                ..IcaRecipeStep::default()
+            }
+        } else {
+            IcaRecipeStep::default()
+        };
         Recipe {
-            version:      RECIPE_VERSION,
-            name:         Recipe::default().name,
-            bad_channels: BadChannelStep {
+            version:       RECIPE_VERSION,
+            name:          Recipe::default().name,
+            channel_setup,
+            bad_channels:  BadChannelStep {
                 enabled: edits.interp.as_ref().is_some_and(|s| !s.is_empty()),
                 ..BadChannelStep::default()
             },
             zapline,
-            asr:          edits.asr.unwrap_or_default(),
+            asr:           edits.asr.unwrap_or_default(),
             montage,
-            filters:      edits.filters.clone(),
-            filter_scope: edits.filter_scope,
-            preprocess:   edits.preprocess,
+            ica,
+            filters:       edits.filters.clone(),
+            filter_scope:  edits.filter_scope,
+            preprocess:    edits.preprocess,
             ..Recipe::default()
         }
     }
@@ -719,17 +1022,19 @@ impl Recipe {
         self.bad_channels.enabled && self.bad_channels.source != BadChannelSource::BidsOnly
     }
 
-    /// Number of enabled processing stages across the 8 independent pipeline stages.
+    /// Number of enabled processing stages across the 10 independent pipeline stages.
     pub fn active_stage_count(&self) -> usize {
         [
+            self.channel_setup.is_active(),
             self.bad_channels.enabled,
             self.zapline.enabled,
             self.asr.enabled,
             self.montage.is_some(),
             self.ica.enabled,
-            self.filters.iter().any(|f| f.enabled),
+            self.preprocess.detrend.is_on() || self.filters.iter().any(|f| f.enabled),
             self.preprocess.resample_hz.is_some(),
             self.preprocess.normalize.is_on(),
+            self.trim.is_on() || self.bad_segments.enabled,
         ]
         .into_iter()
         .filter(|&on| on)
@@ -740,22 +1045,28 @@ impl Recipe {
     pub fn stage_enabled(&self, stage: StageId) -> bool {
         match stage {
             StageId::Input | StageId::Output => true,
+            StageId::Channels    => self.channel_setup.is_active(),
             StageId::BadChannels => self.bad_channels.enabled,
             StageId::ZapLine     => self.zapline.enabled,
             StageId::Asr         => self.asr.enabled,
             StageId::Montage     => self.montage.is_some(),
             StageId::Ica         => self.ica.enabled,
-            StageId::Filters     => self.filters.iter().any(|f| f.enabled),
+            StageId::Filters     => self.preprocess.detrend.is_on() || self.filters.iter().any(|f| f.enabled),
             StageId::Resample    => self.preprocess.resample_hz.is_some(),
             StageId::Normalize   => self.preprocess.normalize.is_on(),
+            StageId::Trim        => self.trim.is_on() || self.bad_segments.enabled,
         }
     }
 
     /// Concise ordered stage chips for the batch modal summary strip.
     pub fn pipeline_chips(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.channel_setup.is_active() {
+            let n = self.channel_setup.rule_count();
+            out.push(format!("{n} ch rule{}", if n == 1 { "" } else { "s" }));
+        }
         if self.bad_channels.enabled {
-            out.push(format!("Bad-ch ({})", self.bad_channels.source.label()));
+            out.push(format!("Bad-ch ({})", self.bad_channels.action.label()));
         }
         if self.zapline.enabled {
             let hz = match self.zapline.line_mode {
@@ -777,12 +1088,16 @@ impl Recipe {
         if self.ica.enabled {
             out.push(format!("ICA ({})", self.ica.reject.summary()));
         }
+        if self.preprocess.detrend.is_on() {
+            out.push(format!("Detrend {}", self.preprocess.detrend.label()));
+        }
         let n_flt = self.filters.iter().filter(|f| f.enabled).count();
         if n_flt > 0 {
             out.push(format!("{n_flt} filter{}", if n_flt == 1 { "" } else { "s" }));
         }
         if let Some(hz) = self.preprocess.resample_hz {
-            out.push(format!("{hz:.0} Hz"));
+            let tag = if self.preprocess.early_resample { " early" } else { "" };
+            out.push(format!("{hz:.0} Hz{tag}"));
         }
         if self.preprocess.normalize.is_on() {
             out.push(match self.preprocess.normalize {
@@ -791,11 +1106,17 @@ impl Recipe {
                 crate::io::Normalize::Off    => String::new(),
             });
         }
+        if self.trim.is_on() || self.bad_segments.enabled {
+            let mut parts = Vec::new();
+            if self.trim.is_on() { parts.push("Trim"); }
+            if self.bad_segments.enabled { parts.push("BAD segs"); }
+            out.push(parts.join(" + "));
+        }
         out
     }
 
-    /// Parse and validate a recipe JSON string, transparently migrating legacy v1
-    /// recipes into v2.  Returns `(recipe, migrated_from_v1)`.
+    /// Parse and validate a recipe JSON string, transparently migrating legacy v1/v2
+    /// recipes into v3.  Returns `(recipe, migrated)`.
     pub fn from_json_str(s: &str) -> Result<(Recipe, bool), String> {
         let mut val: serde_json::Value =
             serde_json::from_str(s).map_err(|e| format!("Invalid JSON: {e}"))?;
@@ -808,9 +1129,11 @@ impl Recipe {
             ));
         }
         let mut migrated = false;
-        if ver == 1 {
+        if ver < RECIPE_VERSION {
             migrated = true;
             obj.insert("version".into(), serde_json::json!(RECIPE_VERSION));
+        }
+        if ver == 1 {
             // Migrate v1 `montage: Option<MontageSpec>` → `Option<RecipeMontage>`.
             if let Some(m_val) = obj.get("montage").cloned() {
                 if !m_val.is_null() {
@@ -892,6 +1215,40 @@ impl Recipe {
             {
                 return Err("Invalid CSD spline parameters".to_string());
             }
+        }
+        for sr in &self.channel_setup.scale {
+            if !sr.factor.is_finite() || sr.factor == 0.0 {
+                return Err(format!("Invalid channel scale factor {} for '{}'", sr.factor, sr.pattern));
+            }
+        }
+        if !self.ica.max_reject_frac.is_finite()
+            || self.ica.max_reject_frac < 0.05
+            || self.ica.max_reject_frac > 1.0
+        {
+            return Err(format!("Invalid Auto-ICA safety cap: {}", self.ica.max_reject_frac));
+        }
+        if let Some(c) = self.preprocess.normalize_clamp {
+            if !c.is_finite() || c <= 0.0 {
+                return Err(format!("Invalid normalization clamp: {c}"));
+            }
+        }
+        match &self.trim {
+            TrimMode::Off => {}
+            TrimMode::Edge { start_s, end_s } => {
+                if !start_s.is_finite() || !end_s.is_finite() || *start_s < 0.0 || *end_s < 0.0 {
+                    return Err("Edge trim durations must be non-negative".into());
+                }
+            }
+            TrimMode::EventWindow { pad_before_s, pad_after_s, .. } => {
+                if !pad_before_s.is_finite() || !pad_after_s.is_finite() {
+                    return Err("Event window padding must be finite".into());
+                }
+            }
+        }
+        if !self.bad_segments.window_s.is_finite() || self.bad_segments.window_s <= 0.0
+            || !self.bad_segments.pad_s.is_finite() || self.bad_segments.pad_s < 0.0
+        {
+            return Err("Invalid bad-segment window or padding".into());
         }
         Ok(())
     }
@@ -1108,10 +1465,105 @@ impl Recipe {
 
         // Normalize unit-erasure advisory.
         if self.preprocess.normalize.is_on() {
+            let clamp_txt = match self.preprocess.normalize_clamp {
+                Some(c) => format!("clamped to ±{}", fmt_num(c as f64)),
+                None    => "unclamped".to_string(),
+            };
             out.push(ValidationIssue {
                 stage: StageId::Normalize,
                 severity: Info,
-                message: "Normalization converts channels to dimensionless units (clamped to ±16 for 24-bit BDF).".into(),
+                message: format!(
+                    "Normalization converts {} channels to dimensionless units ({clamp_txt}).",
+                    self.preprocess.normalize_scope.label(),
+                ),
+            });
+        }
+
+        // Channel setup virtual bipolar electrode check.
+        if !ctx.channel_names.is_empty() {
+            for vb in &self.channel_setup.derive_bipolar {
+                let p_ok = crate::ui::montage::find_electrode(ctx.channel_names, &vb.pos).is_some();
+                let n_ok = crate::ui::montage::find_electrode(ctx.channel_names, &vb.neg).is_some();
+                if !p_ok || !n_ok {
+                    out.push(ValidationIssue {
+                        stage: StageId::Channels,
+                        severity: Warn,
+                        message: format!(
+                            "Virtual bipolar '{}' ({} − {}) has missing electrode(s) on target.",
+                            vb.name, vb.pos, vb.neg,
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Bad channels low-density interpolation advisory.
+        if self.bad_channels.enabled && self.bad_channels.action == BadChannelAction::Interpolate {
+            if let Some(n_eeg) = ctx.eeg_count {
+                if n_eeg > 0 && n_eeg < 19 {
+                    out.push(ValidationIssue {
+                        stage: StageId::BadChannels,
+                        severity: Info,
+                        message: format!(
+                            "Target has {n_eeg} EEG channels (<19) — consider Flag only on low-density / PSG montages."
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Single-channel Reference without `drop_refs` advisory.
+        if let Some(RecipeMontage::Reference { channels, drop_refs: false, .. }) = &self.montage {
+            if channels.len() == 1 {
+                out.push(ValidationIssue {
+                    stage: StageId::Montage,
+                    severity: Info,
+                    message: format!(
+                        "Single-electrode reference ({}) leaves {} identically zero — enable 'Drop reference channels' if exporting for ICA/ML.",
+                        channels[0], channels[0],
+                    ),
+                });
+            }
+        }
+
+        // Early resample Nyquist check against ZapLine & IIR filters.
+        if self.preprocess.early_resample {
+            if let Some(ehz) = self.preprocess.resample_hz {
+                let enyq = ehz as f64 * 0.5;
+                if self.zapline.enabled {
+                    let z_hz = self.zapline.line_mode.resolve(ctx.file_line_hz, mains);
+                    if z_hz >= enyq * 0.98 {
+                        out.push(ValidationIssue {
+                            stage: StageId::Resample,
+                            severity: Warn,
+                            message: format!(
+                                "Early resample ({ehz:.0} Hz, Nyquist {enyq:.1} Hz) is below ZapLine {z_hz:.0} Hz."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Trim & Bad-segment checks.
+        if let TrimMode::Edge { start_s, end_s } = self.trim {
+            if let Some(dur) = ctx.duration_s {
+                if start_s + end_s >= dur {
+                    out.push(ValidationIssue {
+                        stage: StageId::Trim,
+                        severity: Error,
+                        message: format!(
+                            "Edge trim ({start_s:.1} s + {end_s:.1} s) removes the entire {dur:.1} s recording."
+                        ),
+                    });
+                }
+            }
+        }
+        if self.bad_segments.enabled && self.preprocess.normalize.is_on() {
+            out.push(ValidationIssue {
+                stage: StageId::Trim,
+                severity: Info,
+                message: "Bad-segment µV thresholds are evaluated on physical µV before normalization.".into(),
             });
         }
 
@@ -1129,9 +1581,37 @@ impl Recipe {
         }
         let mut sents: Vec<String> = Vec::new();
         sents.push(format!(
-            "EEG preprocessing was performed in Phasic v{ver} using the “{}” reproducible pipeline.",
+            "Signal preprocessing was performed in Phasic v{ver} using the “{}” reproducible pipeline.",
             self.name.trim(),
         ));
+        if self.channel_setup.is_active() {
+            let mut ops = Vec::new();
+            if !self.channel_setup.retype.is_empty() {
+                ops.push(format!("{} modality retype rule(s)", self.channel_setup.retype.len()));
+            }
+            if !self.channel_setup.derive_bipolar.is_empty() {
+                let names: Vec<&str> = self.channel_setup.derive_bipolar.iter().map(|v| v.name.as_str()).collect();
+                ops.push(format!("virtual bipolar derivation(s) ({})", names.join(", ")));
+            }
+            if !self.channel_setup.rename.is_empty() {
+                ops.push(format!("{} rename rule(s)", self.channel_setup.rename.len()));
+            }
+            if !self.channel_setup.drop.is_empty() {
+                ops.push(format!("dropping {}", self.channel_setup.drop.join(", ")));
+            }
+            if !self.channel_setup.scale.is_empty() {
+                ops.push(format!("{} polarity/gain scale rule(s)", self.channel_setup.scale.len()));
+            }
+            sents.push(format!("Channel preparation applied {}.", ops.join("; ")));
+        }
+        if self.preprocess.early_resample {
+            if let Some(hz) = self.preprocess.resample_hz {
+                sents.push(format!(
+                    "Signals were early-downsampled to {} Hz via polyphase FIR anti-aliasing prior to spatial cleaning.",
+                    fmt_num(hz as f64),
+                ));
+            }
+        }
         if self.bad_channels.enabled {
             let src = match self.bad_channels.source {
                 BadChannelSource::AutoAndBids =>
@@ -1141,8 +1621,16 @@ impl Recipe {
                 BadChannelSource::BidsOnly =>
                     "from BIDS _channels.tsv status = bad annotations",
             };
+            let handling = match self.bad_channels.action {
+                BadChannelAction::Interpolate =>
+                    "excluded from spatial noise-model estimation, and reconstructed via Perrin spherical-spline interpolation (Perrin et al., 1989; 50 Legendre terms)",
+                BadChannelAction::FlagOnly =>
+                    "excluded from spatial noise-model estimation and common-average referencing, and marked status = bad without interpolation",
+                BadChannelAction::Drop =>
+                    "excluded from spatial noise-model estimation and dropped from exported outputs",
+            };
             sents.push(format!(
-                "Bad scalp-EEG channels were identified {src} (safety cap {:.0}% of EEG channels), excluded from spatial noise-model estimation, and reconstructed via Perrin spherical-spline interpolation (Perrin et al., 1989; 50 Legendre terms).",
+                "Bad scalp-EEG channels were identified {src} (safety cap {:.0}% of EEG channels), {handling}.",
                 self.bad_channels.max_bad_frac * 100.0,
             ));
         }
@@ -1185,8 +1673,12 @@ impl Recipe {
             let desc = match m {
                 RecipeMontage::Average =>
                     "re-referenced to the scalp-EEG common average reference (CAR)".to_string(),
-                RecipeMontage::Reference { channels } =>
-                    format!("re-referenced to the mean of {}", channels.join(" and ")),
+                RecipeMontage::Reference { channels, drop_refs, fallback_car } => {
+                    let mut s = format!("re-referenced to the mean of {}", channels.join(" and "));
+                    if *fallback_car { s.push_str(" (with CAR fallback if absent)"); }
+                    if *drop_refs { s.push_str(" and reference channels dropped"); }
+                    s
+                }
                 RecipeMontage::BipolarPreset { preset } =>
                     format!("transformed to the {} bipolar montage", preset.label()),
                 RecipeMontage::Bipolar { pairs } =>
@@ -1211,34 +1703,75 @@ impl Recipe {
                 None    => "full numerical-rank PCA whitening".to_string(),
             };
             sents.push(format!(
-                "Independent components were decomposed with {alg} ({cite}; {cap}; internal 1.0 Hz zero-phase high-pass fit copy per Winkler et al., 2015) and components classified as {} (Mognon et al., 2011; MNE biophysical criteria) were automatically projected out.",
+                "Independent components were decomposed with {alg} ({cite}; {cap}; internal 1.0 Hz zero-phase high-pass fit copy per Winkler et al., 2015) and components classified as {} (Mognon et al., 2011; MNE biophysical criteria; safety cap {:.0}%) were automatically projected out.",
                 self.ica.reject.summary(),
+                self.ica.max_reject_frac * 100.0,
             ));
         }
-        let active_flts: Vec<String> = self.filters.iter().filter(|f| f.enabled).map(|f| match f.kind {
-            FilterKind::HighPass { cutoff_hz, order } =>
-                format!("{cutoff_hz} Hz order-{order} Butterworth high-pass"),
-            FilterKind::LowPass { cutoff_hz, order } =>
-                format!("{cutoff_hz} Hz order-{order} Butterworth low-pass"),
-            FilterKind::BandPass { low_hz, high_hz, order } =>
-                format!("{low_hz}–{high_hz} Hz order-{order} Butterworth band-pass"),
-            FilterKind::Notch { freq_hz, q } =>
-                format!("{freq_hz} Hz (Q = {q}) notch"),
+        if self.preprocess.detrend.is_on() {
+            sents.push(format!(
+                "Per-channel {} detrending was applied to {} channels.",
+                self.preprocess.detrend.label().to_ascii_lowercase(),
+                self.preprocess.detrend_scope.label(),
+            ));
+        }
+        let active_flts: Vec<String> = self.filters.iter().filter(|f| f.enabled).map(|f| {
+            let desc = match f.kind {
+                FilterKind::HighPass { cutoff_hz, order } =>
+                    format!("{} Hz order-{order} Butterworth high-pass", fmt_num(cutoff_hz)),
+                FilterKind::LowPass { cutoff_hz, order } =>
+                    format!("{} Hz order-{order} Butterworth low-pass", fmt_num(cutoff_hz)),
+                FilterKind::BandPass { low_hz, high_hz, order } =>
+                    format!("{}–{} Hz order-{order} Butterworth band-pass", fmt_num(low_hz), fmt_num(high_hz)),
+                FilterKind::Notch { freq_hz, q } =>
+                    format!("{} Hz (Q = {}) notch", fmt_num(freq_hz), fmt_num(q)),
+            };
+            match f.scope {
+                Some(sc) => format!("[{}] {desc}", sc.label()),
+                None     => desc,
+            }
         }).collect();
         if !active_flts.is_empty() {
-            let scope = match self.filter_scope {
-                FilterScope::Eeg => "scalp-EEG channels",
-                FilterScope::Exg => "electrophysiology channels",
-                FilterScope::All => "all channels",
+            let has_per = self.filters.iter().any(|f| f.enabled && f.scope.is_some());
+            if has_per {
+                sents.push(format!(
+                    "Zero-phase forward-backward IIR filtering was applied per modality ({}; default scope: {}).",
+                    active_flts.join("; "),
+                    self.filter_scope.label(),
+                ));
+            } else {
+                sents.push(format!(
+                    "Zero-phase forward-backward IIR filtering ({}) was applied to {} channels.",
+                    active_flts.join("; "),
+                    self.filter_scope.label(),
+                ));
+            }
+        }
+        if !self.preprocess.early_resample {
+            if let Some(hz) = self.preprocess.resample_hz {
+                sents.push(format!(
+                    "Signals were resampled to {} Hz using polyphase FIR anti-aliasing.",
+                    fmt_num(hz as f64),
+                ));
+            }
+        }
+        if self.bad_segments.enabled {
+            let mut crit = Vec::new();
+            if let Some(mx) = self.bad_segments.ptp_max_uv {
+                crit.push(format!("peak-to-peak > {} µV", fmt_num(mx)));
+            }
+            if let Some(mn) = self.bad_segments.flat_min_uv {
+                crit.push(format!("flat < {} µV", fmt_num(mn)));
+            }
+            let act = match self.bad_segments.action {
+                BadSegmentAction::AnnotateOnly => "annotated in _events.tsv",
+                BadSegmentAction::Excise       => "annotated and excised from exported recordings",
             };
             sents.push(format!(
-                "Zero-phase forward-backward IIR filtering ({}) was applied to {scope}.",
-                active_flts.join("; "),
-            ));
-        }
-        if let Some(hz) = self.preprocess.resample_hz {
-            sents.push(format!(
-                "Signals were resampled to {hz} Hz using polyphase FIR anti-aliasing."
+                "Artifact segments ({} over {} s windows, ±{} s pad) were automatically {act}.",
+                crit.join(" or "),
+                fmt_num(self.bad_segments.window_s),
+                fmt_num(self.bad_segments.pad_s),
             ));
         }
         if self.preprocess.normalize.is_on() {
@@ -1247,28 +1780,48 @@ impl Recipe {
                 crate::io::Normalize::ZScore => "per-channel z-score standardization",
                 crate::io::Normalize::Off    => "",
             };
-            sents.push(format!("Channels were standardized via {norm}."));
+            let clamp_s = match self.preprocess.normalize_clamp {
+                Some(c) => format!(" (clamped to ±{})", fmt_num(c as f64)),
+                None    => " (unclamped)".to_string(),
+            };
+            sents.push(format!(
+                "{} channels were standardized via {norm}{clamp_s}.",
+                self.preprocess.normalize_scope.label(),
+            ));
+        }
+        match &self.trim {
+            TrimMode::Off => {}
+            TrimMode::Edge { start_s, end_s } if *start_s > 0.0 || *end_s > 0.0 => {
+                sents.push(format!(
+                    "Recording edges ({} s start, {} s end) were trimmed after filtering.",
+                    fmt_num(*start_s), fmt_num(*end_s),
+                ));
+            }
+            TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } => {
+                let s_lbl = if start_marker.trim().is_empty() { "first event" } else { start_marker.trim() };
+                let e_lbl = if end_marker.trim().is_empty() { "last event" } else { end_marker.trim() };
+                sents.push(format!(
+                    "Recordings were cropped to the event window [{s_lbl} − {} s, {e_lbl} + {} s].",
+                    fmt_num(*pad_before_s), fmt_num(*pad_after_s),
+                ));
+            }
+            _ => {}
         }
         sents.join(" ")
     }
 
-    /// 6 literature-grounded built-in starter recipes `(title, subtitle, recipe)`.
+    /// 7 literature-grounded built-in starter recipes `(title, subtitle, recipe)`.
     pub fn presets(mains_hz: f64) -> Vec<(&'static str, &'static str, Recipe)> {
         let mains = if mains_hz > 10.0 { mains_hz } else { 50.0 };
-        let bp = |low_hz, high_hz| FilterSpec {
-            kind: FilterKind::BandPass { low_hz, high_hz, order: 4 },
-            enabled: true,
-        };
-        let notch = FilterSpec {
-            kind: FilterKind::Notch { freq_hz: mains, q: 30.0 },
-            enabled: true,
-        };
+        let bp = |low_hz, high_hz| FilterSpec::new(FilterKind::BandPass { low_hz, high_hz, order: 4 });
+        let bp_sc = |low_hz, high_hz, sc| FilterSpec::with_scope(FilterKind::BandPass { low_hz, high_hz, order: 4 }, sc);
+        let notch = FilterSpec::new(FilterKind::Notch { freq_hz: mains, q: 30.0 });
 
         let std_eeg = Recipe {
             name: "Standard EEG".into(),
             description: "General-purpose scalp EEG viewing & spectral analysis".into(),
             montage: Some(RecipeMontage::Average),
-            filters: vec![bp(0.5, 40.0), notch.clone()],
+            filters: vec![bp(0.5, 40.0), notch],
             notch_auto_mains: true,
             ..Recipe::default()
         };
@@ -1289,9 +1842,13 @@ impl Recipe {
         };
         let cog_erp = Recipe {
             name: "Cognitive ERP (Luck 2014)".into(),
-            description: "0.1–30 Hz zero-phase BP preserving slow P300/LPC/CNV + linked mastoids".into(),
+            description: "0.1–30 Hz zero-phase BP preserving slow P300/LPC/CNV + linked mastoids (CAR fallback)".into(),
             bad_channels: BadChannelStep { enabled: true, ..BadChannelStep::default() },
-            montage: Some(RecipeMontage::Reference { channels: vec!["M1".into(), "M2".into()] }),
+            montage: Some(RecipeMontage::Reference {
+                channels: vec!["M1".into(), "M2".into()],
+                drop_refs: false,
+                fallback_car: true,
+            }),
             filters: vec![bp(0.1, 30.0)],
             ..Recipe::default()
         };
@@ -1310,6 +1867,30 @@ impl Recipe {
             notch_auto_mains: true,
             ..Recipe::default()
         };
+        let clinical_psg = Recipe {
+            name: "Clinical PSG — AASM".into(),
+            description: "Multimodal sleep staging: EEG/EOG 0.3–35 Hz, EMG 10–70 Hz, ECG 0.5–40 Hz, Resp 0.1–15 Hz".into(),
+            bad_channels: BadChannelStep {
+                enabled: true,
+                action: BadChannelAction::FlagOnly,
+                ..BadChannelStep::default()
+            },
+            filters: vec![
+                bp_sc(0.3, 35.0, FilterScope::Eeg),
+                bp_sc(0.3, 35.0, FilterScope::Eog),
+                bp_sc(10.0, 70.0, FilterScope::Emg),
+                bp_sc(0.5, 40.0, FilterScope::Ecg),
+                bp_sc(0.1, 15.0, FilterScope::Resp),
+                FilterSpec::with_scope(FilterKind::Notch { freq_hz: mains, q: 30.0 }, FilterScope::Exg),
+            ],
+            filter_scope: FilterScope::All,
+            notch_auto_mains: true,
+            output: OutputStep {
+                channel_policy: ChannelPolicy::All,
+                ..OutputStep::default()
+            },
+            ..Recipe::default()
+        };
         let ml_prep = Recipe {
             name: "ML / Foundation Model Prep".into(),
             description: "ZapLine + ASR + bad-ch + CAR + 0.5–45 Hz + 256 Hz + Robust norm".into(),
@@ -1323,7 +1904,12 @@ impl Recipe {
             asr: AsrSpec { enabled: true, cutoff: 20.0, ..AsrSpec::default() },
             montage: Some(RecipeMontage::Average),
             filters: vec![bp(0.5, 45.0)],
-            preprocess: Preprocess { resample_hz: Some(256.0), normalize: crate::io::Normalize::Robust },
+            preprocess: Preprocess {
+                resample_hz: Some(256.0),
+                normalize: crate::io::Normalize::Robust,
+                normalize_scope: FilterScope::Eeg,
+                ..Preprocess::default()
+            },
             ..Recipe::default()
         };
 
@@ -1340,7 +1926,7 @@ impl Recipe {
             ),
             (
                 "Cognitive ERP — Luck 2014 (0.1–30 Hz + M1/M2)",
-                "Auto bad-ch, linked mastoids (M1+M2), 0.1–30 Hz (preserves slow ERPs)",
+                "Auto bad-ch, linked mastoids (CAR fallback), 0.1–30 Hz (preserves slow ERPs)",
                 cog_erp,
             ),
             (
@@ -1354,8 +1940,13 @@ impl Recipe {
                 clinical_review,
             ),
             (
+                "Clinical PSG — AASM (Multimodal)",
+                "Per-modality filters: EEG/EOG 0.3–35, EMG 10–70, ECG 0.5–40, Resp 0.1–15 Hz",
+                clinical_psg,
+            ),
+            (
                 "ML / Foundation Model Prep (256 Hz + Robust)",
-                "ZapLine, ASR, bad-ch, CAR, 0.5–45 Hz, 256 Hz polyphase, Robust norm",
+                "ZapLine, ASR, bad-ch, CAR, 0.5–45 Hz, 256 Hz polyphase, EEG Robust norm",
                 ml_prep,
             ),
         ]
@@ -1364,7 +1955,10 @@ impl Recipe {
     // ── Filter-chain mutators ────────────────────────────────────────────────
 
     pub fn add_filter(&mut self, kind: FilterKind) {
-        self.filters.push(FilterSpec { kind, enabled: true });
+        self.filters.push(FilterSpec::new(kind));
+    }
+    pub fn set_filter_scope_at(&mut self, i: usize, scope: Option<FilterScope>) {
+        if let Some(f) = self.filters.get_mut(i) { f.scope = scope; }
     }
     pub fn delete_filter(&mut self, i: usize) {
         if i < self.filters.len() { self.filters.remove(i); }
@@ -1391,6 +1985,17 @@ impl Recipe {
             }
         }
     }
+}
+
+/// Format a floating-point parameter cleanly (rounds to 4 decimals, strips trailing zeros).
+pub(crate) fn fmt_num(x: f64) -> String {
+    if !x.is_finite() {
+        return format!("{x}");
+    }
+    let rounded = (x * 10_000.0).round() / 10_000.0;
+    let s = format!("{rounded:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_string() } else { s.to_string() }
 }
 
 /// Turn a free-form recipe name into a safe `.json` filename slug.
@@ -1446,7 +2051,11 @@ mod tests {
         e.set_bad_channels(vec![0]);
 
         let r = Recipe::from_edits_named(&e, &names);
-        assert!(r.montage == Some(RecipeMontage::Reference { channels: vec!["M1".into(), "M2".into()] }));
+        assert!(r.montage == Some(RecipeMontage::Reference {
+            channels: vec!["M1".into(), "M2".into()],
+            drop_refs: false,
+            fallback_car: false,
+        }));
         assert!(r.wants_auto_badchan());
 
         // Replay onto a DIFFERENT channel order where M1/M2 moved to indices [0, 3].
@@ -1529,16 +2138,37 @@ mod tests {
         assert_eq!(slugify_filename("   "), "recipe.json");
 
         let presets = Recipe::presets(60.0);
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 7);
         for (title, _sub, r) in presets {
             assert!(r.active_stage_count() > 0, "preset {title} must enable at least one stage");
             let json = serde_json::to_string_pretty(&r).unwrap();
             let (back, migrated) = Recipe::from_json_str(&json).unwrap();
             assert!(!migrated);
-            assert!(r == back, "preset {title} must survive v2 JSON round-trip");
+            assert!(r == back, "preset {title} must survive v3 JSON round-trip");
             let m = r.methods_text();
             assert!(m.contains("Phasic v"), "methods text must cite Phasic version");
         }
+    }
+
+    #[test]
+    fn glob_match_v2_migration_and_fallback_car() {
+        assert!(glob_match("EXG*", "exg1"));
+        assert!(glob_match("GSR*", "GSR2"));
+        assert!(!glob_match("EXG*", "Fp1"));
+
+        let v2 = r#"{ "version": 2, "name": "old v2", "montage": "Average" }"#;
+        let (r, migrated) = Recipe::from_json_str(v2).unwrap();
+        assert!(migrated);
+        assert_eq!(r.version, RECIPE_VERSION);
+
+        let m = RecipeMontage::Reference {
+            channels: vec!["M1".into(), "M2".into()],
+            drop_refs: false,
+            fallback_car: true,
+        };
+        let (spec, warns) = m.resolve(&["Fp1".into(), "Cz".into()]);
+        assert!(matches!(spec, Some(MontageSpec::Average)));
+        assert!(warns.iter().any(|w| w.contains("fell back to CAR")));
     }
 
     #[test]

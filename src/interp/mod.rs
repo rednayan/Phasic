@@ -14,6 +14,7 @@
 //! `Document::sync_processing`) rather than owning the channel set itself.
 
 pub mod detect;
+pub mod segments;
 pub mod spline;
 
 use crate::montage::MontageChannel;

@@ -23,7 +23,10 @@ use crate::app::edits::Edits;
 use crate::interp::detect::{self, DetectInput};
 use crate::io::bids::{Entities, Recording};
 use crate::io::{FiniteSource, SignalSource};
-use crate::recipe::{BadChannelSource, BatchFormat, ChannelPolicy, Recipe};
+use crate::recipe::{
+    BadChannelAction, BadChannelSource, BadSegmentAction, BatchFormat, ChannelPolicy, Recipe,
+    RecipeMontage, TrimMode, glob_match,
+};
 use crate::signal::{ChannelKind, ChannelMeta};
 
 /// Where a batch run writes its outputs.
@@ -56,6 +59,8 @@ pub(crate) struct FileQc {
     pub sfreq_in:             f32,
     pub sfreq_out:            f32,
     pub duration_s:           f64,
+    pub duration_out_s:       f64,
+    pub early_resampled:      bool,
     pub n_ch_in:              usize,
     pub n_ch_out:             usize,
     pub n_eeg:                usize,
@@ -63,6 +68,7 @@ pub(crate) struct FileQc {
     pub bad_auto:             usize,
     pub bad_interp:           usize,
     pub bad_unrepaired:       usize,
+    pub bad_segments:         usize,
     pub zapline_removed:      Option<usize>,
     pub zapline_snr_before:   Option<f64>,
     pub zapline_snr_after:    Option<f64>,
@@ -104,6 +110,9 @@ impl FileQc {
         }
         if let Some(k) = self.ica_rejected {
             parts.push(format!("ICA -{k}"));
+        }
+        if self.bad_segments > 0 {
+            parts.push(format!("{} BAD seg", self.bad_segments));
         }
         if self.elapsed_s > 0.0 {
             parts.push(format!("{:.1}s", self.elapsed_s));
@@ -334,7 +343,7 @@ fn process_inner(
     }
 
     // 1. Open the source (`bdf`, `edf`, or BrainVision `vhdr`).
-    let source: Arc<dyn FiniteSource> = match rec.ext() {
+    let mut source: Arc<dyn FiniteSource> = match rec.ext() {
         "bdf" | "edf" => Arc::new(
             crate::io::bdf::BdfReader::open(&rec.path).map_err(|e| e.to_string())?,
         ),
@@ -344,12 +353,13 @@ fn process_inner(
         other => return Err(format!("unsupported format .{other}")),
     };
     let sc = rec.load_sidecars();
-    let names = source.channel_names().to_vec();
+    let mut names = source.channel_names().to_vec();
+    let orig_n_ch = names.len();
     qc.sfreq_in = source.sfreq();
     qc.duration_s = source.duration_s();
     qc.n_ch_in = names.len();
 
-    // 2. Build edits: BIDS sidecars + portable recipe resolution.
+    // 2. Build edits: BIDS sidecars + authoritative channel metadata.
     let mut edits = Edits::default();
     if !sc.channels.is_empty() { edits.seed_channels(&names, &sc.channels); }
     if let Some(events) = &sc.events {
@@ -360,11 +370,6 @@ fn process_inner(
             edits.seed_annotations(&embedded);
         }
     }
-    let file_line_hz = sc.eeg.power_line_frequency;
-    let apply_warns = recipe.apply_to_named(&mut edits, &names, file_line_hz, opts.app_mains_hz);
-    qc.warnings.extend(apply_warns);
-
-    // 3. Authoritative channel metadata + BIDS `status = bad` flags (shared with Document).
     let base_meta: Vec<ChannelMeta> = source.channel_meta()
         .map(<[_]>::to_vec)
         .unwrap_or_else(|| names.iter().map(|n| ChannelMeta::eeg(n)).collect());
@@ -373,9 +378,132 @@ fn process_inner(
     } else {
         crate::io::bids::resolve_channel_meta(&names, &base_meta, &sc.channels)
     };
-    let effective_meta = edits.effective_meta(&resolved_meta);
-    let kind_overrides: Vec<ChannelKind> = effective_meta.iter().map(|m| m.kind).collect();
-    let eeg_mask: Vec<bool> = kind_overrides.iter().map(|&k| k == ChannelKind::Eeg).collect();
+    let mut effective_meta = edits.effective_meta(&resolved_meta);
+    let mut kind_overrides: Vec<ChannelKind> = effective_meta.iter().map(|m| m.kind).collect();
+    let mut preserved_units: Vec<String> = effective_meta.iter().map(|m| m.unit.clone()).collect();
+
+    // 2b. Stage 1 — Portable Channel Setup (retype, rename, drop, scale, virtual bipolar aux).
+    let mut dropped_set: HashSet<usize> = HashSet::new();
+    let mut scales: Vec<f64> = vec![1.0; names.len()];
+    if recipe.channel_setup.is_active() {
+        for (i, nm) in names.iter().enumerate() {
+            for rule in &recipe.channel_setup.retype {
+                if glob_match(&rule.pattern, nm) {
+                    kind_overrides[i] = rule.kind;
+                    effective_meta[i].kind = rule.kind;
+                }
+            }
+            for pat in &recipe.channel_setup.drop {
+                if glob_match(pat, nm) {
+                    dropped_set.insert(i);
+                }
+            }
+            for sr in &recipe.channel_setup.scale {
+                if glob_match(&sr.pattern, nm) {
+                    scales[i] *= sr.factor;
+                }
+            }
+        }
+        for rr in &recipe.channel_setup.rename {
+            for nm in &mut names {
+                if nm.trim().eq_ignore_ascii_case(rr.from.trim()) {
+                    *nm = rr.to.trim().to_string();
+                }
+            }
+        }
+    }
+
+    // Materialize a working `MemSource` up front if any scaling, virtual bipolar aux
+    // derivations, or early polyphase resampling is active.
+    let has_scale = scales.iter().any(|&s| (s - 1.0).abs() > 1e-12);
+    let do_early_resample = recipe.preprocess.early_resample
+        && recipe.preprocess.resample_hz.is_some_and(|hz| (hz as f64) < (source.sfreq() as f64) - 0.5);
+    let mut materialized_mem = false;
+    if has_scale || !recipe.channel_setup.derive_bipolar.is_empty() || do_early_resample {
+        if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
+        let exported = source.export();
+        preserved_units = exported.channels.iter().map(|c| c.unit.clone()).collect();
+        let mut chs: Vec<Vec<f32>> = exported.channels.into_iter().map(|c| c.samples).collect();
+        if has_scale {
+            for (ch, &fac) in chs.iter_mut().zip(&scales) {
+                if (fac - 1.0).abs() > 1e-12 {
+                    let f32_fac = fac as f32;
+                    for v in ch.iter_mut() { *v *= f32_fac; }
+                }
+            }
+        }
+        // Append virtual bipolar derivations (`pos - neg`, e.g. `HEOG = EXG1 - EXG2`).
+        for vb in &recipe.channel_setup.derive_bipolar {
+            let p_idx = crate::ui::montage::find_electrode(&names, &vb.pos);
+            let n_idx = crate::ui::montage::find_electrode(&names, &vb.neg);
+            match (p_idx, n_idx) {
+                (Some(pi), Some(ni)) if pi < chs.len() && ni < chs.len() => {
+                    let len = chs[pi].len().min(chs[ni].len());
+                    let derived: Vec<f32> = (0..len).map(|k| chs[pi][k] - chs[ni][k]).collect();
+                    let unit = preserved_units.get(pi).cloned().unwrap_or_else(|| "uV".into());
+                    chs.push(derived);
+                    names.push(vb.name.clone());
+                    kind_overrides.push(vb.kind);
+                    let mut meta = ChannelMeta::resolve(&vb.name, "", &unit, "");
+                    meta.kind = vb.kind;
+                    effective_meta.push(meta);
+                    preserved_units.push(unit);
+                }
+                _ => {
+                    qc.warnings.push(format!(
+                        "Virtual bipolar '{}' ({} − {}) skipped (electrodes missing)",
+                        vb.name, vb.pos, vb.neg,
+                    ));
+                }
+            }
+        }
+        let mut out_sfreq = source.sfreq();
+        if do_early_resample {
+            let target_hz = recipe.preprocess.resample_hz.unwrap();
+            let fs_in = out_sfreq as f64;
+            let fs_out = target_hz as f64;
+            use rayon::prelude::*;
+            chs.par_iter_mut().for_each(|c| {
+                if c.is_empty() { return; }
+                let mean = c.iter().map(|&v| v as f64).sum::<f64>() / c.len() as f64;
+                let x: Vec<f64> = c.iter().map(|&v| v as f64 - mean).collect();
+                let y = crate::dsp::resample(&x, fs_in, fs_out);
+                *c = y.into_iter().map(|v| (v + mean) as f32).collect();
+            });
+            out_sfreq = target_hz;
+            qc.early_resampled = true;
+        }
+        let n_samp = chs.first().map_or(0, Vec::len);
+        let dur = if out_sfreq > 0.0 { n_samp as f64 / out_sfreq as f64 } else { source.duration_s() };
+        source = Arc::new(crate::io::mem::MemSource::new(Arc::new(crate::asr::AsrClean {
+            channels: chs,
+            names: names.clone(),
+            sfreq: out_sfreq,
+            duration_s: dur,
+        })));
+        materialized_mem = true;
+    }
+
+    let file_line_hz = sc.eeg.power_line_frequency;
+    let apply_warns = recipe.apply_to_named(&mut edits, &names, file_line_hz, opts.app_mains_hz);
+    qc.warnings.extend(apply_warns);
+    if do_early_resample {
+        edits.preprocess.resample_hz = None; // already downsampled before spatial cleaning
+    }
+
+    // Record reference channels to drop *after* ZapLine/ASR & re-referencing (so scalp refs
+    // like Cz are still cleaned before subtraction, then excluded once Cz - Cz == 0).
+    let mut ref_drop: Vec<usize> = Vec::new();
+    if let Some(RecipeMontage::Reference { drop_refs: true, .. }) = &recipe.montage {
+        if let Some(crate::montage::MontageSpec::Reference { refs }) = &edits.montage {
+            ref_drop.extend(refs.iter().copied());
+        }
+    }
+
+    // 3. Authoritative EEG mask (excluding dropped channels).
+    let eeg_mask: Vec<bool> = kind_overrides.iter().enumerate()
+        .map(|(i, &k)| k == ChannelKind::Eeg && !dropped_set.contains(&i))
+        .collect();
     qc.n_eeg = eeg_mask.iter().filter(|&&b| b).count();
     qc.bad_bids = bids_bad.len();
 
@@ -384,26 +512,26 @@ fn process_inner(
     let positions = crate::interp::positions_for(&names, electrodes.as_ref());
     let line_hz = file_line_hz.unwrap_or(opts.app_mains_hz.max(10.0));
 
-    // 4. Bad channels: honor `BadChannelStep` source (`AutoAndBids` / `AutoOnly` / `BidsOnly`),
-    //    PREP criteria, and `max_bad_frac` safety cap.
+    // 4. Bad channels: honor source, criteria, thresholds, safety cap, and action (`Interpolate | FlagOnly | Drop`).
     let mut bad_all: Vec<usize> = Vec::new();
     if recipe.bad_channels.enabled {
         let use_bids = matches!(recipe.bad_channels.source, BadChannelSource::AutoAndBids | BadChannelSource::BidsOnly);
         let use_auto = matches!(recipe.bad_channels.source, BadChannelSource::AutoAndBids | BadChannelSource::AutoOnly);
         if use_bids {
-            bad_all.extend(&bids_bad);
+            bad_all.extend(bids_bad.iter().copied().filter(|i| !dropped_set.contains(i)));
         }
         if use_auto {
             if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
             let auto_bad = resolve_bad_channels_with(
                 &*source, &edits.filters, edits.filter_scope, &kind_overrides,
-                &names, electrodes.as_ref(), &eeg_mask, line_hz, recipe.bad_channels.criteria,
+                &names, electrodes.as_ref(), &eeg_mask, line_hz,
+                recipe.bad_channels.criteria, recipe.bad_channels.thresholds,
             );
             qc.bad_auto = auto_bad.len();
             let max_allowed = ((qc.n_eeg as f64) * recipe.bad_channels.max_bad_frac).ceil() as usize;
             if qc.n_eeg > 0 && auto_bad.len() > max_allowed {
                 qc.warnings.push(format!(
-                    "Auto bad-channel detection flagged {}/{} EEG channels (exceeds {:.0}% cap) — skipped auto-interp",
+                    "Auto bad-channel detection flagged {}/{} EEG channels (exceeds {:.0}% cap) — skipped auto-handling",
                     auto_bad.len(), qc.n_eeg, recipe.bad_channels.max_bad_frac * 100.0,
                 ));
             } else {
@@ -415,53 +543,74 @@ fn process_inner(
         if !bad_all.is_empty() {
             edits.set_bad_channels(bad_all.clone());
         }
-    } else if !bids_bad.is_empty() && !recipe.bad_channels.clear_when_disabled {
-        // Record BIDS bad count in QC; leave untouched unless stage enabled.
     }
 
-    // Track which bad channels can actually be spline-interpolated vs unpositioned.
+    // Track interpolated vs flagged-only vs dropped bad channels.
     let bad_set: HashSet<usize> = bad_all.iter().copied().collect();
     let n_good_pos = (0..names.len())
         .filter(|i| eeg_mask[*i] && !bad_set.contains(i) && positions.get(*i).copied().flatten().is_some())
         .count();
     let mut interp_set: HashSet<usize> = HashSet::new();
     let mut unrep_set: HashSet<usize> = HashSet::new();
-    for &b in &bad_all {
-        if eeg_mask.get(b).copied().unwrap_or(false)
-            && n_good_pos >= 3
-            && positions.get(b).copied().flatten().is_some()
-        {
-            interp_set.insert(b);
-        } else {
-            unrep_set.insert(b);
+    match recipe.bad_channels.action {
+        BadChannelAction::Interpolate => {
+            for &b in &bad_all {
+                if eeg_mask.get(b).copied().unwrap_or(false)
+                    && n_good_pos >= 3
+                    && positions.get(b).copied().flatten().is_some()
+                {
+                    interp_set.insert(b);
+                } else {
+                    unrep_set.insert(b);
+                }
+            }
+        }
+        BadChannelAction::FlagOnly => {
+            unrep_set.extend(&bad_all);
+        }
+        BadChannelAction::Drop => {
+            dropped_set.extend(&bad_all);
         }
     }
     qc.bad_interp = interp_set.len();
     qc.bad_unrepaired = unrep_set.len();
-    if qc.bad_unrepaired > 0 {
+    if recipe.bad_channels.action == BadChannelAction::Interpolate && qc.bad_unrepaired > 0 {
         qc.warnings.push(format!(
             "{} bad channel(s) could not be spline-interpolated (no 3D position or <3 good neighbors)",
             qc.bad_unrepaired,
         ));
     }
 
-    // 5. Shared `car_ref_mask` (excludes un-interpolatable bad channels from CAR / CSD!).
-    let car_mask = crate::io::bids::car_ref_mask(&effective_meta, &bad_all, &positions);
+    // 5. Shared `car_ref_mask` (excludes un-interpolatable / flagged-only / dropped bad channels!).
+    let mut car_mask = crate::io::bids::car_ref_mask(&effective_meta, &bad_all, &positions);
+    for (i, ok) in car_mask.iter_mut().enumerate() {
+        if dropped_set.contains(&i) || unrep_set.contains(&i) {
+            *ok = false;
+        }
+    }
 
-    let interp_plan = edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
-        spec.compile_scoped(&names, &positions, Some(&eeg_mask))
-    });
+    let interp_plan = if recipe.bad_channels.action == BadChannelAction::Interpolate {
+        edits.interp.as_ref().filter(|s| !s.is_empty()).map(|spec| {
+            spec.compile_scoped(&names, &positions, Some(&eeg_mask))
+        })
+    } else {
+        None
+    };
     let mut montage_plan = edits.montage.as_ref()
         .map(|spec| spec.compile_full(&names, Some(&car_mask), Some(&positions)));
     let is_csd = edits.montage.as_ref().is_some_and(|m| m.is_csd())
         && car_mask.iter().zip(&positions).filter(|(&ok, p)| ok && p.is_some()).count() >= 4;
 
-    // 6. Materialized whole-signal cleaning: ZapLine-plus → ASR (both exclude bad & non-EEG).
+    // 6. Materialized whole-signal cleaning: ZapLine-plus → ASR (both exclude bad & dropped & non-EEG).
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let cleaned = resolve_cleaned_with_qc(&source, &edits, &eeg_mask, Some(cancel), qc)?;
 
+    // Now that ZapLine/ASR have run on the reference electrodes and montage has been
+    // compiled, exclude `drop_refs` channels from Auto-ICA and output projection.
+    dropped_set.extend(ref_drop);
+
     // 7. Optional Auto-ICA (decomposes post-cleaned + post-interp/montage scalp EEG,
-    //    auto-rejects selected biophysical artifact classes, composes into `montage_plan`).
+    //    auto-rejects selected biophysical artifact classes with `max_reject_frac` safety cap).
     if recipe.ica.enabled && recipe.ica.reject.any() {
         if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
         let ica_source: Arc<dyn FiniteSource> = match &cleaned {
@@ -488,19 +637,19 @@ fn process_inner(
             (0..base_plan.len()).collect()
         } else {
             let eeg: Vec<usize> = (0..base_plan.len())
-                .filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Eeg))
+                .filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Eeg) && !dropped_set.contains(&i) && !unrep_set.contains(&i))
                 .collect();
             if eeg.len() >= 2 { eeg } else {
                 (0..base_plan.len())
-                    .filter(|&i| kind_overrides.get(i).is_some_and(|k| k.is_electrophys()))
+                    .filter(|&i| kind_overrides.get(i).is_some_and(|k| k.is_electrophys()) && !dropped_set.contains(&i))
                     .collect()
             }
         };
         let aux_eog: Vec<usize> = if replaces { Vec::new() } else {
-            (0..base_plan.len()).filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Eog)).collect()
+            (0..base_plan.len()).filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Eog) && !dropped_set.contains(&i)).collect()
         };
         let aux_ecg: Vec<usize> = if replaces { Vec::new() } else {
-            (0..base_plan.len()).filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Ecg)).collect()
+            (0..base_plan.len()).filter(|&i| kind_overrides.get(i).copied() == Some(ChannelKind::Ecg) && !dropped_set.contains(&i)).collect()
         };
         let fit_pos: Vec<Option<[f32; 2]>> = fit_cols.iter().map(|&c| {
             let nm = &base_plan[c].name;
@@ -515,12 +664,23 @@ fn process_inner(
         if let Some(outcome) = crate::ica::fit_and_classify_auto(
             &*ica_source, &base_plan, &fit_cols, &aux_eog, &aux_ecg, &fit_pos,
             &edits.filters, fmask, recipe.ica.method, recipe.ica.n_components,
-            line_hz, Some(cancel),
+            line_hz, recipe.ica.thresholds, Some(cancel),
         ) {
-            let rejected: Vec<usize> = outcome.scores.iter().enumerate()
+            let n_ic = outcome.scores.len();
+            let max_allowed = ((n_ic as f64) * recipe.ica.max_reject_frac).floor().max(1.0) as usize;
+            let raw_rejected: Vec<usize> = outcome.scores.iter().enumerate()
                 .filter(|(_, sc)| recipe.ica.reject.matches(sc.class))
                 .map(|(i, _)| i)
                 .collect();
+            let rejected = if n_ic > 0 && raw_rejected.len() > max_allowed {
+                qc.warnings.push(format!(
+                    "Auto-ICA flagged {}/{n_ic} ICs (exceeds {:.0}% safety cap) — skipped auto-rejection",
+                    raw_rejected.len(), recipe.ica.max_reject_frac * 100.0,
+                ));
+                Vec::new()
+            } else {
+                raw_rejected
+            };
             let var_rem: f64 = rejected.iter()
                 .filter_map(|&i| outcome.var_explained.get(i))
                 .sum::<f64>() * 100.0;
@@ -533,7 +693,6 @@ fn process_inner(
                 let disp_names: Vec<String> = base_plan.iter().map(|c| c.name.clone()).collect();
                 let ica_spec = crate::ica::IcaSpec { model: outcome.model, rejected };
                 let ica_plan = ica_spec.compile(&disp_names);
-                // Compose `ica_plan` over `montage_plan` (remember `bake` applies `interp` then `montage`).
                 montage_plan = Some(match &montage_plan {
                     Some(m) => crate::interp::compose(&ica_plan, m),
                     None    => ica_plan,
@@ -546,52 +705,180 @@ fn process_inner(
         }
     }
 
-    // 8. Channel retention projection (honoring `recipe.output.channel_policy`).
+    // 8. Channel retention projection (honoring `channel_policy`, `dropped_set`, and renames).
     let proj: Option<Vec<(usize, String)>> = if edits.montage.as_ref().is_some_and(|m| m.replaces_channels()) {
         None
     } else {
-        match recipe.output.channel_policy {
-            ChannelPolicy::BidsVisible => edits.visible_projection(names.len()),
-            ChannelPolicy::All         => None,
-            ChannelPolicy::EegOnly     => {
-                let v: Vec<(usize, String)> = names.iter().enumerate()
-                    .filter(|(i, _)| kind_overrides.get(*i).copied() == Some(ChannelKind::Eeg))
-                    .map(|(i, n)| (i, n.clone()))
-                    .collect();
-                (!v.is_empty()).then_some(v)
+        let base_indices: Vec<usize> = match recipe.output.channel_policy {
+            ChannelPolicy::BidsVisible => {
+                match edits.visible_projection(names.len()) {
+                    Some(v) => {
+                        let mut idxs: Vec<usize> = v.into_iter().map(|(i, _)| i).collect();
+                        // Always include newly appended virtual bipolar derivations (`orig_n_ch..`).
+                        for extra in orig_n_ch..names.len() {
+                            if !idxs.contains(&extra) { idxs.push(extra); }
+                        }
+                        idxs
+                    }
+                    None => (0..names.len()).collect(),
+                }
             }
-            ChannelPolicy::ElectrophysOnly => {
-                let v: Vec<(usize, String)> = names.iter().enumerate()
-                    .filter(|(i, _)| kind_overrides.get(*i).is_some_and(|k| k.is_electrophys()))
-                    .map(|(i, n)| (i, n.clone()))
-                    .collect();
-                (!v.is_empty()).then_some(v)
-            }
-        }
+            ChannelPolicy::All => (0..names.len()).collect(),
+            ChannelPolicy::EegOnly => (0..names.len())
+                .filter(|i| kind_overrides.get(*i).copied() == Some(ChannelKind::Eeg))
+                .collect(),
+            ChannelPolicy::ElectrophysOnly => (0..names.len())
+                .filter(|i| kind_overrides.get(*i).is_some_and(|k| k.is_electrophys()))
+                .collect(),
+        };
+        let filtered: Vec<(usize, String)> = base_indices.into_iter()
+            .filter(|i| !dropped_set.contains(i))
+            .map(|i| (i, names.get(i).cloned().unwrap_or_default()))
+            .collect();
+        let is_identity = filtered.len() == names.len()
+            && filtered.iter().enumerate().all(|(pos, (idx, nm))| *idx == pos && nm == &names[pos]);
+        if is_identity || filtered.is_empty() { None } else { Some(filtered) }
     };
 
-    // 9. Bake (using authoritative BIDS channel kinds!) → write.
+    // 9. Bake (pause before `normalize` + `proj` so `BAD_segment` runs on physical µV!).
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
-    let data = crate::io::bake::bake_with_kinds(
+    let mut data = crate::io::bake::bake_with_options(
         &*source,
-        cleaned.as_deref(),
-        interp_plan.as_deref(),
-        montage_plan.as_deref(),
-        is_csd,
-        &edits.filters,
-        edits.filter_scope,
-        edits.preprocess.resample_hz,
-        edits.preprocess.normalize,
-        proj.as_deref(),
-        Some(&kind_overrides),
+        &crate::io::bake::BakeOptions {
+            asr_channels:    cleaned.as_deref(),
+            interp:          interp_plan.as_deref(),
+            montage:         montage_plan.as_deref(),
+            is_csd,
+            detrend:         edits.preprocess.detrend,
+            detrend_scope:   edits.preprocess.detrend_scope,
+            filters:         &edits.filters,
+            filter_scope:    edits.filter_scope,
+            resample_hz:     edits.preprocess.resample_hz,
+            normalize:       crate::io::Normalize::Off,
+            proj:            None,
+            kind_overrides:  Some(&kind_overrides),
+            ..Default::default()
+        },
     ).map_err(|e| e.to_string())?;
+    if materialized_mem && !is_csd && !edits.montage.as_ref().is_some_and(|m| m.replaces_channels()) {
+        for (ch, u) in data.channels.iter_mut().zip(&preserved_units) {
+            if !u.is_empty() { ch.unit = u.clone(); }
+        }
+    }
+
+    // 9b. Automatic DC-invariant BAD_segment detection on physical µV scalp-EEG channels.
+    let mut anns = edits.annotations_io();
+    let mut bad_spans: Vec<(f64, f64)> = Vec::new();
+    if recipe.bad_segments.enabled {
+        let seg_chs: Vec<&[f32]> = data.channels.iter().enumerate()
+            .filter(|(i, c)| c.kind == ChannelKind::Eeg && !dropped_set.contains(i) && !unrep_set.contains(i))
+            .map(|(_, c)| c.samples.as_slice())
+            .collect();
+        let eval_chs: Vec<&[f32]> = if seg_chs.is_empty() {
+            data.channels.iter().map(|c| c.samples.as_slice()).collect()
+        } else {
+            seg_chs
+        };
+        let detected = crate::interp::segments::detect_bad_segments(
+            &eval_chs, data.sfreq as f64, &recipe.bad_segments.to_config(),
+        );
+        qc.bad_segments = detected.len();
+        for (t0, t1, lbl) in detected {
+            bad_spans.push((t0, t1));
+            anns.push(crate::io::Annotation {
+                onset_s: t0,
+                duration_s: (t1 - t0).max(0.0),
+                text: lbl.to_string(),
+            });
+        }
+        anns.sort_by(|a, b| a.onset_s.total_cmp(&b.onset_s));
+    }
+
+    // 9c. Scoped & optionally-unclamped normalization, followed by channel projection.
+    if edits.preprocess.normalize.is_on() {
+        let nmask = edits.preprocess.normalize_scope.mask_kinds(data.channels.iter().map(|c| c.kind));
+        data.normalize_masked(edits.preprocess.normalize, edits.preprocess.normalize_clamp, Some(&nmask));
+    }
+    if let Some(p) = proj.as_deref() {
+        data = data.project_channels(p);
+    }
+
+    // 9d. Stage 10 — Portable Trim & Bad-segment Excision (applied after filtering/resampling).
+    let total_dur = if data.sfreq > 0.0 { data.n_samples as f64 / data.sfreq as f64 } else { qc.duration_s };
+    let mut keep_span = (0.0_f64, total_dur);
+    let mut trimmed = false;
+    match &recipe.trim {
+        TrimMode::Off => {}
+        TrimMode::Edge { start_s, end_s } if *start_s > 0.0 || *end_s > 0.0 => {
+            let s0 = (*start_s).max(0.0);
+            let s1 = (total_dur - (*end_s).max(0.0)).max(0.0);
+            if s1 > s0 + 1e-3 {
+                keep_span = (s0, s1);
+                trimmed = true;
+            } else {
+                qc.warnings.push(format!(
+                    "Edge trim ({start_s:.1} s + {end_s:.1} s) exceeds duration ({total_dur:.1} s) — kept full recording"
+                ));
+            }
+        }
+        TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } => {
+            let find_first = |pat: &str| -> Option<f64> {
+                if pat.trim().is_empty() {
+                    anns.first().map(|a| a.onset_s)
+                } else {
+                    anns.iter().find(|a| glob_match(pat, &a.text)).map(|a| a.onset_s)
+                }
+            };
+            let find_last = |pat: &str| -> Option<f64> {
+                if pat.trim().is_empty() {
+                    anns.last().map(|a| a.onset_s + a.duration_s.max(0.0))
+                } else {
+                    anns.iter().rev().find(|a| glob_match(pat, &a.text))
+                        .map(|a| a.onset_s + a.duration_s.max(0.0))
+                }
+            };
+            match (find_first(start_marker), find_last(end_marker)) {
+                (Some(t0), Some(t1)) => {
+                    let s0 = (t0 - *pad_before_s).clamp(0.0, total_dur);
+                    let s1 = (t1 + *pad_after_s).clamp(0.0, total_dur);
+                    if s1 > s0 + 1e-3 {
+                        keep_span = (s0, s1);
+                        trimmed = true;
+                    } else {
+                        qc.warnings.push("Event-window crop collapsed to empty span — kept full recording".into());
+                    }
+                }
+                _ => {
+                    qc.warnings.push("Event-window marker(s) not found — kept full recording".into());
+                }
+            }
+        }
+        _ => {}
+    }
+    let excise = recipe.bad_segments.enabled
+        && recipe.bad_segments.action == BadSegmentAction::Excise
+        && !bad_spans.is_empty();
+    if trimmed || excise {
+        let regions = if excise {
+            crate::interp::segments::subtract_ranges(keep_span, &bad_spans)
+        } else {
+            vec![keep_span]
+        };
+        if !regions.is_empty() {
+            data = data.with_regions(&regions);
+            anns = crate::app::loader::remap_annotations(&anns, &regions);
+        } else {
+            qc.warnings.push("Bad-segment excision would remove entire recording — kept untrimmed".into());
+        }
+    }
+
     qc.sfreq_out = data.sfreq;
     qc.n_ch_out = data.channels.len();
+    qc.duration_out_s = if data.sfreq > 0.0 { data.n_samples as f64 / data.sfreq as f64 } else { 0.0 };
 
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let anns = edits.annotations_io();
     crate::io::writer::write(&out, &data, &anns).map_err(|e| e.to_string())?;
 
     // 10. BIDS Derivatives 1.8+ companion sidecars (`_eeg.json`, `_channels.tsv`, `_events.tsv`).
@@ -617,19 +904,19 @@ fn resolve_bad_channels_with(
     eeg_mask:       &[bool],
     line_hz:        f64,
     criteria:       detect::BadCriteria,
+    thresholds:     detect::BadThresholds,
 ) -> Vec<usize> {
     const BUDGET_S: f64 = 60.0;
     const WINDOW_S: f64 = 20.0;
     let sfreq = source.sfreq();
     let positions = crate::interp::positions_for(names, electrodes);
-    let mask = filter_scope.mask_kinds(channel_kinds.iter().copied());
-    let chain = crate::dsp::FilterChain::design(filters, sfreq).with_mask(mask);
+    let chain = crate::dsp::FilterChain::design_for_kinds(filters, filter_scope, channel_kinds, sfreq);
 
     let (data, window_lens) = detect::sample_filtered_windows(source, &chain, BUDGET_S, WINDOW_S);
-    let metrics = detect::detect(&DetectInput {
+    let metrics = detect::detect_with(&DetectInput {
         names, data: &data, fs: sfreq as f64, positions: &positions, line_hz,
         eligible: Some(eeg_mask), window_lens: &window_lens,
-    });
+    }, thresholds);
     detect::suggested_bad_with(&metrics, criteria)
 }
 
@@ -1197,8 +1484,8 @@ fn write_batch_qc(dir: &Path, statuses: &[FileStatus]) -> Result<PathBuf, String
     rows.sort_by(|a, b| crate::io::bids::natural_cmp(&a.name, &b.name));
 
     let mut out = String::from(
-        "recording\tstatus\tsfreq_in\tsfreq_out\tduration_s\tn_ch_in\tn_ch_out\tn_eeg\t\
-         bad_bids\tbad_auto\tbad_interp\tbad_unrepaired\tzapline_removed\tzapline_snr_before_db\t\
+        "recording\tstatus\tsfreq_in\tsfreq_out\tduration_s\tduration_out_s\tearly_resampled\tn_ch_in\tn_ch_out\tn_eeg\t\
+         bad_bids\tbad_auto\tbad_interp\tbad_unrepaired\tbad_segments\tzapline_removed\tzapline_snr_before_db\t\
          zapline_snr_after_db\tasr_calibrated\tasr_clean_s\tasr_modified_pct\tasr_var_retained_pct\t\
          ica_rejected\tica_var_removed_pct\twarnings\telapsed_s\toutput_path\terror\n"
     );
@@ -1223,10 +1510,11 @@ fn write_batch_qc(dir: &Path, statuses: &[FileStatus]) -> Result<PathBuf, String
             s.qc.warnings.join("; ").replace(['\t', '\r', '\n'], " ")
         };
         out.push_str(&format!(
-            "{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\n",
-            s.name, status, s.qc.sfreq_in, s.qc.sfreq_out, s.qc.duration_s,
+            "{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\n",
+            s.name, status, s.qc.sfreq_in, s.qc.sfreq_out, s.qc.duration_s, s.qc.duration_out_s,
+            if s.qc.early_resampled { "true" } else { "false" },
             s.qc.n_ch_in, s.qc.n_ch_out, s.qc.n_eeg,
-            s.qc.bad_bids, s.qc.bad_auto, s.qc.bad_interp, s.qc.bad_unrepaired,
+            s.qc.bad_bids, s.qc.bad_auto, s.qc.bad_interp, s.qc.bad_unrepaired, s.qc.bad_segments,
             opt_u(s.qc.zapline_removed), opt_f(s.qc.zapline_snr_before), opt_f(s.qc.zapline_snr_after),
             opt_b(s.qc.asr_calibrated), opt_f(s.qc.asr_clean_s), opt_f(s.qc.asr_modified_pct),
             opt_f(s.qc.asr_var_retained_pct), opt_u(s.qc.ica_rejected), opt_f(s.qc.ica_var_removed_pct),
@@ -1425,8 +1713,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&out_dir);
 
         let recipe = Recipe {
-            filters: vec![crate::dsp::FilterSpec {
-                kind: crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 }, enabled: true }],
+            filters: vec![crate::dsp::FilterSpec::new(
+                crate::dsp::FilterKind::HighPass { cutoff_hz: 1.0, order: 4 },
+            )],
             montage: Some(RecipeMontage::Average),
             ..Recipe::default()
         };
@@ -1527,8 +1816,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&out_dir);
 
         let recipe = Recipe {
-            filters: vec![crate::dsp::FilterSpec {
-                kind: crate::dsp::FilterKind::LowPass { cutoff_hz: 30.0, order: 4 }, enabled: true }],
+            filters: vec![crate::dsp::FilterSpec::new(
+                crate::dsp::FilterKind::LowPass { cutoff_hz: 30.0, order: 4 },
+            )],
             ..Recipe::default()
         };
         let opts = default_opts(OutputLayout::Flat(out_dir.clone()), "clean");
@@ -1551,6 +1841,97 @@ mod tests {
         assert!(out_dir.join("recipe.json").exists());
         assert!(out_dir.join("methods.txt").exists());
         assert!(out_dir.join("batch_qc.tsv").exists());
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn batch_v3_channel_setup_multimodal_early_resample_detrend_trim_and_bad_segments() {
+        use crate::recipe::*;
+        let pid = std::process::id();
+        let src = std::env::temp_dir().join(format!("phasic_batch_v3_{pid}.bdf"));
+        let out_dir = std::env::temp_dir().join(format!("phasic_batch_v3_out_{pid}"));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // 4 channels at 200 Hz × 6 s (1200 samples):
+        //   0: Fp1 (EEG: +1000 µV DC + 5 Hz sine + huge 600 µV spike at t = 3.2 s)
+        //   1: EXG1 (retyped EOG, paired with EXG2 → virtual bipolar HEOG)
+        //   2: EXG2 (retyped EOG)
+        //   3: Status (trigger: constant 2048.0 — must stay untouched by EEG-scoped norm & detrend!)
+        let sf = 200.0_f32;
+        let n = 1200usize;
+        let mut fp1: Vec<f32> = (0..n)
+            .map(|i| 1000.0 + 10.0 * (2.0 * std::f32::consts::PI * 5.0 * i as f32 / sf).sin())
+            .collect();
+        fp1[640] += 600.0; // t = 3.2 s spike
+        let exg1: Vec<f32> = (0..n).map(|i| 20.0 + (i as f32 * 0.05).sin() * 10.0).collect();
+        let exg2: Vec<f32> = (0..n).map(|i| 5.0 + (i as f32 * 0.05).sin() * 2.0).collect();
+        let status = vec![2048.0_f32; n];
+        let export = ExportData {
+            channels: vec![
+                ExportChannel { name: "Fp1".into(), unit: "uV".into(), kind: ChannelKind::Eeg, samples: fp1, bdf: None },
+                ExportChannel { name: "EXG1".into(), unit: "uV".into(), kind: ChannelKind::Misc, samples: exg1, bdf: None },
+                ExportChannel { name: "EXG2".into(), unit: "uV".into(), kind: ChannelKind::Misc, samples: exg2, bdf: None },
+                ExportChannel { name: "Status".into(), unit: "".into(), kind: ChannelKind::Misc, samples: status, bdf: None },
+            ],
+            sfreq: sf, samples_per_record: 200, record_duration_s: 1.0, start: None, n_samples: n,
+        };
+        let anns = vec![Annotation { onset_s: 2.0, duration_s: 0.0, text: "stim".into() }];
+        crate::io::writer::write(&src, &export, &anns).expect("write v3 test bdf");
+
+        let mut recipe = Recipe::default();
+        recipe.channel_setup.retype.push(RetypeRule { pattern: "EXG*".into(), kind: ChannelKind::Eog });
+        recipe.channel_setup.derive_bipolar.push(VirtualBipolar {
+            name: "HEOG".into(), pos: "EXG1".into(), neg: "EXG2".into(), kind: ChannelKind::Eog,
+        });
+        recipe.channel_setup.drop.push("EXG2".into());
+        recipe.preprocess.detrend = crate::dsp::DetrendMode::Mean;
+        recipe.preprocess.detrend_scope = crate::dsp::FilterScope::Eeg;
+        recipe.preprocess.resample_hz = Some(100.0);
+        recipe.preprocess.early_resample = true;
+        recipe.preprocess.normalize = crate::io::Normalize::ZScore;
+        recipe.preprocess.normalize_scope = crate::dsp::FilterScope::Eeg;
+        recipe.preprocess.normalize_clamp = None; // unclamped
+        recipe.bad_segments = BadSegmentStep {
+            enabled: true,
+            ptp_max_uv: Some(200.0),
+            flat_min_uv: None,
+            window_s: 1.0,
+            pad_s: 0.1,
+            min_bad_ch: 1,
+            action: BadSegmentAction::AnnotateOnly,
+        };
+        recipe.trim = TrimMode::Edge { start_s: 1.0, end_s: 1.0 }; // keeps [1.0, 5.0] → 4.0 s
+        recipe.output.channel_policy = ChannelPolicy::All;
+
+        let mut opts = default_opts(OutputLayout::Flat(out_dir.clone()), "v3");
+        opts.format = BatchFormat::BrainVision;
+        let cancel = AtomicBool::new(false);
+        let mut qc = FileQc::default();
+        let out = process_inner(&recipe, &bdf_recording(&src), Path::new("/ignored"), &opts, &cancel, &mut qc)
+            .expect("v3 batch pipeline runs");
+
+        assert!(qc.early_resampled);
+        assert!((qc.sfreq_out - 100.0).abs() < 0.5);
+        assert_eq!(qc.bad_segments, 1, "expected 1 BAD_amp span at t=3.2 s");
+        assert!((qc.duration_out_s - 4.0).abs() < 0.15, "expected ~4.0 s after 1s+1s edge trim, got {}", qc.duration_out_s);
+
+        let bv = crate::io::brainvision::BrainVisionReader::open(&out).expect("reopen vhdr");
+        let ch_names = bv.channel_names();
+        assert!(ch_names.contains(&"HEOG".to_string()), "virtual bipolar HEOG must be present: {ch_names:?}");
+        assert!(!ch_names.contains(&"EXG2".to_string()), "dropped EXG2 must be absent: {ch_names:?}");
+        // Status channel must NOT have been normalized (remains ~2048.0).
+        let st_idx = ch_names.iter().position(|n| n == "Status").unwrap();
+        let st_vals = bv.read_raw(0, 20)[st_idx].clone();
+        assert!((st_vals[5] - 2048.0).abs() < 5.0, "Status trigger must remain ~2048, got {}", st_vals[5]);
+
+        // Annotations shifted by -1.0 s edge trim (`stim` at 2.0 s → 1.0 s) + `BAD_amp` present!
+        let out_anns = bv.annotations();
+        assert!(out_anns.iter().any(|a| a.text.contains("stim") && (a.onset_s - 1.0).abs() < 0.05),
+                "stim must shift to 1.0 s: {out_anns:?}");
+        assert!(out_anns.iter().any(|a| a.text.contains("BAD_amp")),
+                "BAD_amp annotation must be written: {out_anns:?}");
 
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_dir_all(&out_dir);

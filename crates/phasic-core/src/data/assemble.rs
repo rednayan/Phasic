@@ -43,9 +43,7 @@ pub fn processed_cache(
     // for a montage-only decode (no filter) or channels masked out by FilterScope.
     if let Some(f) = filter {
         raw.par_iter_mut().enumerate().for_each(|(ch, buf)| {
-            if f.should_filter(ch) {
-                f.apply_zero_phase(buf);
-            }
+            f.apply_zero_phase_ch(ch, buf);
         });
     }
 
@@ -206,7 +204,7 @@ mod filter_tests {
     }
     fn hp(cutoff_hz: f64, order: u32) -> FilterChain {
         FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz, order }, enabled: true }],
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz, order })],
             256.0,
         )
     }
@@ -280,7 +278,7 @@ mod filter_tests {
         let sf = 200.0_f32;
         let total = 2000usize;
         let chain = FilterChain::design(
-            &[FilterSpec { kind: FilterKind::HighPass { cutoff_hz: 0.5, order: 2 }, enabled: true }],
+            &[FilterSpec::new(FilterKind::HighPass { cutoff_hz: 0.5, order: 2 })],
             sf,
         ).with_mask(vec![true, false]);
         let raw = vec![vec![100.0; total], vec![98.5; total]];
