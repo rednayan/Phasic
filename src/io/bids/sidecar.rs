@@ -71,6 +71,58 @@ pub fn parse_events(path: &Path) -> Vec<crate::io::Annotation> {
     }).collect()
 }
 
+/// Format annotations as a BIDS-compliant `_events.tsv` string (`onset\tduration\ttrial_type`).
+pub fn format_events_tsv(anns: &[crate::io::Annotation]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("onset\tduration\ttrial_type\n");
+    for a in anns {
+        let safe: String = a.text.chars()
+            .map(|c| match c { '\t' | '\r' | '\n' => ' ', _ => c })
+            .collect();
+        let label = if safe.trim().is_empty() { "n/a" } else { safe.trim() };
+        let _ = writeln!(out, "{:.6}\t{:.6}\t{label}", a.onset_s.max(0.0), a.duration_s.max(0.0));
+    }
+    out
+}
+
+/// Parse annotations from either a BIDS `_events.tsv` (tab-separated) or a simple
+/// headered `.csv` (`onset,duration,trial_type|label|description|value`).
+pub fn parse_events_file(path: &Path) -> Vec<crate::io::Annotation> {
+    let is_csv = path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    if !is_csv {
+        return parse_events(path);
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(hdr_line) = lines.next() else { return Vec::new() };
+    let hdr: Vec<String> = hdr_line.trim_start_matches('\u{feff}')
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let col = |name: &str| hdr.iter().position(|h| h == name);
+    let onset_i = col("onset").or_else(|| col("time"));
+    let dur_i   = col("duration").or_else(|| col("dur"));
+    let text_i  = col("trial_type")
+        .or_else(|| col("label"))
+        .or_else(|| col("description"))
+        .or_else(|| col("value"));
+    lines.filter_map(|line| {
+        let cells: Vec<&str> = line.split(',').map(|s| s.trim().trim_matches('"')).collect();
+        let onset: f64 = cells.get(onset_i?)?.parse().ok()?;
+        let duration = dur_i.and_then(|i| cells.get(i))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let text = text_i.and_then(|i| cells.get(i))
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("n/a"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "event".to_string());
+        Some(crate::io::Annotation { onset_s: onset.max(0.0), duration_s: duration, text })
+    }).collect()
+}
+
 // ── electrodes.tsv ──────────────────────────────────────────────────────────
 
 /// Parse `electrodes.tsv` into `(name, [x, y, z])` positions in the file's
@@ -310,5 +362,31 @@ mod tests {
         // "n/a" string is not a number → the field stays whatever the last
         // NUMERIC value set it to (the root's 60).
         assert_eq!(merged.power_line_frequency, Some(60.0));
+    }
+
+    #[test]
+    fn events_tsv_round_trip_and_csv_import() {
+        let orig = vec![
+            crate::io::Annotation { onset_s: 1.25, duration_s: 30.0, text: "Sleep\tstage\nN2".into() },
+            crate::io::Annotation { onset_s: 45.5, duration_s: 0.0, text: "BAD_muscle".into() },
+        ];
+        let tsv = format_events_tsv(&orig);
+        let p = tmp("rt_events.tsv", &tsv);
+        let back = parse_events_file(&p);
+        std::fs::remove_file(&p).ok();
+        assert_eq!(back.len(), 2);
+        assert!((back[0].onset_s - 1.25).abs() < 1e-6);
+        assert!((back[0].duration_s - 30.0).abs() < 1e-6);
+        assert_eq!(back[0].text, "Sleep stage N2");
+        assert_eq!(back[1].text, "BAD_muscle");
+
+        let pcsv = tmp("events.csv", "onset,duration,label\n2.5,1.0,Spike\n10.0,n/a,Artifact\n");
+        let csv = parse_events_file(&pcsv);
+        std::fs::remove_file(&pcsv).ok();
+        assert_eq!(csv.len(), 2);
+        assert_eq!(csv[0].text, "Spike");
+        assert!((csv[0].duration_s - 1.0).abs() < 1e-9);
+        assert_eq!(csv[1].text, "Artifact");
+        assert_eq!(csv[1].duration_s, 0.0);
     }
 }

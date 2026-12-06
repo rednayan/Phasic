@@ -106,8 +106,8 @@ pub struct PlotState<'a> {
     pub prediction_label: &'a str,
     /// What a plot-body drag does (annotate span / crop select / pan).
     pub mode: super::PlotMode,
-    /// Onset of the span currently being drag-created, if any (for live preview).
-    pub pending_onset: Option<f64>,
+    /// Active on-plot annotation drag (new span, move, or edge resize), for live preview.
+    pub ann_drag: Option<super::AnnDrag>,
     /// Committed crop keep-regions `(start_s, end_s)`; empty = uncropped.
     pub crops: &'a [(f64, f64)],
     /// Id of the selected crop region's range (drawn emphasised), if any.
@@ -1108,37 +1108,59 @@ fn draw_plot(
     ann_labels.sort_unstable();
     ann_labels.dedup();
     let label_color = |text: &str| -> egui::Color32 {
-        if text.is_empty() {
-            theme::annotation()
-        } else {
-            let idx = ann_labels.binary_search(&text).unwrap_or(0);
-            theme::categorical(idx)
-        }
+        super::annotations::label_color(text, &ann_labels)
     };
 
     const RIBBON_H: f32 = 20.0;
+    let drag_pointer = resp.interact_pointer_pos();
     let mut last_label_right = f32::NEG_INFINITY;
     for m in s.annotations {
-        let end_s = m.onset_s + m.duration_s;
-        if end_s < x0 || m.onset_s > x1 {
+        // Live preview geometry when this marker is currently being moved/resized.
+        let (eff_onset, eff_dur) = match (s.ann_drag, drag_pointer) {
+            (Some(super::AnnDrag::Move { id, grab_offset_s, duration_s }), Some(p)) if id == m.id => {
+                let t = x0 + (p.x.clamp(pl, pr) as f64 - pl as f64) / pw * (x1 - x0);
+                ((t - grab_offset_s).clamp(0.0, s.duration_s), duration_s)
+            }
+            (Some(super::AnnDrag::ResizeStart { id, orig_end_s }), Some(p)) if id == m.id => {
+                let t = (x0 + (p.x.clamp(pl, pr) as f64 - pl as f64) / pw * (x1 - x0)).clamp(0.0, s.duration_s);
+                let (lo, hi) = (t.min(orig_end_s), t.max(orig_end_s));
+                (lo, (hi - lo).max(0.0))
+            }
+            (Some(super::AnnDrag::ResizeEnd { id, orig_onset_s }), Some(p)) if id == m.id => {
+                let t = (x0 + (p.x.clamp(pl, pr) as f64 - pl as f64) / pw * (x1 - x0)).clamp(0.0, s.duration_s);
+                let (lo, hi) = (orig_onset_s.min(t), orig_onset_s.max(t));
+                (lo, (hi - lo).max(0.0))
+            }
+            _ => (m.onset_s, m.duration_s),
+        };
+        let end_s = eff_onset + eff_dur;
+        if end_s < x0 || eff_onset > x1 {
             continue;
         }
         let col = label_color(m.text);
+        let is_bad = super::annotations::is_bad_label(m.text);
         let [cr, cg, cb, _] = col.to_array();
-        let px = to_px_x(m.onset_s);
+        let px = to_px_x(eff_onset);
         let width = if m.selected { 2.0 } else { 1.0 };
 
-        if m.duration_s > 0.0 {
+        if eff_dur > 0.0 {
             let x_a = px.clamp(pl, pr);
             let x_b = to_px_x(end_s).clamp(pl, pr);
             if x_b > x_a {
-                // Selected spans tint the full body softly; unselected spans stay
-                // clean in the trace area and live in the top header ribbon.
-                if m.selected {
+                // Selected spans tint the full body softly; `BAD_*` artifact spans also
+                // carry a subtle translucent red wash even when unselected so rejected
+                // segments stand out immediately across every channel.
+                if m.selected || is_bad {
+                    let body_alpha = match (m.selected, is_bad) {
+                        (true, true)   => 38,
+                        (true, false)  => 26,
+                        (false, true)  => 18,
+                        (false, false) => 0,
+                    };
                     painter.rect_filled(
                         egui::Rect::from_min_max(egui::pos2(x_a, top + RIBBON_H), egui::pos2(x_b, bot)),
                         0.0,
-                        egui::Color32::from_rgba_unmultiplied(cr, cg, cb, 26),
+                        egui::Color32::from_rgba_unmultiplied(cr, cg, cb, body_alpha),
                     );
                 }
                 let ribbon_rect = egui::Rect::from_min_max(
@@ -1189,7 +1211,7 @@ fn draw_plot(
         if m.text.is_empty() {
             continue;
         }
-        let anchor_x = if m.duration_s > 0.0 { px.max(pl) } else { px };
+        let anchor_x = if eff_dur > 0.0 { px.max(pl) } else { px };
         let label_x = anchor_x + 4.0;
         if !m.selected && label_x <= last_label_right {
             continue;
@@ -1197,7 +1219,7 @@ fn draw_plot(
         let galley = painter.layout_no_wrap(m.text.to_string(), ann_font.clone(), col);
         let lw = galley.size().x;
         let lh = galley.size().y;
-        if m.duration_s > 0.0 {
+        if eff_dur > 0.0 {
             let x_b = to_px_x(end_s).clamp(pl, pr);
             if x_b - anchor_x >= 16.0 {
                 let clip = egui::Rect::from_min_max(
@@ -1212,7 +1234,7 @@ fn draw_plot(
                 last_label_right = (label_x + lw + 4.0).min(x_b);
             }
         } else {
-            painter.galley(egui::pos2(label_x, top + 3.0), galley, col);
+            painter.with_clip_rect(plot_rect).galley(egui::pos2(label_x, top + 3.0), galley, col);
             last_label_right = label_x + lw + 4.0;
         }
     }
@@ -1385,95 +1407,284 @@ fn draw_plot(
         cmd.focus_requested = true;
     }
 
-    if s.mode == super::PlotMode::Annotate {
-        let hit = |pos: egui::Pos2| -> Option<u64> {
-            if !plot_rect.contains(pos) {
-                return None;
+    // Hit-test helpers shared by hover tooltip, ribbon click, and Annotate drag/resize.
+    #[derive(Clone, Copy)]
+    enum AnnHit {
+        ResizeStart(u64, f64), // (id, orig_end_s)
+        ResizeEnd(u64, f64),   // (id, orig_onset_s)
+        Move(u64, f64, f64),   // (id, onset_s, duration_s)
+    }
+    impl AnnHit {
+        fn id(self) -> u64 {
+            match self {
+                AnnHit::ResizeStart(id, _) | AnnHit::ResizeEnd(id, _) | AnnHit::Move(id, _, _) => id,
             }
-            const HIT: f32 = 6.0;
-            let mut best: Option<(u64, f32)> = None;
-            for m in s.annotations {
-                let px = to_px_x(m.onset_s);
-                let mut d = (pos.x - px).abs();
-                if m.duration_s > 0.0 {
-                    let epx = to_px_x(m.onset_s + m.duration_s);
-                    if pos.x >= px && pos.x <= epx {
-                        d = 0.0;
-                    } else {
-                        d = d.min((pos.x - epx).abs());
+        }
+    }
+    let hit_ann = |pos: egui::Pos2| -> Option<AnnHit> {
+        if !plot_rect.contains(pos) {
+            return None;
+        }
+        const HIT: f32 = 6.0;
+        let mut best: Option<(AnnHit, f32, u8)> = None; // (hit, dist, priority: 0=edge, 1=point, 2=body)
+        for m in s.annotations {
+            let px = to_px_x(m.onset_s);
+            if m.duration_s > 0.0 {
+                let epx = to_px_x(m.onset_s + m.duration_s);
+                let d_start = (pos.x - px).abs();
+                let d_end = (pos.x - epx).abs();
+                if d_end <= HIT && best.map_or(true, |(_, bd, bp)| (0, d_end) < (bp, bd)) {
+                    best = Some((AnnHit::ResizeEnd(m.id, m.onset_s), d_end, 0));
+                }
+                if d_start <= HIT && best.map_or(true, |(_, bd, bp)| (0, d_start) < (bp, bd)) {
+                    best = Some((AnnHit::ResizeStart(m.id, m.onset_s + m.duration_s), d_start, 0));
+                }
+                if pos.x >= px && pos.x <= epx && best.map_or(true, |(_, _, bp)| 2 < bp) {
+                    best = Some((AnnHit::Move(m.id, m.onset_s, m.duration_s), 0.0, 2));
+                }
+            } else {
+                let d = (pos.x - px).abs();
+                if d <= HIT && best.map_or(true, |(_, bd, bp)| (1, d) < (bp, bd)) {
+                    best = Some((AnnHit::Move(m.id, m.onset_s, 0.0), d, 1));
+                }
+            }
+        }
+        best.map(|(h, _, _)| h)
+    };
+
+    // Hover tooltip on marker onset lines or top header ribbon (surfaces labels
+    // hidden by dense packing or narrow `< 16 px` spans).
+    if s.ann_drag.is_none() && s.crop_pending.is_none() {
+        if let Some(hp) = ctx.pointer_hover_pos() {
+            let in_ribbon = plot_rect.contains(hp) && hp.y <= plot_rect.top() + RIBBON_H;
+            if let Some(h) = hit_ann(hp) {
+                let near_line = !matches!(h, AnnHit::Move(_, _, d) if d > 0.0);
+                if in_ribbon || near_line {
+                    if let Some(m) = s.annotations.iter().find(|m| m.id == h.id()) {
+                        let lbl = if m.text.is_empty() { "(unlabeled)" } else { m.text };
+                        let t_str = if s.duration_s >= 3600.0 {
+                            let tot = m.onset_s.max(0.0).floor() as u64;
+                            format!("{}:{:02}:{:02}", tot / 3600, (tot % 3600) / 60, tot % 60)
+                        } else {
+                            format!("{:.2}s", m.onset_s)
+                        };
+                        let tip = if m.duration_s > 0.0 {
+                            format!("{lbl}  ·  {t_str}  ({:.2}s)", m.duration_s)
+                        } else {
+                            format!("{lbl}  ·  {t_str}")
+                        };
+                        draw_chip(
+                            painter,
+                            hp.x,
+                            plot_rect.top() + RIBBON_H + 4.0,
+                            (plot_rect.left() + 2.0, plot_rect.right() - 2.0),
+                            &tip,
+                            label_color(m.text),
+                        );
                     }
                 }
-                if d <= HIT && best.map_or(true, |(_, bd)| d < bd) {
-                    best = Some((m.id, d));
-                }
             }
-            best.map(|(id, _)| id)
-        };
+        }
+    }
 
+    let shift_held = ctx.input(|i| i.modifiers.shift);
+    let mid_pan = resp.dragged_by(egui::PointerButton::Middle);
+
+    if s.mode == super::PlotMode::Annotate {
         let pointer = resp.interact_pointer_pos();
 
-        if let (Some(onset), Some(p)) = (s.pending_onset, pointer) {
-            let a = to_px_x(onset);
-            let b = p.x.clamp(plot_rect.left(), plot_rect.right());
-            let (lo, hi) = (a.min(b), a.max(b));
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(lo, plot_rect.top()),
-                    egui::pos2(hi, plot_rect.bottom()),
-                ),
-                0.0,
-                theme::annotation_fill(),
-            );
-            for x in [lo, hi] {
-                painter.line_segment(
-                    [
-                        egui::pos2(x, plot_rect.top()),
-                        egui::pos2(x, plot_rect.bottom()),
-                    ],
-                    egui::Stroke::new(1.0, theme::annotation()),
-                );
-            }
-            // Span length read-out while dragging the annotation.
-            draw_chip(painter, (lo + hi) * 0.5, plot_rect.top() + 2.0,
-                      (plot_rect.left(), plot_rect.right()),
-                      &crate::format::format_duration(time_at(p.x).max(0.0) - onset),
-                      theme::text_primary());
+        // Hover / drag cursor feedback.
+        if resp.hovered() || s.ann_drag.is_some() {
+            let cursor = match s.ann_drag {
+                Some(super::AnnDrag::Move { .. }) => egui::CursorIcon::Grabbing,
+                Some(super::AnnDrag::ResizeStart { .. } | super::AnnDrag::ResizeEnd { .. }) => {
+                    egui::CursorIcon::ResizeHorizontal
+                }
+                Some(super::AnnDrag::NewSpan { .. }) => egui::CursorIcon::Crosshair,
+                None => match ctx.pointer_hover_pos().and_then(hit_ann) {
+                    Some(AnnHit::ResizeStart(_, _) | AnnHit::ResizeEnd(_, _)) => {
+                        egui::CursorIcon::ResizeHorizontal
+                    }
+                    Some(AnnHit::Move(_, _, _)) => egui::CursorIcon::Grab,
+                    None => egui::CursorIcon::Crosshair,
+                },
+            };
+            ctx.set_cursor_icon(cursor);
         }
 
-        if resp.drag_started() {
-            if let Some(p) = pointer {
-                cmd.ann_span_begin = Some(time_at(p.x).max(0.0));
+        // Live preview chip/band while dragging a new span, move, or resize.
+        if let (Some(drag), Some(p)) = (s.ann_drag, pointer) {
+            match drag {
+                super::AnnDrag::NewSpan { anchor_s, anchor_px } if (p.x - anchor_px).abs() >= 4.0 => {
+                    let a = to_px_x(anchor_s);
+                    let b = p.x.clamp(plot_rect.left(), plot_rect.right());
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(lo, plot_rect.top()),
+                            egui::pos2(hi, plot_rect.bottom()),
+                        ),
+                        0.0,
+                        theme::annotation_fill(),
+                    );
+                    for x in [lo, hi] {
+                        painter.line_segment(
+                            [egui::pos2(x, plot_rect.top()), egui::pos2(x, plot_rect.bottom())],
+                            egui::Stroke::new(1.0, theme::annotation()),
+                        );
+                    }
+                    draw_chip(
+                        painter,
+                        (lo + hi) * 0.5,
+                        plot_rect.top() + 2.0,
+                        (plot_rect.left(), plot_rect.right()),
+                        &crate::format::format_duration(time_at(p.x).clamp(0.0, s.duration_s) - anchor_s),
+                        theme::text_primary(),
+                    );
+                }
+                super::AnnDrag::Move { grab_offset_s, duration_s, .. } => {
+                    let new_on = (time_at(p.x) - grab_offset_s).clamp(0.0, s.duration_s);
+                    let lbl = if duration_s > 0.0 {
+                        format!("{:.2}s ({:.2}s)", new_on, duration_s)
+                    } else {
+                        format!("{:.2}s", new_on)
+                    };
+                    draw_chip(
+                        painter,
+                        p.x,
+                        plot_rect.top() + 2.0,
+                        (plot_rect.left(), plot_rect.right()),
+                        &lbl,
+                        theme::text_primary(),
+                    );
+                }
+                super::AnnDrag::ResizeStart { orig_end_s, .. } => {
+                    let t = time_at(p.x).clamp(0.0, s.duration_s);
+                    draw_chip(
+                        painter,
+                        p.x,
+                        plot_rect.top() + 2.0,
+                        (plot_rect.left(), plot_rect.right()),
+                        &crate::format::format_duration(orig_end_s - t),
+                        theme::text_primary(),
+                    );
+                }
+                super::AnnDrag::ResizeEnd { orig_onset_s, .. } => {
+                    let t = time_at(p.x).clamp(0.0, s.duration_s);
+                    draw_chip(
+                        painter,
+                        p.x,
+                        plot_rect.top() + 2.0,
+                        (plot_rect.left(), plot_rect.right()),
+                        &crate::format::format_duration(t - orig_onset_s),
+                        theme::text_primary(),
+                    );
+                }
+                _ => {}
             }
         }
-        if resp.drag_stopped() {
-            if let Some(p) = pointer {
-                cmd.ann_span_commit = Some(time_at(p.x).max(0.0));
+
+        // Middle-drag or Shift+primary drag pans even while in Annotate mode.
+        if mid_pan || (shift_held && resp.dragged_by(egui::PointerButton::Primary)) {
+            let dx = resp.drag_delta().x as f64;
+            if plot_width > 0.0 {
+                cmd.new_view_x0 = Some(s.view_x0 - dx * (s.view_width / plot_width));
             }
-        }
-        if resp.clicked() {
-            if let Some(p) = pointer {
-                match hit(p) {
-                    Some(id) => cmd.ann_select = Some(id),
-                    None => cmd.ann_add_at = Some(time_at(p.x).max(0.0)),
+        } else {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(p) = pointer {
+                    let t = time_at(p.x).clamp(0.0, s.duration_s);
+                    let drag = match hit_ann(p) {
+                        Some(AnnHit::ResizeStart(id, orig_end_s)) => {
+                            super::AnnDrag::ResizeStart { id, orig_end_s }
+                        }
+                        Some(AnnHit::ResizeEnd(id, orig_onset_s)) => {
+                            super::AnnDrag::ResizeEnd { id, orig_onset_s }
+                        }
+                        Some(AnnHit::Move(id, onset_s, duration_s)) => {
+                            super::AnnDrag::Move { id, grab_offset_s: t - onset_s, duration_s }
+                        }
+                        None => super::AnnDrag::NewSpan { anchor_s: t, anchor_px: p.x },
+                    };
+                    cmd.ann_drag_set = Some(Some(drag));
+                }
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let (Some(drag), Some(p)) = (s.ann_drag, pointer) {
+                    let t = time_at(p.x).clamp(0.0, s.duration_s);
+                    match drag {
+                        super::AnnDrag::NewSpan { anchor_px, .. } => {
+                            if (p.x - anchor_px).abs() >= 4.0 {
+                                cmd.ann_span_commit = Some(t);
+                            }
+                        }
+                        super::AnnDrag::Move { id, grab_offset_s, duration_s } => {
+                            cmd.ann_move_commit = Some((id, (t - grab_offset_s).clamp(0.0, s.duration_s), duration_s));
+                        }
+                        super::AnnDrag::ResizeStart { id, orig_end_s } => {
+                            let (lo, hi) = (t.min(orig_end_s), t.max(orig_end_s));
+                            cmd.ann_move_commit = Some((id, lo, (hi - lo).max(0.0)));
+                        }
+                        super::AnnDrag::ResizeEnd { id, orig_onset_s } => {
+                            let (lo, hi) = (orig_onset_s.min(t), orig_onset_s.max(t));
+                            cmd.ann_move_commit = Some((id, lo, (hi - lo).max(0.0)));
+                        }
+                    }
+                }
+                cmd.ann_drag_set = Some(None);
+            }
+            if resp.clicked_by(egui::PointerButton::Primary) {
+                if let Some(p) = pointer {
+                    match hit_ann(p) {
+                        Some(h) => cmd.ann_select = Some(h.id()),
+                        None => cmd.ann_add_at = Some(time_at(p.x).clamp(0.0, s.duration_s)),
+                    }
                 }
             }
         }
     } else if s.mode == super::PlotMode::Crop {
-        // Drag selects the keep-range (anchor → release).
-        if resp.drag_started() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                cmd.crop_begin = Some(time_at(p.x).max(0.0));
+        if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if mid_pan || (shift_held && resp.dragged_by(egui::PointerButton::Primary)) {
+            let dx = resp.drag_delta().x as f64;
+            if plot_width > 0.0 {
+                cmd.new_view_x0 = Some(s.view_x0 - dx * (s.view_width / plot_width));
+            }
+        } else {
+            // Drag selects the keep-range (anchor → release).
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    cmd.crop_begin = Some(time_at(p.x).max(0.0));
+                }
+            }
+            if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    cmd.crop_commit = Some(time_at(p.x).max(0.0));
+                }
             }
         }
-        if resp.drag_stopped() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                cmd.crop_commit = Some(time_at(p.x).max(0.0));
+    } else {
+        // Normal mode: clicking a marker in the top ribbon selects it without leaving Pan mode.
+        if let Some(hp) = ctx.pointer_hover_pos() {
+            if plot_rect.contains(hp) && hp.y <= plot_rect.top() + RIBBON_H && hit_ann(hp).is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
-    } else if resp.dragged_by(egui::PointerButton::Primary) {
-        let dx = resp.drag_delta().x as f64;
-        if plot_width > 0.0 {
-            cmd.new_view_x0 = Some(s.view_x0 - dx * (s.view_width / plot_width));
+        if resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if p.y <= plot_rect.top() + RIBBON_H {
+                    if let Some(h) = hit_ann(p) {
+                        cmd.ann_select = Some(h.id());
+                    }
+                }
+            }
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) || mid_pan {
+            let dx = resp.drag_delta().x as f64;
+            if plot_width > 0.0 {
+                cmd.new_view_x0 = Some(s.view_x0 - dx * (s.view_width / plot_width));
+            }
         }
     }
 
@@ -1494,18 +1705,6 @@ fn draw_plot(
                     .map(|p| ((p.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0) as f64)
                     .unwrap_or(0.5);
                 cmd.zoom = Some((factor, anchor_frac));
-            }
-        }
-        if s.max_scroll > 0 && !ctx.wants_keyboard_input() {
-            let page_down = ctx.input(|i| i.key_pressed(egui::Key::PageDown));
-            let page_up = ctx.input(|i| i.key_pressed(egui::Key::PageUp));
-            let step = s.n_visible.max(1);
-            if page_down {
-                let n = (s.ch_scroll + step).min(s.max_scroll);
-                cmd.ch_scroll = Some((n, n as f64));
-            } else if page_up {
-                let n = s.ch_scroll.saturating_sub(step);
-                cmd.ch_scroll = Some((n, n as f64));
             }
         }
     }

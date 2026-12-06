@@ -219,8 +219,8 @@ pub struct App {
     /// Open audio-monitor output streams, keyed by the audio document they play.  The UI
     /// sets each document's desired play/volume; `poll_audio` reconciles these players.
     pub(crate) audio_players: std::collections::HashMap<DocId, crate::io::audio::AudioPlayer>,
-    /// Crop-region inline-edit buffers (which region + name/start/end + focus).
-    pub(crate) crop_buf_id: Option<u64>,
+    /// Crop-region inline-edit buffers (keyed by doc, id & committed values).
+    pub(crate) crop_buf_for: Option<(DocId, u64, u64, u64, String)>,
     pub(crate) crop_name_buf: String,
     pub(crate) crop_start_buf: f64,
     pub(crate) crop_end_buf: f64,
@@ -266,15 +266,25 @@ pub struct App {
     pub(crate) mains_hz: f64,
     /// What a plot-body drag does (pan / annotate / crop).
     pub(crate) plot_mode: crate::ui::PlotMode,
-    /// Onset of an in-progress drag-to-create span, if any.
-    pub(crate) ann_pending_onset: Option<f64>,
+    /// Active on-plot annotation drag (new span, move, or edge resize), if any.
+    pub(crate) ann_drag: Option<crate::ui::AnnDrag>,
     /// Anchor of an in-progress crop drag, if any.
     pub(crate) crop_pending: Option<f64>,
-    /// Working buffers for the selected annotation's inline editor.
-    pub(crate) ann_buf_id: Option<u64>,
+    /// Working buffers for the selected annotation's inline editor (keyed by doc, id & committed values).
+    pub(crate) ann_buf_for: Option<(DocId, u64, u64, u64, String)>,
     pub(crate) ann_onset_buf: f64,
     pub(crate) ann_label_buf: String,
     pub(crate) ann_duration_buf: f64,
+    /// Active rapid-marking label, preset, stamp duration, auto-advance, search, and per-doc class filter.
+    pub(crate) ann_active_label: String,
+    pub(crate) ann_preset: crate::ui::annotations::LabelPreset,
+    pub(crate) ann_stamp_dur: crate::ui::annotations::StampDur,
+    pub(crate) ann_auto_advance: bool,
+    pub(crate) ann_search: String,
+    pub(crate) ann_class_filter: Option<(DocId, String)>,
+    pub(crate) ann_rename_buf: String,
+    /// Whether the `?` keyboard shortcuts cheat-sheet modal is open.
+    pub(crate) show_shortcuts: bool,
     /// Recently-opened file paths, newest first (persisted across sessions).
     pub(crate) recent: Vec<std::path::PathBuf>,
     /// Crop export mode: `true` = one file per region, `false` = concatenate
@@ -404,7 +414,7 @@ impl Default for App {
             show_crops: false,
             show_channel_types: false,
             audio_players: std::collections::HashMap::new(),
-            crop_buf_id: None,
+            crop_buf_for: None,
             crop_name_buf: String::new(),
             crop_start_buf: 0.0,
             crop_end_buf: 0.0,
@@ -434,12 +444,20 @@ impl Default for App {
             filter_order_buf: 2,
             mains_hz: 50.0,
             plot_mode: crate::ui::PlotMode::default(),
-            ann_pending_onset: None,
+            ann_drag: None,
             crop_pending: None,
-            ann_buf_id: None,
+            ann_buf_for: None,
             ann_onset_buf: 0.0,
             ann_label_buf: String::new(),
             ann_duration_buf: 0.0,
+            ann_active_label: "BAD_artifact".to_string(),
+            ann_preset: crate::ui::annotations::LabelPreset::default(),
+            ann_stamp_dur: crate::ui::annotations::StampDur::default(),
+            ann_auto_advance: false,
+            ann_search: String::new(),
+            ann_class_filter: None,
+            ann_rename_buf: String::new(),
+            show_shortcuts: false,
             recent: Vec::new(),
             export_per_region: false,
             export_dialog: None,
@@ -1251,13 +1269,16 @@ impl App {
                 if let Some(v) = self.infer_view_mut(id) { v.pending = Some(PendingInfer::Run); }
             }
         }
+        if cmd.open_shortcuts {
+            self.show_shortcuts = !self.show_shortcuts;
+        }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
                 PlotMode::Normal
             } else {
                 PlotMode::Annotate
             };
-            self.ann_pending_onset = None;
+            self.ann_drag = None;
             self.crop_pending = None;
         }
         if cmd.toggle_crop_mode {
@@ -1266,11 +1287,12 @@ impl App {
             } else {
                 PlotMode::Crop
             };
-            self.ann_pending_onset = None;
+            self.ann_drag = None;
             self.crop_pending = None;
         }
         if cmd.undo || cmd.redo {
-            self.ann_buf_id = None;
+            self.ann_buf_for = None;
+            self.crop_buf_for = None;
         }
         if cmd.undo {
             if let Some(d) = self.focused_doc_mut() {
@@ -1375,8 +1397,14 @@ impl App {
             active: asr_on, summary: asr_sum,
         };
 
-        // Preprocess (resample / normalize, applied on export).
+        // Preprocess (detrend / resample / normalize, applied on export).
         let mut pp = Vec::new();
+        match e.preprocess.detrend {
+            crate::dsp::DetrendMode::Off    => {}
+            crate::dsp::DetrendMode::Mean   => pp.push("detrend-mean".to_string()),
+            crate::dsp::DetrendMode::Median => pp.push("detrend-median".to_string()),
+            crate::dsp::DetrendMode::Linear => pp.push("detrend".to_string()),
+        }
         if let Some(hz) = e.preprocess.resample_hz { pp.push(format!("{} Hz", fmt_hz(hz as f64))); }
         match e.preprocess.normalize {
             crate::io::Normalize::Off    => {}
@@ -2034,7 +2062,9 @@ impl App {
             let Self {
                 tree,
                 documents,
-                ann_pending_onset,
+                ann_drag,
+                ann_active_label,
+                ann_stamp_dur,
                 crop_pending,
                 focused,
                 plot_mode,
@@ -2043,12 +2073,14 @@ impl App {
                 mains_hz,
                 ..
             } = self;
-            let (mode, wgpu, mains_hz) = (*plot_mode, *wgpu, *mains_hz);
+            let (mode, wgpu, mains_hz, stamp_dur_s) = (*plot_mode, *wgpu, *mains_hz, ann_stamp_dur.seconds());
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut behavior = panes::PaneBehavior {
                     documents,
                     mode,
-                    pending_onset: ann_pending_onset,
+                    ann_drag,
+                    active_label: ann_active_label.as_str(),
+                    stamp_dur_s,
                     crop_pending,
                     analysis: &analysis_inputs,
                     recipe,
@@ -2077,6 +2109,10 @@ impl App {
                 };
                 tree.ui(&mut behavior, ui);
                 if let Some(nf) = behavior.new_focus {
+                    if *focused != Some(nf) {
+                        *behavior.ann_drag = None;
+                        *behavior.crop_pending = None;
+                    }
                     *focused = Some(nf);
                 }
             });
@@ -2325,6 +2361,11 @@ impl App {
         // Pre-export summary & format confirmation modal.
         if self.export_dialog.is_some() {
             self.show_export_window(ctx);
+        }
+
+        // Keyboard shortcuts reference modal (`?` / `F1`).
+        if self.show_shortcuts {
+            self.show_shortcuts_window(ctx);
         }
 
         // Batch-run dialog (config → progress).
@@ -2850,6 +2891,110 @@ impl App {
         if !open { self.show_channel_types = false; }
     }
 
+    /// Active annotation class filter for the focused document, if any.
+    pub(crate) fn active_ann_class_filter(&self) -> Option<&str> {
+        let doc_id = self.focused_doc_id()?;
+        self.ann_class_filter
+            .as_ref()
+            .filter(|(id, _)| *id == doc_id)
+            .map(|(_, cls)| cls.as_str())
+    }
+
+    /// Jump to the previous (`dir < 0`) or next (`dir > 0`) annotation matching
+    /// the active class filter and search text, selecting it and centering the view.
+    pub(crate) fn jump_annotation(&mut self, dir: i32) {
+        let cls_flt = self.active_ann_class_filter().map(|s| s.to_string());
+        let search_q = self.ann_search.trim().to_ascii_lowercase();
+        let Some((doc, view)) = self.focused_doc_view_mut() else {
+            return;
+        };
+        let matching: Vec<(u64, f64)> = doc
+            .edits
+            .annotations
+            .iter()
+            .filter(|a| {
+                if let Some(ref flt) = cls_flt {
+                    if &a.text != flt { return false; }
+                }
+                if !search_q.is_empty() && !a.text.to_ascii_lowercase().contains(&search_q) {
+                    return false;
+                }
+                true
+            })
+            .map(|a| (a.id, a.onset_s))
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        let target = if let Some(cur_idx) = doc.selected.and_then(|sel| matching.iter().position(|(id, _)| *id == sel)) {
+            if dir >= 0 {
+                matching[(cur_idx + 1) % matching.len()]
+            } else {
+                matching[(cur_idx + matching.len() - 1) % matching.len()]
+            }
+        } else {
+            let center = view.view_x0 + view.view_width * 0.5;
+            if dir >= 0 {
+                matching.iter().copied().find(|&(_, t)| t > center + 1e-6).unwrap_or(matching[0])
+            } else {
+                matching.iter().rev().copied().find(|&(_, t)| t < center - 1e-6).unwrap_or(*matching.last().unwrap())
+            }
+        };
+        doc.selected = Some(target.0);
+        view.view_x0 = (target.1 - view.view_width * 0.5).max(0.0);
+        view.follow = false;
+    }
+
+    /// Keyboard shortcuts cheat-sheet modal (`?` / `F1`, dismissed on `Escape`).
+    fn show_shortcuts_window(&mut self, ctx: &egui::Context) {
+        use crate::ui::theme;
+        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+        let groups = crate::ui::shortcuts::shortcut_groups(mac);
+        let mut open = true;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        let max_h = (ctx.screen_rect().height() - 120.0).max(320.0);
+        egui::Window::new("Keyboard shortcuts")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(860.0);
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    let render_group = |ui: &mut egui::Ui, title: &str, rows: &[(String, &str)]| {
+                        ui.label(egui::RichText::new(title).strong().small().color(theme::text_muted()));
+                        theme::card(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = theme::space::XS;
+                            for (keys, desc) in rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(*desc).small().color(theme::text_primary()));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        theme::chip_badge(ui, keys, theme::accent_active());
+                                    });
+                                });
+                            }
+                        });
+                    };
+                    let mid = (groups.len() + 1) / 2;
+                    ui.columns(2, |cols| {
+                        cols[0].spacing_mut().item_spacing.y = theme::space::MD;
+                        for (title, rows) in &groups[..mid] {
+                            render_group(&mut cols[0], title, rows);
+                        }
+                        cols[1].spacing_mut().item_spacing.y = theme::space::MD;
+                        for (title, rows) in &groups[mid..] {
+                            render_group(&mut cols[1], title, rows);
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.show_shortcuts = false;
+        }
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         // F12 toggles the developer overlay — checked before the text-input
         // guard so it works regardless of focus.
@@ -2860,49 +3005,237 @@ impl App {
         if ctx.wants_keyboard_input() {
             return;
         }
+        // When a modal dialog is open, let it own keyboard input (Escape etc.).
+        if self.export_dialog.is_some()
+            || self.show_lsl
+            || self.batch.is_some()
+            || self.show_shortcuts
+            || self.show_channel_types
+        {
+            return;
+        }
+
         // Undo / redo go through the toolbar's command path.  This runs after the panes
         // have drawn, so ask for a frame to show the result.
-        use crate::ui::shortcuts::{history_from_event, History};
+        use crate::ui::shortcuts::{classify_key, history_from_event, History, KeyAction};
         let mac = ctx.os() == egui::os::OperatingSystem::Mac;
         let history = ctx.input(|i| i.events.iter().find_map(|e| history_from_event(e, mac)));
         if let Some(h) = history {
             self.apply_toolbar_cmd(AppCmd { undo: h == History::Undo, redo: h == History::Redo, ..Default::default() }, ctx);
             ctx.request_repaint();
         }
-        let (amp_up, amp_down, delete, save) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                i.key_pressed(egui::Key::Minus),
-                i.key_pressed(egui::Key::Delete),
-                i.modifiers.command && i.key_pressed(egui::Key::S),
-            )
-        });
-        if save {
-            self.request_export();
-        }
-        // Home: back to the default live view (follow · default window · auto scale) — the
-        // one-key way out after zooming / panning / re-gaining a live stream.
-        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-            if let Some((doc, view)) = self.focused_doc_view_mut() {
-                if doc.is_live() { view.go_live(doc); }
-            }
-        }
+
         let annotate = self.plot_mode == PlotMode::Annotate;
-        if let Some(view) = self.focused_view_mut() {
-            if amp_up {
-                view.amplitude *= 1.25;
-            }
-            if amp_down {
-                view.amplitude /= 1.25;
-            }
+        let actions: Vec<KeyAction> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|ev| match ev {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        classify_key(*key, *modifiers, mac, annotate)
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        if actions.is_empty() {
+            return;
         }
-        if annotate && delete {
-            if let Some(doc) = self.focused_doc_mut() {
-                if let Some(id) = doc.selected {
-                    doc.commit(|e| e.delete(id));
-                    doc.selected = None;
+
+        let has_plot_focus = self.focused_view().is_some();
+        let mut repaint = false;
+        for action in actions {
+            match action {
+                KeyAction::Export => {
+                    self.request_export();
+                    repaint = true;
+                }
+                KeyAction::OpenFile => {
+                    self.open_file();
+                    repaint = true;
+                }
+                KeyAction::ToggleSidebar => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                    repaint = true;
+                }
+                KeyAction::ToggleShortcuts => {
+                    self.show_shortcuts = !self.show_shortcuts;
+                    repaint = true;
+                }
+                KeyAction::Escape => {
+                    if self.ann_drag.is_some() || self.crop_pending.is_some() {
+                        self.ann_drag = None;
+                        self.crop_pending = None;
+                        repaint = true;
+                    } else if self.plot_mode != PlotMode::Normal {
+                        self.plot_mode = PlotMode::Normal;
+                        repaint = true;
+                    }
+                }
+                KeyAction::DeleteSelected => {
+                    let can_del_ann = self.plot_mode == PlotMode::Annotate || self.show_annotations;
+                    let can_del_crop = self.plot_mode == PlotMode::Crop || self.show_crops;
+                    if let Some(doc) = self.focused_doc_mut() {
+                        if can_del_ann && doc.selected.is_some() {
+                            if let Some(id) = doc.selected.take() {
+                                doc.commit(|e| e.delete(id));
+                                repaint = true;
+                            }
+                        } else if can_del_crop && doc.crop_selected.is_some() {
+                            if let Some(id) = doc.crop_selected.take() {
+                                doc.commit(|e| e.delete_crop(id));
+                                repaint = true;
+                            }
+                        }
+                    }
+                }
+                // Plot-scoped navigation & rapid marking (skipped when ICA/Spectrum/Recipe is focused).
+                _ if !has_plot_focus => {}
+                KeyAction::PanLeft { page } => {
+                    if let Some(view) = self.focused_view_mut() {
+                        let frac = if page { 1.0 } else { 0.25 };
+                        view.view_x0 = (view.view_x0 - view.view_width * frac).max(0.0);
+                        view.follow = false;
+                        repaint = true;
+                    }
+                }
+                KeyAction::PanRight { page } => {
+                    if let Some((doc, view)) = self.focused_doc_view_mut() {
+                        let frac = if page { 1.0 } else { 0.25 };
+                        let dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                        let max_x0 = (dur - view.view_width).max(0.0);
+                        view.view_x0 = (view.view_x0 + view.view_width * frac).min(max_x0);
+                        view.follow = false;
+                        repaint = true;
+                    }
+                }
+                KeyAction::ChUp { page } => {
+                    if let Some(view) = self.focused_view_mut() {
+                        let step = if page { view.visible_rows().max(1) } else { 1 };
+                        let n = view.ch_scroll.saturating_sub(step);
+                        view.ch_scroll = n;
+                        view.ch_scroll_f = n as f64;
+                        repaint = true;
+                    }
+                }
+                KeyAction::ChDown { page } => {
+                    if let Some((doc, view)) = self.focused_doc_view_mut() {
+                        let n_total = doc.display_channel_names().len();
+                        let max_scroll = n_total.saturating_sub(view.visible_rows());
+                        let step = if page { view.visible_rows().max(1) } else { 1 };
+                        let n = (view.ch_scroll + step).min(max_scroll);
+                        view.ch_scroll = n;
+                        view.ch_scroll_f = n as f64;
+                        repaint = true;
+                    }
+                }
+                KeyAction::GoStart => {
+                    if let Some((doc, view)) = self.focused_doc_view_mut() {
+                        if doc.is_live() {
+                            view.go_live(doc);
+                        } else {
+                            view.view_x0 = 0.0;
+                            view.follow = false;
+                        }
+                        repaint = true;
+                    }
+                }
+                KeyAction::GoEnd => {
+                    if let Some((doc, view)) = self.focused_doc_view_mut() {
+                        if doc.is_live() {
+                            view.go_live(doc);
+                        } else {
+                            let dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                            view.view_x0 = (dur - view.view_width).max(0.0);
+                            view.follow = false;
+                        }
+                        repaint = true;
+                    }
+                }
+                KeyAction::AmpUp => {
+                    if let Some(view) = self.focused_view_mut() {
+                        view.amplitude = (view.amplitude * 1.25).clamp(0.005, 1000.0);
+                        repaint = true;
+                    }
+                }
+                KeyAction::AmpDown => {
+                    if let Some(view) = self.focused_view_mut() {
+                        view.amplitude = (view.amplitude / 1.25).clamp(0.005, 1000.0);
+                        repaint = true;
+                    }
+                }
+                KeyAction::PrevAnnotation => {
+                    self.jump_annotation(-1);
+                    repaint = true;
+                }
+                KeyAction::NextAnnotation => {
+                    self.jump_annotation(1);
+                    repaint = true;
+                }
+                KeyAction::ToggleAnnotate => {
+                    self.apply_toolbar_cmd(AppCmd { toggle_edit_mode: true, ..Default::default() }, ctx);
+                    repaint = true;
+                }
+                KeyAction::ToggleCrop => {
+                    self.apply_toolbar_cmd(AppCmd { toggle_crop_mode: true, ..Default::default() }, ctx);
+                    repaint = true;
+                }
+                KeyAction::QuickMark => {
+                    let lbl = {
+                        let t = self.ann_active_label.trim();
+                        if t.is_empty() { "marker".to_string() } else { t.to_string() }
+                    };
+                    let dur_s = self.ann_stamp_dur.seconds();
+                    let auto_adv = self.ann_auto_advance;
+                    if let Some((doc, view)) = self.focused_doc_view_mut() {
+                        let rec_dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                        let onset = view.hover_time
+                            .unwrap_or(view.view_x0 + view.view_width * 0.5)
+                            .clamp(0.0, rec_dur.max(0.0));
+                        let mut new_id = 0;
+                        doc.commit(|e| {
+                            new_id = e.add_annotation_with_duration(onset, dur_s, lbl);
+                        });
+                        doc.selected = Some(new_id);
+                        if auto_adv && dur_s > 0.0 {
+                            let max_x0 = (rec_dur - view.view_width).max(0.0);
+                            view.view_x0 = (view.view_x0 + dur_s).min(max_x0);
+                            view.follow = false;
+                        }
+                        repaint = true;
+                    }
+                }
+                KeyAction::QuickStamp(idx) => {
+                    if let Some(&lbl) = self.ann_preset.labels().get(idx) {
+                        self.ann_active_label = lbl.to_string();
+                        let dur_s = self.ann_stamp_dur.seconds();
+                        let auto_adv = self.ann_auto_advance;
+                        if let Some((doc, view)) = self.focused_doc_view_mut() {
+                            let rec_dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                            let onset = if dur_s > 0.0 {
+                                view.view_x0.clamp(0.0, rec_dur.max(0.0))
+                            } else {
+                                view.hover_time
+                                    .unwrap_or(view.view_x0 + view.view_width * 0.5)
+                                    .clamp(0.0, rec_dur.max(0.0))
+                            };
+                            let mut new_id = 0;
+                            doc.commit(|e| {
+                                new_id = e.add_annotation_with_duration(onset, dur_s, lbl.to_string());
+                            });
+                            doc.selected = Some(new_id);
+                            if auto_adv && dur_s > 0.0 {
+                                let max_x0 = (rec_dur - view.view_width).max(0.0);
+                                view.view_x0 = (view.view_x0 + dur_s).min(max_x0);
+                                view.follow = false;
+                            }
+                            repaint = true;
+                        }
+                    }
                 }
             }
+        }
+        if repaint {
+            ctx.request_repaint();
         }
     }
 }

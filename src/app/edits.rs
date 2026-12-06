@@ -267,10 +267,22 @@ impl Edits {
 
     /// Add a marker at `onset_s`, keeping the list onset-sorted.
     pub fn add_annotation(&mut self, onset_s: f64, text: String) {
+        let _ = self.add_annotation_with_duration(onset_s, 0.0, text);
+    }
+
+    /// Add a marker with explicit `onset_s` and `duration_s`, keeping the list
+    /// onset-sorted, and return its newly assigned stable id.
+    pub fn add_annotation_with_duration(&mut self, onset_s: f64, duration_s: f64, text: String) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.annotations.push(AnnEdit { id, onset_s, duration_s: 0.0, text });
+        self.annotations.push(AnnEdit {
+            id,
+            onset_s: onset_s.max(0.0),
+            duration_s: duration_s.max(0.0),
+            text,
+        });
         self.sort();
+        id
     }
 
     pub fn delete(&mut self, id: u64) {
@@ -295,6 +307,55 @@ impl Edits {
             a.onset_s = onset_s.max(0.0);
         }
         self.sort();
+    }
+
+    /// Update both `onset_s` and `duration_s` atomically (for direct on-plot move/resize).
+    pub fn set_span(&mut self, id: u64, onset_s: f64, duration_s: f64) {
+        if let Some(a) = self.annotations.iter_mut().find(|a| a.id == id) {
+            a.onset_s = onset_s.max(0.0);
+            a.duration_s = duration_s.max(0.0);
+        }
+        self.sort();
+    }
+
+    /// Append imported annotations with fresh monotonic IDs and re-sort by onset.
+    pub fn merge_annotations(&mut self, incoming: &[Annotation]) {
+        for a in incoming {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.annotations.push(AnnEdit {
+                id,
+                onset_s: a.onset_s.max(0.0),
+                duration_s: a.duration_s.max(0.0),
+                text: a.text.clone(),
+            });
+        }
+        self.sort();
+    }
+
+    /// Replace all annotations with `incoming` using fresh monotonic IDs.
+    pub fn replace_annotations(&mut self, incoming: &[Annotation]) {
+        self.annotations.clear();
+        self.merge_annotations(incoming);
+    }
+
+    /// Rename every annotation whose label matches `from` to `to`, returning the count changed.
+    pub fn rename_annotation_class(&mut self, from: &str, to: &str) -> usize {
+        let mut n = 0;
+        for a in &mut self.annotations {
+            if a.text == from {
+                a.text = to.to_string();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Delete every annotation whose label matches `target`, returning the count removed.
+    pub fn delete_annotation_class(&mut self, target: &str) -> usize {
+        let before = self.annotations.len();
+        self.annotations.retain(|a| a.text != target);
+        before - self.annotations.len()
     }
 
     fn sort(&mut self) {
@@ -725,5 +786,32 @@ mod filter_tests {
         e.toggle_filter(0); // now disabled
         let chain = FilterChain::design(&e.filters, 256.0);
         assert!(chain.is_empty());
+    }
+
+    #[test]
+    fn annotation_bulk_merge_replace_and_span_edits() {
+        let mut e = Edits::default();
+        let id1 = e.add_annotation_with_duration(5.0, 2.0, "BAD_muscle".into());
+        let id2 = e.add_annotation_with_duration(1.0, 0.0, "Spike".into());
+        assert_eq!(e.annotations[0].id, id2);
+        assert_eq!(e.annotations[1].id, id1);
+
+        e.set_span(id1, 0.5, 3.5);
+        assert_eq!(e.annotations[0].id, id1);
+        assert!((e.annotations[0].duration_s - 3.5).abs() < 1e-9);
+
+        e.merge_annotations(&[
+            Annotation { onset_s: 2.0, duration_s: 0.0, text: "Spike".into() },
+        ]);
+        assert_eq!(e.annotations.len(), 3);
+        assert_eq!(e.rename_annotation_class("Spike", "Sharp wave"), 2);
+        assert_eq!(e.delete_annotation_class("Sharp wave"), 2);
+        assert_eq!(e.annotations.len(), 1);
+
+        e.replace_annotations(&[
+            Annotation { onset_s: 10.0, duration_s: 30.0, text: "N2".into() },
+        ]);
+        assert_eq!(e.annotations.len(), 1);
+        assert_eq!(e.annotations[0].text, "N2");
     }
 }

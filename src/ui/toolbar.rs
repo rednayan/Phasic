@@ -65,11 +65,12 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 }
             }
 
+            let mod_k = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
             ui.horizontal(|ui| {
                 // ── Left: grouped by hairline dividers — file · stream · view ──
                 if ui
                     .add(egui::Button::new(icon::SIDEBAR_SIMPLE).frame(false))
-                    .on_hover_text("Toggle inspector panel")
+                    .on_hover_text(format!("Toggle inspector panel  ·  {mod_k}+B"))
                     .clicked()
                 {
                     cmd.toggle_sidebar = true;
@@ -77,7 +78,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                 theme::bar_divider(ui);
 
                 // File group: the single primary action + dataset + recent history.
-                if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN)).clicked() {
+                if ui.primary_button(format!("{}  Open File…", icon::FOLDER_OPEN))
+                    .on_hover_text(format!("Open biosignal file(s)  ·  {mod_k}+O"))
+                    .clicked()
+                {
                     cmd.open_file = true;
                 }
                 if ui.button(format!("{}  BIDS", icon::FOLDERS))
@@ -160,6 +164,12 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     if ui.add(egui::Button::new(glyph).frame(false)).on_hover_text(tip).clicked() {
                         cmd.cycle_theme = true;
                     }
+                    if ui.add(egui::Button::new(icon::QUESTION).frame(false))
+                        .on_hover_text("Keyboard shortcuts  ·  ? / F1")
+                        .clicked()
+                    {
+                        cmd.open_shortcuts = true;
+                    }
 
                     // Export the focused document to a new file.
                     if s.has_file {
@@ -170,7 +180,10 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         } else {
                             let label = egui::RichText::new(format!("{}  Export", icon::EXPORT));
                             let label = if s.dirty { label.color(theme::accent()) } else { label };
-                            if ui.button(label).on_hover_text("Export to a new file").clicked() {
+                            if ui.button(label)
+                                .on_hover_text(format!("Export to a new file  ·  {mod_k}+S"))
+                                .clicked()
+                            {
                                 cmd.save = true;
                             }
                             // For a multi-stream session, offer exporting the whole thing as one
@@ -198,14 +211,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         theme::bar_divider(ui);
                         if ui
                             .add_enabled(s.can_redo, egui::Button::new(icon::ARROW_CLOCKWISE))
-                            .on_hover_text("Redo")
+                            .on_hover_text(format!("Redo  ·  {mod_k}+Shift+Z"))
                             .clicked()
                         {
                             cmd.redo = true;
                         }
                         if ui
                             .add_enabled(s.can_undo, egui::Button::new(icon::ARROW_COUNTER_CLOCKWISE))
-                            .on_hover_text("Undo")
+                            .on_hover_text(format!("Undo  ·  {mod_k}+Z"))
                             .clicked()
                         {
                             cmd.undo = true;
@@ -336,7 +349,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         // rows in the left inspector's Processing section.
                         if ui
                             .add(egui::Button::new(icon::CROP).selected(s.crop_mode))
-                            .on_hover_text("Crop mode — drag on the plot to select a region to keep")
+                            .on_hover_text("Crop mode (C) — drag on the plot to select a region to keep")
                             .clicked()
                         {
                             cmd.toggle_crop_mode = true;
@@ -344,14 +357,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         if s.annotations_ready {
                             if ui
                                 .add(egui::Button::new(icon::PENCIL_SIMPLE).selected(s.annotate_mode))
-                                .on_hover_text("Edit annotations on the plot (click to add, drag to sweep a span)")
+                                .on_hover_text("Annotate mode (A) — click to mark, drag for span, drag edges to edit, 1–9 quick stamp")
                                 .clicked()
                             {
                                 cmd.toggle_edit_mode = true;
                             }
                             if ui
                                 .button(format!("{}  Annotations", icon::TAG))
-                                .on_hover_text("View / edit annotations")
+                                .on_hover_text("View / edit annotations  ·  [ / ] prev/next, M quick-mark")
                                 .clicked()
                             {
                                 cmd.toggle_annotations = true;

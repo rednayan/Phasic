@@ -53,6 +53,19 @@ pub enum PlotMode {
     Crop,
 }
 
+/// Active on-plot drag manipulation of a new or existing annotation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnnDrag {
+    /// Dragging out a new duration span from `anchor_s` (`anchor_px` enforces a ≥ 4 px drag threshold).
+    NewSpan { anchor_s: f64, anchor_px: f32 },
+    /// Moving an existing annotation keeping its duration fixed (`grab_offset_s = grab_t - orig_onset`).
+    Move { id: u64, grab_offset_s: f64, duration_s: f64 },
+    /// Resizing the left (onset) edge of a span while keeping `orig_end_s` fixed.
+    ResizeStart { id: u64, orig_end_s: f64 },
+    /// Resizing the right (end) edge of a span while keeping `orig_onset_s` fixed.
+    ResizeEnd { id: u64, orig_onset_s: f64 },
+}
+
 /// Static, file-level metadata shown in the info panel.  Built once when a
 /// source finishes loading; dynamic facts (channel count, sample rate, ranges)
 /// are read from the cache at render time instead.
@@ -192,12 +205,16 @@ pub struct AppCmd {
     pub toggle_edit_mode: bool,
     /// Add an instantaneous marker at this onset (click on empty plot).
     pub ann_add_at:   Option<f64>,
-    /// Select this marker (click on a marker).
+    /// Select this marker (click on a marker or top ribbon).
     pub ann_select:   Option<u64>,
-    /// Begin a drag-to-create span at this onset (press on empty plot).
-    pub ann_span_begin: Option<f64>,
-    /// Finish the drag-to-create span at this end time (release).
+    /// Start, update, or clear an on-plot annotation drag (`Some(Some(d))` / `Some(None)`).
+    pub ann_drag_set: Option<Option<AnnDrag>>,
+    /// Finish a drag-to-create span at this end time (release).
     pub ann_span_commit: Option<f64>,
+    /// Commit a direct on-plot move or edge resize: `(id, new_onset_s, new_duration_s)`.
+    pub ann_move_commit: Option<(u64, f64, f64)>,
+    /// Toggle the keyboard shortcuts cheat-sheet modal.
+    pub open_shortcuts: bool,
     /// Toggle crop mode.
     pub toggle_crop_mode: bool,
     /// Toggle the crop-regions window.

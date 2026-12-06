@@ -142,6 +142,7 @@ pub struct PanelInput<'a> {
     pub show_annotations: bool,
     pub ann_rows:         &'a [annotations::AnnRow<'a>],
     pub ann_selected:     Option<u64>,
+    pub ann_view:         annotations::AnnView<'a>,
 }
 
 /// Mutable edit buffers the section editors write into, owned by the app.
@@ -371,10 +372,21 @@ pub fn show(
                             ui,
                             input.ann_rows,
                             input.ann_selected,
+                            annotations::AnnView {
+                                duration:      input.ann_view.duration,
+                                annotate_mode: input.ann_view.annotate_mode,
+                                preset:        input.ann_view.preset,
+                                stamp_dur:     input.ann_view.stamp_dur,
+                                auto_advance:  input.ann_view.auto_advance,
+                                class_filter:  input.ann_view.class_filter,
+                            },
                             annotations::EditBuffers {
-                                onset: bufs.ann.onset,
-                                label: bufs.ann.label,
-                                duration: bufs.ann.duration,
+                                onset:        bufs.ann.onset,
+                                label:        bufs.ann.label,
+                                duration:     bufs.ann.duration,
+                                active_label: bufs.ann.active_label,
+                                search:       bufs.ann.search,
+                                rename_buf:   bufs.ann.rename_buf,
                             },
                         );
                     }

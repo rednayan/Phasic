@@ -264,6 +264,11 @@ impl App {
 
         // ── Render (borrow only the buffer fields + fold state) ───────────────
         let per_region = self.export_per_region;
+        let ann_class_filter_owned: Option<String> = self.active_ann_class_filter().map(|s| s.to_string());
+        let ann_annotate_mode = self.plot_mode == crate::ui::PlotMode::Annotate;
+        let ann_preset = self.ann_preset;
+        let ann_stamp_dur = self.ann_stamp_dur;
+        let ann_auto_advance = self.ann_auto_advance;
         let res = {
             let Self {
                 tool_sections,
@@ -290,6 +295,9 @@ impl App {
                 ann_onset_buf,
                 ann_label_buf,
                 ann_duration_buf,
+                ann_active_label,
+                ann_search,
+                ann_rename_buf,
                 ..
             } = self;
             crate::ui::tools_panel::show(
@@ -364,6 +372,14 @@ impl App {
                     show_annotations: show_ann,
                     ann_rows: &ann_rows,
                     ann_selected,
+                    ann_view: crate::ui::annotations::AnnView {
+                        duration,
+                        annotate_mode: ann_annotate_mode,
+                        preset:        ann_preset,
+                        stamp_dur:     ann_stamp_dur,
+                        auto_advance:  ann_auto_advance,
+                        class_filter:  ann_class_filter_owned.as_deref(),
+                    },
                 },
                 tool_sections,
                 crate::ui::tools_panel::Buffers {
@@ -400,9 +416,12 @@ impl App {
                         rate: preprocess_rate_buf,
                     },
                     ann: crate::ui::annotations::EditBuffers {
-                        onset: ann_onset_buf,
-                        label: ann_label_buf,
-                        duration: ann_duration_buf,
+                        onset:        ann_onset_buf,
+                        label:        ann_label_buf,
+                        duration:     ann_duration_buf,
+                        active_label: ann_active_label,
+                        search:       ann_search,
+                        rename_buf:   ann_rename_buf,
                     },
                 },
             )
@@ -415,7 +434,7 @@ impl App {
         self.apply_badchannels_actions(res.badchannels);
         self.apply_asr_actions(res.asr);
         self.apply_preprocess_actions(res.preprocess);
-        self.apply_annotation_actions(res.ann);
+        self.apply_annotation_actions(res.ann, duration);
         if res.close_panel {
             self.tools_panel_collapsed = true;
         }
@@ -528,25 +547,22 @@ impl App {
         }
     }
 
-    /// Reseed the crop editor buffers when the selected region changes.
+    /// Reseed the crop editor buffers whenever the focused document, selected region,
+    /// or its committed bounds/name change (e.g. tab switch or Undo/Redo).
     fn sync_crop_buffers(&mut self) {
-        let selected = self.focused_doc().and_then(|d| d.crop_selected);
-        if selected == self.crop_buf_id {
-            return;
-        }
-        self.crop_buf_id = selected;
-        let vals = selected.and_then(|id| {
-            self.focused_doc().and_then(|d| {
-                d.edits
-                    .crops
-                    .iter()
-                    .find(|c| c.id == id)
-                    .map(|c| (c.start_s, c.end_s, c.name.clone()))
+        let cur = self.focused_doc().and_then(|d| {
+            let id = d.crop_selected?;
+            d.edits.crops.iter().find(|c| c.id == id).map(|c| {
+                (d.id, id, c.start_s.to_bits(), c.end_s.to_bits(), c.name.clone())
             })
         });
-        if let Some((s, e, name)) = vals {
-            self.crop_start_buf = s;
-            self.crop_end_buf = e;
+        if cur == self.crop_buf_for {
+            return;
+        }
+        self.crop_buf_for = cur.clone();
+        if let Some((_, _, sb, eb, name)) = cur {
+            self.crop_start_buf = f64::from_bits(sb);
+            self.crop_end_buf = f64::from_bits(eb);
             self.crop_name_buf = name;
         }
     }
@@ -758,45 +774,167 @@ impl App {
         }
     }
 
-    /// Reseed the editor buffers whenever the selected annotation changes.
+    /// Reseed the editor buffers whenever the focused document, selected annotation,
+    /// or its committed onset/duration/label change (prevents cross-tab bleed and
+    /// stale values after Undo/Redo).
     fn sync_ann_buffers(&mut self) {
-        let selected = self.focused_doc().and_then(|d| d.selected);
-        if selected == self.ann_buf_id {
-            return;
-        }
-        self.ann_buf_id = selected;
-        let vals = selected.and_then(|id| {
-            self.focused_doc().and_then(|d| {
-                d.edits
-                    .annotations
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| (a.onset_s, a.text.clone(), a.duration_s))
+        let cur = self.focused_doc().and_then(|d| {
+            let id = d.selected?;
+            d.edits.annotations.iter().find(|a| a.id == id).map(|a| {
+                (d.id, id, a.onset_s.to_bits(), a.duration_s.to_bits(), a.text.clone())
             })
         });
-        if let Some((onset, text, dur)) = vals {
-            self.ann_onset_buf = onset;
+        if cur == self.ann_buf_for {
+            return;
+        }
+        self.ann_buf_for = cur.clone();
+        if let Some((_, _, ob, db, text)) = cur {
+            self.ann_onset_buf = f64::from_bits(ob);
+            self.ann_duration_buf = f64::from_bits(db);
             self.ann_label_buf = text;
-            self.ann_duration_buf = dur;
         }
     }
 
     /// Apply the annotations window's emitted actions to the focused document.
-    fn apply_annotation_actions(&mut self, res: crate::ui::annotations::AnnotationsResult) {
+    fn apply_annotation_actions(&mut self, res: crate::ui::annotations::AnnotationsResult, duration: f64) {
+        if let Some(preset) = res.set_preset {
+            self.ann_preset = preset;
+            if let Some(&first) = preset.labels().first() {
+                self.ann_active_label = first.to_string();
+            }
+        }
+        if let Some(sd) = res.set_stamp_dur {
+            self.ann_stamp_dur = sd;
+        }
+        if let Some(aa) = res.set_auto_advance {
+            self.ann_auto_advance = aa;
+        }
+        if let Some(cf) = res.set_class_filter {
+            let doc_id = self.focused_doc_id();
+            self.ann_class_filter = cf.and_then(|c| doc_id.map(|id| (id, c)));
+        }
+
+        if res.import_tsv_merge || res.import_tsv_replace {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Import annotations (BIDS _events.tsv / CSV)")
+                .add_filter("Events TSV / CSV", &["tsv", "csv"])
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                let imported = crate::io::bids::sidecar::parse_events_file(&path);
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                if imported.is_empty() {
+                    self.notice = Some((format!("No valid events found in {fname}"), std::time::Instant::now()));
+                } else if let Some(doc) = self.focused_doc_mut() {
+                    let count = imported.len();
+                    if res.import_tsv_replace {
+                        doc.commit(|e| e.replace_annotations(&imported));
+                        doc.selected = None;
+                    } else {
+                        doc.commit(|e| e.merge_annotations(&imported));
+                    }
+                    self.notice = Some((format!("Imported {count} markers from {fname}"), std::time::Instant::now()));
+                }
+            }
+        }
+        if res.export_tsv {
+            if let Some(doc) = self.focused_doc() {
+                let anns = doc.edits.annotations_io();
+                let stem = doc.file_name.as_deref()
+                    .and_then(|n| std::path::Path::new(n).file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("recording");
+                if let Some(mut dst) = rfd::FileDialog::new()
+                    .set_title("Export annotations as BIDS _events.tsv")
+                    .set_file_name(format!("{stem}_events.tsv"))
+                    .add_filter("BIDS events TSV", &["tsv"])
+                    .save_file()
+                {
+                    if dst.extension().is_none() {
+                        dst.set_extension("tsv");
+                    }
+                    let tsv = crate::io::bids::sidecar::format_events_tsv(&anns);
+                    match std::fs::write(&dst, tsv) {
+                        Ok(()) => {
+                            let label = dst.file_name().and_then(|n| n.to_str()).unwrap_or("events.tsv");
+                            self.notice = Some((format!("Saved {label}"), std::time::Instant::now()));
+                        }
+                        Err(e) => {
+                            self.notice = Some((format!("TSV export failed: {e}"), std::time::Instant::now()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((from, to)) = res.rename_class {
+            let mut renamed = 0;
+            let mut doc_id = None;
+            if let Some(doc) = self.focused_doc_mut() {
+                doc_id = Some(doc.id);
+                doc.commit(|e| renamed = e.rename_annotation_class(&from, &to));
+            }
+            if renamed > 0 {
+                if let Some(id) = doc_id {
+                    if self.ann_class_filter.as_ref().is_some_and(|(d, c)| *d == id && c == &from) {
+                        self.ann_class_filter = Some((id, to.clone()));
+                    }
+                }
+                self.notice = Some((format!("Renamed {renamed} markers to \"{to}\""), std::time::Instant::now()));
+            }
+        }
+        if let Some(target) = res.delete_class {
+            let mut removed = 0;
+            let mut doc_id = None;
+            if let Some(doc) = self.focused_doc_mut() {
+                doc_id = Some(doc.id);
+                doc.commit(|e| removed = e.delete_annotation_class(&target));
+                if let Some(sel) = doc.selected {
+                    if !doc.edits.annotations.iter().any(|a| a.id == sel) {
+                        doc.selected = None;
+                    }
+                }
+            }
+            if removed > 0 {
+                if let Some(id) = doc_id {
+                    if self.ann_class_filter.as_ref().is_some_and(|(d, c)| *d == id && c == &target) {
+                        self.ann_class_filter = None;
+                    }
+                }
+                self.notice = Some((format!("Deleted {removed} \"{target}\" markers"), std::time::Instant::now()));
+            }
+        }
+
+        if res.jump_prev {
+            self.jump_annotation(-1);
+        }
+        if res.jump_next {
+            self.jump_annotation(1);
+        }
+
+        let active_label = {
+            let t = self.ann_active_label.trim();
+            if t.is_empty() { "marker".to_string() } else { t.to_string() }
+        };
+        let stamp_dur = self.ann_stamp_dur.seconds();
+
         let Some((doc, view)) = self.focused_doc_view_mut() else {
             return;
         };
 
         if res.add {
-            let onset = view.view_x0;
-            let new_id = doc.edits.next_id;
-            doc.commit(|e| e.add_annotation(onset, "marker".to_string()));
+            let onset = (view.view_x0 + view.view_width * 0.5).clamp(0.0, duration.max(0.0));
+            let mut new_id = 0;
+            doc.commit(|e| {
+                new_id = e.add_annotation_with_duration(onset, stamp_dur, active_label.clone());
+            });
             doc.selected = Some(new_id);
         }
         if let Some(id) = res.select {
             doc.selected = Some(id);
         }
         if let Some((id, onset)) = res.set_onset {
+            let onset = onset.clamp(0.0, duration.max(0.0));
             if doc
                 .edits
                 .annotations
@@ -817,6 +955,7 @@ impl App {
             }
         }
         if let Some((id, dur)) = res.set_duration {
+            let dur = dur.clamp(0.0, duration.max(0.0));
             if doc
                 .edits
                 .annotations
@@ -833,7 +972,8 @@ impl App {
             }
         }
         if let Some(onset) = res.jump_to {
-            view.view_x0 = onset - view.view_width * 0.5;
+            view.view_x0 = (onset - view.view_width * 0.5).max(0.0);
+            view.follow = false;
         }
     }
 }

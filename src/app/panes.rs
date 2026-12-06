@@ -217,7 +217,9 @@ pub(crate) enum DataNeed {
 pub(crate) struct PaneBehavior<'a> {
     pub documents:     &'a mut Vec<Document>,
     pub mode:          crate::ui::PlotMode,
-    pub pending_onset: &'a mut Option<f64>,
+    pub ann_drag:      &'a mut Option<crate::ui::AnnDrag>,
+    pub active_label:  &'a str,
+    pub stamp_dur_s:   f64,
     /// Anchor of an in-progress crop drag (the live preview's fixed edge).
     pub crop_pending:  &'a mut Option<f64>,
     /// Per-document value source for analysis panes (topomap / spectrum), keyed
@@ -303,7 +305,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
         let interacted = match pane {
             Pane::Plot(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
                 .is_some_and(|doc|
-                    render_pane(ui, view, doc, self.mode, self.pending_onset, self.crop_pending,
+                    render_pane(ui, view, doc, self.mode, self.ann_drag, self.active_label, self.stamp_dur_s, self.crop_pending,
                                 self.stop_live, self.stop_session, self.record_toggle,
                                 self.session_multi, self.session_rec_s,
                                 self.export_png, self.export_svg, self.hide_overlay,
@@ -3792,7 +3794,9 @@ fn render_pane(
     view:          &mut PlotView,
     doc:           &mut Document,
     mode:          crate::ui::PlotMode,
-    pending_onset: &mut Option<f64>,
+    ann_drag:      &mut Option<crate::ui::AnnDrag>,
+    active_label:  &str,
+    stamp_dur_s:   f64,
     crop_pending:  &mut Option<f64>,
     stop_live:     &mut Option<DocId>,
     stop_session:  &mut Option<SessionId>,
@@ -4165,7 +4169,7 @@ fn render_pane(
                 scale_label:   &scale_label,
                 annotations:   &markers,
                 mode,
-                pending_onset: *pending_onset,
+                ann_drag: *ann_drag,
                 crops:         &crops,
                 crop_sel,
                 crop_pending:  *crop_pending,
@@ -4290,27 +4294,38 @@ fn render_pane(
     }
 
     // ── Apply on-plot annotation edits to this pane's document ────────────────
-    if let Some(onset) = cmd.ann_span_begin {
-        *pending_onset = Some(onset);
-    }
+    let stamp_lbl = || -> String {
+        let t = active_label.trim();
+        if t.is_empty() { "marker".to_string() } else { t.to_string() }
+    };
     if let Some(end) = cmd.ann_span_commit {
-        if let Some(start) = pending_onset.take() {
-            let onset = start.min(end);
-            let d = (end - start).abs();
-            let new_id = doc.edits.next_id;
+        if let Some(crate::ui::AnnDrag::NewSpan { anchor_s, .. }) = *ann_drag {
+            let onset = anchor_s.min(end);
+            let d = (end - anchor_s).abs();
+            let mut new_id = 0;
             doc.commit(|e| {
-                e.add_annotation(onset, "marker".to_string());
-                e.set_duration(new_id, d);
+                new_id = e.add_annotation_with_duration(onset, d, stamp_lbl());
             });
             doc.selected = Some(new_id);
         }
+    }
+    if let Some((id, onset, d)) = cmd.ann_move_commit {
+        if doc.edits.annotations.iter().any(|a| a.id == id && (a.onset_s != onset || a.duration_s != d)) {
+            doc.commit(|e| e.set_span(id, onset, d));
+        }
+        doc.selected = Some(id);
+    }
+    if let Some(next_drag) = cmd.ann_drag_set {
+        *ann_drag = next_drag;
     }
     if let Some(id) = cmd.ann_select {
         doc.selected = Some(id);
     }
     if let Some(t) = cmd.ann_add_at {
-        let new_id = doc.edits.next_id;
-        doc.commit(|e| e.add_annotation(t, "marker".to_string()));
+        let mut new_id = 0;
+        doc.commit(|e| {
+            new_id = e.add_annotation_with_duration(t, stamp_dur_s, stamp_lbl());
+        });
         doc.selected = Some(new_id);
     }
 
@@ -4370,18 +4385,18 @@ fn render_pane(
                 }
                 hit = true;
             }
-            ui.separator();
-            if ui::paneoverlay::tool(ui, icon::CARET_LEFT, "Pan left  ·  drag plot").clicked() {
+            ui::theme::bar_divider(ui);
+            if ui::paneoverlay::tool(ui, icon::CARET_LEFT, "Pan left  ·  ← / drag plot").clicked() {
                 view.view_x0 -= PAN_STEP * view.view_width;
                 view.follow = false;
                 hit = true;
             }
-            if ui::paneoverlay::tool(ui, icon::CARET_RIGHT, "Pan right  ·  drag plot").clicked() {
+            if ui::paneoverlay::tool(ui, icon::CARET_RIGHT, "Pan right  ·  → / drag plot").clicked() {
                 view.view_x0 += PAN_STEP * view.view_width;
                 view.follow = false;
                 hit = true;
             }
-            ui.separator();
+            ui::theme::bar_divider(ui);
             // No µV/div readout here — the plot paints its own (export-safe)
             // scale label; the overlay is chrome and wouldn't be in a PNG export.
             // −/+ step the *displayed* µV-per-div along the round 1/2/5 ladder (…50 → 100
@@ -4407,7 +4422,7 @@ fn render_pane(
             }
             // Channel density & scrolling (shown whenever > 8 channels exist).
             if n_total > N_VISIBLE {
-                ui.separator();
+                ui::theme::bar_divider(ui);
                 hit |= channel_density_menu(ui, view, n_total, false);
                 let cur_max = n_total.saturating_sub(view.visible_rows());
                 if cur_max > 0 {
@@ -4434,7 +4449,7 @@ fn render_pane(
                     }
                 }
             }
-            ui.separator();
+            ui::theme::bar_divider(ui);
             if ui::paneoverlay::tool(ui, "PNG", "Export visible plot as PNG image").clicked() {
                 let stem = doc.file_name.as_deref()
                     .and_then(|n| std::path::Path::new(n).file_stem())
