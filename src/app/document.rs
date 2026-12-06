@@ -137,6 +137,8 @@ pub(crate) struct Document {
     /// Kept for on-demand window decoding when zoomed in (BDF/XDF mmap or live RAM).
     pub(crate) source:         Option<Arc<dyn crate::io::FiniteSource>>,
     pub(crate) loading:        Option<std::sync::mpsc::Receiver<Result<LoadMsg, String>>>,
+    /// Optional live status text while `loading` is active (e.g. `"Baking 2/8 · ZapLine-plus"`).
+    pub(crate) loading_status: Option<Arc<std::sync::Mutex<String>>>,
     pub(crate) file_name:      Option<String>,
     /// Full path the document was loaded from (used to detect an already-open
     /// recording and to associate BIDS sidecars).  `None` for docs not backed by
@@ -448,6 +450,7 @@ impl Document {
             audio_volume:    0.7,
             source:         None,
             loading:        Some(rx),
+            loading_status: None,
             file_name,
             path,
             stream_index:   None,
@@ -528,12 +531,21 @@ impl Document {
         Self {
             source:           Some(source),
             loading:          None,
+            loading_status:   None,
             info:             Some(info),
             annotations_done: true,        // markers come from the live stream, not a scan
             live_active:      true,
             live_scale_auto:  true,
             ..Self::loading(id, Some(name), None, rx)
         }
+    }
+
+    /// Current human-readable status while `loading` is active (falls back to `"Loading"`).
+    pub(crate) fn loading_label(&self) -> String {
+        self.loading_status.as_ref()
+            .and_then(|m| m.lock().ok().map(|s| s.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Loading".to_string())
     }
 
     /// Whether this document is a live, still-growing recording (backed by a

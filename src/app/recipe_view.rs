@@ -1,41 +1,47 @@
 //! A Recipe pane: edit the app's single working [`crate::recipe::Recipe`] in a
-//! two-column Pipeline Workbench (honest wired execution flow + spacious Stage
-//! Inspector) and extract / apply / save / load / batch-run it.
+//! two-column MNE-style Pipeline Workbench (ordered, drag-reorderable, multi-instance
+//! steps + spacious Stage Inspector) and extract / apply / bake to tab / save / load /
+//! batch-run it.
 //!
 //! `doc` is `Option<DocId>` so the Recipe Workbench works seamlessly even when
 //! zero recordings are open (e.g. right after opening a BIDS dataset folder).
 
 use crate::dsp::{FilterKind, FilterScope};
-use crate::recipe::{Recipe, RecipeMontage, StageId, TrimMode};
+use crate::recipe::{Recipe, RecipeMontage, SelectedItem, StepKind, TrimMode};
 use crate::signal::ChannelKind;
 
 /// A viewport-less pane editing the working recipe, optionally targeting `doc`.
 pub(crate) struct RecipeView {
-    /// Target document for Extract / Apply (may be `None` when browsing BIDS with no file open).
-    pub(crate) doc:            Option<super::DocId>,
-    /// Currently inspected pipeline stage.
-    pub(crate) selected_stage: StageId,
+    /// Target document for Extract / Apply / Bake to tab (may be `None` when browsing BIDS).
+    pub(crate) doc:             Option<super::DocId>,
+    /// Currently inspected spine item (`Input`, `Step(i)`, or `Output`).
+    pub(crate) selected_item:   SelectedItem,
     /// When `true`, the right inspector shows the copyable Methods / JSON drawer.
-    pub(crate) show_methods:   bool,
+    pub(crate) show_methods:    bool,
     /// `0` = Methods paragraph, `1` = Recipe JSON.
-    pub(crate) methods_tab:    usize,
-    /// Selected filter index in the Filters stage, or `None`.
-    pub(crate) selected:       Option<usize>,
-    /// Which filter index the filter parameter buffers are currently seeded for.
-    buf_for:                   Option<usize>,
-    /// Whether the always-visible buffers are seeded from `Recipe`.
-    seeded:                    bool,
-    // ── Scratch buffers (edited by the view) ──────────────────────────────────
+    pub(crate) methods_tab:     usize,
+    /// Selected filter index inside the currently inspected `Filters` step, or `None`.
+    pub(crate) selected:        Option<usize>,
+    /// Which `(step_idx, filter_idx)` the filter parameter buffers are currently seeded for.
+    buf_for:                    Option<(usize, usize)>,
+    /// Which step index the step-specific scratch buffers are currently seeded for.
+    buf_for_step:               Option<usize>,
+    /// Whether the recipe metadata buffers are seeded from `Recipe`.
+    seeded:                     bool,
+    // ── Recipe metadata scratch buffers ───────────────────────────────────────
     pub(crate) name:            String,
     pub(crate) description:     String,
     pub(crate) author:          String,
     pub(crate) notes:           String,
+    // ── Filter parameter scratch buffers ──────────────────────────────────────
     pub(crate) cutoff:          f64,
     pub(crate) low:             f64,
     pub(crate) high:            f64,
     pub(crate) freq:            f64,
     pub(crate) q:               f64,
     pub(crate) order:           u32,
+    pub(crate) bode_scope:      Option<FilterScope>,
+    // ── ASR / Resample / Montage / ICA / ZapLine scratch buffers ──────────────
     pub(crate) asr_cutoff:      f64,
     pub(crate) asr_calib_len:   f64,
     pub(crate) asr_calib_start: f64,
@@ -49,7 +55,7 @@ pub(crate) struct RecipeView {
     pub(crate) bip_b_input:     String,
     pub(crate) ica_k_buf:       usize,
     pub(crate) zap_k_buf:       usize,
-    // ── Stage 1: Channel setup scratch inputs ─────────────────────────────────
+    // ── Channel setup scratch inputs ──────────────────────────────────────────
     pub(crate) retype_pat:      String,
     pub(crate) retype_kind:     ChannelKind,
     pub(crate) rename_from:     String,
@@ -61,25 +67,23 @@ pub(crate) struct RecipeView {
     pub(crate) vbip_kind:       ChannelKind,
     pub(crate) scale_pat:       String,
     pub(crate) scale_factor:    f64,
-    // ── Stage 2: Bad-channel thresholds ───────────────────────────────────────
+    // ── Detect bad-channel thresholds ─────────────────────────────────────────
     pub(crate) bad_flat_uv:       f64,
     pub(crate) bad_noisy_z:       f64,
     pub(crate) bad_noisy_factor:  f64,
     pub(crate) bad_hf_z:          f64,
     pub(crate) bad_line_ratio:    f64,
     pub(crate) bad_corr_bad_frac: f64,
-    // ── Stage 6: Auto-ICA cap & thresholds ────────────────────────────────────
+    // ── Auto-ICA cap & thresholds ─────────────────────────────────────────────
     pub(crate) ica_max_reject_pct: f64,
     pub(crate) ic_eog_r:           f64,
     pub(crate) ic_ecg_r:           f64,
     pub(crate) ic_focal_frac:      f64,
     pub(crate) ic_line_peak_db:    f64,
     pub(crate) ic_muscle_slope:    f64,
-    // ── Stage 7: Filter Bode preview scope ────────────────────────────────────
-    pub(crate) bode_scope:         Option<FilterScope>,
-    // ── Stage 9: Normalize clamp ──────────────────────────────────────────────
+    // ── Normalize clamp ───────────────────────────────────────────────────────
     pub(crate) norm_clamp_buf:     f64,
-    // ── Stage 10: Trim & Bad-segments ─────────────────────────────────────────
+    // ── Trim & Bad-segments ───────────────────────────────────────────────────
     pub(crate) edge_start:         f64,
     pub(crate) edge_end:           f64,
     pub(crate) ev_start:           String,
@@ -97,11 +101,12 @@ impl RecipeView {
     pub(crate) fn new(doc: Option<super::DocId>) -> Self {
         Self {
             doc,
-            selected_stage:     StageId::Filters,
+            selected_item:      SelectedItem::Input,
             show_methods:       false,
             methods_tab:        0,
             selected:           None,
             buf_for:            None,
+            buf_for_step:       None,
             seeded:             false,
             name:               String::new(),
             description:        String::new(),
@@ -113,6 +118,7 @@ impl RecipeView {
             freq:               50.0,
             q:                  30.0,
             order:              4,
+            bode_scope:         None,
             asr_cutoff:         20.0,
             asr_calib_len:      30.0,
             asr_calib_start:    0.0,
@@ -149,8 +155,7 @@ impl RecipeView {
             ic_focal_frac:      0.60,
             ic_line_peak_db:    10.0,
             ic_muscle_slope:    -0.30,
-            bode_scope:         None,
-            norm_clamp_buf:     16.0,
+            norm_clamp_buf:     20.0,
             edge_start:         0.0,
             edge_end:           0.0,
             ev_start:           String::new(),
@@ -165,65 +170,118 @@ impl RecipeView {
         }
     }
 
-    /// Reseed the always-visible buffers from the recipe the first time or after
-    /// [`invalidate`](Self::invalidate) (preset / extract / load / undo / redo).
+    /// Reseed metadata buffers after [`invalidate`](Self::invalidate), and clamp
+    /// `selected_item` if the step list shrank.
     pub(crate) fn seed_always(&mut self, recipe: &Recipe) {
-        if self.seeded { return; }
-        self.name               = recipe.name.clone();
-        self.description        = recipe.description.clone();
-        self.author             = recipe.author.clone();
-        self.notes              = recipe.notes.clone();
-        self.asr_cutoff         = recipe.asr.cutoff;
-        self.asr_calib_len      = recipe.asr.calib_len_s;
-        self.asr_calib_start    = recipe.asr.calib_start_s.unwrap_or(0.0);
-        self.resample_rate      = recipe.preprocess.resample_hz.unwrap_or(256.0) as f64;
-        self.ica_k_buf          = recipe.ica.n_components.unwrap_or(20);
-        self.zap_k_buf          = recipe.zapline.n_remove.unwrap_or(1);
-        self.bad_flat_uv        = recipe.bad_channels.thresholds.flat_uv;
-        self.bad_noisy_z        = recipe.bad_channels.thresholds.noisy_z;
-        self.bad_noisy_factor   = recipe.bad_channels.thresholds.noisy_factor;
-        self.bad_hf_z           = recipe.bad_channels.thresholds.hf_z;
-        self.bad_line_ratio     = recipe.bad_channels.thresholds.line_ratio;
-        self.bad_corr_bad_frac  = recipe.bad_channels.thresholds.corr_bad_frac;
-        self.ica_max_reject_pct = recipe.ica.max_reject_frac * 100.0;
-        self.ic_eog_r           = recipe.ica.thresholds.eog_r;
-        self.ic_ecg_r           = recipe.ica.thresholds.ecg_r;
-        self.ic_focal_frac      = recipe.ica.thresholds.focal_frac;
-        self.ic_line_peak_db    = recipe.ica.thresholds.line_peak_db;
-        self.ic_muscle_slope    = recipe.ica.thresholds.muscle_slope;
-        self.norm_clamp_buf     = recipe.preprocess.normalize_clamp.unwrap_or(16.0) as f64;
-        match &recipe.trim {
-            TrimMode::Edge { start_s, end_s } => {
-                self.edge_start = *start_s;
-                self.edge_end   = *end_s;
+        if let SelectedItem::Step(idx) = self.selected_item {
+            if idx >= recipe.steps.len() {
+                self.selected_item = if recipe.steps.is_empty() {
+                    SelectedItem::Input
+                } else {
+                    SelectedItem::Step(recipe.steps.len() - 1)
+                };
+                self.buf_for_step = None;
+                self.selected = None;
+                self.buf_for = None;
             }
-            TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } => {
-                self.ev_start      = start_marker.clone();
-                self.ev_end        = end_marker.clone();
-                self.ev_pad_before = *pad_before_s;
-                self.ev_pad_after  = *pad_after_s;
-            }
-            TrimMode::Off => {}
         }
-        self.seg_ptp_uv  = recipe.bad_segments.ptp_max_uv.unwrap_or(200.0);
-        self.seg_flat_uv = recipe.bad_segments.flat_min_uv.unwrap_or(0.5);
-        self.seg_win_s   = recipe.bad_segments.window_s;
-        self.seg_pad_s   = recipe.bad_segments.pad_s;
-        self.seg_min_ch  = recipe.bad_segments.min_bad_ch;
-        if let Some(RecipeMontage::Csd { lambda, stiffness, n_legendre, head_radius }) = &recipe.montage {
-            self.csd_lambda_exp = lambda.max(1e-12).log10();
-            self.csd_stiffness  = *stiffness;
-            self.csd_legendre   = *n_legendre;
-            self.csd_radius_cm  = *head_radius * 100.0;
+        if !self.seeded {
+            self.name        = recipe.name.clone();
+            self.description = recipe.description.clone();
+            self.author      = recipe.author.clone();
+            self.notes       = recipe.notes.clone();
+            self.seeded      = true;
         }
-        self.seeded = true;
+        self.seed_step(recipe);
     }
 
-    /// Reseed the filter parameter buffers whenever the selected filter changes.
+    /// Reseed step-specific scratch buffers whenever the selected step index changes
+    /// (essential when a recipe contains multiple instances of the same `StepKind`).
+    pub(crate) fn seed_step(&mut self, recipe: &Recipe) {
+        let cur_step = match self.selected_item {
+            SelectedItem::Step(i) => Some(i),
+            _ => None,
+        };
+        if cur_step == self.buf_for_step {
+            return;
+        }
+        self.buf_for_step = cur_step;
+        self.selected = None;
+        self.buf_for = None;
+
+        let Some(idx) = cur_step else { return };
+        let Some(step) = recipe.steps.get(idx) else { return };
+        match &step.kind {
+            StepKind::DetectBadChannels(d) => {
+                self.bad_flat_uv       = d.thresholds.flat_uv;
+                self.bad_noisy_z       = d.thresholds.noisy_z;
+                self.bad_noisy_factor  = d.thresholds.noisy_factor;
+                self.bad_hf_z          = d.thresholds.hf_z;
+                self.bad_line_ratio    = d.thresholds.line_ratio;
+                self.bad_corr_bad_frac = d.thresholds.corr_bad_frac;
+            }
+            StepKind::ZapLine(z) => {
+                self.zap_k_buf = z.n_remove.unwrap_or(1);
+            }
+            StepKind::Asr(a) => {
+                self.asr_cutoff      = a.cutoff;
+                self.asr_calib_len   = a.calib_len_s;
+                self.asr_calib_start = a.calib_start_s.unwrap_or(0.0);
+            }
+            StepKind::Montage(RecipeMontage::Csd { lambda, stiffness, n_legendre, head_radius }) => {
+                self.csd_lambda_exp = lambda.max(1e-12).log10();
+                self.csd_stiffness  = *stiffness;
+                self.csd_legendre   = *n_legendre;
+                self.csd_radius_cm  = *head_radius * 100.0;
+            }
+            StepKind::AutoIca(ica) => {
+                self.ica_k_buf          = ica.n_components.unwrap_or(20);
+                self.ica_max_reject_pct = ica.max_reject_frac * 100.0;
+                self.ic_eog_r           = ica.thresholds.eog_r;
+                self.ic_ecg_r           = ica.thresholds.ecg_r;
+                self.ic_focal_frac      = ica.thresholds.focal_frac;
+                self.ic_line_peak_db    = ica.thresholds.line_peak_db;
+                self.ic_muscle_slope    = ica.thresholds.muscle_slope;
+            }
+            StepKind::Resample(r) => {
+                self.resample_rate = r.target_hz as f64;
+            }
+            StepKind::Normalize(n) => {
+                self.norm_clamp_buf = n.clamp.unwrap_or(20.0) as f64;
+            }
+            StepKind::Trim(t) => match t {
+                TrimMode::Edge { start_s, end_s } => {
+                    self.edge_start = *start_s;
+                    self.edge_end   = *end_s;
+                }
+                TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } => {
+                    self.ev_start      = start_marker.clone();
+                    self.ev_end        = end_marker.clone();
+                    self.ev_pad_before = *pad_before_s;
+                    self.ev_pad_after  = *pad_after_s;
+                }
+                TrimMode::Off => {}
+            },
+            StepKind::BadSegments(bs) => {
+                self.seg_ptp_uv  = bs.ptp_max_uv.unwrap_or(200.0);
+                self.seg_flat_uv = bs.flat_min_uv.unwrap_or(0.5);
+                self.seg_win_s   = bs.window_s;
+                self.seg_pad_s   = bs.pad_s;
+                self.seg_min_ch  = bs.min_bad_ch;
+            }
+            _ => {}
+        }
+    }
+
+    /// Reseed filter parameter buffers whenever the selected filter changes inside
+    /// the currently inspected `Filters` step.
     pub(crate) fn seed_filter(&mut self, recipe: &Recipe) {
-        if self.selected == self.buf_for { return; }
-        self.buf_for = self.selected;
-        if let Some(kind) = self.selected.and_then(|i| recipe.filters.get(i)).map(|f| f.kind) {
+        let SelectedItem::Step(step_idx) = self.selected_item else { return };
+        let Some(StepKind::Filters(fs)) = recipe.steps.get(step_idx).map(|s| &s.kind) else { return };
+        let want = self.selected.map(|fi| (step_idx, fi));
+        if want == self.buf_for { return; }
+        self.buf_for = want;
+        if let Some(kind) = self.selected.and_then(|i| fs.filters.get(i)).map(|f| f.kind) {
             match kind {
                 FilterKind::HighPass { cutoff_hz, order } | FilterKind::LowPass { cutoff_hz, order } => {
                     self.cutoff = cutoff_hz; self.order = order;
@@ -236,9 +294,17 @@ impl RecipeView {
         }
     }
 
+    /// Force a reseed of the current step's scratch buffers (e.g. after reordering/mutating steps).
+    pub(crate) fn invalidate_step(&mut self) {
+        self.buf_for_step = None;
+        self.buf_for = None;
+    }
+
     /// Force a reseed of every buffer (after the recipe is replaced wholesale).
     pub(crate) fn invalidate(&mut self) {
         self.seeded = false;
+        self.buf_for_step = None;
         self.buf_for = None;
+        self.selected = None;
     }
 }

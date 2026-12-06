@@ -10,15 +10,23 @@ use std::time::Instant;
 use eframe::egui;
 use egui_tiles::Tile;
 
-use super::{App, Batch, BatchJob, BatchMsg, DocId, OutputLayout, Pane, batch, panes};
-use crate::app::edits::AsrSpec;
+use super::{App, Batch, BatchJob, BatchMsg, DocId, Document, LoadMsg, OutputLayout, Pane, batch, panes};
+use crate::app::edits::{AsrSpec, ZapLineSpec};
 use crate::recipe::{
-    BadChannelAction, BadChannelSource, BadChannelStep, BatchFormat, IcaRecipeStep, Recipe,
-    RecipeMontage, TrimMode, ValidationContext, ValidationSeverity, glob_match, slugify_filename,
+    BadChannelSource, BatchFormat, DetectBadStep, IcaRecipeStep, Recipe, RecipeMontage, StepKind,
+    TrimMode, ValidationContext, ValidationSeverity, glob_match, slugify_filename,
 };
 
 /// Maximum recipe undo history depth.
 const RECIPE_UNDO_MAX: usize = 50;
+
+/// How an interactive recipe apply handles detected bad channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BadApplyAction {
+    Interpolate,
+    FlagOnly,
+    Drop,
+}
 
 /// Deferred stages of an interactive recipe apply on a single document:
 /// - When `bad_step` needs signal-based PREP detection, `deferred_asr` is held back until
@@ -27,11 +35,13 @@ const RECIPE_UNDO_MAX: usize = 50;
 /// - When `deferred_ica` is `Some`, triggers background ICA and auto-flags matching
 ///   artifact classes once the decomposition lands.
 pub(crate) struct PendingRecipeApply {
-    pub doc_id:       DocId,
-    pub bad_step:     Option<BadChannelStep>,
-    pub deferred_asr: Option<AsrSpec>,
-    pub deferred_ica: Option<IcaRecipeStep>,
-    pub mains_hz:     f64,
+    pub doc_id:           DocId,
+    pub bad_step:         Option<DetectBadStep>,
+    pub bad_action:       BadApplyAction,
+    pub deferred_zapline: Option<ZapLineSpec>,
+    pub deferred_asr:     Option<AsrSpec>,
+    pub deferred_ica:     Option<IcaRecipeStep>,
+    pub mains_hz:         f64,
 }
 
 impl App {
@@ -48,7 +58,12 @@ impl App {
     }
 
     /// Run a recipe pane's meta action after the tree has rendered.
-    pub(super) fn handle_recipe_meta(&mut self, target_doc: Option<DocId>, meta: panes::RecipeMeta) {
+    pub(super) fn handle_recipe_meta(
+        &mut self,
+        ctx:        &egui::Context,
+        target_doc: Option<DocId>,
+        meta:       panes::RecipeMeta,
+    ) {
         use panes::RecipeMeta;
         match meta {
             RecipeMeta::Undo => {
@@ -79,11 +94,11 @@ impl App {
                     extracted.name = name;
                     self.push_recipe_undo(prev);
                     self.recipe = extracted;
-                    let active = self.recipe.active_stage_count();
+                    let active = self.recipe.active_step_count();
                     let msg = match active {
-                        0 => "Extracted recipe (no active stages on target file)".to_string(),
-                        1 => "Extracted recipe (1 active stage)".to_string(),
-                        n => format!("Extracted recipe ({n} active stages)"),
+                        0 => "Extracted recipe (no active steps on target file)".to_string(),
+                        1 => "Extracted recipe (1 active step)".to_string(),
+                        n => format!("Extracted recipe ({n} active steps)"),
                     };
                     self.set_notice(msg);
                     self.invalidate_recipe_panes();
@@ -92,22 +107,27 @@ impl App {
             RecipeMeta::Apply => {
                 let Some(doc_id) = target_doc else { return };
                 let warns = self.apply_recipe_to_doc(doc_id);
-                let active = self.recipe.active_stage_count();
+                let active = self.recipe.active_step_count();
                 let mut msg = if self.recipe.wants_auto_badchan() {
                     format!("Applied “{}” (detecting bad channels…)", self.recipe.name)
-                } else if self.recipe.ica.enabled {
+                } else if self.recipe.first_auto_ica().is_some() {
                     format!("Applied “{}” (fitting Auto-ICA…)", self.recipe.name)
                 } else if active == 0 {
-                    format!("Applied “{}” (cleared processing stages)", self.recipe.name)
+                    format!("Applied “{}” (cleared processing steps)", self.recipe.name)
                 } else if active == 1 {
-                    format!("Applied “{}” (1 active stage)", self.recipe.name)
+                    format!("Applied “{}” (1 active step)", self.recipe.name)
                 } else {
-                    format!("Applied “{}” ({active} active stages)", self.recipe.name)
+                    format!("Applied “{}” ({active} active steps)", self.recipe.name)
                 };
                 if !warns.is_empty() {
                     msg.push_str(&format!(" · ⚠ {}", warns[0]));
                 }
                 self.set_notice(msg);
+                ctx.request_repaint();
+            }
+            RecipeMeta::BakeToTab => {
+                let Some(doc_id) = target_doc else { return };
+                self.bake_recipe_to_tab(ctx, doc_id);
             }
             RecipeMeta::ApplyAll => {
                 let ids: Vec<DocId> = self.documents.iter()
@@ -119,24 +139,31 @@ impl App {
                     let _ = self.apply_recipe_to_doc(id);
                 }
                 self.set_notice(format!("Applied “{}” to {count} open recording(s)", self.recipe.name));
+                ctx.request_repaint();
             }
             RecipeMeta::RunBatch(di) => {
                 self.open_batch_dialog(di);
             }
-            RecipeMeta::ConvertLegacyMontage => {
+            RecipeMeta::ConvertLegacyMontage(step_idx) => {
                 let Some(doc_id) = target_doc else { return };
                 let names: Vec<String> = self.documents.iter().find(|d| d.id == doc_id)
                     .and_then(|d| d.source.as_ref().map(|s| s.channel_names().to_vec()))
                     .unwrap_or_default();
-                if let Some(RecipeMontage::LegacyIndices { spec }) = &self.recipe.montage {
-                    let converted = RecipeMontage::from_spec(spec, &names);
-                    if !converted.is_legacy() {
-                        let prev = self.recipe.clone();
-                        self.push_recipe_undo(prev);
-                        self.recipe.montage = Some(converted);
-                        self.invalidate_recipe_panes();
-                        self.set_notice("Converted legacy index montage to portable electrode names".to_string());
+                let converted = self.recipe.steps.get(step_idx).and_then(|s| match &s.kind {
+                    StepKind::Montage(RecipeMontage::LegacyIndices { spec }) => {
+                        let c = RecipeMontage::from_spec(spec, &names);
+                        (!c.is_legacy()).then_some(c)
                     }
+                    _ => None,
+                });
+                if let Some(c) = converted {
+                    let prev = self.recipe.clone();
+                    self.push_recipe_undo(prev);
+                    if let Some(step) = self.recipe.steps.get_mut(step_idx) {
+                        step.kind = StepKind::Montage(c);
+                    }
+                    self.invalidate_recipe_panes();
+                    self.set_notice("Converted legacy index montage to portable electrode names".to_string());
                 }
             }
             RecipeMeta::Save => {
@@ -167,6 +194,87 @@ impl App {
         }
     }
 
+    /// Execute `self.recipe` sequentially on `doc_id` in a background worker and open
+    /// the resulting [`BakedSource`](crate::io::mem::BakedSource) as a new interactive tab.
+    fn bake_recipe_to_tab(&mut self, ctx: &egui::Context, doc_id: DocId) {
+        let Some(doc) = self.documents.iter().find(|d| d.id == doc_id) else { return };
+        let Some(source) = doc.source.as_ref().filter(|_| !doc.is_live()).cloned() else {
+            self.set_notice("Bake to tab requires a loaded finite recording".to_string());
+            return;
+        };
+        let names = source.channel_names().to_vec();
+        let init_meta = if doc.ch_meta.len() == names.len() {
+            doc.ch_meta.clone()
+        } else if doc.bids_ch_meta.len() == names.len() {
+            doc.bids_ch_meta.clone()
+        } else {
+            source.channel_meta()
+                .map(<[_]>::to_vec)
+                .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect())
+        };
+        let init_visible: Vec<bool> = match doc.edits.visible_projection(names.len()) {
+            Some(v) => {
+                let vis_set: HashSet<usize> = v.into_iter().map(|(i, _)| i).collect();
+                (0..names.len()).map(|i| vis_set.contains(&i)).collect()
+            }
+            None => vec![true; names.len()],
+        };
+        let init_anns = doc.edits.annotations_io();
+        let bids_bad: Vec<usize> = doc.edits.interp.as_ref()
+            .map(|s| s.bad.clone())
+            .unwrap_or_default();
+        let electrodes = doc.electrodes.clone();
+        let file_line_hz = doc.info.as_ref().and_then(|i| i.power_line_hz);
+        let app_mains_hz = self.mains_hz;
+        let stem = doc.file_name.as_deref()
+            .and_then(|f| std::path::Path::new(f).file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("recording")
+            .to_string();
+        let recipe = self.recipe.clone();
+        let recipe_name = recipe.name.trim().to_string();
+        let tab_title = format!("{stem} [{recipe_name}]");
+
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let status = Arc::new(std::sync::Mutex::new(String::from("Baking pipeline")));
+        let mut new_doc = Document::loading(id, Some(tab_title), None, rx);
+        new_doc.loading_status = Some(Arc::clone(&status));
+        new_doc.electrodes = electrodes.clone();
+        self.documents.push(new_doc);
+        self.add_pane(id);
+
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let on_step = |k: usize, total: usize, label: &str| {
+                if let Ok(mut s) = status.lock() {
+                    *s = format!("Baking {k}/{total} · {label}");
+                }
+                ctx_bg.request_repaint();
+            };
+            let res = batch::execute_pipeline(
+                &source,
+                &recipe,
+                init_meta,
+                init_visible,
+                init_anns,
+                bids_bad,
+                electrodes.as_deref(),
+                file_line_hz,
+                app_mains_hz,
+                None,
+                Some(&on_step),
+            ).map(|out| {
+                let anns = out.anns.clone();
+                let baked = crate::io::mem::BakedSource::new(out.data, out.anns, out.meta);
+                LoadMsg::LoadedWithMarkers(Box::new(baked), anns)
+            });
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        self.set_notice(format!("Baking “{recipe_name}” into new tab…"));
+    }
+
     /// Apply `self.recipe` to `doc_id` as a single undoable step, deferring ASR until
     /// async bad-channel detection finishes when both are enabled (preventing double ASR).
     fn apply_recipe_to_doc(&mut self, doc_id: DocId) -> Vec<String> {
@@ -179,12 +287,28 @@ impl App {
             .map(|s| s.channel_names().to_vec())
             .unwrap_or_default();
         let file_line_hz = doc.info.as_ref().and_then(|i| i.power_line_hz);
+        let first_bad = recipe.first_detect_bad().copied();
         let need_async_bad = recipe.wants_auto_badchan();
-        let deferred_asr = if need_async_bad && recipe.asr.enabled {
-            Some(recipe.asr)
+        let first_zap = recipe.steps.iter().find_map(|s| match s.kind {
+            StepKind::ZapLine(z) if s.enabled => {
+                let sp = z.to_spec(true, file_line_hz, app_mains);
+                (!sp.is_empty()).then_some(sp)
+            }
+            _ => None,
+        });
+        let first_asr = recipe.steps.iter().find_map(|s| match s.kind {
+            StepKind::Asr(a) if s.enabled => Some(AsrSpec { enabled: true, ..a }),
+            _ => None,
+        });
+        let bad_action = if recipe.steps.iter().any(|s| s.enabled && matches!(s.kind, StepKind::InterpolateBadChannels)) {
+            BadApplyAction::Interpolate
+        } else if recipe.steps.iter().any(|s| s.enabled && matches!(s.kind, StepKind::DropBadChannels)) {
+            BadApplyAction::Drop
         } else {
-            None
+            BadApplyAction::FlagOnly
         };
+        let deferred_zapline = if need_async_bad { first_zap } else { None };
+        let deferred_asr = if need_async_bad { first_asr } else { None };
 
         doc.snapshot();
         let mut warns = Vec::new();
@@ -192,25 +316,29 @@ impl App {
         doc.apply_live(|e| {
             warns = recipe.apply_to_named(e, &names, file_line_hz, app_mains);
             // Apply portable ChannelSetup retype / rename / drop to open document edits.
-            if recipe.channel_setup.is_active() && !names.is_empty() {
-                for (i, nm) in names.iter().enumerate() {
-                    for rule in &recipe.channel_setup.retype {
-                        if glob_match(&rule.pattern, nm) {
-                            e.set_channel_kind(i, rule.kind, String::new());
-                        }
-                    }
-                }
-                if !recipe.channel_setup.drop.is_empty() || !recipe.channel_setup.rename.is_empty() {
-                    e.ensure_channels(&names);
-                    if let Some(chs) = &mut e.channels {
-                        for ce in chs.iter_mut() {
-                            if let Some(orig) = names.get(ce.src) {
-                                if recipe.channel_setup.drop.iter().any(|p| glob_match(p, orig)) {
-                                    ce.visible = false;
+            for step in recipe.steps.iter().filter(|s| s.enabled) {
+                if let StepKind::ChannelSetup(cs) = &step.kind {
+                    if cs.is_active() && !names.is_empty() {
+                        for (i, nm) in names.iter().enumerate() {
+                            for rule in &cs.retype {
+                                if glob_match(&rule.pattern, nm) {
+                                    e.set_channel_kind(i, rule.kind, String::new());
                                 }
-                                for rr in &recipe.channel_setup.rename {
-                                    if orig.trim().eq_ignore_ascii_case(rr.from.trim()) {
-                                        ce.name = rr.to.trim().to_string();
+                            }
+                        }
+                        if !cs.drop.is_empty() || !cs.rename.is_empty() {
+                            e.ensure_channels(&names);
+                            if let Some(chs) = &mut e.channels {
+                                for ce in chs.iter_mut() {
+                                    if let Some(orig) = names.get(ce.src) {
+                                        if cs.drop.iter().any(|p| glob_match(p, orig)) {
+                                            ce.visible = false;
+                                        }
+                                        for rr in &cs.rename {
+                                            if orig.trim().eq_ignore_ascii_case(rr.from.trim()) {
+                                                ce.name = rr.to.trim().to_string();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -219,7 +347,10 @@ impl App {
                 }
             }
             // Drop reference channels after re-referencing if requested.
-            if let Some(RecipeMontage::Reference { drop_refs: true, .. }) = &recipe.montage {
+            let wants_drop_refs = recipe.steps.iter().any(|s| {
+                s.enabled && matches!(s.kind, StepKind::Montage(RecipeMontage::Reference { drop_refs: true, .. }))
+            });
+            if wants_drop_refs {
                 let drop_ref_idxs: Vec<usize> = match &e.montage {
                     Some(crate::montage::MontageSpec::Reference { refs }) => refs.clone(),
                     _ => Vec::new(),
@@ -237,74 +368,86 @@ impl App {
             }
             // Apply portable Trim as a named `"Recipe trim"` CropRegion on the document.
             e.crops.retain(|c| c.name != "Recipe trim");
-            match &recipe.trim {
-                TrimMode::Off => {}
-                TrimMode::Edge { start_s, end_s } if (*start_s > 0.0 || *end_s > 0.0) && dur_s > 0.0 => {
-                    let s0 = (*start_s).max(0.0);
-                    let s1 = (dur_s - (*end_s).max(0.0)).max(0.0);
-                    if s1 > s0 + 1e-3 {
-                        e.add_crop(s0, s1, dur_s, "Recipe trim".to_string());
-                    }
-                }
-                TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } if dur_s > 0.0 => {
-                    let t0 = if start_marker.trim().is_empty() {
-                        e.annotations.first().map(|a| a.onset_s)
-                    } else {
-                        e.annotations.iter().find(|a| glob_match(start_marker, &a.text)).map(|a| a.onset_s)
-                    };
-                    let t1 = if end_marker.trim().is_empty() {
-                        e.annotations.last().map(|a| a.onset_s + a.duration_s.max(0.0))
-                    } else {
-                        e.annotations.iter().rev().find(|a| glob_match(end_marker, &a.text))
-                            .map(|a| a.onset_s + a.duration_s.max(0.0))
-                    };
-                    if let (Some(a), Some(b)) = (t0, t1) {
-                        let s0 = (a - *pad_before_s).clamp(0.0, dur_s);
-                        let s1 = (b + *pad_after_s).clamp(0.0, dur_s);
+            if let Some(trim) = recipe.steps.iter().find_map(|s| match &s.kind {
+                StepKind::Trim(t) if s.enabled => Some(t),
+                _ => None,
+            }) {
+                match trim {
+                    TrimMode::Off => {}
+                    TrimMode::Edge { start_s, end_s } if (*start_s > 0.0 || *end_s > 0.0) && dur_s > 0.0 => {
+                        let s0 = (*start_s).max(0.0);
+                        let s1 = (dur_s - (*end_s).max(0.0)).max(0.0);
                         if s1 > s0 + 1e-3 {
                             e.add_crop(s0, s1, dur_s, "Recipe trim".to_string());
                         }
-                    } else {
-                        warns.push("Event-window marker(s) not found on target file".into());
                     }
+                    TrimMode::EventWindow { start_marker, end_marker, pad_before_s, pad_after_s } if dur_s > 0.0 => {
+                        let t0 = if start_marker.trim().is_empty() {
+                            e.annotations.first().map(|a| a.onset_s)
+                        } else {
+                            e.annotations.iter().find(|a| glob_match(start_marker, &a.text)).map(|a| a.onset_s)
+                        };
+                        let t1 = if end_marker.trim().is_empty() {
+                            e.annotations.last().map(|a| a.onset_s + a.duration_s.max(0.0))
+                        } else {
+                            e.annotations.iter().rev().find(|a| glob_match(end_marker, &a.text))
+                                .map(|a| a.onset_s + a.duration_s.max(0.0))
+                        };
+                        if let (Some(a), Some(b)) = (t0, t1) {
+                            let s0 = (a - *pad_before_s).clamp(0.0, dur_s);
+                            let s1 = (b + *pad_after_s).clamp(0.0, dur_s);
+                            if s1 > s0 + 1e-3 {
+                                e.add_crop(s0, s1, dur_s, "Recipe trim".to_string());
+                            }
+                        } else {
+                            warns.push("Event-window marker(s) not found on target file".into());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if deferred_zapline.is_some() {
+                // Hold back ZapLine until bad channels settle so ZapLine runs once on good EEG.
+                e.zapline = None;
             }
             if deferred_asr.is_some() {
                 // Hold back ASR until bad channels settle so ASR runs once on good EEG.
                 e.asr = None;
             }
-            if recipe.bad_channels.enabled && recipe.bad_channels.source == BadChannelSource::BidsOnly {
-                if recipe.bad_channels.action == BadChannelAction::FlagOnly {
-                    e.interp = None;
-                } else if recipe.bad_channels.action == BadChannelAction::Drop {
-                    let bad = e.interp.take().map(|s| s.bad).unwrap_or_default();
-                    if !bad.is_empty() && !names.is_empty() {
-                        e.ensure_channels(&names);
-                        if let Some(chs) = &mut e.channels {
-                            for ce in chs.iter_mut() {
-                                if bad.contains(&ce.src) { ce.visible = false; }
+            if let Some(bc) = first_bad {
+                if bc.source == BadChannelSource::BidsOnly {
+                    match bad_action {
+                        BadApplyAction::FlagOnly => { e.interp = None; }
+                        BadApplyAction::Drop => {
+                            let bad = e.interp.take().map(|s| s.bad).unwrap_or_default();
+                            if !bad.is_empty() && !names.is_empty() {
+                                e.ensure_channels(&names);
+                                if let Some(chs) = &mut e.channels {
+                                    for ce in chs.iter_mut() {
+                                        if bad.contains(&ce.src) { ce.visible = false; }
+                                    }
+                                }
                             }
                         }
+                        BadApplyAction::Interpolate => {}
                     }
                 }
             }
         });
-        if !recipe.channel_setup.derive_bipolar.is_empty()
-            || !recipe.channel_setup.scale.is_empty()
-            || recipe.bad_segments.enabled
-            || recipe.preprocess.early_resample
-            || (recipe.ica.enabled && recipe.ica.thresholds != crate::ica::classify::IcThresholds::default())
-        {
-            warns.push("Batch-only rules (virtual bipolar / scale / early resample / custom ICA thresholds / BAD segments) run on BIDS batch export".into());
-        }
 
+        if let Some(ica) = recipe.first_auto_ica() {
+            if ica.thresholds != crate::ica::classify::IcThresholds::default() {
+                warns.push("Custom Auto-ICA thresholds run on 'Bake to tab' and BIDS batch export".into());
+            }
+        }
         self.pending_recipe_applies.retain(|p| p.doc_id != doc_id);
-        let deferred_ica = (recipe.ica.enabled && recipe.ica.reject.any()).then_some(recipe.ica);
+        let deferred_ica = recipe.first_auto_ica().filter(|i| i.reject.any()).copied();
         if need_async_bad || deferred_ica.is_some() {
             self.pending_recipe_applies.push(PendingRecipeApply {
                 doc_id,
-                bad_step: need_async_bad.then_some(recipe.bad_channels),
+                bad_step: first_bad.filter(|_| need_async_bad),
+                bad_action,
+                deferred_zapline,
                 deferred_asr,
                 deferred_ica,
                 mains_hz: file_line_hz.unwrap_or(app_mains),
@@ -490,7 +633,7 @@ impl App {
         use crate::ui::theme::{self, UiExt};
         use egui_phosphor::regular as icon;
         let recipe_name = self.recipe.name.clone();
-        let active_stages = self.recipe.active_stage_count();
+        let active_steps = self.recipe.active_step_count();
         let chips = self.recipe.pipeline_chips();
         let mains_hz = self.mains_hz;
         let preflight_issues = self.batch.as_ref().map(|b| {
@@ -565,10 +708,10 @@ impl App {
                                 ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::XS);
                                 ui.muted_label("Recipe");
                                 ui.label(egui::RichText::new(&recipe_name).strong());
-                                let st_col = if active_stages > 0 { theme::accent_active() } else { theme::warn() };
+                                let st_col = if active_steps > 0 { theme::accent_active() } else { theme::warn() };
                                 let _ = theme::chip_kv(
-                                    ui, "Active", theme::text_muted(),
-                                    &format!("{active_stages}/{}", crate::recipe::STAGE_COUNT), st_col,
+                                    ui, "Steps", theme::text_muted(),
+                                    &format!("{active_steps}"), st_col,
                                 );
                                 ui.menu_button(format!("{}  Presets", icon::SPARKLE), |ui| {
                                     ui.set_min_width(260.0);
@@ -607,9 +750,9 @@ impl App {
                             let warn_issues: Vec<&crate::recipe::ValidationIssue> = preflight_issues.iter()
                                 .filter(|i| matches!(i.severity, ValidationSeverity::Warn | ValidationSeverity::Error))
                                 .collect();
-                            if !warn_issues.is_empty() || active_stages == 0 {
+                            if !warn_issues.is_empty() || active_steps == 0 {
                                 theme::card(ui, |ui| {
-                                    if active_stages == 0 {
+                                    if active_steps == 0 {
                                         ui.colored_label(
                                             theme::warn(),
                                             format!("{}  0 active stages — running will copy recordings raw.", icon::WARNING),
@@ -786,7 +929,7 @@ impl App {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = theme::space::MD;
                                     let ready = !batch.selected.is_empty() && (batch.derivatives || batch.flat_dir.is_some());
-                                    let run_lbl = if active_stages == 0 {
+                                    let run_lbl = if active_steps == 0 {
                                         format!("{}  Copy raw ({})", icon::PLAY, batch.selected.len())
                                     } else {
                                         format!("{}  Run batch ({})", icon::PLAY, batch.selected.len())

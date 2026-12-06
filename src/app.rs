@@ -709,23 +709,26 @@ impl App {
                         }
                         merged.sort_unstable();
                         merged.dedup();
+                        let deferred_zapline = pending_applies[idx].deferred_zapline.take();
                         let deferred_asr = pending_applies[idx].deferred_asr.take();
                         let names: Vec<String> = doc.source.as_ref()
                             .map(|s| s.channel_names().to_vec())
                             .unwrap_or_default();
-                        match bc_step.action {
-                            crate::recipe::BadChannelAction::Interpolate => {
+                        match pending_applies[idx].bad_action {
+                            batch_ui::BadApplyAction::Interpolate => {
                                 doc.apply_live(|e| {
                                     if merged.is_empty() { e.interp = None; } else { e.set_bad_channels(merged); }
+                                    if let Some(z) = deferred_zapline { e.set_zapline(z); }
                                     if let Some(asr) = deferred_asr { e.set_asr(asr); }
                                 });
                             }
-                            crate::recipe::BadChannelAction::FlagOnly => {
+                            batch_ui::BadApplyAction::FlagOnly => {
                                 let flagged_names: Vec<String> = merged.iter()
                                     .filter_map(|&i| names.get(i).cloned())
                                     .collect();
                                 doc.apply_live(|e| {
                                     e.interp = None;
+                                    if let Some(z) = deferred_zapline { e.set_zapline(z); }
                                     if let Some(asr) = deferred_asr { e.set_asr(asr); }
                                 });
                                 if !flagged_names.is_empty() {
@@ -735,7 +738,7 @@ impl App {
                                     ));
                                 }
                             }
-                            crate::recipe::BadChannelAction::Drop => {
+                            batch_ui::BadApplyAction::Drop => {
                                 let n_drop = merged.len();
                                 doc.apply_live(|e| {
                                     e.interp = None;
@@ -747,6 +750,7 @@ impl App {
                                             }
                                         }
                                     }
+                                    if let Some(z) = deferred_zapline { e.set_zapline(z); }
                                     if let Some(asr) = deferred_asr { e.set_asr(asr); }
                                 });
                                 if n_drop > 0 {
@@ -760,34 +764,39 @@ impl App {
                         }
                     }
                 } else if let Some(ica_step) = pending_applies[idx].deferred_ica {
-                    let mains = pending_applies[idx].mains_hz;
-                    doc.ensure_ica(ctx, ica_step.n_components, ica_step.method, mains);
-                    if let Some(ica_data) = doc.ica.value.as_ref() {
-                        let n_ic = ica_data.scores.len();
-                        let max_allowed = ((n_ic as f64) * ica_step.max_reject_frac).floor().max(1.0) as usize;
-                        let raw_rejected: Vec<usize> = ica_data.scores.iter().enumerate()
-                            .filter(|(_, sc)| ica_step.reject.matches(sc.class))
-                            .map(|(i, _)| i)
-                            .collect();
-                        if n_ic > 0 && raw_rejected.len() > max_allowed {
-                            recipe_notices.push(format!(
-                                "Auto-ICA flagged {}/{n_ic} ICs (exceeds {:.0}% safety cap) — skipped auto-rejection",
-                                raw_rejected.len(), ica_step.max_reject_frac * 100.0,
-                            ));
-                        } else {
-                            let model = std::sync::Arc::clone(&ica_data.model);
-                            let n_rej = raw_rejected.len();
-                            doc.apply_live(|e| {
-                                if raw_rejected.is_empty() {
-                                    e.ica = None;
-                                } else {
-                                    e.set_ica_reject(model, raw_rejected);
-                                }
-                            });
-                            recipe_notices.push(format!("Auto-ICA rejected {n_rej} artifact component(s)"));
+                    if doc.asr_rx.is_some() {
+                        // Wait for ZapLine/ASR cleaning to finish before fitting Auto-ICA once.
+                        ctx.request_repaint();
+                    } else {
+                        let mains = pending_applies[idx].mains_hz;
+                        doc.ensure_ica(ctx, ica_step.n_components, ica_step.method, mains);
+                        if let Some(ica_data) = doc.ica.value.as_ref() {
+                            let n_ic = ica_data.scores.len();
+                            let max_allowed = ((n_ic as f64) * ica_step.max_reject_frac).floor().max(1.0) as usize;
+                            let raw_rejected: Vec<usize> = ica_data.scores.iter().enumerate()
+                                .filter(|(_, sc)| ica_step.reject.matches(sc.class))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if n_ic > 0 && raw_rejected.len() > max_allowed {
+                                recipe_notices.push(format!(
+                                    "Auto-ICA flagged {}/{n_ic} ICs (exceeds {:.0}% safety cap) — skipped auto-rejection",
+                                    raw_rejected.len(), ica_step.max_reject_frac * 100.0,
+                                ));
+                            } else {
+                                let model = std::sync::Arc::clone(&ica_data.model);
+                                let n_rej = raw_rejected.len();
+                                doc.apply_live(|e| {
+                                    if raw_rejected.is_empty() {
+                                        e.ica = None;
+                                    } else {
+                                        e.set_ica_reject(model, raw_rejected);
+                                    }
+                                });
+                                recipe_notices.push(format!("Auto-ICA rejected {n_rej} artifact component(s)"));
+                            }
+                            pending_applies[idx].deferred_ica = None;
+                            remove = true;
                         }
-                        pending_applies[idx].deferred_ica = None;
-                        remove = true;
                     }
                 } else {
                     remove = true;
@@ -2075,7 +2084,7 @@ impl App {
             }
         }
         if let Some((doc_id, meta)) = recipe_meta {
-            self.handle_recipe_meta(doc_id, meta);
+            self.handle_recipe_meta(ctx, doc_id, meta);
         }
         if let Some((rect, stem)) = export_png_req {
             self.plot_screenshot = Some((rect, stem, false));

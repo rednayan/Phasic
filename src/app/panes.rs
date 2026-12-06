@@ -24,11 +24,12 @@ pub(crate) enum RecipeMeta {
     Redo,
     Extract,
     Apply,
+    BakeToTab,
     ApplyAll,
     RunBatch(usize),
     Save,
     Load,
-    ConvertLegacyMontage,
+    ConvertLegacyMontage(usize),
 }
 
 /// Time-zoom multipliers per button click (in shrinks the window, out grows it).
@@ -3487,6 +3488,27 @@ fn render_recipe(
     let csd_positioned = target_doc_ref.map(|d| d.csd_positioned_count());
     let file_line_hz = target_doc_ref.and_then(|d| d.info.as_ref().and_then(|i| i.power_line_hz));
 
+    let busy_status: Option<(String, Option<u32>)> = documents.iter()
+        .find(|d| d.loading.is_some() && d.loading_status.is_some())
+        .map(|d| (d.loading_label(), None))
+        .or_else(|| target_doc_ref.and_then(|d| {
+            if d.badchan.rx.is_some() {
+                Some(("Detecting bad channels".to_string(), None))
+            } else if d.asr_rx.is_some() {
+                let pct = d.asr_progress.load(std::sync::atomic::Ordering::Relaxed).min(100);
+                let lbl = match (d.asr_for.is_some(), d.zapline_for.is_some()) {
+                    (true,  true)  => "Computing ASR + ZapLine",
+                    (false, true)  => "Computing ZapLine-plus",
+                    _              => "Computing ASR",
+                };
+                Some((lbl.to_string(), Some(pct)))
+            } else if d.ica.rx.is_some() {
+                Some(("Fitting Auto-ICA".to_string(), None))
+            } else {
+                None
+            }
+        }));
+
     let ctx_info = RecipeContext {
         target_doc: view.doc,
         open_docs: &open_docs,
@@ -3501,12 +3523,13 @@ fn render_recipe(
         can_undo,
         can_redo,
         dirty,
+        busy_status,
         dataset_powerlines,
         dataset_sfreqs,
     };
 
     let res = recipe::body(ui, recipe, &ctx_info, RecipeBuffers {
-        selected_stage:     &mut view.selected_stage,
+        selected_item:      &mut view.selected_item,
         show_methods:       &mut view.show_methods,
         methods_tab:        &mut view.methods_tab,
         name:               &mut view.name,
@@ -3585,7 +3608,12 @@ fn render_recipe(
     if let Some(preset) = res.load_preset {
         snapshot(recipe);
         *recipe = preset;
-        view.selected = None;
+        view.selected_item = if recipe.steps.is_empty() {
+            crate::recipe::SelectedItem::Input
+        } else {
+            crate::recipe::SelectedItem::Step(0)
+        };
+        view.show_methods = false;
         view.invalidate();
         *recipe_wholesale = true;
         interacted = true;
@@ -3593,7 +3621,8 @@ fn render_recipe(
     if res.clear_all {
         snapshot(recipe);
         *recipe = Recipe::default();
-        view.selected = None;
+        view.selected_item = crate::recipe::SelectedItem::Input;
+        view.show_methods = false;
         view.invalidate();
         *recipe_wholesale = true;
         interacted = true;
@@ -3602,84 +3631,107 @@ fn render_recipe(
     if let Some(desc) = res.set_description { snapshot(recipe); recipe.description = desc; interacted = true; }
     if let Some(auth) = res.set_author      { snapshot(recipe); recipe.author = auth; interacted = true; }
     if let Some(note) = res.set_notes       { snapshot(recipe); recipe.notes = note; interacted = true; }
-    if let Some(cs)   = res.set_channel_setup { snapshot(recipe); recipe.channel_setup = cs; interacted = true; }
-    if let Some(b)    = res.set_badchan     { snapshot(recipe); recipe.bad_channels = b; interacted = true; }
-    if let Some(z)    = res.set_zapline     { snapshot(recipe); recipe.zapline = z; interacted = true; }
-    if let Some(hz)   = res.disable_overlap_notches {
+
+    if let Some(kind) = res.add_step {
+        snapshot(recipe);
+        let new_idx = recipe.add_step(kind);
+        view.selected_item = crate::recipe::SelectedItem::Step(new_idx);
+        view.show_methods = false;
+        view.invalidate_step();
+        interacted = true;
+    }
+    if let Some(idx) = res.remove_step {
+        snapshot(recipe);
+        recipe.remove_step(idx);
+        view.selected_item = if recipe.steps.is_empty() {
+            crate::recipe::SelectedItem::Input
+        } else {
+            crate::recipe::SelectedItem::Step(idx.min(recipe.steps.len() - 1))
+        };
+        view.invalidate_step();
+        interacted = true;
+    }
+    if let Some(idx) = res.duplicate_step {
+        snapshot(recipe);
+        if let Some(new_idx) = recipe.duplicate_step(idx) {
+            view.selected_item = crate::recipe::SelectedItem::Step(new_idx);
+            view.invalidate_step();
+        }
+        interacted = true;
+    }
+    if let Some((from, to)) = res.move_step {
+        snapshot(recipe);
+        let target_idx = if from < recipe.steps.len() {
+            (if to > from { to - 1 } else { to }).min(recipe.steps.len() - 1)
+        } else {
+            from
+        };
+        recipe.move_step(from, to);
+        view.selected_item = crate::recipe::SelectedItem::Step(target_idx);
+        view.invalidate_step();
+        interacted = true;
+    }
+    if let Some(idx) = res.toggle_step {
+        snapshot(recipe);
+        recipe.toggle_step(idx);
+        interacted = true;
+    }
+    if res.sort_canonical {
+        snapshot(recipe);
+        recipe.sort_canonical();
+        view.invalidate_step();
+        interacted = true;
+    }
+    if let Some((idx, kind)) = res.set_step {
+        snapshot(recipe);
+        if let Some(step) = recipe.steps.get_mut(idx) {
+            step.kind = kind;
+        }
+        interacted = true;
+    }
+    if let Some(hz) = res.disable_overlap_notches {
         snapshot(recipe);
         recipe.disable_overlapping_notches(hz);
         interacted = true;
     }
-    if let Some(s)    = res.set_asr         { snapshot(recipe); recipe.asr = s; interacted = true; }
-    if let Some(m)    = res.set_montage     { snapshot(recipe); recipe.montage = m; interacted = true; }
-    if let Some(ica)  = res.set_ica         { snapshot(recipe); recipe.ica = ica; interacted = true; }
-    if let Some(sc)   = res.set_filter_scope { snapshot(recipe); recipe.filter_scope = sc; interacted = true; }
-    if let Some(am)   = res.set_notch_auto  { snapshot(recipe); recipe.notch_auto_mains = am; interacted = true; }
-    if let Some(flts) = res.set_filters {
-        snapshot(recipe);
-        recipe.filters = flts;
-        view.selected = recipe.filters.is_empty().then_some(0).and(None);
+    if let Some(i) = res.filter_select {
+        view.selected = Some(i);
         interacted = true;
     }
-    if let Some(kind) = res.filter_add {
+    if let Some((step_idx, f0, q)) = res.filter_add_harmonics {
         snapshot(recipe);
-        recipe.add_filter(kind);
-        view.selected = Some(recipe.filters.len().saturating_sub(1));
-        interacted = true;
-    }
-    if let Some((f0, q)) = res.filter_add_harmonics {
-        snapshot(recipe);
-        let nyq = sfreq.unwrap_or(512.0) * 0.5;
-        let mut k = 2.0;
-        while f0 * k < nyq * 0.95 && k <= 5.0 {
-            let fh = f0 * k;
-            let exists = recipe.filters.iter().any(|f| {
-                matches!(f.kind, crate::dsp::FilterKind::Notch { freq_hz, .. } if (freq_hz - fh).abs() < 1.0)
-            });
-            if !exists {
-                recipe.add_filter(crate::dsp::FilterKind::Notch { freq_hz: fh, q });
+        if let Some(crate::recipe::StepKind::Filters(fs)) = recipe.steps.get_mut(step_idx).map(|s| &mut s.kind) {
+            let nyq = sfreq.unwrap_or(512.0) * 0.5;
+            let mut k = 2.0;
+            while f0 * k < nyq * 0.95 && k <= 5.0 {
+                let fh = f0 * k;
+                let exists = fs.filters.iter().any(|f| {
+                    matches!(f.kind, crate::dsp::FilterKind::Notch { freq_hz, .. } if (freq_hz - fh).abs() < 1.0)
+                });
+                if !exists {
+                    fs.add_filter(crate::dsp::FilterKind::Notch { freq_hz: fh, q });
+                }
+                k += 1.0;
             }
-            k += 1.0;
         }
         interacted = true;
     }
-    if let Some(i) = res.filter_select   { view.selected = Some(i); interacted = true; }
-    if let Some(i) = res.filter_toggle   { snapshot(recipe); recipe.toggle_filter(i); interacted = true; }
-    if let Some((i, k)) = res.filter_set_kind { snapshot(recipe); recipe.set_filter_kind(i, k); interacted = true; }
-    if let Some((i, sc)) = res.filter_set_scope { snapshot(recipe); recipe.set_filter_scope_at(i, sc); interacted = true; }
-    if let Some((from, to)) = res.filter_reorder {
-        snapshot(recipe);
-        recipe.reorder_filter(from, to);
-        view.selected = None;
-        interacted = true;
-    }
-    if let Some(i) = res.filter_delete {
-        snapshot(recipe);
-        recipe.delete_filter(i);
-        view.selected = None;
-        interacted = true;
-    }
-    if let Some(d)  = res.set_detrend         { snapshot(recipe); recipe.preprocess.detrend = d; interacted = true; }
-    if let Some(ds) = res.set_detrend_scope   { snapshot(recipe); recipe.preprocess.detrend_scope = ds; interacted = true; }
-    if let Some(r)  = res.set_resample        { snapshot(recipe); recipe.preprocess.resample_hz = r; interacted = true; }
-    if let Some(er) = res.set_early_resample  { snapshot(recipe); recipe.preprocess.early_resample = er; interacted = true; }
-    if let Some(n)  = res.set_normalize       { snapshot(recipe); recipe.preprocess.normalize = n; interacted = true; }
-    if let Some(ns) = res.set_normalize_scope { snapshot(recipe); recipe.preprocess.normalize_scope = ns; interacted = true; }
-    if let Some(nc) = res.set_normalize_clamp { snapshot(recipe); recipe.preprocess.normalize_clamp = nc; interacted = true; }
-    if let Some(t)  = res.set_trim            { snapshot(recipe); recipe.trim = t; interacted = true; }
-    if let Some(bs) = res.set_bad_segments    { snapshot(recipe); recipe.bad_segments = bs; interacted = true; }
-    if let Some(o)  = res.set_output          { snapshot(recipe); recipe.output = o; interacted = true; }
+    if let Some(o) = res.set_output { snapshot(recipe); recipe.output = o; interacted = true; }
 
     // ── Meta actions bubble up (need full `App`) ──────────────────────────────
-    if res.undo                    { *meta = Some((view.doc, RecipeMeta::Undo)); interacted = true; }
-    if res.redo                    { *meta = Some((view.doc, RecipeMeta::Redo)); interacted = true; }
-    if res.extract                 { *meta = Some((view.doc, RecipeMeta::Extract)); interacted = true; }
-    if res.apply                   { *meta = Some((view.doc, RecipeMeta::Apply)); interacted = true; }
-    if res.apply_all               { *meta = Some((view.doc, RecipeMeta::ApplyAll)); interacted = true; }
-    if let Some(di) = res.run_batch { *meta = Some((view.doc, RecipeMeta::RunBatch(di))); interacted = true; }
-    if res.save                    { *meta = Some((view.doc, RecipeMeta::Save)); interacted = true; }
-    if res.load                    { *meta = Some((view.doc, RecipeMeta::Load)); interacted = true; }
-    if res.convert_legacy_montage  { *meta = Some((view.doc, RecipeMeta::ConvertLegacyMontage)); interacted = true; }
+    if res.undo                           { *meta = Some((view.doc, RecipeMeta::Undo)); interacted = true; }
+    if res.redo                           { *meta = Some((view.doc, RecipeMeta::Redo)); interacted = true; }
+    if res.extract                        { *meta = Some((view.doc, RecipeMeta::Extract)); interacted = true; }
+    if res.apply                          { *meta = Some((view.doc, RecipeMeta::Apply)); interacted = true; }
+    if res.bake_to_tab                    { *meta = Some((view.doc, RecipeMeta::BakeToTab)); interacted = true; }
+    if res.apply_all                      { *meta = Some((view.doc, RecipeMeta::ApplyAll)); interacted = true; }
+    if let Some(di) = res.run_batch       { *meta = Some((view.doc, RecipeMeta::RunBatch(di))); interacted = true; }
+    if res.save                           { *meta = Some((view.doc, RecipeMeta::Save)); interacted = true; }
+    if res.load                           { *meta = Some((view.doc, RecipeMeta::Load)); interacted = true; }
+    if let Some(i) = res.convert_legacy_montage {
+        *meta = Some((view.doc, RecipeMeta::ConvertLegacyMontage(i)));
+        interacted = true;
+    }
     interacted
 }
 
@@ -4137,6 +4189,7 @@ fn render_pane(
             }
         });
 
+        let load_lbl = doc.loading.is_some().then(|| doc.loading_label());
         let content = if let Some(ref e) = doc.error {
             ui::plot::PlotContent::Error(e.as_str())
         } else if let Some(ref ps) = plot_state {
@@ -4147,28 +4200,37 @@ fn render_pane(
             // open-a-file placeholder.
             ui::plot::PlotContent::Idle { busy: Some("Waiting for stream…") }
         } else {
-            ui::plot::PlotContent::Idle { busy: doc.loading.is_some().then_some("Loading") }
+            ui::plot::PlotContent::Idle { busy: load_lbl.as_deref() }
         };
         ui::plot::show_in(ui, content)
     };
 
-    // ── Computing ASR / ZapLine-plus indicator ────────────────────────────────
-    // Whole-recording cleaning runs off-thread; surface a spinner so a long pass
-    // on a big file reads as "working", not frozen.  The pre-clean signal stays interactive.
-    if doc.asr_rx.is_some() {
+    // ── Background processing indicator (ZapLine/ASR, bad-ch detect, Auto-ICA) ─
+    // Whole-recording passes run off-thread; surface a non-blocking spinner over the
+    // plot while keeping the pre-clean signal interactive.
+    let bg_busy: Option<(&str, Option<u32>)> = if doc.asr_rx.is_some() {
         let pct = doc.asr_progress.load(std::sync::atomic::Ordering::Relaxed).min(100);
         let label = match (doc.asr_for.is_some(), doc.zapline_for.is_some()) {
             (true,  true)  => "Computing ASR + ZapLine",
             (false, true)  => "Computing ZapLine-plus",
             _              => "Computing ASR",
         };
+        Some((label, Some(pct)))
+    } else if doc.badchan.rx.is_some() {
+        Some(("Detecting bad channels", None))
+    } else if doc.ica.rx.is_some() {
+        Some(("Fitting Auto-ICA", None))
+    } else {
+        None
+    };
+    if let Some((label, pct)) = bg_busy {
         egui::Area::new(egui::Id::new(("asr_computing", doc.id)))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(body.center().x - 80.0, body.top() + 12.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui::loading::Busy::new(label).with_progress(Some(pct)).inline(ui, 16.0, true);
+                        ui::loading::Busy::new(label).with_progress(pct).inline(ui, 16.0, true);
                     });
                 });
             });

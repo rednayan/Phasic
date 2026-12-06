@@ -2716,11 +2716,13 @@ impl Document {
             Some(Ok(Ok(LoadMsg::LoadedWithMarkers(source, markers)))) =>
                 self.finish_load(source, Some(markers), ctx),
             Some(Ok(Err(e))) => {
-                self.error   = Some(e);
-                self.loading = None;
+                self.error          = Some(e);
+                self.loading        = None;
+                self.loading_status = None;
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.loading = None;
+                self.loading        = None;
+                self.loading_status = None;
             }
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
                 ctx.request_repaint();
@@ -2762,7 +2764,8 @@ impl Document {
         if let Some(sc) = self.pending_sidecars.take() {
             self.apply_sidecars(sc);
         }
-        self.loading = None;
+        self.loading        = None;
+        self.loading_status = None;
         ctx.request_repaint();
     }
 }
