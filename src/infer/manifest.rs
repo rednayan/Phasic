@@ -20,7 +20,7 @@
 
 use crate::signal::ChannelKind;
 use super::Dtype;
-use crate::dsp::{Normalize, ResampleMethod};
+use crate::dsp::{FilterScope, Normalize, ResampleMethod};
 
 /// Manifest format version.  A manifest declaring a newer version is refused rather than
 /// silently misread — see [`super::ContractError::UnsupportedVersion`].
@@ -41,6 +41,10 @@ pub struct ModelManifest {
     /// that matches it, so ordering also resolves overlap (e.g. a specific EEG group
     /// first, a `Misc` catch-all last).
     pub groups:  Vec<GroupSpec>,
+    /// Minimum number of non-empty groups required when any group is marked `optional: true`.
+    /// `None` defaults to `1` (at least one group must carry real signal).
+    #[serde(default)]
+    pub min_groups: Option<usize>,
     /// The graphs to run, in order — each consuming what the last produced.
     ///
     /// **Empty means v1**: one graph over the whole tensor, described by the legacy
@@ -111,6 +115,106 @@ pub struct InputSpec {
     /// bump precisely so hand-authored manifests keep working.
     #[serde(default)]
     pub input_name: String,
+    /// Spatial reference / montage expected by this model's EEG input.
+    /// Defaults to [`ModelReference::Any`] so legacy manifests behave unchanged.
+    #[serde(default)]
+    pub reference:  ModelReference,
+    /// Optional declarative signal preparation (bandpass, notch, voltage unit, per-window norm).
+    /// Runs ephemerally at inference time, skipping steps already recorded in `SignalProvenance`.
+    #[serde(default)]
+    pub prep:       Option<PrepSpec>,
+    /// Optional quality-control advisory flags (e.g. warn if ASR/ICA was applied).
+    #[serde(default)]
+    pub qc_guidance: Option<QcGuidance>,
+}
+
+fn default_norm_eps() -> f32 { 1e-8 }
+
+/// Optional declarative signal-preparation contract for a model (`version: 2`, additive).
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PrepSpec {
+    /// Required bandpass `(low_hz, high_hz)` in Hz (`None` = unconstrained side).
+    #[serde(default)]
+    pub bandpass_hz: Option<(Option<f64>, Option<f64>)>,
+    /// Butterworth filter order (defaults to `4` when `None`).
+    #[serde(default)]
+    pub filter_order: Option<u32>,
+    /// Optional line-noise notch filter.
+    #[serde(default)]
+    pub notch: Option<NotchSpec>,
+    /// Notch quality factor Q (defaults to `30.0` when `None`).
+    #[serde(default)]
+    pub notch_q: Option<f64>,
+    /// Expected physical voltage unit for EEG channels (e.g. `"uV"`, `"mV"`, `"V"`).
+    /// Auto-scaled when the recording declares a compatible voltage unit.
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Modality scope for ephemeral `bandpass_hz` / `notch` filtering (default `FilterScope::Eeg`).
+    #[serde(default)]
+    pub filter_scope: FilterScope,
+    /// Optional per-window, per-channel normalization applied *after* windowing over `0..valid_len`.
+    #[serde(default)]
+    pub window_norm: Option<WindowNorm>,
+}
+
+/// Line-noise notch specification inside [`PrepSpec`].
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum NotchSpec {
+    /// Notch at the recording's known mains frequency (BIDS `PowerLineFrequency` → profile → app).
+    AutoMains {
+        #[serde(default)]
+        harmonics: bool,
+    },
+    /// Explicit notch frequencies in Hz (e.g. `[50.0]` or `[60.0, 120.0]`).
+    Fixed(Vec<f64>),
+}
+
+/// Per-window, per-channel normalization applied after slicing the recording into windows.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum WindowNorm {
+    ZScore { #[serde(default)] clamp: Option<f32> },
+    Robust { #[serde(default)] clamp: Option<f32> },
+    /// Divide by `max(quantile(|x|, q), eps)` (e.g. `q = 0.95` for BIOT).
+    QuantileAbs {
+        q: f64,
+        #[serde(default = "default_norm_eps")]
+        eps: f32,
+    },
+    /// Linearly rescale `[min, max]` to `[low, high]`.
+    MinMax { low: f32, high: f32 },
+}
+
+/// Optional trust/QC advisory hints carried by a model manifest.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct QcGuidance {
+    /// Warn if Artifact Subspace Reconstruction (ASR) has already been applied.
+    #[serde(default)]
+    pub warn_if_asr_applied: bool,
+    /// Warn if ICA component removal has already been applied.
+    #[serde(default)]
+    pub warn_if_ica_applied: bool,
+    /// Warn if flagged bad channels remain un-interpolated.
+    #[serde(default)]
+    pub repair_bad_channels: bool,
+    /// Optional model-specific cap on spline-interpolated channel fraction (`0.0..=1.0`).
+    #[serde(default)]
+    pub max_interpolated_frac: Option<f32>,
+}
+
+/// Spatial reference / montage expected by a model's EEG input.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum ModelReference {
+    /// Do not enforce or re-reference (default for existing manifests).
+    #[default]
+    Any,
+    /// Single-electrode scalp reference (monopolar or CAR acceptable; refuses bipolar & CSD).
+    Monopolar,
+    /// Common Average Reference across scalp EEG channels (auto-derived from monopolar;
+    /// skips if already CAR; refuses bipolar & CSD).
+    Average,
+    /// Bipolar derivations `A-B` (matches native bipolar directly; auto-derives `A − B`
+    /// from monopolar/CAR; refuses CSD and incompatible/mixed-ref bipolar).
+    Bipolar,
 }
 
 /// Sub-window patching expressed in seconds, converted against `sfreq_hz` like the
@@ -147,6 +251,11 @@ pub struct GroupSpec {
     /// rather than guessing which half the graph wanted.
     #[serde(default)]
     pub input_name: String,
+    /// When `true` on a dynamic group (`count: None`), matching zero channels emits an
+    /// empty group (zero-masked by a downstream `Sequence` stage) instead of failing with
+    /// [`super::ContractError::EmptyGroup`].
+    #[serde(default)]
+    pub optional:   bool,
 }
 
 /// How a group picks its channels out of the recording.
@@ -335,6 +444,7 @@ impl Default for ModelManifest {
             name:    String::new(),
             input:   InputSpec::default(),
             groups:  Vec::new(),
+            min_groups: None,
             stages:  Vec::new(),
             output:  OutputSpec::default(),
             license: None, source: None, verified: None,
@@ -348,6 +458,8 @@ impl Default for InputSpec {
             sfreq_hz: 128.0, window_s: 30.0, hop_s: 30.0, pad_last: false,
             patch: None, resample: ResampleMethod::default(), normalize: Normalize::ZScore,
             clamp: Some(16.0), dtype: Dtype::F32, input_name: String::new(),
+            reference: ModelReference::Any,
+            prep: None, qc_guidance: None,
         }
     }
 }
@@ -509,23 +621,40 @@ mod tests {
                 resample: ResampleMethod::Linear,
                 normalize: Normalize::Robust, clamp: Some(16.0), dtype: Dtype::F16,
                 input_name: "x".into(),
+                reference: ModelReference::Bipolar,
+                prep: Some(PrepSpec {
+                    bandpass_hz:  Some((Some(0.5), Some(45.0))),
+                    filter_order: Some(4),
+                    notch:        Some(NotchSpec::AutoMains { harmonics: true }),
+                    notch_q:      Some(30.0),
+                    unit:         Some("uV".into()),
+                    filter_scope: FilterScope::Eeg,
+                    window_norm:  Some(WindowNorm::QuantileAbs { q: 0.95, eps: 1e-8 }),
+                }),
+                qc_guidance: Some(QcGuidance {
+                    warn_if_asr_applied:   true,
+                    warn_if_ica_applied:   false,
+                    repair_bad_channels:   true,
+                    max_interpolated_frac: Some(0.2),
+                }),
             },
             groups: vec![
                 GroupSpec { name: "eeg".into(), count: Some(2), on_missing: OnMissing::Pad,
-                            input_name: String::new(),
+                            input_name: String::new(), optional: false,
                             select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] } },
                 GroupSpec { name: "motor".into(), count: Some(3), on_missing: OnMissing::Interpolate,
-                            input_name: String::new(),
+                            input_name: String::new(), optional: false,
                             select: ChannelSelect::Names { names: vec!["C3".into(), "Cz".into(), "C4".into()] } },
                 GroupSpec { name: "eog".into(), count: Some(2), on_missing: OnMissing::Error,
-                            input_name: String::new(),
+                            input_name: String::new(), optional: false,
                             select: ChannelSelect::NamesThenKinds {
                                 names: vec!["EOG-L".into()], kinds: vec![ChannelKind::Eog] } },
                 GroupSpec { name: "resp".into(), count: None, on_missing: OnMissing::Error,
-                            input_name: String::new(),
+                            input_name: String::new(), optional: true,
                             select: ChannelSelect::AnyOf {
                                 names: vec!["Airflow".into()], kinds: vec![ChannelKind::Resp] } },
             ],
+            min_groups: Some(2),
             stages: vec![
                 StageSpec { id: "encode".into(), kind: StageKind::PerGroup {
                     graph: GraphRef { file: "enc.onnx".into(), output: "embedding".into(),
@@ -796,5 +925,31 @@ mod tests {
         let g = &every_variant().groups[2]; // NamesThenKinds
         assert_eq!(g.names(), &["EOG-L".to_string()]);
         assert_eq!(g.kinds(), &[ChannelKind::Eog]);
+    }
+
+    /// Legacy v2 JSON omitting Step 2 fields (`reference`, `min_groups`, `optional`) still
+    /// deserializes cleanly with safe defaults.
+    #[test]
+    fn legacy_v2_json_defaults_smart_fit_fields() {
+        let json = r#"{
+            "version": 2,
+            "name": "legacy-v2",
+            "input": {
+                "sfreq_hz": 128.0, "window_s": 30.0, "hop_s": 30.0, "pad_last": false,
+                "patch": null, "normalize": "Off", "clamp": null, "dtype": "F32"
+            },
+            "groups": [{
+                "name": "eeg", "count": null,
+                "select": { "Kinds": { "kinds": ["Eeg"] } },
+                "on_missing": "Error"
+            }],
+            "output": { "kind": "Logits", "dim": 2, "labels": ["A", "B"] }
+        }"#;
+        let m: ModelManifest = serde_json::from_str(json).expect("legacy v2 parses");
+        assert_eq!(m.input.reference, ModelReference::Any);
+        assert_eq!(m.input.prep, None);
+        assert_eq!(m.input.qc_guidance, None);
+        assert_eq!(m.min_groups, None);
+        assert!(!m.groups[0].optional);
     }
 }

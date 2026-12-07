@@ -10,7 +10,7 @@
 //! exported annotation set all read from.  Pure: no runtime, no UI, so the decoding is
 //! testable without an ONNX model anywhere in sight.
 
-use super::manifest::{OutputKind, OutputSpec};
+use super::manifest::{OutputKind, OutputSpec, Presentation};
 use super::ModelInput;
 
 /// One window's prediction: when it applies, and what the model said.
@@ -239,6 +239,20 @@ pub fn decode(
     out_shape: &[usize],
     values:    &[f32],
 ) -> Result<Predictions, DecodeError> {
+    decode_with_geometry(input.n, &input.starts, input.window_len, input.sfreq, spec, out_shape, values)
+}
+
+/// Decode a model's raw output block using explicit window geometry (shared by both
+/// whole-tensor [`decode`] and streaming batch execution).
+pub fn decode_with_geometry(
+    n:          usize,
+    starts:     &[usize],
+    window_len: usize,
+    sfreq:      f32,
+    spec:       &OutputSpec,
+    out_shape:  &[usize],
+    values:     &[f32],
+) -> Result<Predictions, DecodeError> {
     match spec.kind {
         OutputKind::Logits | OutputKind::Probs => {}
         kind => return Err(DecodeError::NotClassification { kind }),
@@ -257,29 +271,34 @@ pub fn decode(
         return Err(DecodeError::Ragged { len: values.len(), classes });
     }
     let rows = values.len() / classes;
+    let window_span_s = |i: usize| -> (f64, f64) {
+        let sf = sfreq as f64;
+        let start = starts.get(i).copied().unwrap_or(0) as f64 / sf;
+        (start, start + window_len as f64 / sf)
+    };
 
     // Where each output row sits on the recording's clock.  Two shapes, and picking the
     // wrong one does not fail loudly — it silently rescales the whole track.
     let span: Option<(f64, usize)> = match spec.span_s {
         // v1: one row per window, so a row's span is its window's.
         None => {
-            if rows != input.n {
-                return Err(DecodeError::WindowMismatch { rows, windows: input.n });
+            if rows != n {
+                return Err(DecodeError::WindowMismatch { rows, windows: n });
             }
             None
         }
         Some(s) if s.is_finite() && s > 0.0 => {
-            let per = tokens_per_window(input, s)
-                .ok_or(DecodeError::WindowMismatch { rows, windows: input.n })?;
-            if rows != input.n * per {
-                return Err(DecodeError::WindowMismatch { rows, windows: input.n * per });
+            let per = tokens_per_window(starts, window_len, sfreq, s)
+                .ok_or(DecodeError::WindowMismatch { rows, windows: n })?;
+            if rows != n * per {
+                return Err(DecodeError::WindowMismatch { rows, windows: n * per });
             }
             Some((s, per))
         }
-        Some(_) => return Err(DecodeError::WindowMismatch { rows, windows: input.n }),
+        Some(_) => return Err(DecodeError::WindowMismatch { rows, windows: n }),
     };
 
-    let t0 = input.window_span_s(0).0;
+    let t0 = window_span_s(0).0;
     let items = (0..rows).map(|w| {
         let raw = &values[w * classes..(w + 1) * classes];
         let probs = match spec.kind {
@@ -302,7 +321,7 @@ pub fn decode(
         };
         let class = argmax(&probs).unwrap_or(0);
         let (window, start_s, end_s) = match span {
-            None => { let (a, b) = input.window_span_s(w); (w, a, b) }
+            None => { let (a, b) = window_span_s(w); (w, a, b) }
             Some((s, per)) => (w / per.max(1), t0 + w as f64 * s, t0 + (w + 1) as f64 * s),
         };
         Prediction { window, start_s, end_s, class,
@@ -314,21 +333,497 @@ pub fn decode(
 
 /// How many `span_s`-long output rows one window covers, or `None` when the geometry does
 /// not admit a whole number of them.
-fn tokens_per_window(input: &ModelInput, span_s: f64) -> Option<usize> {
-    let (start, end) = input.window_span_s(0);
-    let window_s = end - start;
-    if window_s <= 0.0 || !span_s.is_finite() || span_s <= 0.0 {
+fn tokens_per_window(starts: &[usize], window_len: usize, sfreq: f32, span_s: f64) -> Option<usize> {
+    let window_s = window_len as f64 / sfreq as f64;
+    if window_s <= 0.0 || !window_s.is_finite() || !span_s.is_finite() || span_s <= 0.0 {
         return None;
     }
     // Windows tile when every consecutive pair of starts is exactly `window_len` samples apart.
-    for pair in input.starts.windows(2) {
-        if pair[1].checked_sub(pair[0]) != Some(input.window_len) {
+    for pair in starts.windows(2) {
+        if pair[1].checked_sub(pair[0]) != Some(window_len) {
             return None;
         }
     }
     let per = window_s / span_s;
     let rounded = per.round();
     (rounded >= 1.0 && (per - rounded).abs() < 1e-6).then_some(rounded as usize)
+}
+
+// ── Post-run trust checks, annotation agreement & provenance ──────────────────────────────
+
+/// Whether an annotation label marks a `BAD` artifact span (`"BAD"`, `"BAD_muscle"`,
+/// `"bad-blink"`, `"BAD movement"` — rejects unrelated words like `"badge"`).
+pub fn is_bad_annotation(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 3 || !trimmed[..3].eq_ignore_ascii_case("bad") {
+        return false;
+    }
+    trimmed[3..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// Merge overlapping `[start, end)` intervals (sorted by start) so overlapping `BAD_*`
+/// annotations never double-count artifact duration.
+fn merge_intervals(mut ivs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    ivs.retain(|&(a, b)| a.is_finite() && b.is_finite() && b > a);
+    ivs.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(ivs.len());
+    for (a, b) in ivs {
+        match out.last_mut() {
+            Some(prev) if a <= prev.1 => prev.1 = prev.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Post-run quality & sanity summary for a scored track.
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize)]
+pub struct TrustSummary {
+    pub total_windows:       usize,
+    /// Number of predicted windows overlapped by at least one `BAD*` annotation.
+    pub bad_overlap_windows: usize,
+    /// Duration-weighted fraction of scored windows covered by `BAD*` spans, in `[0, 1]`.
+    pub bad_overlap_frac:    f32,
+    /// Mean winning-class confidence across all predicted windows, in `[0, 1]`.
+    pub mean_confidence:     f32,
+    /// Mean normalized Shannon entropy `H(p) / ln(K)` across windows, in `[0, 1]`.
+    pub mean_entropy_norm:   f32,
+    /// Single class predicted across every window, if collapsed.
+    pub only_class:          Option<String>,
+    /// Class with the largest share of predicted duration: `(label, fraction)`.
+    pub dominant_class:      Option<(String, f32)>,
+    /// Actionable human-readable warnings (empty when everything looks healthy).
+    pub warnings:            Vec<String>,
+}
+
+/// Compute post-run trust signals for `preds` against existing recording `annotations`.
+pub fn compute_trust_summary(
+    preds:        &Predictions,
+    presentation: Presentation,
+    annotations:  &[crate::io::Annotation],
+) -> TrustSummary {
+    let total_windows = preds.items.len();
+    if total_windows == 0 {
+        return TrustSummary::default();
+    }
+
+    let mut bad_spans: Vec<(f64, f64)> = Vec::new();
+    let mut bad_points: Vec<f64> = Vec::new();
+    for a in annotations {
+        if !is_bad_annotation(&a.text) || !a.onset_s.is_finite() {
+            continue;
+        }
+        let dur = if a.duration_s.is_finite() { a.duration_s.max(0.0) } else { 0.0 };
+        if dur > 0.0 {
+            bad_spans.push((a.onset_s, a.onset_s + dur));
+        } else {
+            bad_points.push(a.onset_s);
+        }
+    }
+    let merged_bad = merge_intervals(bad_spans);
+
+    let mut bad_overlap_windows = 0usize;
+    let mut bad_overlap_s = 0.0_f64;
+    let mut total_dur_s   = 0.0_f64;
+    let mut ent_sum       = 0.0_f64;
+    let mut ent_cnt       = 0usize;
+
+    for p in &preds.items {
+        let a = p.start_s;
+        let b = p.end_s.max(p.start_s);
+        let dur = (b - a).max(0.0);
+        total_dur_s += dur;
+
+        let mut win_ov = 0.0_f64;
+        for &(ba, bb) in &merged_bad {
+            if bb <= a { continue; }
+            if ba >= b { break; }
+            win_ov += (b.min(bb) - a.max(ba)).max(0.0);
+        }
+        let has_point = bad_points.iter().any(|&t| t >= a && t < b);
+        if win_ov > 0.0 || has_point {
+            bad_overlap_windows += 1;
+            bad_overlap_s += win_ov.min(dur);
+        }
+
+        let k = p.probs.len();
+        if k >= 2 {
+            let mut h = 0.0_f64;
+            for &v in &p.probs {
+                if v.is_finite() && v > 0.0 {
+                    let vf = v as f64;
+                    h -= vf * vf.ln();
+                }
+            }
+            let norm = (h / (k as f64).ln()).clamp(0.0, 1.0);
+            ent_sum += norm;
+            ent_cnt += 1;
+        }
+    }
+
+    let bad_overlap_frac = if total_dur_s > 0.0 {
+        (bad_overlap_s / total_dur_s).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let mean_confidence = preds.mean_score();
+    let mean_entropy_norm = if ent_cnt > 0 { (ent_sum / ent_cnt as f64) as f32 } else { 0.0 };
+    let only_class = preds.only_class().map(|c| {
+        preds.labels.get(c).cloned().unwrap_or_else(|| format!("class_{c}"))
+    });
+    let mix = preds.class_mix();
+    let dominant_class = mix.iter().enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, &frac)| (
+            preds.labels.get(i).cloned().unwrap_or_else(|| format!("class_{i}")),
+            frac,
+        ));
+    let n_classes = preds.items.first().map_or(preds.labels.len(), |p| p.probs.len());
+
+    let mut warnings = Vec::new();
+    if bad_overlap_frac >= 0.05 {
+        warnings.push(format!(
+            "High artifact overlap: {:.1}% of scored time overlaps BAD_* annotations ({bad_overlap_windows}/{total_windows} windows).",
+            bad_overlap_frac * 100.0,
+        ));
+    } else if bad_overlap_windows > 0 && bad_overlap_frac == 0.0 {
+        warnings.push(format!(
+            "Artifact markers fall inside {bad_overlap_windows}/{total_windows} scored windows (point BAD_* annotations)."
+        ));
+    }
+    if presentation == Presentation::StateSequence && total_windows >= 4 && n_classes >= 2 {
+        if let Some(ref cls) = only_class {
+            warnings.push(format!(
+                "Collapsed prediction: model predicted \"{cls}\" for every window ({total_windows}/{total_windows})."
+            ));
+        } else if let Some((ref cls, frac)) = dominant_class {
+            if frac >= 0.98 {
+                warnings.push(format!(
+                    "Near-collapsed prediction: \"{cls}\" covers {:.1}% of scored time.",
+                    frac * 100.0,
+                ));
+            }
+        }
+    }
+    if n_classes >= 2 && mean_entropy_norm >= 0.90 {
+        warnings.push(format!(
+            "Uncertain probabilities: mean normalized entropy is {mean_entropy_norm:.2} (near-uniform across {n_classes} classes)."
+        ));
+    }
+
+    TrustSummary {
+        total_windows,
+        bad_overlap_windows,
+        bad_overlap_frac,
+        mean_confidence,
+        mean_entropy_norm,
+        only_class,
+        dominant_class,
+        warnings,
+    }
+}
+
+/// Multi-class agreement between a `StateSequence` track and matching reference annotations.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SequenceAgreement {
+    pub n_epochs:     usize,
+    pub total_epochs: usize,
+    pub accuracy:     f32,
+    pub macro_recall: Option<f32>,
+    pub kappa:        Option<f32>,
+    pub per_class:    Vec<(String, Option<f32>)>,
+}
+
+/// Compare state-sequence epochs against reference annotations (e.g. technician sleep staging).
+/// Returns `None` when no annotation matches the model's label set or overlaps any epoch.
+pub fn compare_sequence_annotations(
+    epochs:      &[super::sleep::Epoch],
+    labels:      &[String],
+    annotations: &[crate::io::Annotation],
+) -> Option<SequenceAgreement> {
+    if epochs.is_empty() || labels.is_empty() || annotations.is_empty() {
+        return None;
+    }
+    let is_sleep = super::sleep::stage_roles(labels).is_some();
+    let sleep_canon: Vec<Option<&'static str>> = if is_sleep {
+        labels.iter().map(|l| super::sleep::canonical_stage_label(l)).collect()
+    } else {
+        Vec::new()
+    };
+    let n3_idx = sleep_canon.iter().position(|&c| c == Some("N3"));
+    let has_n4 = sleep_canon.contains(&Some("N4"));
+
+    let map_label = |raw: &str| -> Option<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_bad_annotation(trimmed) {
+            return None;
+        }
+        if is_sleep {
+            let code = super::sleep::canonical_stage_label(trimmed)?;
+            if let Some(i) = sleep_canon.iter().position(|&c| c == Some(code)) {
+                return Some(i);
+            }
+            // Classic Sleep-EDF R&K compatibility: collapse Stage 4 into AASM N3 when model has no N4.
+            if code == "N4" && !has_n4 {
+                return n3_idx;
+            }
+            None
+        } else {
+            labels.iter().position(|l| l.trim().eq_ignore_ascii_case(trimmed))
+        }
+    };
+
+    let matched_anns: Vec<(f64, f64, usize)> = annotations.iter()
+        .filter_map(|a| {
+            if !a.onset_s.is_finite() { return None; }
+            let cls = map_label(&a.text)?;
+            let dur = if a.duration_s.is_finite() { a.duration_s.max(0.0) } else { 0.0 };
+            Some((a.onset_s, a.onset_s + dur, cls))
+        })
+        .collect();
+    if matched_anns.is_empty() {
+        return None;
+    }
+
+    let mut pred_vec = Vec::with_capacity(epochs.len());
+    let mut truth_vec = Vec::with_capacity(epochs.len());
+    for ep in epochs {
+        let a = ep.start_s;
+        let b = ep.end_s.max(ep.start_s);
+        let mut best_dur: Option<(f64, f64, usize)> = None; // (overlap, -onset, cls)
+        let mut best_pt: Option<(f64, usize)> = None;       // (onset, cls)
+        for &(aa, ab, cls) in &matched_anns {
+            if ab > aa {
+                let ov = (b.min(ab) - a.max(aa)).max(0.0);
+                if ov > 0.0 {
+                    let take = match best_dur {
+                        None => true,
+                        Some((prev_ov, prev_onset, _)) =>
+                            ov > prev_ov + 1e-9 || ((ov - prev_ov).abs() <= 1e-9 && aa < prev_onset),
+                    };
+                    if take {
+                        best_dur = Some((ov, aa, cls));
+                    }
+                }
+            } else if aa >= a && aa < b {
+                let take = best_pt.is_none_or(|(prev_onset, _)| aa < prev_onset);
+                if take {
+                    best_pt = Some((aa, cls));
+                }
+            }
+        }
+        if let Some(truth_cls) = best_dur.map(|(_, _, c)| c).or_else(|| best_pt.map(|(_, c)| c)) {
+            pred_vec.push(ep.class);
+            truth_vec.push(truth_cls);
+        }
+    }
+    if pred_vec.is_empty() {
+        return None;
+    }
+
+    let ag = super::sleep::agreement(&pred_vec, &truth_vec, labels.len());
+    let mut rec_sum = 0.0_f64;
+    let mut rec_cnt = 0usize;
+    let per_class: Vec<(String, Option<f32>)> = labels.iter().enumerate().map(|(k, lbl)| {
+        let r = ag.recall.get(k).copied().flatten();
+        if let Some(v) = r {
+            rec_sum += v as f64;
+            rec_cnt += 1;
+        }
+        (lbl.clone(), r)
+    }).collect();
+    let macro_recall = (rec_cnt > 0).then(|| (rec_sum / rec_cnt as f64) as f32);
+
+    Some(SequenceAgreement {
+        n_epochs: ag.n,
+        total_epochs: epochs.len(),
+        accuracy: ag.accuracy,
+        macro_recall,
+        kappa: ag.kappa,
+        per_class,
+    })
+}
+
+/// Binary detection agreement between a detector probability curve and reference annotations.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct DetectionAgreement {
+    pub positive_label: String,
+    pub matched_labels: Vec<String>,
+    pub n_windows:      usize,
+    pub n_pos_windows:  usize,
+    pub roc_auc:        Option<f64>,
+    pub threshold:      f32,
+    pub tp:             usize,
+    pub fp:             usize,
+    pub fn_count:       usize,
+    pub tn:             usize,
+    pub precision:      Option<f32>,
+    pub recall:         Option<f32>,
+}
+
+/// Sorted, deduplicated non-empty annotation labels excluding `BAD*` artifact spans.
+pub fn distinct_annotation_labels(annotations: &[crate::io::Annotation]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in annotations {
+        let t = a.text.trim();
+        if t.is_empty() || is_bad_annotation(t) { continue; }
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out
+}
+
+fn is_negated_event_label(lower: &str) -> bool {
+    lower.contains("non-")
+        || lower.contains("non ")
+        || lower.contains("no ")
+        || lower.contains("normal")
+        || lower.contains("interictal")
+        || lower.contains("preictal")
+        || lower.contains("postictal")
+}
+
+fn matches_positive_detection_label(ann_text: &str, positive_label: &str) -> bool {
+    let t = ann_text.trim();
+    if t.is_empty() || is_bad_annotation(t) { return false; }
+    let lower = t.to_ascii_lowercase();
+    if is_negated_event_label(&lower) { return false; }
+    let pos_lower = positive_label.trim().to_ascii_lowercase();
+    if pos_lower.is_empty() { return false; }
+    if lower == pos_lower || lower.contains(&pos_lower) {
+        return true;
+    }
+    if (pos_lower.contains("seiz") || pos_lower.contains("ictal"))
+        && (lower == "sz" || lower.contains("seiz") || lower.contains("ictal"))
+    {
+        return true;
+    }
+    if (pos_lower.contains("spike") || pos_lower == "ied")
+        && (lower.contains("spike") || lower == "ied" || lower.contains("epileptiform"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Compare binary detection probabilities against reference annotations.
+///
+/// When `filter_label` is `Some(lbl)`, only annotations matching `lbl` (case-insensitive)
+/// count as positive ground truth; when `None`, positive annotations are auto-matched from
+/// `preds.labels[positive_class]`.
+pub fn compare_detection_annotations(
+    preds:          &Predictions,
+    positive_class: usize,
+    threshold:      f32,
+    annotations:    &[crate::io::Annotation],
+    filter_label:   Option<&str>,
+) -> Option<DetectionAgreement> {
+    if preds.items.is_empty() || annotations.is_empty() {
+        return None;
+    }
+    let positive_label = preds.labels.get(positive_class)
+        .cloned()
+        .unwrap_or_else(|| format!("class_{positive_class}"));
+
+    let mut matched_labels: Vec<String> = Vec::new();
+    let mut pos_spans: Vec<(f64, f64)> = Vec::new();
+    let mut pos_points: Vec<f64> = Vec::new();
+
+    for a in annotations {
+        if !a.onset_s.is_finite() { continue; }
+        let matched = match filter_label {
+            Some(lbl) => a.text.trim().eq_ignore_ascii_case(lbl.trim()),
+            None      => matches_positive_detection_label(&a.text, &positive_label),
+        };
+        if !matched { continue; }
+        let lbl = a.text.trim();
+        if !matched_labels.iter().any(|m| m.eq_ignore_ascii_case(lbl)) {
+            matched_labels.push(lbl.to_string());
+        }
+        let dur = if a.duration_s.is_finite() { a.duration_s.max(0.0) } else { 0.0 };
+        if dur > 0.0 {
+            pos_spans.push((a.onset_s, a.onset_s + dur));
+        } else {
+            pos_points.push(a.onset_s);
+        }
+    }
+    if matched_labels.is_empty() {
+        return None;
+    }
+    matched_labels.sort_by_key(|a| a.to_ascii_lowercase());
+    let merged_pos = merge_intervals(pos_spans);
+
+    let mut y_true = Vec::with_capacity(preds.items.len());
+    let mut scores = Vec::with_capacity(preds.items.len());
+    let (mut tp, mut fp, mut fn_count, mut tn) = (0usize, 0usize, 0usize, 0usize);
+
+    for p in &preds.items {
+        let a = p.start_s;
+        let b = p.end_s.max(p.start_s);
+        let ov = merged_pos.iter().any(|&(pa, pb)| pb > a && pa < b)
+            || pos_points.iter().any(|&t| t >= a && t < b);
+        let score = p.probs.get(positive_class).copied().unwrap_or(0.0);
+        let pred_pos = score.is_finite() && score >= threshold;
+        match (ov, pred_pos) {
+            (true,  true)  => tp += 1,
+            (false, true)  => fp += 1,
+            (true,  false) => fn_count += 1,
+            (false, false) => tn += 1,
+        }
+        y_true.push(ov);
+        scores.push(if score.is_finite() { score as f64 } else { 0.0 });
+    }
+
+    let n_pos_windows = y_true.iter().filter(|&&v| v).count();
+    let roc_auc = crate::bci::riemann::binary_roc_auc(&y_true, &scores);
+    let precision = (tp + fp > 0).then(|| tp as f32 / (tp + fp) as f32);
+    let recall    = (tp + fn_count > 0).then(|| tp as f32 / (tp + fn_count) as f32);
+
+    Some(DetectionAgreement {
+        positive_label,
+        matched_labels,
+        n_windows: preds.items.len(),
+        n_pos_windows,
+        roc_auc,
+        threshold,
+        tp,
+        fp,
+        fn_count,
+        tn,
+        precision,
+        recall,
+    })
+}
+
+/// Full provenance payload nested inside BIDS companion `*_events.json` sidecars under
+/// `"PhasicProvenance"`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EventsProvenance {
+    pub phasic_version:    String,
+    pub generated_unix_s:  u64,
+    pub model_name:        String,
+    pub manifest_path:     String,
+    pub source_file:       Option<String>,
+    pub profile_name:      Option<String>,
+    pub presentation:      String,
+    pub signal_provenance: super::tensorize::SignalProvenance,
+    pub adaptations:       Vec<String>,
+    pub windows:           usize,
+    pub elapsed_s:         f64,
+    pub epoch_s:           f64,
+    pub threshold:         Option<f32>,
+    pub trust:             TrustSummary,
+}
+
+impl EventsProvenance {
+    /// Format a complete BIDS `*_events.json` sidecar containing standard column
+    /// descriptors plus this provenance object under `"PhasicProvenance"`.
+    pub fn to_events_json(&self) -> String {
+        let val = serde_json::to_value(self).ok();
+        crate::io::bids::format_events_json_sidecar(val.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -684,5 +1179,136 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p.items[0].class, 1);
         assert!((p.items[0].probs[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn is_bad_annotation_matches_artifact_prefixes_only() {
+        assert!(is_bad_annotation("BAD"));
+        assert!(is_bad_annotation("BAD_muscle"));
+        assert!(is_bad_annotation("  bad-blink  "));
+        assert!(is_bad_annotation("BAD movement"));
+        assert!(!is_bad_annotation("badge"));
+        assert!(!is_bad_annotation("seizure"));
+        assert!(!is_bad_annotation(""));
+    }
+
+    #[test]
+    fn trust_summary_flags_bad_overlap_collapse_and_high_entropy() {
+        use crate::io::Annotation;
+        let preds = Predictions {
+            labels: vec!["Wake".into(), "N1".into(), "N2".into(), "REM".into()],
+            items: (0..4).map(|w| Prediction {
+                window: w,
+                start_s: w as f64 * 30.0,
+                end_s:   (w + 1) as f64 * 30.0,
+                class:   0,
+                score:   0.26,
+                probs:   vec![0.26, 0.25, 0.25, 0.24],
+            }).collect(),
+        };
+        // Overlapping BAD spans covering [10, 40) total = 30s of 120s (25%) across windows 0 and 1.
+        let anns = vec![
+            Annotation { onset_s: 10.0, duration_s: 20.0, text: "BAD_muscle".into() },
+            Annotation { onset_s: 20.0, duration_s: 20.0, text: "bad_movement".into() },
+            Annotation { onset_s: 70.0, duration_s: 0.0,  text: "BAD".into() },
+            Annotation { onset_s: 90.0, duration_s: 10.0, text: "badge".into() },
+        ];
+        let ts = compute_trust_summary(&preds, Presentation::StateSequence, &anns);
+        assert_eq!(ts.total_windows, 4);
+        assert_eq!(ts.bad_overlap_windows, 3, "windows 0, 1 (spans) + window 2 (point)");
+        assert!((ts.bad_overlap_frac - 0.25).abs() < 1e-4, "merged 30s / 120s = 0.25, got {}", ts.bad_overlap_frac);
+        assert_eq!(ts.only_class.as_deref(), Some("Wake"));
+        assert!(ts.mean_entropy_norm > 0.99);
+        assert!(ts.warnings.iter().any(|w| w.contains("artifact overlap")));
+        assert!(ts.warnings.iter().any(|w| w.contains("Collapsed")));
+        assert!(ts.warnings.iter().any(|w| w.contains("Uncertain")));
+
+        // Detection mode does NOT warn about single-class argmax collapse.
+        let det_ts = compute_trust_summary(&preds, Presentation::Detection, &[]);
+        assert!(!det_ts.warnings.iter().any(|w| w.contains("Collapsed")));
+    }
+
+    #[test]
+    fn compare_sequence_annotations_handles_sleep_aliases_and_rk_n4() {
+        use crate::infer::sleep::Epoch;
+        use crate::io::Annotation;
+        let labels: Vec<String> = ["Wake", "N1", "N2", "N3", "REM"].iter().map(|s| s.to_string()).collect();
+        let epochs = vec![
+            Epoch { start_s: 0.0,  end_s: 30.0,  class: 0, probs: vec![0.9, 0.1, 0.0, 0.0, 0.0] },
+            Epoch { start_s: 30.0, end_s: 60.0,  class: 2, probs: vec![0.0, 0.1, 0.9, 0.0, 0.0] },
+            Epoch { start_s: 60.0, end_s: 90.0,  class: 3, probs: vec![0.0, 0.0, 0.1, 0.9, 0.0] },
+            Epoch { start_s: 90.0, end_s: 120.0, class: 4, probs: vec![0.0, 0.0, 0.0, 0.1, 0.9] },
+        ];
+        let anns = vec![
+            Annotation { onset_s: 0.0,  duration_s: 30.0, text: "Sleep stage W".into() },
+            Annotation { onset_s: 30.0, duration_s: 30.0, text: "Stage 2".into() },
+            Annotation { onset_s: 60.0, duration_s: 30.0, text: "Sleep stage 4".into() }, // R&K N4 → N3
+            Annotation { onset_s: 90.0, duration_s: 30.0, text: "R".into() },
+            Annotation { onset_s: 10.0, duration_s: 5.0,  text: "BAD_blink".into() },
+        ];
+        let ag = compare_sequence_annotations(&epochs, &labels, &anns).expect("matched");
+        assert_eq!(ag.n_epochs, 4);
+        assert!((ag.accuracy - 1.0).abs() < 1e-6);
+        assert!((ag.kappa.unwrap() - 1.0).abs() < 1e-6);
+        assert!((ag.macro_recall.unwrap() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compare_detection_annotations_computes_roc_auc_and_respects_negations() {
+        use crate::io::Annotation;
+        let preds = Predictions {
+            labels: vec!["normal".into(), "seizure".into()],
+            items: vec![
+                Prediction { window: 0, start_s: 0.0,  end_s: 10.0, class: 0, score: 0.95, probs: vec![0.95, 0.05] },
+                Prediction { window: 1, start_s: 10.0, end_s: 20.0, class: 1, score: 0.90, probs: vec![0.10, 0.90] },
+                Prediction { window: 2, start_s: 20.0, end_s: 30.0, class: 1, score: 0.80, probs: vec![0.20, 0.80] },
+                Prediction { window: 3, start_s: 30.0, end_s: 40.0, class: 0, score: 0.85, probs: vec![0.85, 0.15] },
+            ],
+        };
+        let anns = vec![
+            Annotation { onset_s: 0.0,  duration_s: 10.0, text: "non-seizure".into() }, // must be ignored!
+            Annotation { onset_s: 12.0, duration_s: 15.0, text: "ictal onset".into() }, // overlaps windows 1 & 2
+            Annotation { onset_s: 30.0, duration_s: 10.0, text: "interictal".into() },  // must be ignored!
+        ];
+        let ag = compare_detection_annotations(&preds, 1, 0.5, &anns, None).expect("matched");
+        assert_eq!(ag.n_pos_windows, 2);
+        assert_eq!((ag.tp, ag.fp, ag.fn_count, ag.tn), (2, 0, 0, 2));
+        assert!((ag.roc_auc.unwrap() - 1.0).abs() < 1e-6);
+        assert!((ag.precision.unwrap() - 1.0).abs() < 1e-6);
+        assert!((ag.recall.unwrap() - 1.0).abs() < 1e-6);
+
+        // Explicit label filter selects arbitrary custom labels.
+        let custom = vec![Annotation { onset_s: 12.0, duration_s: 5.0, text: "EVENT_X".into() }];
+        assert!(compare_detection_annotations(&preds, 1, 0.5, &custom, None).is_none());
+        let ag_c = compare_detection_annotations(&preds, 1, 0.5, &custom, Some("event_x")).expect("filtered");
+        assert_eq!(ag_c.n_pos_windows, 1);
+        assert_eq!(ag_c.tp, 1);
+    }
+
+    #[test]
+    fn events_provenance_serializes_as_valid_bids_events_json() {
+        let prov = EventsProvenance {
+            phasic_version: "0.1.0".into(),
+            generated_unix_s: 1_700_000_000,
+            model_name: "BIOT".into(),
+            manifest_path: "models/chbmit/manifest.json".into(),
+            source_file: Some("chb01_03.edf".into()),
+            profile_name: Some("CHB-MIT".into()),
+            presentation: "Detection".into(),
+            signal_provenance: crate::infer::SignalProvenance::default(),
+            adaptations: vec!["resampled 256 -> 200 Hz".into()],
+            windows: 10,
+            elapsed_s: 0.42,
+            epoch_s: 0.0,
+            threshold: Some(0.5),
+            trust: TrustSummary::default(),
+        };
+        let json_str = prov.to_events_json();
+        let v: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert!(v.get("onset").is_some());
+        assert!(v.get("confidence").is_some());
+        assert_eq!(v["PhasicProvenance"]["model_name"], "BIOT");
+        assert_eq!(v["PhasicProvenance"]["profile_name"], "CHB-MIT");
+        assert_eq!(v["PhasicProvenance"]["windows"], 10);
     }
 }

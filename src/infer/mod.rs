@@ -34,6 +34,10 @@ pub mod sleep;
 /// upstream, file hashes, licence, and the converter run on the user's machine.
 pub mod catalog;
 
+/// Fast sampled signal quality-control probe (no full-file decode): amplitude plausibility,
+/// flatlines, rail clipping, NaN/Inf bursts, 50/60 Hz mains peaks, and Nyquist loss.
+pub mod qc;
+
 /// Hand-built ONNX graphs for the runtime tests — pure bytes, no fixture files, no
 /// network.  Test-gated: nothing here is a model to score a recording with.
 #[cfg(test)]
@@ -48,9 +52,19 @@ pub mod onnx;
 /// other module that touches the runtime.
 pub mod runner;
 
-pub use manifest::{ModelManifest, MANIFEST_VERSION};
-pub use predict::{argmax, decode, softmax, DecodeError, Prediction, Predictions};
-pub use tensorize::{tensorize, Adaptation, ChannelRef, ContractError, ModelInput, Recording};
+pub use manifest::{
+    ModelManifest, ModelReference, NotchSpec, PrepSpec, QcGuidance, WindowNorm, MANIFEST_VERSION,
+};
+pub use predict::{
+    argmax, compare_detection_annotations, compare_sequence_annotations, compute_trust_summary,
+    decode, decode_with_geometry, distinct_annotation_labels, is_bad_annotation, softmax,
+    DecodeError, DetectionAgreement, EventsProvenance, Prediction, Predictions, SequenceAgreement,
+    TrustSummary,
+};
+pub use tensorize::{
+    tensorize, voltage_unit_scale, Adaptation, ChannelRef, CompileOptions, ContractError,
+    ModelInput, PreparedSignal, Recording, RowSource, SignalProvenance,
+};
 
 /// Numeric dtype of an emitted [`Tensor`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -169,15 +183,74 @@ pub fn n_windows(total: usize, spec: WindowSpec) -> usize {
 /// grid, so this is only defensive.  Time padding for a short trailing window is
 /// right-side zeros, its real length reported in [`Windows::valid_len`].
 pub fn window(signal: &[Vec<f32>], spec: WindowSpec, patch: Option<PatchSpec>, dtype: Dtype) -> Windows {
-    let c = signal.len();
     let total = signal.iter().map(Vec::len).max().unwrap_or(0);
     let starts = window_starts(total, spec);
     let n = starts.len();
     let l = spec.len;
+    let valid_len: Vec<usize> = starts.iter().map(|&s| (total - s).min(l)).collect();
+    let tensor = window_range_slices(
+        signal.len(),
+        |ch| Some(signal[ch].as_slice()),
+        &starts,
+        0..signal.len(),
+        0,
+        n,
+        spec,
+        patch,
+        dtype,
+    );
+    Windows { tensor, n, valid_len }
+}
 
-    // Inner (per channel, per window) layout: either the flat `L` samples, or the
-    // patched `n_patches × plen` grid.  Patches are placed over the window's local
-    // `[0, L)` axis, dropping any trailing partial patch.
+/// Slice a sub-range of windows (`start_win..start_win+take`) and channel rows (`rows`)
+/// directly from optional per-channel buffers (`None` = zero-padded row, never allocated).
+///
+/// Output shape is `[actual_take, rows.len(), L]` (or `[actual_take, rows.len(), n_patches, plen]`
+/// when `patch` is given), so peak memory is proportional to `take` rather than `starts.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn window_range_opt(
+    signal:    &[Option<Vec<f32>>],
+    starts:    &[usize],
+    rows:      std::ops::Range<usize>,
+    start_win: usize,
+    take:      usize,
+    spec:      WindowSpec,
+    patch:     Option<PatchSpec>,
+    dtype:     Dtype,
+) -> Tensor {
+    let clamped_start = rows.start.min(signal.len());
+    let clamped_end   = rows.end.min(signal.len()).max(clamped_start);
+    window_range_slices(
+        signal.len(),
+        |ch| signal.get(ch).and_then(|o| o.as_deref()),
+        starts,
+        clamped_start..clamped_end,
+        start_win,
+        take,
+        spec,
+        patch,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_range_slices<'a>(
+    n_channels: usize,
+    ch_slice:   impl Fn(usize) -> Option<&'a [f32]>,
+    starts:     &[usize],
+    rows:       std::ops::Range<usize>,
+    start_win:  usize,
+    take:       usize,
+    spec:       WindowSpec,
+    patch:      Option<PatchSpec>,
+    dtype:      Dtype,
+) -> Tensor {
+    let r_start = rows.start.min(n_channels);
+    let r_end   = rows.end.min(n_channels).max(r_start);
+    let c = r_end - r_start;
+    let actual_take = take.min(starts.len().saturating_sub(start_win));
+    let l = spec.len;
+
     let (inner, patch_shape) = match patch {
         Some(p) => {
             let starts_p = window_starts(l, WindowSpec { len: p.len, hop: p.hop, pad_last: false });
@@ -186,28 +259,29 @@ pub fn window(signal: &[Vec<f32>], spec: WindowSpec, patch: Option<PatchSpec>, d
         None => (l, None),
     };
 
-    let total_elems = n.checked_mul(c).and_then(|v| v.checked_mul(inner))
+    let total_elems = actual_take.checked_mul(c).and_then(|v| v.checked_mul(inner))
         .expect("tensor window allocation overflow");
     let mut buf = vec![0.0f32; total_elems];
-    let mut valid_len = vec![0usize; n];
 
-    for (wi, &s) in starts.iter().enumerate() {
-        valid_len[wi] = (total - s).min(l);
-        for (ch, samples) in signal.iter().enumerate() {
-            // One real sample of this window/channel, or 0.0 past the signal end.
-            let at = |t: usize| -> f32 {
-                let idx = s + t;
-                if idx < samples.len() { samples[idx] } else { 0.0 }
-            };
-            let base = (wi * c + ch) * inner;
+    for (wi, &s) in starts[start_win..start_win + actual_take].iter().enumerate() {
+        for (ri, ch) in (r_start..r_end).enumerate() {
+            let Some(samples) = ch_slice(ch) else { continue };
+            let base = (wi * c + ri) * inner;
             match &patch_shape {
                 None => {
-                    for t in 0..l { buf[base + t] = at(t); }
+                    let avail = samples.len().saturating_sub(s).min(l);
+                    if avail > 0 {
+                        buf[base..base + avail].copy_from_slice(&samples[s..s + avail]);
+                    }
                 }
                 Some((starts_p, plen)) => {
                     for (pi, &ps) in starts_p.iter().enumerate() {
                         let pbase = base + pi * plen;
-                        for t in 0..*plen { buf[pbase + t] = at(ps + t); }
+                        let off = s + ps;
+                        let avail = samples.len().saturating_sub(off).min(*plen);
+                        if avail > 0 {
+                            buf[pbase..pbase + avail].copy_from_slice(&samples[off..off + avail]);
+                        }
                     }
                 }
             }
@@ -215,10 +289,10 @@ pub fn window(signal: &[Vec<f32>], spec: WindowSpec, patch: Option<PatchSpec>, d
     }
 
     let shape = match &patch_shape {
-        None => vec![n, c, l],
-        Some((starts_p, plen)) => vec![n, c, starts_p.len(), *plen],
+        None => vec![actual_take, c, l],
+        Some((starts_p, plen)) => vec![actual_take, c, starts_p.len(), *plen],
     };
-    Windows { tensor: Tensor { shape, data: cast(buf, dtype) }, n, valid_len }
+    Tensor { shape, data: cast(buf, dtype) }
 }
 
 /// Assemble a channel group to a fixed `target` count for a model that expects exactly

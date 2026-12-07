@@ -19,6 +19,7 @@ pub mod io;
 // `crate::{format,montage,signal}::…` path in the shell keeps resolving.
 pub use phasic_core::{bci, format, linalg, montage, signal};
 pub mod paths;
+pub mod profile;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
 pub mod recipe;

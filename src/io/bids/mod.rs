@@ -9,7 +9,10 @@
 use std::path::{Path, PathBuf};
 
 pub mod sidecar;
-pub use sidecar::format_events_tsv_with_provenance;
+pub use sidecar::{
+    companion_events_json_path, format_events_json_sidecar, format_events_tsv_with_provenance,
+    infer_reference_kind, SoftwareFilterSummary,
+};
 
 /// Raw-signal extensions that start an EEG recording (a browser entry point).
 /// BrainVision's `.vmrk`/`.eeg` and EEGLAB's `.fdt` are companion files, not

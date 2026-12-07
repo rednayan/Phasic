@@ -301,9 +301,10 @@ mod tests {
                                 clamp: Some(16.0), dtype: crate::infer::Dtype::F32,
                                 input_name: String::new(), ..InputSpec::default() },
             groups: vec![GroupSpec { name: "eeg".into(), count: Some(2), on_missing: OnMissing::Pad,
-                                     input_name: String::new(),
+                                     input_name: String::new(), optional: false,
                                      select: ChannelSelect::Kinds {
                                          kinds: vec![crate::signal::ChannelKind::Eeg] } }],
+            min_groups: None,
             stages: Vec::new(),
             output: OutputSpec::default(),
             license: None, source: None, verified: None,

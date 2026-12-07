@@ -791,6 +791,8 @@ impl super::App {
         let panes: Vec<egui_tiles::TileId> = self.tree.tiles.iter()
             .filter_map(|(tid, tile)| match tile {
                 egui_tiles::Tile::Pane(super::Pane::Recipe(_)) => None,
+                #[cfg(feature = "onnx")]
+                egui_tiles::Tile::Pane(super::Pane::ModelLibrary(_)) => None,
                 egui_tiles::Tile::Pane(v) if v.doc() == Some(id) => Some(*tid),
                 _ => None,
             })
@@ -801,10 +803,19 @@ impl super::App {
         self.documents.retain(|d| d.id != id);
         let fallback_doc = self.documents.first().map(|d| d.id);
         for (_, tile) in self.tree.tiles.iter_mut() {
-            if let egui_tiles::Tile::Pane(super::Pane::Recipe(v)) = tile {
-                if v.doc == Some(id) {
-                    v.doc = fallback_doc;
+            match tile {
+                egui_tiles::Tile::Pane(super::Pane::Recipe(v)) => {
+                    if v.doc == Some(id) {
+                        v.doc = fallback_doc;
+                    }
                 }
+                #[cfg(feature = "onnx")]
+                egui_tiles::Tile::Pane(super::Pane::ModelLibrary(v)) => {
+                    if v.doc == Some(id) {
+                        v.doc = fallback_doc;
+                    }
+                }
+                _ => {}
             }
         }
         self.reconcile_focus();

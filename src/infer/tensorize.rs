@@ -14,24 +14,41 @@
 //! `io::bake`'s order exactly (normalizing before resampling would change the very
 //! statistics the normalization just fixed).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path};
 
 use rayon::prelude::*;
 
-use crate::dsp::{self, FilterScope, Normalize, ResampleMethod};
+use crate::dsp::{self, FilterKind, FilterScope, FilterSpec, Normalize, ResampleMethod};
+use crate::profile::ReferenceKind;
 use crate::signal::ChannelKind;
-use super::manifest::{GroupSpec, ModelManifest, OnMissing, StageKind, MANIFEST_VERSION};
-use super::{window, window_starts, Dtype, PatchSpec, Tensor, TensorData, WindowSpec};
+use super::manifest::{
+    GroupSpec, InputRole, ModelManifest, ModelReference, NotchSpec, OnMissing, StageKind,
+    WindowNorm, MANIFEST_VERSION,
+};
+use super::{window_starts, Dtype, PatchSpec, Tensor, TensorData, WindowSpec};
 
 /// One borrowed channel of a recording — the pure input to the tensorizer.  Borrowed so
 /// a caller can hand over an `io::ExportData` (via `ExportData::channel_refs`) without
 /// copying a night of PSG.
 pub struct ChannelRef<'a> {
-    pub name:    &'a str,
-    pub kind:    ChannelKind,
-    pub samples: &'a [f32],
+    pub name:          &'a str,
+    pub kind:          ChannelKind,
+    /// Physical unit string (`"uV"`, `"V"`, `"mV"`, …); empty when undeclared.
+    pub unit:          &'a str,
+    /// Whether `unit` came explicitly from the source/sidecar rather than a kind default.
+    pub unit_declared: bool,
+    /// Resolved 3D unit-sphere electrode position (`[x, y, z]`), if available.
+    pub pos:           Option<[f32; 3]>,
+    pub samples:       &'a [f32],
+}
+
+impl<'a> ChannelRef<'a> {
+    /// Minimal channel reference with undeclared unit and no 3D position (tests / simple callers).
+    pub fn new(name: &'a str, kind: ChannelKind, samples: &'a [f32]) -> Self {
+        Self { name, kind, unit: "", unit_declared: false, pos: None, samples }
+    }
 }
 
 /// A recording as the tensorizer sees it: its channels, their shared rate, and — the
@@ -73,35 +90,196 @@ impl<'a> Recording<'a> {
     }
 }
 
-/// Model-front-end preparation the edit chain has already applied to these samples.
+/// Everything already applied to (or recorded about) a recording's samples before the
+/// model tensorizer runs.
 ///
-/// This exists because `io::bake` can *also* resample and normalize (from `Preprocess`),
-/// so without a declaration a caller could silently apply both: 250→128 Hz in `bake` then
-/// 128→200 Hz here is two independent anti-alias FIRs, and normalizing already-normalized
-/// samples is completely invisible in the data.  The rate is at least observable via
-/// [`Recording::sfreq`]; the normalization is not, which is what makes this token
-/// load-bearing.  Default is "nothing applied".
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Applied {
-    pub resampled:       bool,
+/// Populated from BIDS `_eeg.json` (`SoftwareFilters`, `EEGReference`, `PowerLineFrequency`),
+/// `_channels.tsv`, document `Edits`, `DatasetProfile`, and baked-tab provenance so already-
+/// curated recordings are never silently double-filtered, double-resampled, or double-normalized.
+#[derive(Clone, PartialEq, Debug, serde::Serialize)]
+pub struct SignalProvenance {
+    pub resampled:             bool,
     /// Resampler used when `resampled` is true (`None` if unknown or not resampled).
-    pub resample_method: Option<ResampleMethod>,
-    pub normalize:       Normalize,
+    pub resample_method:       Option<ResampleMethod>,
+    pub normalize:             Normalize,
     /// Which channels were normalized by `bake` (defaults to `FilterScope::All`).
-    pub normalize_scope: FilterScope,
+    pub normalize_scope:       FilterScope,
     /// Clamp bound baked into normalized channels (`None` = unclamped).
-    pub normalize_clamp: Option<f32>,
+    pub normalize_clamp:       Option<f32>,
+    /// Spatial reference / montage already present on these samples (from document edits,
+    /// baked tab provenance, BIDS `EEGReference`, or an active `DatasetProfile`).
+    pub reference:             ReferenceKind,
+    /// Effective prior high-pass / low-pass cutoffs in Hz `(hp, lp)` from BIDS `SoftwareFilters`,
+    /// document `Edits.filters`, and baked-tab recipes.
+    pub bandpass_hz:           (Option<f64>, Option<f64>),
+    /// Frequencies (Hz) already notched (from BIDS `SoftwareFilters`, `Edits.filters`, ZapLine, or baked recipe).
+    pub notches_hz:            Vec<f64>,
+    /// Known mains frequency (Hz) from BIDS `PowerLineFrequency`, `DatasetProfile.mains_hz`, or app `mains_hz`.
+    pub mains_hz:              Option<f64>,
+    /// Declared recording voltage unit when uniform across EEG channels (`ChannelRef::unit` is authoritative per channel).
+    pub unit:                  Option<String>,
+    /// Channels already spline-interpolated by `Edits.interp` / baked recipe.
+    pub interpolated_channels: Vec<String>,
+    /// Channels flagged bad in `_channels.tsv` / edits that have *not* been interpolated.
+    pub bad_channels:          Vec<String>,
+    /// Whether ASR cleaning has already been applied.
+    pub asr_applied:           bool,
+    /// Whether ICA component rejection has already been applied.
+    pub ica_applied:           bool,
 }
 
-impl Default for Applied {
+/// Backwards-compatible alias for [`SignalProvenance`].
+pub type Applied = SignalProvenance;
+
+impl Default for SignalProvenance {
     fn default() -> Self {
         Self {
-            resampled:       false,
-            resample_method: None,
-            normalize:       Normalize::Off,
-            normalize_scope: FilterScope::All,
-            normalize_clamp: None,
+            resampled:             false,
+            resample_method:       None,
+            normalize:             Normalize::Off,
+            normalize_scope:       FilterScope::All,
+            normalize_clamp:       None,
+            reference:             ReferenceKind::Unknown,
+            bandpass_hz:           (None, None),
+            notches_hz:            Vec::new(),
+            mains_hz:              None,
+            unit:                  None,
+            interpolated_channels: Vec::new(),
+            bad_channels:          Vec::new(),
+            asr_applied:           false,
+            ica_applied:           false,
         }
+    }
+}
+
+impl SignalProvenance {
+    /// Merge enabled `FilterSpec`s into `bandpass_hz` (tightest bounds) and deduplicated `notches_hz`.
+    pub fn merge_filter_specs(&mut self, specs: &[FilterSpec]) {
+        for s in specs.iter().filter(|s| s.enabled) {
+            match s.kind {
+                FilterKind::HighPass { cutoff_hz, .. } if cutoff_hz.is_finite() && cutoff_hz > 0.0 => {
+                    self.bandpass_hz.0 = Some(self.bandpass_hz.0.map_or(cutoff_hz, |a| a.max(cutoff_hz)));
+                }
+                FilterKind::LowPass { cutoff_hz, .. } if cutoff_hz.is_finite() && cutoff_hz > 0.0 => {
+                    self.bandpass_hz.1 = Some(self.bandpass_hz.1.map_or(cutoff_hz, |a| a.min(cutoff_hz)));
+                }
+                FilterKind::BandPass { low_hz, high_hz, .. } => {
+                    if low_hz.is_finite() && low_hz > 0.0 {
+                        self.bandpass_hz.0 = Some(self.bandpass_hz.0.map_or(low_hz, |a| a.max(low_hz)));
+                    }
+                    if high_hz.is_finite() && high_hz > 0.0 {
+                        self.bandpass_hz.1 = Some(self.bandpass_hz.1.map_or(high_hz, |a| a.min(high_hz)));
+                    }
+                }
+                FilterKind::Notch { freq_hz, .. } if freq_hz.is_finite() && freq_hz > 0.0 => {
+                    self.add_notch(freq_hz);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Record a notched frequency (Hz), deduplicated within 0.1 Hz.
+    pub fn add_notch(&mut self, freq_hz: f64) {
+        if freq_hz.is_finite() && freq_hz > 0.0
+            && !self.notches_hz.iter().any(|&x| (x - freq_hz).abs() <= 0.1)
+        {
+            self.notches_hz.push(freq_hz);
+            self.notches_hz.sort_by(|a, b| a.total_cmp(b));
+        }
+    }
+
+    /// Merge a BIDS `SoftwareFilterSummary` into `bandpass_hz` and `notches_hz`.
+    pub fn merge_bids_filters(&mut self, sf: &crate::io::bids::SoftwareFilterSummary) {
+        if let Some(hp) = sf.highpass_hz {
+            if hp.is_finite() && hp > 0.0 {
+                self.bandpass_hz.0 = Some(self.bandpass_hz.0.map_or(hp, |a| a.max(hp)));
+            }
+        }
+        if let Some(lp) = sf.lowpass_hz {
+            if lp.is_finite() && lp > 0.0 {
+                self.bandpass_hz.1 = Some(self.bandpass_hz.1.map_or(lp, |a| a.min(lp)));
+            }
+        }
+        for &f in &sf.notches_hz {
+            self.add_notch(f);
+        }
+    }
+}
+
+/// Voltage unit base-10 exponent in Volts (`"V"` → `0`, `"mV"` → `-3`, `"uV"`/`"µV"` → `-6`, `"nV"` → `-9`).
+fn voltage_unit_volts(unit: &str) -> Option<i32> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "v" | "volt" | "volts"                           => Some(0),
+        "mv" | "millivolt" | "millivolts"                => Some(-3),
+        "uv" | "µv" | "μv" | "microvolt" | "microvolts"  => Some(-6),
+        "nv" | "nanovolt" | "nanovolts"                  => Some(-9),
+        _                                                => None,
+    }
+}
+
+/// Multiplicative factor converting a voltage value from `from` into `to` (e.g. `"V"` → `"uV"` = `1e6`).
+/// Returns `None` if either unit is empty or not a recognized voltage unit.
+pub fn voltage_unit_scale(from: &str, to: &str) -> Option<f64> {
+    Some(10.0_f64.powi(voltage_unit_volts(from)? - voltage_unit_volts(to)?))
+}
+
+/// Default maximum fraction of missing named channels (or unique monopolar poles for
+/// bipolar auto-derivation) synthesized by spherical-spline interpolation before refusing.
+pub const DEFAULT_MAX_INTERP_FRAC: f32 = 0.25;
+
+/// Minimum number of positioned good scalp EEG electrodes required for a stable Perrin
+/// spherical-spline interpolation fit.
+pub const MIN_SPLINE_GOOD_ELECTRODES: usize = 4;
+
+/// Optional user-controlled overrides passed to [`ModelManifest::compile_with`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CompileOptions {
+    /// When `true`, allow spherical-spline synthesis of missing named channels even on a
+    /// group whose manifest sets `on_missing: Error` (still subject to `max_interp_frac`).
+    pub allow_interpolate_on_error: bool,
+    /// When `true`, bypass the `max_interp_frac` safety cap (still requires at least
+    /// [`MIN_SPLINE_GOOD_ELECTRODES`] good positioned electrodes and known target positions).
+    pub override_interp_cap: bool,
+    /// Maximum fraction of missing named channels (or unique monopolar poles for bipolar
+    /// auto-derivation) allowed for spline synthesis (`0.0..=1.0`; default `0.25`).
+    pub max_interp_frac: f32,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            allow_interpolate_on_error: false,
+            override_interp_cap:        false,
+            max_interp_frac:            DEFAULT_MAX_INTERP_FRAC,
+        }
+    }
+}
+
+/// How one tensor row is populated from the recording's source channels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowSource {
+    /// Zero-padded row (`channel_mask[r] = false`).
+    Pad,
+    /// Directly backed by one source channel (`rec.channels[idx]`).
+    Direct(usize),
+    /// Linear combination of source channels (`Σ w * rec.channels[idx]`), computed in `f64`
+    /// before resampling and normalization (auto-bipolar, CAR, or spherical spline).
+    Derived {
+        label:        String,
+        terms:        Vec<(usize, f64)>,
+        interpolated: bool,
+    },
+}
+
+impl RowSource {
+    pub fn is_pad(&self) -> bool { matches!(self, Self::Pad) }
+    pub fn is_derived(&self) -> bool { matches!(self, Self::Derived { .. }) }
+    pub fn is_interpolated(&self) -> bool {
+        matches!(self, Self::Derived { interpolated: true, .. })
+    }
+    pub fn as_direct(&self) -> Option<usize> {
+        match self { Self::Direct(i) => Some(*i), _ => None }
     }
 }
 
@@ -138,6 +316,20 @@ pub enum ContractError {
     BadSpec { what: &'static str, detail: String },
     /// Not even one full window of signal (and `pad_last` is off).
     TooShort { samples: usize, needs: usize },
+    /// The recording's spatial reference / montage cannot satisfy the model's `reference`.
+    ReferenceConflict { recording: ReferenceKind, wants: ModelReference },
+    /// Missing named electrodes exceed the spline interpolation safety cap.
+    InterpolationCapExceeded {
+        group:         String,
+        missing:       Vec<String>,
+        missing_count: usize,
+        total_count:   usize,
+        max_frac:      f32,
+    },
+    /// Spline interpolation was requested (or opted into) but cannot be computed safely.
+    CannotInterpolate { group: String, missing: Vec<String>, reason: String },
+    /// Optional dynamic groups left fewer active groups than `min_groups`.
+    TooFewGroups { found: usize, required: usize },
 }
 
 impl std::fmt::Display for ContractError {
@@ -168,6 +360,20 @@ impl std::fmt::Display for ContractError {
             Self::TooShort { samples, needs } =>
                 write!(f, "recording is {samples} sample(s) after resampling; one window needs \
                            {needs} (enable pad_last to keep a partial window)"),
+            Self::ReferenceConflict { recording, wants } =>
+                write!(f, "recording reference ({}) is incompatible with model requirement ({wants:?})",
+                       recording.label()),
+            Self::InterpolationCapExceeded { group, missing, missing_count, total_count, max_frac } => {
+                let pct = (*missing_count as f32 * 100.0 / (*total_count).max(1) as f32).round() as u32;
+                let cap = (*max_frac * 100.0).round() as u32;
+                write!(f, "group \"{group}\" is missing {missing_count} of {total_count} electrode(s) \
+                           ({pct}% > {cap}% spline cap): {}", missing.join(", "))
+            }
+            Self::CannotInterpolate { group, missing, reason } =>
+                write!(f, "group \"{group}\" cannot spline-interpolate {} ({reason})",
+                       missing.join(", ")),
+            Self::TooFewGroups { found, required } =>
+                write!(f, "only {found} channel group(s) matched; this model requires at least {required}"),
         }
     }
 }
@@ -190,6 +396,24 @@ pub enum Adaptation {
     /// from the recording — a later group may still claim them — this group simply had
     /// no room.
     Truncated { group: String, found: usize, target: usize, dropped: Vec<String> },
+    /// Bipolar pairs were derived from monopolar/CAR electrodes (`chA − chB`).
+    BipolarDerived { group: String, derived: usize, total: usize },
+    /// Scalp EEG rows were re-referenced (e.g. to Common Average Reference).
+    ReReferenced { to: ModelReference, n_channels: usize },
+    /// Missing named electrodes were synthesized via Perrin spherical-spline interpolation.
+    Interpolated { group: String, channels: Vec<String>, total: usize, over_cap: bool },
+    /// An optional dynamic group had no matching channels and will be zero-masked.
+    GroupOmitted { group: String },
+    /// Declared voltage units were auto-scaled to match `prep.unit`.
+    UnitScaled { to: String, n_channels: usize },
+    /// Ephemeral `prep` bandpass / notch filters scheduled before resampling.
+    Filtered { summary: String },
+    /// A `prep` filter was skipped because `SignalProvenance` shows it is already applied.
+    FilterSkipped { what: String },
+    /// Per-window normalization applied after slicing windows (`prep.window_norm`).
+    WindowNormalized { mode: WindowNorm },
+    /// Non-fatal provenance/QC advisory (e.g. narrower prior filter, Nyquist upsampling, ASR).
+    ProvenanceWarning { detail: String },
 }
 
 impl std::fmt::Display for Adaptation {
@@ -208,6 +432,27 @@ impl std::fmt::Display for Adaptation {
             Self::Truncated { group, found, target, dropped } =>
                 write!(f, "group \"{group}\": {found} channel(s) matched but it has {target} \
                            row(s); not used here: {}", dropped.join(", ")),
+            Self::BipolarDerived { group, derived, total } =>
+                write!(f, "group \"{group}\": auto-derived {derived} of {total} bipolar pair(s) from monopolar"),
+            Self::ReReferenced { to, n_channels } =>
+                write!(f, "re-referenced to {to:?} across {n_channels} EEG channel(s)"),
+            Self::Interpolated { group, channels, total, over_cap } => {
+                let tail = if *over_cap { " (exceeds safety cap)" } else { "" };
+                write!(f, "group \"{group}\": spline-interpolated {}/{total} electrode(s): {}{tail}",
+                       channels.len(), channels.join(", "))
+            }
+            Self::GroupOmitted { group } =>
+                write!(f, "group \"{group}\": optional modality absent — zero-masked"),
+            Self::UnitScaled { to, n_channels } =>
+                write!(f, "scaled {n_channels} channel(s) to {to}"),
+            Self::Filtered { summary } =>
+                write!(f, "filtered ({summary})"),
+            Self::FilterSkipped { what } =>
+                write!(f, "already filtered: {what} — skipped"),
+            Self::WindowNormalized { mode } =>
+                write!(f, "per-window normalized ({mode:?})"),
+            Self::ProvenanceWarning { detail } =>
+                write!(f, "warning: {detail}"),
         }
     }
 }
@@ -219,12 +464,23 @@ impl std::fmt::Display for Adaptation {
 pub struct TensorPlan {
     /// The rate the tensor is emitted at (the manifest's `sfreq_hz`).
     pub sfreq:       f32,
+    /// Recording's source sample rate (needed to design ephemeral `prep_filters` before resampling).
+    src_sfreq:       f32,
     /// `Some(source_rate)` when [`TensorPlan::run`] must resample; `None` when the
     /// recording is already at the target rate.
     resample_from:   Option<f32>,
     /// Which resampler to use — the manifest's, so a model trained on a specific
     /// preprocessing chain is fed by that chain and not merely a better one.
     resample_method: dsp::ResampleMethod,
+    /// Per-source-channel voltage unit scaling factor (`1.0` = unchanged).
+    source_unit_scales: Vec<f64>,
+    /// Non-unity `(source_idx, factor)` pairs for Recipe synthesis.
+    scaled_source_channels: Vec<(usize, f64)>,
+    /// Ephemeral `prep` filters applied at `src_sfreq` before resampling.
+    prep_filters:    Vec<FilterSpec>,
+    prep_filter_scope: FilterScope,
+    /// Effective channel kind per tensor row (for scoping `prep_filters`).
+    row_kinds:       Vec<ChannelKind>,
     /// Normalization still to apply (summary across rows; [`Normalize::Off`] when all
     /// rows were already normalized by the edit chain).
     normalize:       Normalize,
@@ -233,12 +489,15 @@ pub struct TensorPlan {
     /// Clamp bound; `None` = no clamping, realised as an infinite bound so the clamp is a
     /// true identity rather than a silent truncation.
     clamp:           Option<f32>,
+    /// Optional per-window normalization applied after windowing (`prep.window_norm`).
+    window_norm:     Option<WindowNorm>,
     window:          WindowSpec,
     patch:           Option<PatchSpec>,
     dtype:           Dtype,
-    /// One entry per tensor row: the source channel feeding it, or `None` for padding.
-    /// A source channel appears at most once, so `run` prepares each exactly once.
-    rows:            Vec<Option<usize>>,
+    /// One entry per tensor row: direct source channel, derived linear combination, or padding.
+    rows:            Vec<RowSource>,
+    /// Derived `(pos_src_idx, neg_src_idx)` pairs when `BipolarDerived` fired (for Recipe preview).
+    derived_bipolar: Vec<(usize, usize)>,
     /// Group name → its contiguous row range, in manifest order.
     groups:          Vec<(String, Range<usize>)>,
     /// Everything the contract had to bend to fit this recording.
@@ -270,14 +529,27 @@ impl TensorPlan {
         super::n_windows(total, self.window)
     }
 
-    /// Which source channel feeds each tensor row; `None` is a zero-padded row.
+    /// How each tensor row is populated (`Direct`, `Derived`, or `Pad`).
     ///
-    /// The resolved channel map, in other words — what makes "never a silent substitution"
-    /// something a user can check rather than something we assert.  [`ModelInput::row_source`]
-    /// carries the same thing by name once a tensor exists; this is the version available
-    /// straight from a compile, including a *dry* one, so the pane can show the map before
+    /// Available straight from a dry compile, so the inference pane can display exact
+    /// source channels, bipolar derivations, and spline-interpolated electrodes before
     /// anything has been decoded.
-    pub fn rows(&self) -> &[Option<usize>] { &self.rows }
+    pub fn row_sources(&self) -> &[RowSource] { &self.rows }
+
+    /// Ephemeral `prep` filters scheduled by this plan (empty when none or already applied).
+    pub fn scheduled_filters(&self) -> &[FilterSpec] { &self.prep_filters }
+    /// Modality scope of [`Self::scheduled_filters`].
+    pub fn filter_scope(&self) -> FilterScope { self.prep_filter_scope }
+    /// Target resample rate when resampling is scheduled (`None` if already at `sfreq`).
+    pub fn resample_target_hz(&self) -> Option<f32> { self.resample_from.map(|_| self.sfreq) }
+    /// Whether whole-channel normalization will run in [`Self::run`].
+    pub fn applies_normalize(&self) -> bool { self.normalize.is_on() }
+    /// Non-unity `(source_idx, factor)` declared-unit scaling scheduled by `prep.unit`.
+    pub fn unit_scales(&self) -> &[(usize, f64)] { &self.scaled_source_channels }
+    /// Per-window normalization scheduled by `prep.window_norm`.
+    pub fn window_norm(&self) -> Option<WindowNorm> { self.window_norm }
+    /// Direct `(pos_idx, neg_idx)` monopolar source pairs auto-derived for bipolar models.
+    pub fn derived_bipolar_pairs(&self) -> &[(usize, usize)] { &self.derived_bipolar }
 }
 
 /// The tensor a model consumes, plus everything needed to interpret its output.
@@ -427,12 +699,201 @@ pub(crate) fn is_safe_relative_path(file: &str) -> bool {
     has_normal
 }
 
+/// Known single-electrode reference suffixes (`EEG FP1-REF`, `Fp1-LE`, `C3-A2`, etc.).
+/// Two-part labels whose second part is NOT in this list (e.g. `FP1-F7`, `T3-T5`, `Pz-Oz`)
+/// are treated as bipolar derivations rather than monopolar electrodes.
+const REF_SUFFIXES: &[&str] = &[
+    "ref", "le", "ar", "avg", "car", "gnd", "linked",
+    "a1", "a2", "m1", "m2", "a1a2", "m1m2", "cz", "fcz", "pz",
+];
+
+/// Parse a requested bipolar pair like `"FP1-F7"` or `"EEG T3-T5"` into two distinct
+/// non-empty pole names `(pos, neg)`.
+fn parse_bipolar_pair(name: &str) -> Option<(&str, &str)> {
+    let s = strip_modality_prefix(name);
+    let (a, b) = s.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() || b.contains('-') {
+        return None;
+    }
+    let ka = name_key(a);
+    let kb = name_key(b);
+    if ka.is_empty() || kb.is_empty() || ka == kb {
+        return None;
+    }
+    Some((a, b))
+}
+
+/// Parse a recording channel name as a monopolar electrode + canonical reference suffix.
+/// Returns `None` for two-pole bipolar derivations like `"FP1-F7"`, `"T3-T5"`, `"Pz-Oz"`.
+fn parse_monopolar_label(name: &str) -> Option<(String, String)> {
+    let s = strip_modality_prefix(name);
+    if let Some((a, b)) = s.split_once('-') {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || b.is_empty() || b.contains('-') {
+            return None;
+        }
+        let ka = name_key(a);
+        let kb = name_key(b);
+        if ka.is_empty() || kb.is_empty() || ka == kb {
+            return None;
+        }
+        if REF_SUFFIXES.contains(&kb.as_str()) {
+            Some((ka, kb))
+        } else {
+            None
+        }
+    } else {
+        let k = name_key(s);
+        if k.is_empty() { None } else { Some((k, String::new())) }
+    }
+}
+
+/// Heuristic fallback when `Applied.reference == Unknown`: true when at least half of
+/// scalp EEG channels are two-pole bipolar derivations (e.g. CHB-MIT or Sleep-EDF).
+fn looks_bipolar(rec: &Recording<'_>) -> bool {
+    let mut eeg_total = 0usize;
+    let mut eeg_bipolar = 0usize;
+    for ch in rec.channels {
+        if ch.kind != ChannelKind::Eeg { continue; }
+        eeg_total += 1;
+        let s = strip_modality_prefix(ch.name);
+        if s.contains('-') && parse_monopolar_label(ch.name).is_none() {
+            eeg_bipolar += 1;
+        }
+    }
+    eeg_bipolar > 0 && eeg_bipolar * 2 >= eeg_total
+}
+
+fn effective_rec_reference(rec: &Recording<'_>) -> ReferenceKind {
+    if rec.applied.reference != ReferenceKind::Unknown {
+        rec.applied.reference
+    } else if looks_bipolar(rec) {
+        ReferenceKind::Bipolar
+    } else {
+        ReferenceKind::Unknown
+    }
+}
+
+/// Dominant reference suffix among monopolar EEG channels (tie-break: `""` first, then lexicographic).
+fn dominant_monopolar_ref(rec: &Recording<'_>) -> Option<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for ch in rec.channels {
+        if ch.kind != ChannelKind::Eeg { continue; }
+        if let Some((_, r)) = parse_monopolar_label(ch.name) {
+            *counts.entry(r).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter()
+        .max_by(|(ra, ca), (rb, cb)| {
+            ca.cmp(cb)
+                .then_with(|| rb.is_empty().cmp(&ra.is_empty()).reverse())
+                .then_with(|| rb.cmp(ra))
+        })
+        .map(|(r, _)| r)
+}
+
+fn unit_pos_f64(p: [f32; 3]) -> Option<[f64; 3]> {
+    let v = [p[0] as f64, p[1] as f64, p[2] as f64];
+    if !v.iter().all(|x| x.is_finite()) { return None; }
+    let norm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if norm <= 1e-6 { return None; }
+    Some([v[0] / norm, v[1] / norm, v[2] / norm])
+}
+
+/// Merge linear-combination terms by source index, dropping near-zero weights.
+fn merge_terms(terms: impl IntoIterator<Item = (usize, f64)>) -> Vec<(usize, f64)> {
+    let mut acc: HashMap<usize, f64> = HashMap::new();
+    for (idx, w) in terms {
+        *acc.entry(idx).or_insert(0.0) += w;
+    }
+    let mut out: Vec<(usize, f64)> = acc.into_iter()
+        .filter(|&(_, w)| w.abs() > 1e-12)
+        .collect();
+    out.sort_by_key(|&(i, _)| i);
+    out
+}
+
+/// Compute Perrin spherical-spline weights for `targets` (display names) from positioned
+/// monopolar scalp EEG channels sharing `ref_suffix`.
+fn build_spline_map(
+    rec:        &Recording<'_>,
+    targets:    &[String],
+    ref_suffix: &str,
+) -> Result<Vec<Vec<(usize, f64)>>, String> {
+    let mut donor_idx: Vec<usize> = Vec::new();
+    let mut donor_pts: Vec<[f64; 3]> = Vec::new();
+    for (i, ch) in rec.channels.iter().enumerate() {
+        if ch.kind != ChannelKind::Eeg { continue; }
+        let Some((_, r)) = parse_monopolar_label(ch.name) else { continue };
+        if r != ref_suffix { continue; }
+        let raw_pos = ch.pos.or_else(|| crate::topo::lookup(strip_modality_prefix(ch.name)).map(|e| e.pos3));
+        let Some(p) = raw_pos.and_then(unit_pos_f64) else { continue };
+        // Deduplicate coinciding coordinates so the Perrin Gram matrix stays nonsingular.
+        let dup = donor_pts.iter().any(|q| p[0] * q[0] + p[1] * q[1] + p[2] * q[2] > 1.0 - 1e-8);
+        if dup { continue; }
+        donor_idx.push(i);
+        donor_pts.push(p);
+    }
+    if donor_pts.len() < MIN_SPLINE_GOOD_ELECTRODES {
+        return Err(format!(
+            "need at least {MIN_SPLINE_GOOD_ELECTRODES} positioned same-reference EEG electrodes \
+             to spline-interpolate (found {})", donor_pts.len()
+        ));
+    }
+
+    let mut target_pts: Vec<[f64; 3]> = Vec::with_capacity(targets.len());
+    let mut unknown: Vec<&str> = Vec::new();
+    for name in targets {
+        let pos = crate::topo::lookup(strip_modality_prefix(name))
+            .map(|e| e.pos3)
+            .and_then(unit_pos_f64);
+        match pos {
+            Some(p) => target_pts.push(p),
+            None    => unknown.push(name.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!("no standard 3D electrode coordinates for {}", unknown.join(", ")));
+    }
+
+    let weights = crate::montage::spline::weights(&donor_pts, &target_pts);
+    if weights.len() != targets.len() {
+        return Err("spherical-spline solver failed to produce weights".into());
+    }
+    let mut out = Vec::with_capacity(targets.len());
+    for (ti, w_row) in weights.into_iter().enumerate() {
+        if w_row.len() != donor_idx.len() || w_row.iter().any(|w| !w.is_finite()) {
+            return Err(format!("spherical-spline solver produced invalid weights for {}", targets[ti]));
+        }
+        let terms = merge_terms(donor_idx.iter().copied().zip(w_row));
+        if terms.is_empty() {
+            return Err(format!("spherical-spline solver produced empty weights for {}", targets[ti]));
+        }
+        out.push(terms);
+    }
+    Ok(out)
+}
+
 impl ModelManifest {
-    /// Validate this contract against a recording and resolve every tensor row.
+    /// Validate this contract against a recording and resolve every tensor row using
+    /// default [`CompileOptions`].
     ///
     /// Returns a [`TensorPlan`] — whose [`run`](TensorPlan::run) cannot fail — or the one
     /// specific reason the recording cannot feed this model.
     pub fn compile(&self, rec: &Recording<'_>) -> Result<TensorPlan, ContractError> {
+        self.compile_with(rec, CompileOptions::default())
+    }
+
+    /// Validate this contract against a recording with explicit [`CompileOptions`]
+    /// (e.g. opt-in spline synthesis on `Error` manifests or safety-cap override).
+    pub fn compile_with(
+        &self,
+        rec:  &Recording<'_>,
+        opts: CompileOptions,
+    ) -> Result<TensorPlan, ContractError> {
         if self.version == 0 || self.version > MANIFEST_VERSION {
             return Err(ContractError::UnsupportedVersion {
                 found: self.version, supported: MANIFEST_VERSION });
@@ -476,9 +937,20 @@ impl ModelManifest {
                 "output.dim ({}) does not match labels.len() ({})",
                 self.output.dim, self.output.labels.len())));
         }
+        if !opts.max_interp_frac.is_finite() || !(0.0..=1.0).contains(&opts.max_interp_frac) {
+            return Err(bad("max_interp_frac", format!(
+                "must be finite in 0.0..=1.0, got {}", opts.max_interp_frac)));
+        }
         if self.groups.is_empty() {
             return Err(bad("groups", "a manifest needs at least one channel group".into()));
         }
+        if let Some(m) = self.min_groups {
+            if m == 0 || m > self.groups.len() {
+                return Err(bad("min_groups", format!(
+                    "min_groups ({m}) must be between 1 and groups.len() ({})", self.groups.len())));
+            }
+        }
+        let any_optional = self.groups.iter().any(|g| g.optional);
         let mut seen_groups: HashSet<&str> = HashSet::with_capacity(self.groups.len());
         for g in &self.groups {
             if g.name.is_empty() {
@@ -489,6 +961,10 @@ impl ModelManifest {
             }
             if g.count == Some(0) {
                 return Err(bad("count", format!("group \"{}\" has count = 0", g.name)));
+            }
+            if g.optional && g.count.is_some() {
+                return Err(bad("optional", format!(
+                    "group \"{}\" has fixed count; use on_missing: Pad instead of optional", g.name)));
             }
             // Only a *positional* name list has to fit: it is a row layout, so more names
             // than rows means the manifest contradicts itself.  A name **set** is an alias
@@ -504,6 +980,10 @@ impl ModelManifest {
         }
         // Per-group ONNX inputs (v1) are all-or-nothing.
         if self.stages.is_empty() && self.is_multi_input() {
+            if any_optional {
+                return Err(bad("optional",
+                    "optional dynamic groups require a PerGroup → Sequence pipeline with masking".into()));
+            }
             let unnamed: Vec<&str> = self.groups.iter()
                 .filter(|g| g.input_name.is_empty()).map(|g| g.name.as_str()).collect();
             if !unnamed.is_empty() {
@@ -546,8 +1026,109 @@ impl ModelManifest {
                             return Err(bad("stages", format!(
                                 "stage \"{}\" is a Sequence stage and cannot be the first stage", st.id)));
                         }
+                        if any_optional && !graph.inputs.iter().any(|b| matches!(b.role, InputRole::Mask { .. })) {
+                            return Err(bad("optional",
+                                "optional groups require a Mask input binding on the Sequence stage".into()));
+                        }
                         validate_graph(&st.id, graph)?;
                     }
+                }
+            }
+        }
+
+        // ── Validate optional `qc_guidance` & `prep` specs ────────────────────────
+        let mut effective_opts = opts;
+        if let Some(qc) = &inp.qc_guidance {
+            if let Some(cap) = qc.max_interpolated_frac {
+                if !cap.is_finite() || !(0.0..=1.0).contains(&cap) {
+                    return Err(bad("qc_guidance.max_interpolated_frac",
+                        format!("must be finite in 0.0..=1.0, got {cap}")));
+                }
+                if (effective_opts.max_interp_frac - DEFAULT_MAX_INTERP_FRAC).abs() < 1e-6 {
+                    effective_opts.max_interp_frac = cap;
+                }
+            }
+        }
+        if let Some(prep) = &inp.prep {
+            if let Some((hp, lp)) = prep.bandpass_hz {
+                if let Some(h) = hp {
+                    if unset(h) {
+                        return Err(bad("prep.bandpass_hz", format!("low_hz must be finite and > 0, got {h}")));
+                    }
+                }
+                if let Some(l) = lp {
+                    if unset(l) {
+                        return Err(bad("prep.bandpass_hz", format!("high_hz must be finite and > 0, got {l}")));
+                    }
+                }
+                if let (Some(h), Some(l)) = (hp, lp) {
+                    if h >= l {
+                        return Err(bad("prep.bandpass_hz", format!("low_hz ({h}) must be < high_hz ({l})")));
+                    }
+                }
+            }
+            if let Some(ord) = prep.filter_order {
+                if ord == 0 {
+                    return Err(bad("prep.filter_order", "filter_order must be >= 1".into()));
+                }
+            }
+            if let Some(q) = prep.notch_q {
+                if unset(q) {
+                    return Err(bad("prep.notch_q", format!("must be finite and > 0, got {q}")));
+                }
+            }
+            if let Some(NotchSpec::Fixed(freqs)) = &prep.notch {
+                for &f in freqs {
+                    if unset(f) {
+                        return Err(bad("prep.notch", format!("notch frequency must be finite and > 0, got {f}")));
+                    }
+                }
+            }
+            if let Some(u) = prep.unit.as_deref().filter(|s| !s.trim().is_empty()) {
+                if voltage_unit_volts(u).is_none() {
+                    return Err(bad("prep.unit", format!("unrecognized voltage unit \"{u}\"")));
+                }
+            }
+            if let Some(wn) = prep.window_norm {
+                match wn {
+                    WindowNorm::QuantileAbs { q, eps } => {
+                        if !q.is_finite() || q <= 0.0 || q > 1.0 {
+                            return Err(bad("prep.window_norm", format!("QuantileAbs q must be in (0, 1], got {q}")));
+                        }
+                        if !eps.is_finite() || eps < 0.0 {
+                            return Err(bad("prep.window_norm", format!("QuantileAbs eps must be finite and >= 0, got {eps}")));
+                        }
+                    }
+                    WindowNorm::MinMax { low, high } => {
+                        if !low.is_finite() || !high.is_finite() || low >= high {
+                            return Err(bad("prep.window_norm", format!("MinMax requires finite low < high, got [{low}, {high}]")));
+                        }
+                    }
+                    WindowNorm::ZScore { clamp } | WindowNorm::Robust { clamp } => {
+                        if let Some(c) = clamp {
+                            if unset(c as f64) {
+                                return Err(bad("prep.window_norm", format!("clamp must be finite and > 0, got {c}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Spatial reference gate ────────────────────────────────────────────────
+        let eff_ref = effective_rec_reference(rec);
+        match inp.reference {
+            ModelReference::Any => {}
+            ModelReference::Monopolar | ModelReference::Average => {
+                if matches!(eff_ref, ReferenceKind::Csd | ReferenceKind::Bipolar) {
+                    return Err(ContractError::ReferenceConflict {
+                        recording: eff_ref, wants: inp.reference });
+                }
+            }
+            ModelReference::Bipolar => {
+                if eff_ref == ReferenceKind::Csd {
+                    return Err(ContractError::ReferenceConflict {
+                        recording: eff_ref, wants: ModelReference::Bipolar });
                 }
             }
         }
@@ -563,8 +1144,39 @@ impl ModelManifest {
             return Err(ContractError::AlreadyResampled { baked_hz: rec.sfreq, wants_hz: sf });
         } else {
             adaptations.push(Adaptation::Resampled { from_hz: rec.sfreq, to_hz: sf });
+            if rec.sfreq + 1e-3 < sf {
+                adaptations.push(Adaptation::ProvenanceWarning {
+                    detail: format!(
+                        "upsampling {} → {} Hz cannot recover frequencies above Nyquist ({} Hz)",
+                        rec.sfreq, sf, rec.sfreq * 0.5,
+                    ),
+                });
+            }
             Some(rec.sfreq)
         };
+
+        // ── QC guidance advisories (amber warnings, never hard errors) ────────────
+        if let Some(qc) = &inp.qc_guidance {
+            if qc.warn_if_asr_applied && rec.applied.asr_applied {
+                adaptations.push(Adaptation::ProvenanceWarning {
+                    detail: "ASR cleaning is already applied — this model's guidance warns ASR may alter target features".into(),
+                });
+            }
+            if qc.warn_if_ica_applied && rec.applied.ica_applied {
+                adaptations.push(Adaptation::ProvenanceWarning {
+                    detail: "ICA component rejection is already applied — verify target components were preserved".into(),
+                });
+            }
+            if qc.repair_bad_channels && !rec.applied.bad_channels.is_empty() {
+                adaptations.push(Adaptation::ProvenanceWarning {
+                    detail: format!(
+                        "{} bad channel(s) un-interpolated: {}",
+                        rec.applied.bad_channels.len(),
+                        rec.applied.bad_channels.join(", "),
+                    ),
+                });
+            }
+        }
 
         // ── Rows.  Groups are resolved in order and a channel is claimed by the first
         //    group that takes it, so overlapping kind sets stay deterministic. ──
@@ -575,11 +1187,13 @@ impl ModelManifest {
         // released after each group finishes so later groups may still claim them.
         let mut reserved = reserve_by_name(&self.groups, rec);
         let mut claimed = vec![false; rec.channels.len()];
-        let mut rows: Vec<Option<usize>> = Vec::with_capacity(self.fixed_rows());
+        let mut rows: Vec<RowSource> = Vec::with_capacity(self.fixed_rows());
         let mut groups = Vec::with_capacity(self.groups.len());
         for (gi, g) in self.groups.iter().enumerate() {
             let start = rows.len();
-            let picks = select_group(g, gi, &reserved, rec, &mut claimed, &mut adaptations)?;
+            let picks = select_group(
+                g, gi, &reserved, rec, inp.reference, eff_ref, effective_opts, &mut claimed, &mut adaptations,
+            )?;
             // Release any reservation belonging to `gi` that `gi` did not actually claim
             // (e.g. truncated channels) so subsequent groups can use them.
             for (i, r) in reserved.iter_mut().enumerate() {
@@ -589,6 +1203,59 @@ impl ModelManifest {
             }
             rows.extend(picks);
             groups.push((g.name.clone(), start..rows.len()));
+        }
+
+        // Enforce `min_groups` (default 1) after optional dynamic groups resolve.
+        let non_empty_groups = groups.iter().filter(|(_, r)| !r.is_empty()).count();
+        let required_min = self.min_groups.unwrap_or(1);
+        if non_empty_groups < required_min {
+            return Err(ContractError::TooFewGroups {
+                found: non_empty_groups, required: required_min });
+        }
+
+        // ── Common Average Reference (when required and not already CAR) ──────────
+        if inp.reference == ModelReference::Average && rec.applied.reference != ReferenceKind::CommonAverage {
+            let donor_ref = dominant_monopolar_ref(rec).unwrap_or_default();
+            let eeg_idxs: Vec<usize> = rec.channels.iter().enumerate()
+                .filter(|(_, ch)| ch.kind == ChannelKind::Eeg)
+                .filter(|(_, ch)| parse_monopolar_label(ch.name).is_some_and(|(_, r)| r == donor_ref))
+                .map(|(i, _)| i)
+                .collect();
+            if eeg_idxs.len() < 2 {
+                return Err(ContractError::ReferenceConflict {
+                    recording: eff_ref, wants: ModelReference::Average });
+            }
+            let n = eeg_idxs.len();
+            let w_car = -1.0 / n as f64;
+            let mut applied_car = false;
+            for row in &mut rows {
+                match row {
+                    RowSource::Direct(i) if rec.channels[*i].kind == ChannelKind::Eeg => {
+                        let idx = *i;
+                        let mut terms = Vec::with_capacity(n + 1);
+                        terms.push((idx, 1.0));
+                        for &j in &eeg_idxs { terms.push((j, w_car)); }
+                        *row = RowSource::Derived {
+                            label:        format!("{}−CAR", rec.channels[idx].name),
+                            terms:        merge_terms(terms),
+                            interpolated: false,
+                        };
+                        applied_car = true;
+                    }
+                    RowSource::Derived { label, terms, interpolated } if *interpolated => {
+                        let mut combined = terms.clone();
+                        for &j in &eeg_idxs { combined.push((j, w_car)); }
+                        *terms = merge_terms(combined);
+                        *label = format!("{label}−CAR");
+                        applied_car = true;
+                    }
+                    _ => {}
+                }
+            }
+            if applied_car {
+                adaptations.push(Adaptation::ReReferenced {
+                    to: ModelReference::Average, n_channels: n });
+            }
         }
 
         // ── Normalization (per-row, respecting `Applied::normalize_scope` and `normalize_clamp`). ──
@@ -603,28 +1270,44 @@ impl ModelManifest {
         let mut row_normalize = Vec::with_capacity(rows.len());
         let mut any_skipped = false;
         let mut any_to_apply = false;
-        for &src in &rows {
-            let baked_here = src.is_some_and(|i| baked_norm_mask.get(i).copied().unwrap_or(false));
-            if baked_here {
-                if rec.applied.normalize != inp.normalize {
-                    return Err(ContractError::NormalizeConflict {
-                        baked: rec.applied.normalize, wants: inp.normalize });
+        for src in &rows {
+            match src {
+                RowSource::Pad => {
+                    row_normalize.push(Normalize::Off);
                 }
-                if let Some(bc) = rec.applied.normalize_clamp {
-                    if inp.clamp.is_none_or(|wc| (wc - bc).abs() > 1e-6) {
+                RowSource::Direct(i) => {
+                    let baked_here = baked_norm_mask.get(*i).copied().unwrap_or(false);
+                    if baked_here {
+                        if rec.applied.normalize != inp.normalize {
+                            return Err(ContractError::NormalizeConflict {
+                                baked: rec.applied.normalize, wants: inp.normalize });
+                        }
+                        if let Some(bc) = rec.applied.normalize_clamp {
+                            if inp.clamp.is_none_or(|wc| (wc - bc).abs() > 1e-6) {
+                                return Err(ContractError::NormalizeConflict {
+                                    baked: rec.applied.normalize, wants: inp.normalize });
+                            }
+                        }
+                        if inp.normalize.is_on() { any_skipped = true; }
+                        row_normalize.push(Normalize::Off);
+                    } else {
+                        if inp.normalize.is_on() { any_to_apply = true; }
+                        row_normalize.push(inp.normalize);
+                    }
+                }
+                RowSource::Derived { terms, .. } => {
+                    // Linearly combining already-normalized channels mixes incompatible per-channel gains.
+                    if terms.iter().any(|&(i, _)| baked_norm_mask.get(i).copied().unwrap_or(false)) {
                         return Err(ContractError::NormalizeConflict {
                             baked: rec.applied.normalize, wants: inp.normalize });
                     }
+                    if inp.normalize.is_on() { any_to_apply = true; }
+                    row_normalize.push(inp.normalize);
                 }
-                if inp.normalize.is_on() { any_skipped = true; }
-                row_normalize.push(Normalize::Off);
-            } else {
-                if src.is_some() && inp.normalize.is_on() { any_to_apply = true; }
-                row_normalize.push(inp.normalize);
             }
         }
         // If every row was padded (no real source channel), still check global conflict if baked.
-        if rows.iter().all(Option::is_none) && rec.applied.normalize.is_on()
+        if rows.iter().all(RowSource::is_pad) && rec.applied.normalize.is_on()
             && rec.applied.normalize != inp.normalize
         {
             return Err(ContractError::NormalizeConflict {
@@ -637,6 +1320,216 @@ impl ModelManifest {
             adaptations.push(Adaptation::Normalized { mode: inp.normalize, clamp: inp.clamp });
         }
         let normalize = if any_to_apply { inp.normalize } else { Normalize::Off };
+
+        // ── Ephemeral `prep` contract (voltage unit scaling, bandpass/notch diff, window norm) ──
+        let mut source_unit_scales = vec![1.0_f64; rec.channels.len()];
+        let mut scaled_source_channels: Vec<(usize, f64)> = Vec::new();
+        let mut prep_filters: Vec<FilterSpec> = Vec::new();
+        let mut prep_filter_scope = FilterScope::Eeg;
+        let mut window_norm: Option<WindowNorm> = None;
+
+        // Effective kind per tensor row (for modality-scoped ephemeral filtering).
+        let row_kinds: Vec<ChannelKind> = rows.iter().map(|r| match r {
+            RowSource::Pad => ChannelKind::Misc,
+            RowSource::Direct(i) => rec.channels.get(*i).map_or(ChannelKind::Misc, |c| c.kind),
+            RowSource::Derived { terms, .. } => terms.iter()
+                .max_by(|(_, wa), (_, wb)| wa.abs().total_cmp(&wb.abs()))
+                .and_then(|(i, _)| rec.channels.get(*i).map(|c| c.kind))
+                .unwrap_or(ChannelKind::Eeg),
+        }).collect();
+
+        // Capture direct `(pos, neg)` monopolar pairs when auto-bipolar fired (for Recipe preview).
+        let derived_bipolar: Vec<(usize, usize)> = if inp.reference == ModelReference::Bipolar {
+            rows.iter().filter_map(|r| match r {
+                RowSource::Derived { terms, interpolated: false, .. } if terms.len() == 2 => {
+                    let pos = terms.iter().find(|&&(_, w)| (w - 1.0).abs() < 1e-6)?.0;
+                    let neg = terms.iter().find(|&&(_, w)| (w + 1.0).abs() < 1e-6)?.0;
+                    Some((pos, neg))
+                }
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(prep) = &inp.prep {
+            prep_filter_scope = prep.filter_scope;
+
+            // 1. Declared voltage unit scaling (`prep.unit`).
+            if let Some(target_u) = prep.unit.as_deref().filter(|s| !s.trim().is_empty()) {
+                let scope_mask = prep.filter_scope.mask_kinds(rec.channels.iter().map(|c| c.kind));
+                let mut touched_src: HashSet<usize> = HashSet::new();
+                for r in &rows {
+                    match r {
+                        RowSource::Direct(i) => { touched_src.insert(*i); }
+                        RowSource::Derived { terms, .. } => {
+                            for &(i, _) in terms { touched_src.insert(i); }
+                        }
+                        RowSource::Pad => {}
+                    }
+                }
+                let mut undeclared_n = 0usize;
+                let mut non_voltage: Vec<String> = Vec::new();
+                for (i, ch) in rec.channels.iter().enumerate() {
+                    if !touched_src.contains(&i) || !scope_mask.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if ch.unit_declared {
+                        if let Some(fac) = voltage_unit_scale(ch.unit, target_u) {
+                            if (fac - 1.0).abs() > 1e-9 {
+                                source_unit_scales[i] = fac;
+                                scaled_source_channels.push((i, fac));
+                            }
+                        } else {
+                            non_voltage.push(format!("{} ({})", ch.name, ch.unit));
+                        }
+                    } else {
+                        undeclared_n += 1;
+                    }
+                }
+                if !scaled_source_channels.is_empty() {
+                    adaptations.push(Adaptation::UnitScaled {
+                        to: target_u.to_string(),
+                        n_channels: scaled_source_channels.len(),
+                    });
+                }
+                if undeclared_n > 0 {
+                    adaptations.push(Adaptation::ProvenanceWarning {
+                        detail: format!(
+                            "{undeclared_n} channel(s) have undeclared units — skipped auto-scaling to {target_u}; check Signal QC"
+                        ),
+                    });
+                }
+                if !non_voltage.is_empty() {
+                    adaptations.push(Adaptation::ProvenanceWarning {
+                        detail: format!(
+                            "non-voltage unit cannot be auto-scaled to {target_u}: {}",
+                            non_voltage.join(", "),
+                        ),
+                    });
+                }
+            }
+
+            // 2. Bandpass & notch provenance diff (skip already-applied, warn if narrower).
+            let nyq = rec.sfreq as f64 * 0.5;
+            let order = prep.filter_order.unwrap_or(4);
+            let mut summary_parts: Vec<String> = Vec::new();
+            let mut sched_hp: Option<f64> = None;
+            let mut sched_lp: Option<f64> = None;
+            if let Some((want_hp, want_lp)) = prep.bandpass_hz {
+                let (prev_hp, prev_lp) = rec.applied.bandpass_hz;
+                if let Some(w) = want_hp {
+                    let tol = 0.05 * w.max(0.1);
+                    if w >= nyq * 0.99 {
+                        adaptations.push(Adaptation::ProvenanceWarning {
+                            detail: format!("requested high-pass {w} Hz >= Nyquist ({nyq} Hz) — skipped"),
+                        });
+                    } else if let Some(p) = prev_hp {
+                        if (p - w).abs() <= tol {
+                            adaptations.push(Adaptation::FilterSkipped {
+                                what: format!("high-pass {w} Hz (already {p} Hz)"),
+                            });
+                        } else if p > w + tol {
+                            adaptations.push(Adaptation::ProvenanceWarning {
+                                detail: format!("recording already high-passed at {p} Hz (narrower than model's {w} Hz)"),
+                            });
+                        } else {
+                            sched_hp = Some(w);
+                        }
+                    } else {
+                        sched_hp = Some(w);
+                    }
+                }
+                if let Some(w) = want_lp {
+                    let tol = 0.05 * w.max(1.0);
+                    if w >= nyq * 0.99 {
+                        adaptations.push(Adaptation::ProvenanceWarning {
+                            detail: format!("requested low-pass {w} Hz >= Nyquist ({nyq} Hz) — skipped"),
+                        });
+                    } else if let Some(p) = prev_lp {
+                        if (p - w).abs() <= tol {
+                            adaptations.push(Adaptation::FilterSkipped {
+                                what: format!("low-pass {w} Hz (already {p} Hz)"),
+                            });
+                        } else if p < w - tol {
+                            adaptations.push(Adaptation::ProvenanceWarning {
+                                detail: format!("recording already low-passed at {p} Hz (narrower than model's {w} Hz)"),
+                            });
+                        } else {
+                            sched_lp = Some(w);
+                        }
+                    } else {
+                        sched_lp = Some(w);
+                    }
+                }
+            }
+            match (sched_hp, sched_lp) {
+                (Some(lo), Some(hi)) => {
+                    prep_filters.push(FilterSpec::new(FilterKind::BandPass { low_hz: lo, high_hz: hi, order }));
+                    summary_parts.push(format!("{lo}–{hi} Hz"));
+                }
+                (Some(lo), None) => {
+                    prep_filters.push(FilterSpec::new(FilterKind::HighPass { cutoff_hz: lo, order }));
+                    summary_parts.push(format!("HP {lo} Hz"));
+                }
+                (None, Some(hi)) => {
+                    prep_filters.push(FilterSpec::new(FilterKind::LowPass { cutoff_hz: hi, order }));
+                    summary_parts.push(format!("LP {hi} Hz"));
+                }
+                (None, None) => {}
+            }
+
+            if let Some(notch) = &prep.notch {
+                let q = prep.notch_q.unwrap_or(30.0);
+                let mut target_freqs: Vec<f64> = Vec::new();
+                match notch {
+                    NotchSpec::AutoMains { harmonics } => {
+                        if let Some(base) = rec.applied.mains_hz.filter(|f| f.is_finite() && *f > 0.0) {
+                            if base < nyq * 0.95 {
+                                target_freqs.push(base);
+                            }
+                            if *harmonics {
+                                let mut k = 2.0;
+                                while base * k < nyq * 0.95 {
+                                    target_freqs.push(base * k);
+                                    k += 1.0;
+                                }
+                            }
+                        } else {
+                            adaptations.push(Adaptation::ProvenanceWarning {
+                                detail: "mains frequency unknown — auto-notch skipped".into(),
+                            });
+                        }
+                    }
+                    NotchSpec::Fixed(freqs) => {
+                        for &f in freqs {
+                            if f < nyq * 0.95 {
+                                target_freqs.push(f);
+                            }
+                        }
+                    }
+                }
+                for f in target_freqs {
+                    if rec.applied.notches_hz.iter().any(|&p| (p - f).abs() <= 0.5) {
+                        adaptations.push(Adaptation::FilterSkipped {
+                            what: format!("notch {f} Hz"),
+                        });
+                    } else {
+                        prep_filters.push(FilterSpec::new(FilterKind::Notch { freq_hz: f, q }));
+                        summary_parts.push(format!("notch {f} Hz"));
+                    }
+                }
+            }
+            if !prep_filters.is_empty() {
+                adaptations.push(Adaptation::Filtered { summary: summary_parts.join(", ") });
+            }
+
+            // 3. Per-window normalization (`prep.window_norm`).
+            if let Some(wn) = prep.window_norm {
+                window_norm = Some(wn);
+                adaptations.push(Adaptation::WindowNormalized { mode: wn });
+            }
+        }
 
         // ── Length.  `resampled_len` is exact, so this can never disagree with `run`. ──
         const MAX_WINDOW_SAMPLES: f64 = 100_000_000.0;
@@ -680,27 +1573,42 @@ impl ModelManifest {
         };
 
         Ok(TensorPlan {
-            sfreq: sf, resample_from, resample_method: inp.resample, normalize, row_normalize,
+            sfreq: sf,
+            src_sfreq: rec.sfreq,
+            resample_from,
+            resample_method: inp.resample,
+            source_unit_scales,
+            scaled_source_channels,
+            prep_filters,
+            prep_filter_scope,
+            row_kinds,
+            normalize,
+            row_normalize,
             clamp: inp.clamp,
+            window_norm,
             window: WindowSpec { len, hop, pad_last: inp.pad_last },
-            patch, dtype: inp.dtype, rows, groups, adaptations,
+            patch, dtype: inp.dtype, rows, derived_bipolar, groups, adaptations,
         })
     }
 }
 
 /// Resolve one group's rows against the unclaimed channels, recording any adaptation and
 /// enforcing its [`OnMissing`] policy.
+#[allow(clippy::too_many_arguments)]
 fn select_group(
     g:           &GroupSpec,
     gi:          usize,
     reserved:    &[Option<usize>],
     rec:         &Recording<'_>,
+    model_ref:   ModelReference,
+    eff_ref:     ReferenceKind,
+    opts:        CompileOptions,
     claimed:     &mut [bool],
     adaptations: &mut Vec<Adaptation>,
-) -> Result<Vec<Option<usize>>, ContractError> {
+) -> Result<Vec<RowSource>, ContractError> {
     match g.count {
-        Some(n) => select_fixed(g, n, gi, reserved, rec, claimed, adaptations),
-        None    => select_dynamic(g, gi, reserved, rec, claimed),
+        Some(n) => select_fixed(g, n, gi, reserved, rec, model_ref, eff_ref, opts, claimed, adaptations),
+        None    => select_dynamic(g, gi, reserved, rec, claimed, adaptations),
     }
 }
 
@@ -745,12 +1653,13 @@ fn reserve_by_name(groups: &[GroupSpec], rec: &Recording<'_>) -> Vec<Option<usiz
 
 /// A dynamically sized group: take **every** channel it matches and let that be its width.
 fn select_dynamic(
-    g:        &GroupSpec,
-    gi:       usize,
-    reserved: &[Option<usize>],
-    rec:      &Recording<'_>,
-    claimed:  &mut [bool],
-) -> Result<Vec<Option<usize>>, ContractError> {
+    g:           &GroupSpec,
+    gi:          usize,
+    reserved:    &[Option<usize>],
+    rec:         &Recording<'_>,
+    claimed:     &mut [bool],
+    adaptations: &mut Vec<Adaptation>,
+) -> Result<Vec<RowSource>, ContractError> {
     let mut picks: Vec<usize> = Vec::new();
 
     // Positional selectors keep manifest order for their named channels (a row layout);
@@ -781,10 +1690,14 @@ fn select_dynamic(
     }
 
     if picks.is_empty() {
+        if g.optional {
+            adaptations.push(Adaptation::GroupOmitted { group: g.name.clone() });
+            return Ok(Vec::new());
+        }
         return Err(ContractError::EmptyGroup {
             group: g.name.clone(), kinds: g.kinds().to_vec(), named: g.names().len() });
     }
-    Ok(picks.into_iter().map(Some).collect())
+    Ok(picks.into_iter().map(RowSource::Direct).collect())
 }
 
 /// Unclaimed channels this group accepts, in **recording** order.
@@ -827,9 +1740,12 @@ fn select_fixed(
     gi:          usize,
     reserved:    &[Option<usize>],
     rec:         &Recording<'_>,
+    model_ref:   ModelReference,
+    eff_ref:     ReferenceKind,
+    opts:        CompileOptions,
     claimed:     &mut [bool],
     adaptations: &mut Vec<Adaptation>,
-) -> Result<Vec<Option<usize>>, ContractError> {
+) -> Result<Vec<RowSource>, ContractError> {
     // A name *set* is not a row layout: fill from whatever matched, in recording order,
     // up to the declared width.
     if g.names_are_a_set() {
@@ -838,9 +1754,9 @@ fn select_fixed(
         for &i in &all[..take] {
             claimed[i] = true;
         }
-        let mut picks: Vec<Option<usize>> = vec![None; count];
+        let mut picks: Vec<RowSource> = vec![RowSource::Pad; count];
         for (slot, &i) in picks.iter_mut().zip(&all[..take]) {
-            *slot = Some(i);
+            *slot = RowSource::Direct(i);
         }
         if all.len() > count {
             adaptations.push(Adaptation::Truncated {
@@ -850,8 +1766,8 @@ fn select_fixed(
         return finish_fixed(g, count, picks, Vec::new(), adaptations);
     }
 
-    let mut picks: Vec<Option<usize>> = vec![None; count];
-    let mut missing_named: Vec<String> = Vec::new();
+    let mut picks: Vec<RowSource> = vec![RowSource::Pad; count];
+    let mut unmatched_slots: Vec<(usize, String)> = Vec::new();
 
     // Named channels first, in manifest order — the row a model was trained on.  These
     // rows are *reserved*: a name that isn't in the recording leaves its row empty rather
@@ -860,8 +1776,228 @@ fn select_fixed(
     let named = g.names().len().min(count);
     for (slot, want) in g.names().iter().take(count).enumerate() {
         match find_named(want, gi, reserved, rec, claimed) {
-            Some(i) => { claimed[i] = true; picks[slot] = Some(i); }
-            None    => missing_named.push(want.clone()),
+            Some(i) => { claimed[i] = true; picks[slot] = RowSource::Direct(i); }
+            None    => unmatched_slots.push((slot, want.clone())),
+        }
+    }
+
+    let can_interp = g.on_missing == OnMissing::Interpolate
+        || (g.on_missing == OnMissing::Error && opts.allow_interpolate_on_error);
+
+    let mut missing_named: Vec<String> = Vec::new();
+    if !unmatched_slots.is_empty() {
+        if model_ref == ModelReference::Bipolar && eff_ref != ReferenceKind::Bipolar {
+            // Auto-derive bipolar pairs `A-B` from monopolar/CAR EEG channels, optionally
+            // spline-synthesizing missing monopolar poles *before* subtraction.
+            // Build lookup of monopolar EEG channels not claimed by an earlier group.
+            let mut mono_map: HashMap<String, (usize, String)> = HashMap::new();
+            for (i, ch) in rec.channels.iter().enumerate() {
+                if claimed[i] || ch.kind != ChannelKind::Eeg { continue; }
+                if let Some((pole_key, ref_sfx)) = parse_monopolar_label(ch.name) {
+                    mono_map.entry(pole_key).or_insert((i, ref_sfx));
+                }
+            }
+
+            // Collect unique total poles across all parseable bipolar named slots in this group.
+            let mut total_pole_keys: HashSet<String> = HashSet::new();
+            for want in g.names().iter().take(count) {
+                if let Some((a, b)) = parse_bipolar_pair(want) {
+                    total_pole_keys.insert(name_key(a));
+                    total_pole_keys.insert(name_key(b));
+                }
+            }
+
+            // First pass: resolve pairs whose both poles exist with a matching reference suffix.
+            let mut used_poles: Vec<usize> = Vec::new();
+            let mut derived_count = 0usize;
+            let mut need_interp_pairs: Vec<(usize, String, String, String)> = Vec::new();
+            let mut unresolved_bipolar: Vec<String> = Vec::new();
+
+            for (slot, want) in unmatched_slots {
+                let Some((pos_raw, neg_raw)) = parse_bipolar_pair(&want) else {
+                    missing_named.push(want);
+                    continue;
+                };
+                let kp = name_key(pos_raw);
+                let kn = name_key(neg_raw);
+                match (mono_map.get(&kp), mono_map.get(&kn)) {
+                    (Some(&(ip, ref rp)), Some(&(in_, ref rn))) if rp == rn => {
+                        picks[slot] = RowSource::Derived {
+                            label:        format!("{}−{}", rec.channels[ip].name, rec.channels[in_].name),
+                            terms:        merge_terms([(ip, 1.0), (in_, -1.0)]),
+                            interpolated: false,
+                        };
+                        used_poles.push(ip);
+                        used_poles.push(in_);
+                        derived_count += 1;
+                    }
+                    (Some(_), Some(_)) => {
+                        // Mixed reference suffixes (e.g. Fp1-A1 vs F7-A2): refuse subtraction.
+                        unresolved_bipolar.push(want);
+                    }
+                    _ => {
+                        let pos_s = pos_raw.to_string();
+                        let neg_s = neg_raw.to_string();
+                        need_interp_pairs.push((slot, want, pos_s, neg_s));
+                    }
+                }
+            }
+
+            if !need_interp_pairs.is_empty() {
+                if can_interp {
+                    // Collect unique missing poles in stable first-seen order.
+                    let mut missing_pole_keys: Vec<String> = Vec::new();
+                    let mut missing_pole_names: Vec<String> = Vec::new();
+                    let mut seen_missing: HashSet<String> = HashSet::new();
+                    for (_, _, pos_raw, neg_raw) in &need_interp_pairs {
+                        for raw in [pos_raw, neg_raw] {
+                            let k = name_key(raw);
+                            if !mono_map.contains_key(&k) && seen_missing.insert(k.clone()) {
+                                missing_pole_keys.push(k);
+                                missing_pole_names.push(raw.clone());
+                            }
+                        }
+                    }
+
+                    let total_count = total_pole_keys.len().max(1);
+                    let missing_count = missing_pole_names.len();
+                    let frac = missing_count as f32 / total_count as f32;
+                    let over_cap = frac > opts.max_interp_frac + 1e-6;
+                    if over_cap && !opts.override_interp_cap {
+                        return Err(ContractError::InterpolationCapExceeded {
+                            group: g.name.clone(),
+                            missing: missing_pole_names,
+                            missing_count,
+                            total_count,
+                            max_frac: opts.max_interp_frac,
+                        });
+                    }
+
+                    let donor_ref = dominant_monopolar_ref(rec).unwrap_or_default();
+                    // Verify every present pole paired with an interpolated pole shares `donor_ref`.
+                    for (_, _, pos_raw, neg_raw) in &need_interp_pairs {
+                        for raw in [pos_raw, neg_raw] {
+                            if let Some((_, r)) = mono_map.get(&name_key(raw)) {
+                                if r != &donor_ref {
+                                    return Err(ContractError::CannotInterpolate {
+                                        group: g.name.clone(),
+                                        missing: missing_pole_names,
+                                        reason: format!(
+                                            "electrode {raw} uses reference \"{r}\" which differs \
+                                             from spline donor reference \"{donor_ref}\""
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    let spline_rows = build_spline_map(rec, &missing_pole_names, &donor_ref)
+                        .map_err(|reason| ContractError::CannotInterpolate {
+                            group: g.name.clone(),
+                            missing: missing_pole_names.clone(),
+                            reason,
+                        })?;
+                    let mut spline_by_key: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
+                    for (k, terms) in missing_pole_keys.into_iter().zip(spline_rows) {
+                        spline_by_key.insert(k, terms);
+                    }
+
+                    for (slot, _want, pos_raw, neg_raw) in need_interp_pairs {
+                        let kp = name_key(&pos_raw);
+                        let kn = name_key(&neg_raw);
+                        let (pos_terms, pos_lbl) = if let Some(&(ip, _)) = mono_map.get(&kp) {
+                            used_poles.push(ip);
+                            (vec![(ip, 1.0)], rec.channels[ip].name.to_string())
+                        } else {
+                            (spline_by_key[&kp].clone(), format!("interp({pos_raw})"))
+                        };
+                        let (neg_terms, neg_lbl) = if let Some(&(in_, _)) = mono_map.get(&kn) {
+                            used_poles.push(in_);
+                            (vec![(in_, 1.0)], rec.channels[in_].name.to_string())
+                        } else {
+                            (spline_by_key[&kn].clone(), format!("interp({neg_raw})"))
+                        };
+                        let combined = merge_terms(
+                            pos_terms.into_iter()
+                                .chain(neg_terms.into_iter().map(|(i, w)| (i, -w))),
+                        );
+                        picks[slot] = RowSource::Derived {
+                            label:        format!("{pos_lbl}−{neg_lbl}"),
+                            terms:        combined,
+                            interpolated: true,
+                        };
+                        derived_count += 1;
+                    }
+                    adaptations.push(Adaptation::Interpolated {
+                        group:    g.name.clone(),
+                        channels: missing_pole_names,
+                        total:    total_count,
+                        over_cap,
+                    });
+                } else {
+                    for (_, want, _, _) in need_interp_pairs {
+                        unresolved_bipolar.push(want);
+                    }
+                }
+            }
+
+            for i in used_poles {
+                claimed[i] = true;
+            }
+            if derived_count > 0 {
+                adaptations.push(Adaptation::BipolarDerived {
+                    group: g.name.clone(), derived: derived_count, total: count,
+                });
+            }
+            missing_named.extend(unresolved_bipolar);
+        } else if can_interp {
+            // Monopolar / Any / Average spline synthesis for missing named electrodes.
+            let missing_names: Vec<String> = unmatched_slots.iter().map(|(_, w)| w.clone()).collect();
+            if matches!(eff_ref, ReferenceKind::Csd | ReferenceKind::Bipolar) {
+                return Err(ContractError::CannotInterpolate {
+                    group:   g.name.clone(),
+                    missing: missing_names,
+                    reason:  format!("cannot spline-interpolate {} recordings", eff_ref.label()),
+                });
+            }
+            let total_count = named.max(1);
+            let missing_count = missing_names.len();
+            let frac = missing_count as f32 / total_count as f32;
+            let over_cap = frac > opts.max_interp_frac + 1e-6;
+            if over_cap && !opts.override_interp_cap {
+                return Err(ContractError::InterpolationCapExceeded {
+                    group: g.name.clone(),
+                    missing: missing_names,
+                    missing_count,
+                    total_count,
+                    max_frac: opts.max_interp_frac,
+                });
+            }
+            let donor_ref = dominant_monopolar_ref(rec).unwrap_or_default();
+            let spline_rows = build_spline_map(rec, &missing_names, &donor_ref)
+                .map_err(|reason| ContractError::CannotInterpolate {
+                    group: g.name.clone(),
+                    missing: missing_names.clone(),
+                    reason,
+                })?;
+            for ((slot, want), terms) in unmatched_slots.into_iter().zip(spline_rows) {
+                picks[slot] = RowSource::Derived {
+                    label:        format!("interp({want})"),
+                    terms,
+                    interpolated: true,
+                };
+            }
+            adaptations.push(Adaptation::Interpolated {
+                group:    g.name.clone(),
+                channels: missing_names,
+                total:    total_count,
+                over_cap,
+            });
+        } else {
+            for (_, want) in unmatched_slots {
+                missing_named.push(want);
+            }
         }
     }
 
@@ -877,9 +2013,9 @@ fn select_fixed(
     }
     let mut fill = matched_by_kind.iter().copied();
     for slot in picks.iter_mut().skip(named) {
-        if slot.is_some() { continue; }
+        if !slot.is_pad() { continue; }
         match fill.next() {
-            Some(i) => { claimed[i] = true; *slot = Some(i); }
+            Some(i) => { claimed[i] = true; *slot = RowSource::Direct(i); }
             None    => break,
         }
     }
@@ -888,7 +2024,7 @@ fn select_fixed(
     // unclaimed, so a later group may still use them.
     let left_over: Vec<String> = fill.map(|i| rec.channels[i].name.to_string()).collect();
     if !left_over.is_empty() {
-        let filled = picks.iter().filter(|p| p.is_some()).count();
+        let filled = picks.iter().filter(|p| !p.is_pad()).count();
         adaptations.push(Adaptation::Truncated {
             group:  g.name.clone(),
             found:  filled + left_over.len(),
@@ -905,11 +2041,11 @@ fn select_fixed(
 fn finish_fixed(
     g:             &GroupSpec,
     count:         usize,
-    picks:         Vec<Option<usize>>,
+    picks:         Vec<RowSource>,
     missing_named: Vec<String>,
     adaptations:   &mut Vec<Adaptation>,
-) -> Result<Vec<Option<usize>>, ContractError> {
-    let found = picks.iter().filter(|p| p.is_some()).count();
+) -> Result<Vec<RowSource>, ContractError> {
+    let found = picks.iter().filter(|p| !p.is_pad()).count();
     if found < count {
         match g.on_missing {
             OnMissing::Error if !missing_named.is_empty() =>
@@ -918,8 +2054,8 @@ fn finish_fixed(
             OnMissing::Error =>
                 return Err(ContractError::MissingChannels {
                     group: g.name.clone(), wants: count, found, kinds: g.kinds().to_vec() }),
-            // Only a policy that would actually *fire* is rejected — a manifest asking for
-            // interpolation is perfectly valid on a recording that has every channel.
+            // Unnamed kind shortfalls cannot be spline-interpolated — only named electrodes
+            // have target scalp coordinates.
             OnMissing::Interpolate =>
                 return Err(ContractError::UnsupportedPolicy {
                     group: g.name.clone(), policy: OnMissing::Interpolate }),
@@ -965,77 +2101,269 @@ fn find_named(
             }))
 }
 
+/// Apply per-window, per-channel normalization to an `F32` windowed tensor in place,
+/// Prepared continuous per-row signals ready to be sliced into window batches on demand
+/// without allocating the full `[N_total, C, L]` tensor in RAM.
+pub struct PreparedSignal {
+    /// One prepared signal per contract row (`None` = zero-padded row, no allocation).
+    channels:         Vec<Option<Vec<f32>>>,
+    pub total_samples: usize,
+    pub n:            usize,
+    pub valid_len:    Vec<usize>,
+    pub channel_mask: Vec<bool>,
+    pub row_source:   Vec<Option<String>>,
+    pub groups:       Vec<(String, Range<usize>)>,
+    pub starts:       Vec<usize>,
+    pub window_len:   usize,
+    pub sfreq:        f32,
+    pub adaptations:  Vec<Adaptation>,
+    window:           WindowSpec,
+    patch:            Option<PatchSpec>,
+    dtype:            Dtype,
+    window_norm:      Option<WindowNorm>,
+}
+
+impl PreparedSignal {
+    /// Number of rows on the channel axis (including zero-padded rows).
+    pub fn n_rows(&self) -> usize { self.channels.len() }
+
+    /// Slice `take` windows starting at `start`, narrowed to `rows` on the channel axis,
+    /// applying any declared `window_norm` per `(window, row)` identically to [`TensorPlan::run`].
+    pub fn slice_batch(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
+        let actual_take = take.min(self.n.saturating_sub(start));
+        let r_start = rows.start.min(self.channels.len());
+        let r_end   = rows.end.min(self.channels.len()).max(r_start);
+        let mut tensor = super::window_range_opt(
+            &self.channels,
+            &self.starts,
+            r_start..r_end,
+            start,
+            actual_take,
+            self.window,
+            self.patch,
+            self.dtype,
+        );
+        if let Some(wn) = self.window_norm {
+            apply_window_norm(
+                &mut tensor,
+                actual_take,
+                &self.channel_mask[r_start..r_end],
+                &self.valid_len[start..start + actual_take],
+                wn,
+            );
+        }
+        tensor
+    }
+
+    /// Window `i`'s nominal span in the recording, in seconds.
+    pub fn window_span_s(&self, i: usize) -> (f64, f64) {
+        let sf = self.sfreq as f64;
+        let start = self.starts.get(i).copied().unwrap_or(0) as f64 / sf;
+        (start, start + self.window_len as f64 / sf)
+    }
+
+    /// Materialise the entire `[N, C, ...]` [`ModelInput`] tensor at once.
+    pub fn into_model_input(self) -> ModelInput {
+        let tensor = self.slice_batch(&(0..self.channels.len()), 0, self.n);
+        ModelInput {
+            tensor,
+            n:            self.n,
+            valid_len:    self.valid_len,
+            channel_mask: self.channel_mask,
+            row_source:   self.row_source,
+            groups:       self.groups,
+            starts:       self.starts,
+            window_len:   self.window_len,
+            sfreq:        self.sfreq,
+            adaptations:  self.adaptations,
+        }
+    }
+}
+
+/// Apply per-window, per-channel normalization in place on an `F32` tensor,
+/// skipping padded rows (`!channel_mask[ri]`) and honoring `valid_len` for unpatched `[N, C, T]` windows.
+fn apply_window_norm(
+    tensor:       &mut Tensor,
+    n_windows:    usize,
+    channel_mask: &[bool],
+    valid_len:    &[usize],
+    mode:         WindowNorm,
+) {
+    let TensorData::F32(ref mut data) = tensor.data else { return };
+    if tensor.shape.len() < 3 { return; }
+    let c = tensor.shape[1];
+    let inner: usize = tensor.shape[2..].iter().product();
+    let is_unpatched = tensor.shape.len() == 3;
+    if c == 0 || inner == 0 { return; }
+
+    for wi in 0..n_windows {
+        let active_len = if is_unpatched {
+            valid_len.get(wi).copied().unwrap_or(inner).min(inner)
+        } else {
+            inner
+        };
+        if active_len == 0 { continue; }
+        for (ri, &is_real) in channel_mask.iter().enumerate().take(c) {
+            if !is_real { continue; }
+            let base = (wi * c + ri) * inner;
+            let slice = &mut data[base..base + active_len];
+            match mode {
+                WindowNorm::ZScore { clamp } =>
+                    dsp::normalize::zscore(slice, clamp.unwrap_or(f32::INFINITY)),
+                WindowNorm::Robust { clamp } =>
+                    dsp::normalize::robust(slice, clamp.unwrap_or(f32::INFINITY)),
+                WindowNorm::QuantileAbs { q, eps } =>
+                    dsp::normalize::quantile_abs(slice, q, eps),
+                WindowNorm::MinMax { low, high } =>
+                    dsp::normalize::minmax(slice, low, high),
+            }
+        }
+    }
+}
+
 impl TensorPlan {
-    /// Build the tensor.  Total by construction: [`ModelManifest::compile`] already
-    /// resolved every row and rejected every contract this recording cannot satisfy.
-    pub fn run(&self, rec: &Recording<'_>) -> ModelInput {
-        // Prepare each row's samples in parallel: sanitize non-finite values, resample
-        // (with f64 DC-demean/restore on Polyphase to match `ExportData::resample`, while
-        // keeping Linear bit-identical for SleepFM parity), then normalize per row.
-        let prepared: Vec<Option<Vec<f32>>> = self.rows.par_iter().enumerate().map(|(row_idx, src)| {
-            let ch = rec.channels.get((*src)?)?;
-            let mut s: Vec<f32> = match self.resample_from {
+    /// Prepare continuous per-row signals without allocating the full `[N_total, C, ...]`
+    /// windowed tensor.  Feed the result to `Pipeline::run_streaming` to keep peak RAM
+    /// proportional to batch size rather than total window count.
+    pub fn prepare(&self, rec: &Recording<'_>) -> PreparedSignal {
+        let prep_chain = if self.prep_filters.is_empty() {
+            None
+        } else {
+            Some(dsp::FilterChain::design_for_kinds(
+                &self.prep_filters, self.prep_filter_scope, &self.row_kinds, self.src_sfreq,
+            ))
+        };
+
+        // Helper: resample an f32 signal (with f64 DC-demean/restore on Polyphase to match
+        // `ExportData::resample`, while keeping Linear bit-identical for SleepFM parity).
+        let resample_f32 = |samples: Vec<f32>| -> Vec<f32> {
+            match self.resample_from {
                 Some(from) => {
-                    if self.resample_method == ResampleMethod::Polyphase && !ch.samples.is_empty() {
+                    if self.resample_method == ResampleMethod::Polyphase && !samples.is_empty() {
                         let mut sum = 0.0_f64;
                         let mut count = 0usize;
-                        for &v in ch.samples {
+                        for &v in &samples {
                             if v.is_finite() {
                                 sum += v as f64;
                                 count += 1;
                             }
                         }
                         let mean = if count > 0 { sum / count as f64 } else { 0.0 };
-                        let x: Vec<f64> = ch.samples.iter()
+                        let x: Vec<f64> = samples.iter()
                             .map(|&v| if v.is_finite() { v as f64 - mean } else { 0.0 })
                             .collect();
                         dsp::resample_with(&x, from as f64, self.sfreq as f64, self.resample_method)
                             .into_iter().map(|v| (v + mean) as f32).collect()
                     } else {
-                        let x: Vec<f64> = ch.samples.iter()
+                        let x: Vec<f64> = samples.iter()
                             .map(|&v| if v.is_finite() { v as f64 } else { 0.0 })
                             .collect();
                         dsp::resample_with(&x, from as f64, self.sfreq as f64, self.resample_method)
                             .into_iter().map(|v| v as f32).collect()
                     }
                 }
-                None => ch.samples.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect(),
+                None => samples,
+            }
+        };
+
+        // Prepare each row's samples in parallel: unit-scale → materialize Direct/Derived →
+        // ephemeral prep filter (at `src_sfreq`, matching `ExportData::apply_filter`) →
+        // resample → whole-channel normalize.
+        let prepared: Vec<Option<Vec<f32>>> = self.rows.par_iter().enumerate().map(|(row_idx, src)| {
+            let mut s: Vec<f32> = match src {
+                RowSource::Pad => return None,
+                RowSource::Direct(idx) => {
+                    let ch = rec.channels.get(*idx)?;
+                    let u_scale = self.source_unit_scales.get(*idx).copied().unwrap_or(1.0);
+                    let scaled = (u_scale - 1.0).abs() > 1e-9;
+                    let u_f32 = u_scale as f32;
+                    ch.samples.iter().map(|&v| {
+                        if v.is_finite() {
+                            if scaled { v * u_f32 } else { v }
+                        } else {
+                            0.0
+                        }
+                    }).collect()
+                }
+                RowSource::Derived { terms, .. } => {
+                    let len = terms.iter()
+                        .filter_map(|&(i, _)| rec.channels.get(i).map(|c| c.samples.len()))
+                        .max()
+                        .unwrap_or(rec.n_samples);
+                    let mut x = vec![0.0_f64; len];
+                    for &(idx, w) in terms {
+                        if let Some(ch) = rec.channels.get(idx) {
+                            let u_scale = self.source_unit_scales.get(idx).copied().unwrap_or(1.0);
+                            let scaled = (u_scale - 1.0).abs() > 1e-9;
+                            let u_f32 = u_scale as f32;
+                            for (dst, &v) in x.iter_mut().zip(ch.samples.iter()) {
+                                if v.is_finite() {
+                                    let sv = if scaled { (v * u_f32) as f64 } else { v as f64 };
+                                    *dst += w * sv;
+                                }
+                            }
+                        }
+                    }
+                    x.into_iter().map(|v| v as f32).collect()
+                }
             };
+
+            if let Some(chain) = &prep_chain {
+                if chain.should_filter(row_idx) && !s.is_empty() {
+                    let mut buf: Vec<f64> = s.iter().map(|&v| v as f64).collect();
+                    chain.apply_zero_phase_ch(row_idx, &mut buf);
+                    for (dst, v) in s.iter_mut().zip(buf) {
+                        *dst = v as f32;
+                    }
+                }
+            }
+
+            let mut s = resample_f32(s);
             let norm = self.row_normalize.get(row_idx).copied().unwrap_or(self.normalize);
             dsp::normalize::apply(&mut s, norm, self.clamp.unwrap_or(f32::INFINITY));
             Some(s)
         }).collect();
 
-        // Padding rows are sized from the *widest real row*, falling back to the recording's
-        // resampled length if every row was zero-padded.
-        let t = prepared.iter().flatten().map(Vec::len).max().unwrap_or_else(|| {
+        // Resampled length from the widest real row, falling back to `rec.n_samples`.
+        let total_samples = prepared.iter().flatten().map(Vec::len).max().unwrap_or_else(|| {
             match self.resample_from {
                 Some(from) => dsp::resampled_len_with(
                     rec.n_samples, from as f64, self.sfreq as f64, self.resample_method),
                 None => rec.n_samples,
             }
         });
-        let signal: Vec<Vec<f32>> = prepared.into_iter()
-            .map(|p| p.unwrap_or_else(|| vec![0.0; t]))
-            .collect();
+        let starts = window_starts(total_samples, self.window);
+        let n = starts.len();
+        let l = self.window.len;
+        let valid_len: Vec<usize> = starts.iter().map(|&s| (total_samples - s).min(l)).collect();
 
-        let w = window(&signal, self.window, self.patch, self.dtype);
-        let starts = window_starts(t, self.window);
-
-        ModelInput {
-            tensor:       w.tensor,
-            n:            w.n,
-            valid_len:    w.valid_len,
-            channel_mask: self.rows.iter().map(Option::is_some).collect(),
-            row_source:   self.rows.iter()
-                              .map(|r| r.and_then(|i| rec.channels.get(i).map(|c| c.name.to_string())))
-                              .collect(),
+        PreparedSignal {
+            channels:     prepared,
+            total_samples,
+            n,
+            valid_len,
+            channel_mask: self.rows.iter().map(|r| !r.is_pad()).collect(),
+            row_source:   self.rows.iter().map(|r| match r {
+                              RowSource::Pad => None,
+                              RowSource::Direct(i) => rec.channels.get(*i).map(|c| c.name.to_string()),
+                              RowSource::Derived { label, .. } => Some(label.clone()),
+                          }).collect(),
             groups:       self.groups.clone(),
             starts,
-            window_len:   self.window.len,
+            window_len:   l,
             sfreq:        self.sfreq,
             adaptations:  self.adaptations.clone(),
+            window:       self.window,
+            patch:        self.patch,
+            dtype:        self.dtype,
+            window_norm:  self.window_norm,
         }
+    }
+
+    /// Build the full tensor.  Total by construction: [`ModelManifest::compile`] already
+    /// resolved every row and rejected every contract this recording cannot satisfy.
+    pub fn run(&self, rec: &Recording<'_>) -> ModelInput {
+        self.prepare(rec).into_model_input()
     }
 }
 
@@ -1060,9 +2388,9 @@ mod tests {
 
     impl Chans {
         fn refs(&self) -> Vec<ChannelRef<'_>> {
-            (0..self.names.len()).map(|i| ChannelRef {
-                name: &self.names[i], kind: self.kinds[i], samples: &self.data[i],
-            }).collect()
+            (0..self.names.len()).map(|i| ChannelRef::new(
+                &self.names[i], self.kinds[i], &self.data[i],
+            )).collect()
         }
     }
 
@@ -1085,6 +2413,7 @@ mod tests {
                                  dtype: Dtype::F32, input_name: String::new(),
                                  ..InputSpec::default() },
             groups,
+            min_groups: None,
             stages:  Vec::new(),
             output:  OutputSpec { kind: OutputKind::Logits, dim: 0, labels: Vec::new(),
                                   output_name: String::new(), span_s: None, presentation: None },
@@ -1094,13 +2423,13 @@ mod tests {
 
     fn group(name: &str, count: usize, select: ChannelSelect, on_missing: OnMissing) -> GroupSpec {
         GroupSpec { name: name.into(), count: Some(count), select, on_missing,
-                    input_name: String::new() }
+                    input_name: String::new(), optional: false }
     }
 
     /// A group with no declared width — as wide as whatever it matches.
     fn dyn_group(name: &str, select: ChannelSelect, on_missing: OnMissing) -> GroupSpec {
         GroupSpec { name: name.into(), count: None, select, on_missing,
-                    input_name: String::new() }
+                    input_name: String::new(), optional: false }
     }
 
     fn kinds(k: &[ChannelKind]) -> ChannelSelect { ChannelSelect::Kinds { kinds: k.to_vec() } }
@@ -1429,7 +2758,10 @@ mod tests {
 
         // The same channels, described but never decoded.
         let dry: Vec<ChannelRef> = wet.iter()
-            .map(|c| ChannelRef { name: c.name, kind: c.kind, samples: &[] })
+            .map(|c| ChannelRef {
+                name: c.name, kind: c.kind, unit: c.unit, unit_declared: c.unit_declared,
+                pos: c.pos, samples: &[],
+            })
             .collect();
         let dry_plan = m.compile(&Recording::dry(&dry, 128.0, 1000, Applied::default()))
                         .expect("dry recording meets the same contract");
@@ -1905,6 +3237,7 @@ mod tests {
             normalize: Normalize::ZScore,
             normalize_scope: FilterScope::Eeg,
             normalize_clamp: None,
+            ..Default::default()
         });
         let plan = m.compile(&rec_ok).expect("scoped unclamped ZScore should compile");
         assert_eq!(plan.row_normalize, vec![Normalize::Off, Normalize::ZScore]);
@@ -1918,6 +3251,7 @@ mod tests {
             normalize: Normalize::ZScore,
             normalize_scope: FilterScope::Eeg,
             normalize_clamp: Some(16.0),
+            ..Default::default()
         });
         assert!(matches!(m.compile(&rec_clipped), Err(ContractError::NormalizeConflict { .. })));
     }
@@ -1956,5 +3290,615 @@ mod tests {
         assert_eq!(out.tensor.shape, vec![2, 1, 3, 8]);
         assert_eq!(out.window_span_s(0), (0.0, 4.0));
         assert_eq!(out.window_span_s(1), (4.0, 8.0));
+    }
+
+    /// A non-matching recording (`Ch1`, `AUX1`) fails `compile`, then compiles and scales
+    /// identically in both dry and wet paths after applying a [`DatasetProfile`].
+    #[test]
+    fn dataset_profile_bridges_nonstandard_recording_into_manifest_contract() {
+        use crate::io::{ChannelRefs, ExportChannel, ExportData};
+        use crate::profile::{
+            apply_dry, apply_export_data, set_rename, set_retype_exact, set_scale_exact,
+            DatasetProfile, DryChannelMeta, ScaleMode,
+        };
+
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 1, names(&["Fp1"]), OnMissing::Error),
+            group("ecg", 1, kinds(&[ChannelKind::Ecg]), OnMissing::Error),
+        ]);
+        m.input.normalize = Normalize::Off;
+
+        let mut raw = ExportData {
+            channels: vec![
+                ExportChannel { name: "Ch1".into(),  unit: "mV".into(), kind: ChannelKind::Misc, samples: vec![0.01, 0.02, 0.03, 0.04], bdf: None },
+                ExportChannel { name: "AUX1".into(), unit: "uV".into(), kind: ChannelKind::Misc, samples: vec![1.0, 2.0, 3.0, 4.0], bdf: None },
+            ],
+            sfreq: 4.0, samples_per_record: 0, record_duration_s: 0.0, start: None, n_samples: 4,
+        };
+        let raw_refs = raw.channel_refs();
+        assert!(matches!(
+            m.compile(&Recording::new(&raw_refs, 4.0, Applied::default())),
+            Err(ContractError::MissingNamed { ref missing, .. }) if missing == &["Fp1"]
+        ));
+
+        let mut prof = DatasetProfile::empty("Custom");
+        set_retype_exact(&mut prof.channels, "Ch1", Some(ChannelKind::Eeg));
+        set_scale_exact(&mut prof.channels, "Ch1", Some(1000.0));
+        set_rename(&mut prof.channels, "Ch1", Some("Fp1"));
+        set_retype_exact(&mut prof.channels, "AUX1", Some(ChannelKind::Ecg));
+
+        let dry_in: Vec<DryChannelMeta> = raw.channels.iter().enumerate().map(|(i, c)| DryChannelMeta {
+            name: c.name.clone(), kind: c.kind, unit: c.unit.clone(),
+            unit_declared: true, pos: None, scale: 1.0, source_idx: Some(i),
+        }).collect();
+        let dry_out = apply_dry(&dry_in, &prof.channels, None);
+        let dry_refs: Vec<ChannelRef<'_>> = dry_out.iter().map(|c| ChannelRef {
+            name: &c.name, kind: c.kind, unit: &c.unit, unit_declared: c.unit_declared,
+            pos: c.pos, samples: &[],
+        }).collect();
+        let dry_plan = m.compile(&Recording::dry(&dry_refs, 4.0, 4, Applied::default()))
+            .expect("dry compile succeeds with profile");
+
+        apply_export_data(&mut raw, &prof.channels, ScaleMode::Full);
+        let wet_refs = raw.channel_refs();
+        let wet_rec  = Recording::new(&wet_refs, 4.0, Applied::default());
+        let wet_plan = m.compile(&wet_rec).expect("wet compile succeeds with profile");
+        assert_eq!(dry_plan.rows, wet_plan.rows);
+
+        let inp = wet_plan.run(&wet_rec);
+        assert_eq!(inp.tensor.shape, vec![1, 2, 4]);
+        let vals = inp.tensor.data.as_f32().unwrap();
+        assert!((vals[0] - 10.0).abs() < 1e-4 && (vals[3] - 40.0).abs() < 1e-4, "scaled Fp1: {:?}", &vals[0..4]);
+        assert_eq!(&vals[4..8], &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    // ── Step 2: Smart Fit tests ───────────────────────────────────────────────
+
+    const TCP_AR_16: &[&str] = &[
+        "FP1-F7", "F7-T7", "T7-P7", "P7-O1",
+        "FP2-F8", "F8-T8", "T8-P8", "P8-O2",
+        "FP1-F3", "F3-C3", "C3-P3", "P3-O1",
+        "FP2-F4", "F4-C4", "C4-P4", "P4-O2",
+    ];
+
+    const MONO_16: &[&str] = &[
+        "Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4",
+        "T6", "O2", "F3", "C3", "P3", "F4", "C4", "P4",
+    ];
+
+    fn biot_like_manifest(on_missing: OnMissing) -> ModelManifest {
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg16", 16, names(TCP_AR_16), on_missing),
+        ]);
+        m.input.reference = ModelReference::Bipolar;
+        m
+    }
+
+    #[test]
+    fn auto_bipolar_derives_tcp_ar_from_monopolar_with_exact_parity() {
+        let m = biot_like_manifest(OnMissing::Error);
+        // Distinct ramps per electrode (using legacy T3/T4/T5/T6 names and `-REF` suffix).
+        let mono_names: Vec<String> = MONO_16.iter().map(|n| format!("EEG {n}-REF")).collect();
+        let mono_data: Vec<Vec<f32>> = (0..16).map(|i| ramp(4, (i + 1) as f32)).collect();
+        let mono_refs: Vec<ChannelRef<'_>> = mono_names.iter().zip(&mono_data)
+            .map(|(n, d)| ChannelRef::new(n, ChannelKind::Eeg, d))
+            .collect();
+
+        let mono_rec = Recording::new(&mono_refs, 4.0, Applied::default());
+        let mono_plan = m.compile(&mono_rec).expect("monopolar 10-20 compiles for bipolar model");
+        assert!(mono_plan.adaptations.contains(&Adaptation::BipolarDerived {
+            group: "eeg16".into(), derived: 16, total: 16,
+        }));
+        let mono_out = mono_plan.run(&mono_rec);
+
+        // Manually subtract pairs and feed as native bipolar.
+        let idx = |want: &str| -> usize {
+            let k = name_key(want);
+            MONO_16.iter().position(|n| name_key(n) == k).unwrap()
+        };
+        let bip_data: Vec<Vec<f32>> = TCP_AR_16.iter().map(|pair| {
+            let (a, b) = pair.split_once('-').unwrap();
+            let (ia, ib) = (idx(a), idx(b));
+            mono_data[ia].iter().zip(&mono_data[ib]).map(|(va, vb)| va - vb).collect()
+        }).collect();
+        let bip_refs: Vec<ChannelRef<'_>> = TCP_AR_16.iter().zip(&bip_data)
+            .map(|(n, d)| ChannelRef::new(n, ChannelKind::Eeg, d))
+            .collect();
+        let bip_rec = Recording::new(&bip_refs, 4.0, Applied::default());
+        let bip_plan = m.compile(&bip_rec).expect("native bipolar compiles");
+        assert!(bip_plan.is_exact(), "native bipolar should skip derivation: {:?}", bip_plan.adaptations);
+        let bip_out = bip_plan.run(&bip_rec);
+
+        assert_eq!(mono_out.tensor.shape, bip_out.tensor.shape);
+        let mv = mono_out.tensor.data.as_f32().unwrap();
+        let bv = bip_out.tensor.data.as_f32().unwrap();
+        let max_err = mv.iter().zip(bv).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-6, "auto-bipolar vs native parity max_err={max_err}");
+    }
+
+    #[test]
+    fn auto_bipolar_accepts_car_and_refuses_csd_and_mixed_refs() {
+        let m = biot_like_manifest(OnMissing::Error);
+        let data: Vec<Vec<f32>> = (0..16).map(|i| ramp(4, (i + 1) as f32)).collect();
+        let refs: Vec<ChannelRef<'_>> = MONO_16.iter().zip(&data)
+            .map(|(n, d)| ChannelRef::new(n, ChannelKind::Eeg, d))
+            .collect();
+
+        // CAR → bipolar is exact (`(A - CAR) - (B - CAR) = A - B`).
+        let car_rec = Recording::new(&refs, 4.0, Applied {
+            reference: ReferenceKind::CommonAverage, ..Default::default()
+        });
+        assert!(m.compile(&car_rec).is_ok());
+
+        // CSD → bipolar must be refused.
+        let csd_rec = Recording::new(&refs, 4.0, Applied {
+            reference: ReferenceKind::Csd, ..Default::default()
+        });
+        assert_eq!(m.compile(&csd_rec).unwrap_err(), ContractError::ReferenceConflict {
+            recording: ReferenceKind::Csd, wants: ModelReference::Bipolar,
+        });
+
+        // Mixed reference suffixes (`Fp1-A1`, `F7-A2`) must NOT be subtracted.
+        let mut mixed_m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 1, names(&["FP1-F7"]), OnMissing::Error),
+        ]);
+        mixed_m.input.reference = ModelReference::Bipolar;
+        let c = chans(&[
+            ("Fp1-A1", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("F7-A2",  ChannelKind::Eeg, &[0.5, 1.0, 1.5, 2.0]),
+        ]);
+        let r = c.refs();
+        assert!(matches!(
+            mixed_m.compile(&rec(&r, 4.0)),
+            Err(ContractError::MissingNamed { ref missing, .. }) if missing == &["FP1-F7"]
+        ));
+    }
+
+    #[test]
+    fn reference_monopolar_and_average_reject_bipolar_and_derive_car() {
+        let sig = [10.0, 20.0, 30.0, 40.0];
+        let sig2 = [2.0, 4.0, 6.0, 8.0];
+        let c = chans(&[
+            ("Fp1", ChannelKind::Eeg, &sig),
+            ("Fp2", ChannelKind::Eeg, &sig2),
+            ("ECG", ChannelKind::Ecg, &[1.0, 1.0, 1.0, 1.0]),
+        ]);
+        let r = c.refs();
+
+        let mut car_m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 2, names(&["Fp1", "Fp2"]), OnMissing::Error),
+            group("ecg", 1, kinds(&[ChannelKind::Ecg]), OnMissing::Error),
+        ]);
+        car_m.input.reference = ModelReference::Average;
+
+        // Monopolar → auto CAR on EEG only, ECG untouched.
+        let plan = car_m.compile(&rec(&r, 4.0)).expect("auto CAR compiles");
+        assert!(plan.adaptations.contains(&Adaptation::ReReferenced {
+            to: ModelReference::Average, n_channels: 2,
+        }));
+        let out = plan.run(&rec(&r, 4.0));
+        let vals = out.tensor.data.as_f32().unwrap();
+        // Fp1 - mean(Fp1, Fp2) = (10 - 6) = 4, etc.; Fp2 - mean = -4; ECG = 1.
+        assert!((vals[0] - 4.0).abs() < 1e-5 && (vals[4] + 4.0).abs() < 1e-5);
+        assert!((vals[8] - 1.0).abs() < 1e-5);
+
+        // Already CAR → skips re-referencing.
+        let already_car = Recording::new(&r, 4.0, Applied {
+            reference: ReferenceKind::CommonAverage, ..Default::default()
+        });
+        let plan2 = car_m.compile(&already_car).expect("already CAR compiles");
+        assert!(plan2.is_exact());
+
+        // Bipolar recording → refused for both Monopolar and Average.
+        let cb = chans(&[
+            ("FP1-F7", ChannelKind::Eeg, &sig),
+            ("F7-T7",  ChannelKind::Eeg, &sig2),
+        ]);
+        let rb = cb.refs();
+        assert_eq!(car_m.compile(&rec(&rb, 4.0)).unwrap_err(), ContractError::ReferenceConflict {
+            recording: ReferenceKind::Bipolar, wants: ModelReference::Average,
+        });
+        car_m.input.reference = ModelReference::Monopolar;
+        assert_eq!(car_m.compile(&rec(&rb, 4.0)).unwrap_err(), ContractError::ReferenceConflict {
+            recording: ReferenceKind::Bipolar, wants: ModelReference::Monopolar,
+        });
+    }
+
+    #[test]
+    fn spline_interpolates_missing_monopolar_electrode_accurately() {
+        // Constant field across scalp: Perrin spline partition-of-unity must recover it exactly.
+        let want_names = ["Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4"];
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 8, names(&want_names), OnMissing::Interpolate),
+        ]);
+        m.input.reference = ModelReference::Monopolar;
+
+        // Drop C3 (1 of 8 = 12.5% <= 25% cap).
+        let present: Vec<(&str, ChannelKind, &[f32])> = want_names.iter()
+            .filter(|&&n| n != "C3")
+            .map(|&n| (n, ChannelKind::Eeg, &[5.0, 10.0, 15.0, 20.0][..]))
+            .collect();
+        let c = chans(&present);
+        let r = c.refs();
+
+        let plan = m.compile(&rec(&r, 4.0)).expect("1/8 missing interpolates within cap");
+        assert!(plan.adaptations.contains(&Adaptation::Interpolated {
+            group: "eeg".into(), channels: vec!["C3".into()], total: 8, over_cap: false,
+        }));
+        let out = plan.run(&rec(&r, 4.0));
+        assert_eq!(out.row_source[4].as_deref(), Some("interp(C3)"));
+        let vals = out.tensor.data.as_f32().unwrap();
+        let c3_row = &vals[4 * 4..5 * 4];
+        for (got, want) in c3_row.iter().zip([5.0_f32, 10.0, 15.0, 20.0]) {
+            assert!((got - want).abs() < 1e-3, "interpolated C3 {got} != {want}");
+        }
+    }
+
+    #[test]
+    fn bipolar_auto_derive_with_spline_synthesizes_missing_pole_before_subtraction() {
+        let m = biot_like_manifest(OnMissing::Error);
+        // Drop T5 (= P7) → 1 of 16 unique poles (6.25% <= 25%).
+        let present_names: Vec<&str> = MONO_16.iter().copied().filter(|&n| n != "T5").collect();
+        let data: Vec<Vec<f32>> = present_names.iter()
+            .map(|_| vec![7.0, 14.0, 21.0, 28.0])
+            .collect();
+        let refs: Vec<ChannelRef<'_>> = present_names.iter().zip(&data)
+            .map(|(n, d)| ChannelRef::new(n, ChannelKind::Eeg, d))
+            .collect();
+
+        // Default `OnMissing::Error` stays blocked.
+        let err = m.compile(&rec(&refs, 4.0)).unwrap_err();
+        assert!(matches!(err, ContractError::MissingNamed { ref missing, .. }
+            if missing == &["T7-P7", "P7-O1"]), "got {err:?}");
+
+        // Opt-in interpolation succeeds and counts 1/16 unique poles (not 2/16 pairs).
+        let opts = CompileOptions { allow_interpolate_on_error: true, ..Default::default() };
+        let plan = m.compile_with(&rec(&refs, 4.0), opts).expect("opt-in spline succeeds");
+        assert!(plan.adaptations.contains(&Adaptation::Interpolated {
+            group: "eeg16".into(), channels: vec!["P7".into()], total: 16, over_cap: false,
+        }));
+        assert!(plan.adaptations.contains(&Adaptation::BipolarDerived {
+            group: "eeg16".into(), derived: 16, total: 16,
+        }));
+        // On a constant scalp field, `T7 - interp(P7)` and `interp(P7) - O1` must be ~0.
+        let out = plan.run(&rec(&refs, 4.0));
+        let vals = out.tensor.data.as_f32().unwrap();
+        for row_idx in [2usize, 3usize] {
+            for &v in &vals[row_idx * 4..(row_idx + 1) * 4] {
+                assert!(v.abs() < 1e-3, "row {row_idx} bipolar of constant field should be ~0, got {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn spline_cap_blocks_over_25pct_and_allows_explicit_override() {
+        let want_names = ["Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4"];
+        let m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 8, names(&want_names), OnMissing::Interpolate),
+        ]);
+        // Drop 3 of 8 = 37.5% > 25% cap, leaving 5 good donors (>= 4).
+        let present: Vec<(&str, ChannelKind, &[f32])> = ["Fp1", "Fp2", "F3", "C4", "P4"].iter()
+            .map(|&n| (n, ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0][..]))
+            .collect();
+        let c = chans(&present);
+        let r = c.refs();
+
+        let err = m.compile(&rec(&r, 4.0)).unwrap_err();
+        assert_eq!(err, ContractError::InterpolationCapExceeded {
+            group: "eeg".into(),
+            missing: vec!["F4".into(), "C3".into(), "P3".into()],
+            missing_count: 3,
+            total_count: 8,
+            max_frac: DEFAULT_MAX_INTERP_FRAC,
+        });
+
+        let opts = CompileOptions { override_interp_cap: true, ..Default::default() };
+        let plan = m.compile_with(&rec(&r, 4.0), opts).expect("override bypasses cap");
+        assert!(plan.adaptations.contains(&Adaptation::Interpolated {
+            group: "eeg".into(),
+            channels: vec!["F4".into(), "C3".into(), "P3".into()],
+            total: 8,
+            over_cap: true,
+        }));
+    }
+
+    #[test]
+    fn spline_refuses_too_few_donors_and_unpositioned_targets() {
+        // Only 3 donors (< MIN_SPLINE_GOOD_ELECTRODES = 4).
+        let m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 4, names(&["Fp1", "Fp2", "C3", "C4"]), OnMissing::Interpolate),
+        ]);
+        let c = chans(&[
+            ("Fp1", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("Fp2", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("C3",  ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+        ]);
+        let r = c.refs();
+        assert!(matches!(m.compile(&rec(&r, 4.0)), Err(ContractError::CannotInterpolate { .. })));
+
+        // Unpositioned non-standard target name.
+        let m2 = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 5, names(&["Fp1", "Fp2", "C3", "C4", "AUX99"]), OnMissing::Interpolate),
+        ]);
+        let c2 = chans(&[
+            ("Fp1", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("Fp2", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("C3",  ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+            ("C4",  ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0]),
+        ]);
+        let r2 = c2.refs();
+        assert!(matches!(m2.compile(&rec(&r2, 4.0)), Err(ContractError::CannotInterpolate { .. })));
+    }
+
+    #[test]
+    fn optional_dynamic_groups_omit_empty_and_enforce_min_groups_and_validation() {
+        let mut g_bas = dyn_group("BAS", kinds(&[ChannelKind::Eeg]), OnMissing::Error);
+        g_bas.optional = false;
+        let mut g_resp = dyn_group("RESP", kinds(&[ChannelKind::Resp]), OnMissing::Error);
+        g_resp.optional = true;
+        let mut g_ekg = dyn_group("EKG", kinds(&[ChannelKind::Ecg]), OnMissing::Error);
+        g_ekg.optional = true;
+
+        let mut m = manifest(4.0, 1.0, 1.0, vec![g_bas, g_resp, g_ekg]);
+        m.min_groups = Some(1);
+
+        // Only EEG present: RESP and EKG omitted, BAS populated.
+        let c = chans(&[("C3", ChannelKind::Eeg, &[1.0, 2.0, 3.0, 4.0])]);
+        let r = c.refs();
+        let plan = m.compile(&rec(&r, 4.0)).expect("optional groups omit cleanly");
+        assert_eq!(plan.groups(), &[
+            ("BAS".into(),  0..1),
+            ("RESP".into(), 1..1),
+            ("EKG".into(),  1..1),
+        ]);
+        assert!(plan.adaptations.contains(&Adaptation::GroupOmitted { group: "RESP".into() }));
+        assert!(plan.adaptations.contains(&Adaptation::GroupOmitted { group: "EKG".into() }));
+
+        // Raising min_groups to 2 rejects when only 1 group matched.
+        m.min_groups = Some(2);
+        assert_eq!(m.compile(&rec(&r, 4.0)).unwrap_err(), ContractError::TooFewGroups {
+            found: 1, required: 2,
+        });
+
+        // Fixed-width group with `optional: true` is BadSpec.
+        let mut bad_m = manifest(4.0, 1.0, 1.0, vec![
+            GroupSpec { optional: true, ..group("eeg", 2, kinds(&[ChannelKind::Eeg]), OnMissing::Pad) },
+        ]);
+        assert!(matches!(bad_m.compile(&rec(&r, 4.0)), Err(ContractError::BadSpec { what: "optional", .. })));
+
+        // Sequence stage without a Mask binding + optional group is BadSpec.
+        use crate::infer::manifest::{BindDtype, GraphRef, InputBinding, StageSpec};
+        bad_m.groups = vec![GroupSpec { optional: true, ..dyn_group("eeg", kinds(&[ChannelKind::Eeg]), OnMissing::Error) }];
+        bad_m.stages = vec![
+            StageSpec {
+                id: "enc".into(),
+                kind: StageKind::PerGroup {
+                    graph: GraphRef { file: "enc.onnx".into(), inputs: vec![
+                        InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                    ], output: String::new() },
+                    single_channel: None,
+                },
+            },
+            StageSpec {
+                id: "seq".into(),
+                kind: StageKind::Sequence {
+                    graph: GraphRef { file: "seq.onnx".into(), inputs: vec![
+                        InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                    ], output: String::new() },
+                },
+            },
+        ];
+        assert!(matches!(bad_m.compile(&rec(&r, 4.0)), Err(ContractError::BadSpec { what: "optional", .. })));
+    }
+
+    #[test]
+    fn derived_rows_reject_pre_normalized_source_channels() {
+        let m = biot_like_manifest(OnMissing::Error);
+        let data: Vec<Vec<f32>> = (0..16).map(|i| ramp(4, (i + 1) as f32)).collect();
+        let refs: Vec<ChannelRef<'_>> = MONO_16.iter().zip(&data)
+            .map(|(n, d)| ChannelRef::new(n, ChannelKind::Eeg, d))
+            .collect();
+        let baked_rec = Recording::new(&refs, 4.0, Applied {
+            normalize: Normalize::ZScore, ..Default::default()
+        });
+        assert_eq!(m.compile(&baked_rec).unwrap_err(), ContractError::NormalizeConflict {
+            baked: Normalize::ZScore, wants: Normalize::Off,
+        });
+    }
+
+    // ── Step 3: SignalProvenance & ephemeral prep tests ──────────────────────
+
+    #[test]
+    fn voltage_unit_scale_converts_declared_units_and_warns_undeclared() {
+        assert_eq!(voltage_unit_scale("V", "uV"), Some(1e6));
+        assert_eq!(voltage_unit_scale("mV", "µV"), Some(1e3));
+        assert_eq!(voltage_unit_scale("uV", "uV"), Some(1.0));
+        assert_eq!(voltage_unit_scale("bpm", "uV"), None);
+
+        use crate::infer::manifest::PrepSpec;
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 2, names(&["Fp1", "Fp2"]), OnMissing::Error),
+        ]);
+        m.input.prep = Some(PrepSpec { unit: Some("uV".into()), ..PrepSpec::default() });
+
+        let s1 = [0.01_f32, 0.02, 0.03, 0.04]; // 0.01 mV = 10 uV
+        let s2 = [5.0_f32, 6.0, 7.0, 8.0];     // undeclared → left unscaled + warning
+        let refs = [
+            ChannelRef { name: "Fp1", kind: ChannelKind::Eeg, unit: "mV", unit_declared: true, pos: None, samples: &s1 },
+            ChannelRef { name: "Fp2", kind: ChannelKind::Eeg, unit: "",   unit_declared: false, pos: None, samples: &s2 },
+        ];
+        let rec_in = Recording::new(&refs, 4.0, SignalProvenance::default());
+        let plan = m.compile(&rec_in).expect("unit scaling compiles");
+        assert!(plan.adaptations.contains(&Adaptation::UnitScaled { to: "uV".into(), n_channels: 1 }));
+        assert!(plan.adaptations.iter().any(|a| matches!(a, Adaptation::ProvenanceWarning { detail } if detail.contains("undeclared"))));
+        let out = plan.run(&rec_in);
+        let vals = out.tensor.data.as_f32().unwrap();
+        assert!((vals[0] - 10.0).abs() < 1e-4 && (vals[3] - 40.0).abs() < 1e-4);
+        assert_eq!(&vals[4..8], &[5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn prep_bandpass_and_notch_respect_provenance_and_skip_double_filtering() {
+        use crate::infer::manifest::{NotchSpec, PrepSpec};
+        let mut m = manifest(200.0, 1.0, 1.0, vec![
+            group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Error),
+        ]);
+        m.input.prep = Some(PrepSpec {
+            bandpass_hz: Some((Some(0.5), Some(45.0))),
+            notch:       Some(NotchSpec::AutoMains { harmonics: false }),
+            ..PrepSpec::default()
+        });
+        let sig = vec![1.0_f32; 200];
+        let refs = [ChannelRef::new("C3", ChannelKind::Eeg, &sig)];
+
+        // Raw recording with 50 Hz mains → schedules bandpass + 50 Hz notch.
+        let raw_prov = SignalProvenance { mains_hz: Some(50.0), ..Default::default() };
+        let plan_raw = m.compile(&Recording::new(&refs, 200.0, raw_prov)).unwrap();
+        assert_eq!(plan_raw.scheduled_filters().len(), 2);
+        assert!(plan_raw.adaptations.iter().any(|a| matches!(a, Adaptation::Filtered { .. })));
+
+        // Already filtered at 0.5–45 Hz + notched 50 Hz (e.g. BIDS derivative) → skips all!
+        let curated_prov = SignalProvenance {
+            bandpass_hz: (Some(0.5), Some(45.0)),
+            notches_hz:  vec![50.0],
+            mains_hz:    Some(50.0),
+            ..Default::default()
+        };
+        let plan_cur = m.compile(&Recording::new(&refs, 200.0, curated_prov)).unwrap();
+        assert!(plan_cur.scheduled_filters().is_empty(), "must not double-filter");
+        assert!(plan_cur.adaptations.iter().any(|a| matches!(a, Adaptation::FilterSkipped { .. })));
+
+        // Narrower prior filter (1.0–30 Hz vs model 0.5–45 Hz) → skips + amber ProvenanceWarning.
+        let narrow_prov = SignalProvenance {
+            bandpass_hz: (Some(1.0), Some(30.0)),
+            notches_hz:  vec![50.0],
+            mains_hz:    Some(50.0),
+            ..Default::default()
+        };
+        let plan_narrow = m.compile(&Recording::new(&refs, 200.0, narrow_prov)).unwrap();
+        assert!(plan_narrow.scheduled_filters().is_empty());
+        let n_warns = plan_narrow.adaptations.iter()
+            .filter(|a| matches!(a, Adaptation::ProvenanceWarning { detail } if detail.contains("narrower")))
+            .count();
+        assert_eq!(n_warns, 2);
+    }
+
+    #[test]
+    fn qc_guidance_warns_on_asr_ica_bad_channels_and_enforces_interp_cap() {
+        use crate::infer::manifest::QcGuidance;
+        let mut m = manifest(200.0, 1.0, 1.0, vec![
+            group("eeg", 5, names(&["Fp1", "Fp2", "C3", "C4", "O1"]), OnMissing::Interpolate),
+        ]);
+        m.input.qc_guidance = Some(QcGuidance {
+            warn_if_asr_applied:   true,
+            warn_if_ica_applied:   true,
+            repair_bad_channels:   true,
+            max_interpolated_frac: Some(0.10), // tighter than default 0.25
+        });
+        let sig = vec![1.0_f32; 200];
+        let all5 = [
+            ChannelRef::new("Fp1", ChannelKind::Eeg, &sig),
+            ChannelRef::new("Fp2", ChannelKind::Eeg, &sig),
+            ChannelRef::new("C3",  ChannelKind::Eeg, &sig),
+            ChannelRef::new("C4",  ChannelKind::Eeg, &sig),
+            ChannelRef::new("O1",  ChannelKind::Eeg, &sig),
+        ];
+        let prov = SignalProvenance {
+            asr_applied: true,
+            ica_applied: true,
+            bad_channels: vec!["O1".into()],
+            ..Default::default()
+        };
+        // Upsampling 100 → 200 Hz also adds Nyquist warning.
+        let plan = m.compile(&Recording::new(&all5, 100.0, prov)).expect("warnings are non-fatal");
+        let warns: Vec<&str> = plan.adaptations.iter().filter_map(|a| match a {
+            Adaptation::ProvenanceWarning { detail } => Some(detail.as_str()),
+            _ => None,
+        }).collect();
+        assert!(warns.iter().any(|w| w.contains("Nyquist")));
+        assert!(warns.iter().any(|w| w.contains("ASR")));
+        assert!(warns.iter().any(|w| w.contains("ICA")));
+        assert!(warns.iter().any(|w| w.contains("bad channel")));
+
+        // Missing 1 of 5 (20%) exceeds model's 10% cap.
+        let err = m.compile(&Recording::new(&all5[..4], 200.0, SignalProvenance::default())).unwrap_err();
+        assert!(matches!(err, ContractError::InterpolationCapExceeded { missing_count: 1, total_count: 5, .. }));
+    }
+
+    #[test]
+    fn per_window_quantile_abs_and_minmax_normalize_each_window_independently() {
+        use crate::infer::manifest::PrepSpec;
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Error),
+        ]);
+        m.input.prep = Some(PrepSpec {
+            window_norm: Some(WindowNorm::QuantileAbs { q: 1.0, eps: 1e-8 }),
+            ..PrepSpec::default()
+        });
+        // Window 0 peak = 10, Window 1 peak = 100 → both scale independently to peak 1.0.
+        let sig = [2.0_f32, 5.0, 8.0, 10.0,  20.0, 50.0, 80.0, 100.0];
+        let refs = [ChannelRef::new("C3", ChannelKind::Eeg, &sig)];
+        let out = m.compile(&rec(&refs, 4.0)).unwrap().run(&rec(&refs, 4.0));
+        let vals = out.tensor.data.as_f32().unwrap();
+        assert!((vals[3] - 1.0).abs() < 1e-5 && (vals[0] - 0.2).abs() < 1e-5);
+        assert!((vals[7] - 1.0).abs() < 1e-5 && (vals[4] - 0.2).abs() < 1e-5);
+
+        m.input.prep.as_mut().unwrap().window_norm = Some(WindowNorm::MinMax { low: 0.0, high: 1.0 });
+        let out2 = m.compile(&rec(&refs, 4.0)).unwrap().run(&rec(&refs, 4.0));
+        let v2 = out2.tensor.data.as_f32().unwrap();
+        assert!((v2[0] - 0.0).abs() < 1e-5 && (v2[3] - 1.0).abs() < 1e-5);
+        assert!((v2[4] - 0.0).abs() < 1e-5 && (v2[7] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prepared_signal_slice_batch_matches_full_run_and_bounds_allocation() {
+        use crate::infer::manifest::PrepSpec;
+        let mut m = manifest(10.0, 1.0, 0.5, vec![
+            group("eeg", 3, kinds(&[ChannelKind::Eeg]), OnMissing::Pad),
+        ]);
+        m.input.pad_last = true;
+        m.input.patch = Some(PatchSecs { len_s: 0.5, hop_s: 0.5 });
+        m.input.prep = Some(PrepSpec {
+            window_norm: Some(WindowNorm::ZScore { clamp: Some(5.0) }),
+            ..PrepSpec::default()
+        });
+        let s0: Vec<f32> = (0..37).map(|i| (i as f32 * 0.31).sin() * 20.0 + i as f32).collect();
+        let s1: Vec<f32> = (0..37).map(|i| (i as f32 * 0.17).cos() * 15.0 - i as f32 * 0.5).collect();
+        let refs = [
+            ChannelRef::new("C3", ChannelKind::Eeg, &s0),
+            ChannelRef::new("C4", ChannelKind::Eeg, &s1),
+        ];
+        let r = rec(&refs, 10.0);
+        let plan = m.compile(&r).unwrap();
+        let full = plan.run(&r);
+        let prep = plan.prepare(&r);
+
+        // Padded row 2 holds `None` (zero heap allocation).
+        assert!(prep.channels[2].is_none());
+        assert_eq!(prep.n, full.n);
+        assert!(prep.n >= 6);
+
+        let full_f32 = full.tensor.data.as_f32().unwrap();
+        let c = full.tensor.shape[1];
+        let inner: usize = full.tensor.shape[2..].iter().product();
+
+        // Slice sub-batches and sub-row ranges; must match full tensor bit-for-bit.
+        for &(start, take) in &[(0, 2), (2, 3), (prep.n - 1, 4)] {
+            let actual = take.min(prep.n - start);
+            let batch = prep.slice_batch(&(0..c), start, take);
+            assert_eq!(batch.shape, vec![actual, c, 2, 5]);
+            let b_f32 = batch.data.as_f32().unwrap();
+            assert_eq!(b_f32.len(), actual * c * inner, "batch allocation must scale with batch size");
+            assert_eq!(b_f32, &full_f32[start * c * inner..(start + actual) * c * inner]);
+        }
+
+        // Sub-row slice (single channel row 1).
+        let sub = prep.slice_batch(&(1..2), 1, 2);
+        assert_eq!(sub.shape, vec![2, 1, 2, 5]);
+        let sub_f32 = sub.data.as_f32().unwrap();
+        for wi in 0..2 {
+            let full_off = ((1 + wi) * c + 1) * inner;
+            assert_eq!(&sub_f32[wi * inner..(wi + 1) * inner], &full_f32[full_off..full_off + inner]);
+        }
     }
 }

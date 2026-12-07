@@ -61,6 +61,10 @@ pub(crate) struct DocPredictions {
     pub epoch_s:     f64,
     /// Detector threshold on the positive class, in `[0, 1]`.
     pub threshold:   f32,
+    /// Signal provenance captured at run time (for companion `*_events.json` sidecars).
+    pub provenance:  crate::infer::SignalProvenance,
+    /// Active dataset profile name at run time, if any.
+    pub profile_name: Option<String>,
     /// Cached derived views (rebuilt only when `epoch_s` changes, never per frame).
     cached_epochs:   Vec<crate::infer::sleep::Epoch>,
     cached_spans:    Vec<(Prediction, String)>,
@@ -81,6 +85,8 @@ impl DocPredictions {
         elapsed:      std::time::Duration,
         windows:      usize,
         phase_secs:   Option<[Option<f32>; 4]>,
+        provenance:   crate::infer::SignalProvenance,
+        profile_name: Option<String>,
     ) -> Self {
         let track_class = if presentation == Presentation::Detection {
             Some(Self::resolve_positive_class(&raw))
@@ -92,7 +98,7 @@ impl DocPredictions {
         let mut out = Self {
             model, model_path, presentation, edit_sig, lane_visible: true,
             track_class, raw, adaptations, elapsed, windows, phase_secs,
-            epoch_s, threshold: 0.5,
+            epoch_s, threshold: 0.5, provenance, profile_name,
             cached_epochs: Vec::new(),
             cached_spans: Vec::new(),
             cached_arch: None,
@@ -100,6 +106,38 @@ impl DocPredictions {
         };
         out.rebuild_epoch_caches();
         out
+    }
+
+    /// Build a full [`crate::infer::EventsProvenance`] payload for companion `*_events.json`.
+    pub(crate) fn events_provenance(
+        &self,
+        source_file: Option<&str>,
+        annotations: &[crate::io::Annotation],
+    ) -> crate::infer::EventsProvenance {
+        let generated_unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let presentation = match self.presentation {
+            Presentation::StateSequence => "StateSequence",
+            Presentation::Detection     => "Detection",
+        }.to_string();
+        let trust = crate::infer::compute_trust_summary(&self.raw, self.presentation, annotations);
+        crate::infer::EventsProvenance {
+            phasic_version:    env!("CARGO_PKG_VERSION").to_string(),
+            generated_unix_s,
+            model_name:        self.model.clone(),
+            manifest_path:     crate::paths::portable(&self.model_path),
+            source_file:       source_file.map(str::to_string),
+            profile_name:      self.profile_name.clone(),
+            presentation,
+            signal_provenance: self.provenance.clone(),
+            adaptations:       self.adaptations.clone(),
+            windows:           self.windows,
+            elapsed_s:         self.elapsed.as_secs_f64(),
+            epoch_s:           self.epoch_s,
+            threshold:         self.is_detection().then_some(self.threshold),
+            trust,
+        }
     }
 
     fn resolve_positive_class(raw: &Predictions) -> usize {
@@ -429,6 +467,83 @@ pub(crate) enum PendingInfer {
     Run,
 }
 
+/// Where the active [`DatasetProfile`] on an [`InferView`] came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSource {
+    Folder(std::path::PathBuf),
+    User(std::path::PathBuf),
+    Preset(&'static str),
+    Custom,
+}
+
+/// Mix the active [`DatasetProfile`] signature and Smart Fit [`CompileOptions`] into a
+/// document's `infer_edit_sig` so changing any profile rule or interpolation opt-in
+/// immediately flags existing predictions as stale.
+pub(crate) fn effective_edit_sig(
+    doc_sig:      u64,
+    profile:      Option<&crate::profile::DatasetProfile>,
+    compile_opts: crate::infer::CompileOptions,
+) -> u64 {
+    let mut h = match profile {
+        Some(p) if p.is_active() => {
+            let mut x = doc_sig;
+            for b in p.sig().to_le_bytes() {
+                x = (x ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+            x
+        }
+        _ => doc_sig,
+    };
+    if compile_opts.allow_interpolate_on_error || compile_opts.override_interp_cap {
+        let bits = u8::from(compile_opts.allow_interpolate_on_error)
+            | (u8::from(compile_opts.override_interp_cap) << 1);
+        h = (h ^ bits as u64).wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn effective_reference(
+    doc_ref: crate::profile::ReferenceKind,
+    profile: Option<&crate::profile::DatasetProfile>,
+) -> crate::profile::ReferenceKind {
+    if doc_ref != crate::profile::ReferenceKind::Unknown {
+        doc_ref
+    } else {
+        profile.map_or(crate::profile::ReferenceKind::Unknown, |p| p.reference)
+    }
+}
+
+/// Cached `(path, display_name)` entries from `<user_dir>/profiles/*.json`, refreshed on
+/// demand so rendering the Contract card never parses JSON from disk every frame.
+static USER_PROFILES_CACHE: std::sync::Mutex<Option<Vec<(std::path::PathBuf, String)>>> =
+    std::sync::Mutex::new(None);
+
+fn user_profiles_cached() -> Vec<(std::path::PathBuf, String)> {
+    let Ok(mut guard) = USER_PROFILES_CACHE.lock() else { return Vec::new() };
+    if let Some(list) = guard.as_ref() {
+        return list.clone();
+    }
+    let list: Vec<(std::path::PathBuf, String)> = crate::paths::user_profile_files()
+        .into_iter()
+        .map(|p| {
+            let label = crate::profile::DatasetProfile::load_file(&p)
+                .map(|prof| prof.name)
+                .unwrap_or_else(|_| {
+                    p.file_stem().and_then(|s| s.to_str()).unwrap_or("profile").to_string()
+                });
+            (p, label)
+        })
+        .collect();
+    *guard = Some(list.clone());
+    list
+}
+
+fn invalidate_user_profiles() {
+    if let Ok(mut guard) = USER_PROFILES_CACHE.lock() {
+        *guard = None;
+    }
+}
+
 /// Pane state.  Holds only what the *user* chose — the result lives on the `Document`.
 pub(crate) struct InferView {
     pub doc:   DocId,
@@ -473,6 +588,51 @@ pub(crate) struct InferView {
     /// [`super::document::DryChannels::sig`].  Recompiling only on a change is what keeps a
     /// per-frame verdict affordable.
     pub contract_sig: Option<u64>,
+    /// Ephemeral dataset profile applied in the inference pane only (never mutates Plot/ICA).
+    pub active_profile: Option<crate::profile::DatasetProfile>,
+    pub profile_source: Option<ProfileSource>,
+    pub profile_dirty:  bool,
+    pub profile_auto_checked: bool,
+    pub profile_doc_path: Option<std::path::PathBuf>,
+    /// Whether the inline Contract Fix-It drawer is open.
+    pub fixit_open: bool,
+    /// Inline "Save profile" controls.
+    pub save_profile_open: bool,
+    pub save_profile_name: String,
+    pub confirm_folder_profile_overwrite: bool,
+    pub profile_notice: Option<(bool, String)>,
+    /// Set when the user clicks "Get models…" inside the inference pane; bubbled up to `App`
+    /// so it opens or focuses the Model Library workspace tab.
+    pub open_library_request: bool,
+    /// Set when the user clicks "Open as Recipe / Preview" inside the Contract card.
+    pub open_recipe_request: bool,
+    /// User opt-in to spline-interpolate missing named electrodes on `on_missing: Error` manifests.
+    pub allow_interp: bool,
+    /// User opt-in to bypass the default 25% spline-interpolation safety cap.
+    pub override_interp_cap: bool,
+    /// Background sampled Signal QC probe state (8 × 4 s windows, no full-file decode).
+    pub qc_sig:    Option<u64>,
+    pub qc_report: Option<crate::infer::qc::QcReport>,
+    pub qc_rx:     Option<std::sync::mpsc::Receiver<(u64, crate::infer::qc::QcReport)>>,
+    /// Post-profile dry channels cached by [`refresh_contract`] so `contract_channels`
+    /// renders the exact channel names feeding the tensor.
+    pub effective_channels: Vec<crate::profile::DryChannelMeta>,
+    /// Whether the "Compare with annotations" readout is expanded in the RESULT module.
+    pub compare_open: bool,
+    /// Optional explicit annotation label filter for Detection agreement (`None` = Auto).
+    pub compare_label_filter: Option<String>,
+    /// Set when the user clicks "Batch folder / BIDS…" from the inference pane bar.
+    pub open_batch_infer_request: bool,
+    /// Set once when a finished inference run lands, so the pane scrolls to the RESULT card.
+    pub scroll_to_result: bool,
+}
+
+/// Whether spherical-spline synthesis can rescue a failed contract.
+pub(crate) enum InterpOffer {
+    /// Enabling `allow_interp` immediately makes the contract fit within the safety cap.
+    WithinCap { channels: Vec<String>, total: usize },
+    /// Interpolation is geometrically feasible, but exceeds the default safety cap.
+    OverCap { missing: Vec<String>, missing_count: usize, total_count: usize, max_frac: f32 },
 }
 
 /// What a dry compile said about this recording meeting the loaded model's contract.
@@ -481,12 +641,16 @@ pub(crate) enum ContractState {
     Fits(Box<crate::infer::tensorize::TensorPlan>),
     /// It cannot run, and why — the same message the run would have produced, shown before
     /// the run instead of after it.
-    Failed(String),
+    Failed {
+        message:       String,
+        missing_named: Vec<String>,
+        interp_offer:  Option<InterpOffer>,
+    },
 }
 
 impl ContractState {
     pub(crate) fn plan(&self) -> Option<&crate::infer::tensorize::TensorPlan> {
-        match self { Self::Fits(p) => Some(p), Self::Failed(_) => None }
+        match self { Self::Fits(p) => Some(p), Self::Failed { .. } => None }
     }
 }
 
@@ -497,7 +661,27 @@ impl InferView {
                seek_request: None, annotate_request: false,
                save_sidecar_request: false, confirm_sidecar_overwrite: false,
                toggle_lane_request: false, clear_request: false, notice: None,
-               contract: None, contract_sig: None }
+               contract: None, contract_sig: None,
+               active_profile: None, profile_source: None, profile_dirty: false,
+               profile_auto_checked: false, profile_doc_path: None,
+               fixit_open: false, save_profile_open: false,
+               save_profile_name: String::new(),
+               confirm_folder_profile_overwrite: false,
+               profile_notice: None, open_library_request: false,
+               open_recipe_request: false,
+               allow_interp: false, override_interp_cap: false,
+               qc_sig: None, qc_report: None, qc_rx: None,
+               effective_channels: Vec::new(),
+               compare_open: false, compare_label_filter: None,
+               open_batch_infer_request: false, scroll_to_result: false }
+    }
+
+    pub(crate) fn compile_options(&self) -> crate::infer::CompileOptions {
+        crate::infer::CompileOptions {
+            allow_interpolate_on_error: self.allow_interp,
+            override_interp_cap:        self.override_interp_cap,
+            ..Default::default()
+        }
     }
 
     /// Open the model picker — the toolbar "Load model…" action; mirrors the pane's own
@@ -555,7 +739,11 @@ impl InferView {
             None => return None,
 
             Some(job) => match job.rx.try_recv() {
-                Ok(Ok(Some(preds))) => finished = Some(preds),
+                Ok(Ok(Some(preds))) => {
+                    self.scroll_to_result = true;
+                    ctx.request_repaint();
+                    finished = Some(preds);
+                }
                 Ok(Ok(None))        => {}                    // cancelled — nothing to report
                 Ok(Err(e))    => self.error = Some(e),
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(job),
@@ -582,6 +770,8 @@ pub(crate) struct InferContext {
     pub file_stem:       String,
     /// Sibling BIDS `_events.tsv` path beside the recording, if backed by a file on disk.
     pub sidecar_path:    Option<std::path::PathBuf>,
+    /// Recording file path on disk (for folder-local `phasic-profile.json` discovery & save).
+    pub doc_path:        Option<std::path::PathBuf>,
     /// `true` once any embedded / sidecar annotations have finished loading into the document.
     pub annotations_ready: bool,
     /// `false` when the document has no finite source to bake (a live stream).
@@ -594,7 +784,9 @@ pub(crate) struct InferContext {
     pub edit_sig:        u64,
     pub dtype_f16:       bool,
     pub baked_applied:   Option<crate::infer::tensorize::Applied>,
-    /// The channel names a model would see — **after** the edit chain, not the source's own,
+    /// Pre-profile channels (after document edits), used by the inline Fix-It table.
+    pub base_channels:   Vec<crate::profile::DryChannelMeta>,
+    /// The channel names a model would see — **after** the edit chain and active profile,
     /// so the CONTRACT map names the channels the tensor will actually be built from.
     pub channel_names: Vec<String>,
     /// Recording length in seconds, once a source is loaded.
@@ -604,6 +796,8 @@ pub(crate) struct InferContext {
     pub windows:      Option<usize>,
     pub tensor_bytes: Option<usize>,
     pub tensor_shape: Option<(usize, usize)>,
+    /// Existing recording annotations (for post-run trust overlap & 1-click agreement).
+    pub annotations:  Vec<crate::io::Annotation>,
 }
 
 
@@ -763,10 +957,157 @@ pub(crate) fn render_infer(
             module_titled(ui, icon::SLIDERS_HORIZONTAL, "CONTRACT", status, &verdict, |ui| {
                 cadence_strip(ui, m);
                 ui.add_space(theme::space::SM);
+                profile_bar(ui, view, ctx);
+                if view.save_profile_open {
+                    ui.add_space(theme::space::XS);
+                    profile_save_bar(ui, view, ctx);
+                }
+                if let Some((ok, msg)) = &view.profile_notice {
+                    ui.add_space(theme::space::XS);
+                    ui.label(egui::RichText::new(msg)
+                        .size(sz(theme::text::TICK))
+                        .color(if *ok { theme::text_muted() } else { theme::error() }));
+                }
+                ui.add_space(theme::space::SM);
+                let missing_named = match view.contract.as_ref() {
+                    Some(ContractState::Failed { missing_named, .. }) => missing_named.clone(),
+                    _ => Vec::new(),
+                };
+                let mut enable_interp: Option<bool> = None;
+                let mut disable_interp = false;
+                let mut qc_scale_action: Option<(crate::signal::ChannelKind, f64)> = None;
                 match view.contract.as_ref() {
-                    Some(ContractState::Fits(plan)) => contract_body(ui, m, plan, ctx, span),
-                    Some(ContractState::Failed(e))  => {
-                        callout(ui, theme::error(), icon::WARNING, e);
+                    Some(ContractState::Fits(plan)) => {
+                        contract_body(ui, m, plan, ctx, span);
+                        if view.allow_interp || view.override_interp_cap {
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::SM;
+                                let note = if view.override_interp_cap {
+                                    "Spline interpolation override active (exceeds 25% cap)"
+                                } else {
+                                    "Spline interpolation opt-in active"
+                                };
+                                ui.label(egui::RichText::new(note)
+                                    .size(sz(theme::text::MICRO))
+                                    .color(if view.override_interp_cap { theme::error() } else { theme::warn() }));
+                                if ui.add(egui::Button::new("Disable interpolation")
+                                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .clicked()
+                                {
+                                    disable_interp = true;
+                                }
+                            });
+                        }
+                        if let Some(rep) = view.qc_report.as_ref() {
+                            if !rep.findings.is_empty() {
+                                ui.add_space(theme::space::XS);
+                                sub_head(ui, "SIGNAL QC", Some((
+                                    format!("{}×{:.0} s sampled", rep.windows_sampled,
+                                            if rep.windows_sampled > 0 { rep.seconds_sampled / rep.windows_sampled as f64 } else { 0.0 }),
+                                    theme::warn(),
+                                )));
+                                ui.add_space(theme::space::XS);
+                                for f in &rep.findings {
+                                    let col = match f.severity {
+                                        crate::infer::qc::QcSeverity::Warn => theme::warn(),
+                                        crate::infer::qc::QcSeverity::Info => theme::text_muted(),
+                                    };
+                                    callout(ui, col, icon::WARNING, &format!("{} — {}", f.title, f.detail));
+                                    if let Some(crate::infer::qc::QcAction::ScaleKind { kind, factor }) = f.action {
+                                        let lbl = if factor >= 1_000_000.0 {
+                                            "Scale × 1e6".to_string()
+                                        } else if factor >= 1.0 {
+                                            format!("Scale × {}", factor as u64)
+                                        } else {
+                                            format!("Scale × {factor}")
+                                        };
+                                        if ui.add(egui::Button::new(lbl)
+                                                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                            .on_hover_text("Apply this scaling rule to matching channels in the ephemeral DatasetProfile")
+                                            .clicked()
+                                        {
+                                            qc_scale_action = Some((kind, factor));
+                                        }
+                                    }
+                                    ui.add_space(theme::space::XS);
+                                }
+                            }
+                        }
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::SM;
+                            if ui.add(egui::Button::new(format!("{}  Open as Recipe / Preview", icon::FLASK))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                .on_hover_text("Synthesize a Recipe v4 reproducing this ephemeral prep in the Recipe Workbench")
+                                .clicked()
+                            {
+                                view.open_recipe_request = true;
+                            }
+                            if let Some(rep) = view.qc_report.as_ref() {
+                                if rep.findings.is_empty() && rep.windows_sampled > 0 {
+                                    ui.label(egui::RichText::new(format!(
+                                        "{}  Signal QC ok ({} windows)", icon::CHECK, rep.windows_sampled,
+                                    )).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                }
+                            }
+                        });
+                    }
+                    Some(ContractState::Failed { message, interp_offer, .. }) => {
+                        callout(ui, theme::error(), icon::WARNING, message);
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::XS;
+                            match interp_offer {
+                                Some(InterpOffer::WithinCap { channels, total }) => {
+                                    let lbl = format!(
+                                        "{}  Spline interpolate ({}/{})",
+                                        icon::WAVEFORM, channels.len(), total,
+                                    );
+                                    let tip = format!(
+                                        "Synthesize missing electrode(s) via spherical spline: {}",
+                                        channels.join(", "),
+                                    );
+                                    if ui.add(egui::Button::new(lbl)
+                                            .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        enable_interp = Some(false);
+                                    }
+                                }
+                                Some(InterpOffer::OverCap { missing, missing_count, total_count, max_frac }) => {
+                                    let pct = (*missing_count as f32 * 100.0 / (*total_count).max(1) as f32).round() as u32;
+                                    let cap = (*max_frac * 100.0).round() as u32;
+                                    let lbl = format!(
+                                        "{}  Override {cap}% cap & interpolate ({missing_count}/{total_count})",
+                                        icon::WARNING,
+                                    );
+                                    let tip = format!(
+                                        "{pct}% missing exceeds {cap}% safety cap ({}). Use with caution.",
+                                        missing.join(", "),
+                                    );
+                                    if ui.add(egui::Button::new(
+                                            egui::RichText::new(lbl).color(theme::warn()))
+                                            .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        enable_interp = Some(true);
+                                    }
+                                }
+                                None => {}
+                            }
+                            if !view.fixit_open && !ctx.base_channels.is_empty() {
+                                if ui.add(egui::Button::new(
+                                        format!("{}  Fix channels…", icon::WRENCH))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .clicked()
+                                {
+                                    view.fixit_open = true;
+                                }
+                            }
+                        });
                     }
                     // Only reachable before the first refresh, or for a live stream.
                     None => {
@@ -774,6 +1115,41 @@ pub(crate) fn render_infer(
                             "No finite recording to compile this contract against.")
                             .size(sz(theme::text::TICK)).color(theme::text_faint()));
                     }
+                }
+                if let Some(over_cap) = enable_interp {
+                    view.allow_interp = true;
+                    view.override_interp_cap = over_cap;
+                    view.contract_sig = None;
+                }
+                if disable_interp {
+                    view.allow_interp = false;
+                    view.override_interp_cap = false;
+                    view.contract_sig = None;
+                }
+                if let Some((kind, factor)) = qc_scale_action {
+                    let mut targets: Vec<String> = Vec::new();
+                    for c in &view.effective_channels {
+                        if c.kind != kind { continue; }
+                        let pre_name = c.source_idx
+                            .and_then(|si| ctx.base_channels.iter().find(|b| b.source_idx == Some(si)).map(|b| b.name.clone()))
+                            .unwrap_or_else(|| c.name.clone());
+                        if !targets.contains(&pre_name) {
+                            targets.push(pre_name);
+                        }
+                    }
+                    let p = ensure_profile_mut(view, ctx);
+                    for nm in targets {
+                        let cur = crate::profile::scale_factor_for(&nm, &p.channels);
+                        crate::profile::set_scale_exact(&mut p.channels, &nm, Some(cur * factor));
+                    }
+                    view.profile_dirty = true;
+                    view.contract_sig  = None;
+                    view.qc_sig        = None;
+                    view.profile_notice = Some((true, format!("Applied ×{factor} scaling to {kind:?} channels")));
+                }
+                if view.fixit_open && !ctx.base_channels.is_empty() {
+                    ui.add_space(theme::space::SM);
+                    profile_fixit_drawer(ui, view, m, ctx, &missing_named);
                 }
             });
         }
@@ -876,6 +1252,7 @@ pub(crate) fn render_infer(
             let res_status = if stale || other_model { StageStatus::Busy } else { StageStatus::On };
             let res_verdict = if stale { "stale" } else if other_model { "previous model" } else { "" };
 
+            let result_top = ui.cursor().top();
             module_titled(ui, icon::CHART_BAR, &title, res_status, res_verdict, |ui| {
                 if other_model {
                     callout(ui, theme::warn(), icon::INFO,
@@ -894,6 +1271,8 @@ pub(crate) fn render_infer(
                     sequence_body(ui, view, p, ctx, roles.as_ref(), overview, span);
                 }
 
+                trust_and_agreement_section(ui, view, p, ctx);
+
                 if let Some(note) = &view.notice {
                     ui.add_space(theme::space::XS);
                     callout(ui, theme::success(), icon::CHECK, note);
@@ -904,6 +1283,14 @@ pub(crate) fn render_infer(
                     adapt_callout(ui, &p.adaptations);
                 }
             });
+            if std::mem::take(&mut view.scroll_to_result) {
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(ui.min_rect().left(), result_top),
+                    egui::pos2(ui.min_rect().right(), ui.cursor().top()),
+                );
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                ui.ctx().request_repaint();
+            }
         }
     });
 
@@ -1594,12 +1981,139 @@ fn export_bids_tsv(view: &mut InferView, p: &DocPredictions, ctx: &InferContext)
     if let Err(e) = write_atomic_text(&path, &tsv) {
         view.error = Some(format!("could not write {}: {e}", path.display()));
     } else {
+        let json_path = crate::io::bids::companion_events_json_path(&path);
+        let json = p.events_provenance(Some(&ctx.file_name), &ctx.annotations).to_events_json();
+        let json_note = match write_atomic_text(&json_path, &json) {
+            Ok(()) => " + _events.json",
+            Err(e) => {
+                view.error = Some(format!("wrote TSV, but could not write {}: {e}", json_path.display()));
+                ""
+            }
+        };
         view.notice = Some(format!(
-            "Exported {} event{} to {}",
+            "Exported {} event{} to {}{json_note}",
             rows.len(),
             if rows.len() == 1 { "" } else { "s" },
             path.file_name().and_then(|s| s.to_str()).unwrap_or("TSV"),
         ));
+    }
+}
+
+/// Compact post-run trust readout (`BAD_*` overlap, entropy, collapse) plus a collapsible
+/// 1-click agreement comparison against existing recording annotations.
+fn trust_and_agreement_section(
+    ui:   &mut egui::Ui,
+    view: &mut InferView,
+    p:    &DocPredictions,
+    ctx:  &InferContext,
+) {
+    let trust = crate::infer::compute_trust_summary(&p.raw, p.presentation, &ctx.annotations);
+    ui.add_space(theme::space::SM);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::space::SM;
+        let line = format!(
+            "Trust  ·  conf {:.0}%  ·  entropy {:.2}  ·  BAD overlap {:.1}%",
+            trust.mean_confidence * 100.0,
+            trust.mean_entropy_norm,
+            trust.bad_overlap_frac * 100.0,
+        );
+        ui.label(egui::RichText::new(line).num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
+    });
+    for w in &trust.warnings {
+        ui.add_space(theme::space::XS);
+        callout(ui, theme::warn(), icon::WARNING, w);
+    }
+
+    if ctx.annotations_ready && !ctx.annotations.is_empty() {
+        ui.add_space(theme::space::XS);
+        let arrow = if view.compare_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        if ui.add(egui::Button::new(
+            egui::RichText::new(format!("{arrow}  Compare with annotations ({})", ctx.annotations.len()))
+                .size(sz(theme::text::MICRO)),
+        ).frame(false)).clicked() {
+            view.compare_open = !view.compare_open;
+        }
+        if view.compare_open {
+            ui.add_space(theme::space::XS);
+            theme::card(ui, |ui| {
+                if p.is_detection() {
+                    let labels = crate::infer::distinct_annotation_labels(&ctx.annotations);
+                    if !labels.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Reference label:")
+                                .size(sz(theme::text::MICRO)).color(theme::text_muted()));
+                            let cur = view.compare_label_filter.as_deref().unwrap_or("Auto");
+                            egui::ComboBox::from_id_salt(("infer_cmp_lbl", view.doc))
+                                .selected_text(cur)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(view.compare_label_filter.is_none(), "Auto").clicked() {
+                                        view.compare_label_filter = None;
+                                    }
+                                    for l in &labels {
+                                        let sel = view.compare_label_filter.as_deref() == Some(l.as_str());
+                                        if ui.selectable_label(sel, l).clicked() {
+                                            view.compare_label_filter = Some(l.clone());
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(theme::space::XS);
+                    }
+                    match crate::infer::compare_detection_annotations(
+                        &p.raw, p.positive_class(), p.threshold, &ctx.annotations,
+                        view.compare_label_filter.as_deref(),
+                    ) {
+                        Some(ag) => {
+                            let auc_s = ag.roc_auc.map_or_else(|| "n/a".into(), |v| format!("{v:.3}"));
+                            let prec_s = ag.precision.map_or_else(|| "n/a".into(), |v| format!("{:.1}%", v * 100.0));
+                            let rec_s = ag.recall.map_or_else(|| "n/a".into(), |v| format!("{:.1}%", v * 100.0));
+                            ui.label(egui::RichText::new(format!(
+                                "ROC-AUC {auc_s}  ·  Prec {prec_s}  ·  Rec {rec_s}  (at p ≥ {:.2})",
+                                ag.threshold,
+                            )).num().size(sz(theme::text::TICK)).color(theme::text_primary()));
+                            ui.label(egui::RichText::new(format!(
+                                "TP {}  ·  FP {}  ·  FN {}  ·  TN {}  ({} positive windows, matched: {})",
+                                ag.tp, ag.fp, ag.fn_count, ag.tn, ag.n_pos_windows,
+                                ag.matched_labels.join(", "),
+                            )).num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new(
+                                "No annotations matched the positive class label — pick a reference label above."
+                            ).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                        }
+                    }
+                } else {
+                    match crate::infer::compare_sequence_annotations(p.epochs(), &p.raw.labels, &ctx.annotations) {
+                        Some(ag) => {
+                            let kappa_s = ag.kappa.map_or_else(|| "n/a".into(), |k| format!("{k:.3}"));
+                            let macro_s = ag.macro_recall.map_or_else(|| "n/a".into(), |r| format!("{:.1}%", r * 100.0));
+                            ui.label(egui::RichText::new(format!(
+                                "Acc {:.1}%  ·  Cohen's κ {kappa_s}  ·  Macro rec {macro_s}  ({}/{} epochs)",
+                                ag.accuracy * 100.0, ag.n_epochs, ag.total_epochs,
+                            )).num().size(sz(theme::text::TICK)).color(theme::text_primary()));
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::SM;
+                                for (lbl, rec) in &ag.per_class {
+                                    let txt = match rec {
+                                        Some(r) => format!("{lbl} {:.0}%", r * 100.0),
+                                        None    => format!("{lbl} —"),
+                                    };
+                                    ui.label(egui::RichText::new(txt).num()
+                                        .size(sz(theme::text::MICRO)).color(theme::text_muted()));
+                                }
+                            });
+                        }
+                        None => {
+                            ui.label(egui::RichText::new(
+                                "No annotations matched this model's class labels."
+                            ).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                        }
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -1719,7 +2233,7 @@ fn run_blocker(manifest: &Option<ModelManifest>, ctx: &InferContext,
     if ctx.dtype_f16      { return Some("This manifest requests F16 input, which is not yet supported by the ONNX runner (only F32).".into()); }
     if !ctx.can_run       { return Some("This document has no file to score.".into()); }
     match contract {
-        Some(ContractState::Failed(e)) => Some(format!("Contract cannot be met — {e}")),
+        Some(ContractState::Failed { message, .. }) => Some(format!("Contract cannot be met — {message}")),
         Some(ContractState::Fits(_))   => None,
         None => Some("The contract has not been compiled against this recording.".into()),
     }
@@ -1899,6 +2413,547 @@ fn fmt_bytes(b: usize) -> String {
     else                   { format!("{b} B") }
 }
 
+/// Compact dataset-profile selector + inline edit/save/clear controls above the contract.
+fn profile_bar(ui: &mut egui::Ui, view: &mut InferView, ctx: &InferContext) {
+    let selected_label = match (&view.active_profile, &view.profile_source) {
+        (Some(p), Some(ProfileSource::Folder(_))) => format!("{} (folder)", p.name),
+        (Some(p), _) => p.name.clone(),
+        (None, _)    => "None (recording as-is)".to_string(),
+    };
+    let folder_path = ctx.doc_path.as_deref().and_then(crate::paths::folder_profile_for);
+    let user_list   = user_profiles_cached();
+    let presets     = crate::profile::presets::builtin();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::space::XS;
+        ui.label(egui::RichText::new("Profile")
+            .size(sz(theme::text::TICK)).color(theme::text_faint()));
+
+        egui::ComboBox::from_id_salt(ui.id().with("profile_pick"))
+            .selected_text(egui::RichText::new(&selected_label).size(sz(theme::text::TICK)))
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(view.active_profile.is_none(), "None (recording as-is)").clicked() {
+                    view.active_profile = None;
+                    view.profile_source = None;
+                    view.profile_dirty  = false;
+                    view.save_profile_open = false;
+                    view.confirm_folder_profile_overwrite = false;
+                    view.profile_notice = None;
+                    view.contract_sig   = None;
+                }
+                if let Some(fp) = &folder_path {
+                    let is_sel = matches!(&view.profile_source, Some(ProfileSource::Folder(p)) if p == fp);
+                    if ui.selectable_label(is_sel, "Folder: phasic-profile.json").clicked() {
+                        match crate::profile::DatasetProfile::load_file(fp) {
+                            Ok(p) => {
+                                view.active_profile = Some(p);
+                                view.profile_source = Some(ProfileSource::Folder(fp.clone()));
+                                view.profile_dirty  = false;
+                                view.save_profile_open = false;
+                                view.profile_notice = None;
+                                view.contract_sig   = None;
+                            }
+                            Err(e) => view.profile_notice = Some((false, format!("{e}"))),
+                        }
+                    }
+                }
+                if !user_list.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("SAVED PROFILES")
+                        .size(theme::text::MICRO).color(theme::text_faint()));
+                    for (path, label) in &user_list {
+                        let is_sel = matches!(&view.profile_source, Some(ProfileSource::User(p)) if p == path);
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            match crate::profile::DatasetProfile::load_file(path) {
+                                Ok(p) => {
+                                    view.active_profile = Some(p);
+                                    view.profile_source = Some(ProfileSource::User(path.clone()));
+                                    view.profile_dirty  = false;
+                                    view.save_profile_open = false;
+                                    view.profile_notice = None;
+                                    view.contract_sig   = None;
+                                }
+                                Err(e) => view.profile_notice = Some((false, format!("{e}"))),
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("PRESETS")
+                    .size(theme::text::MICRO).color(theme::text_faint()));
+                for (id, preset) in &presets {
+                    let is_sel = matches!(&view.profile_source, Some(ProfileSource::Preset(pid)) if pid == id);
+                    let resp = ui.selectable_label(is_sel, &preset.name);
+                    if !preset.description.is_empty() {
+                        resp.clone().on_hover_text(&preset.description);
+                    }
+                    if resp.clicked() {
+                        view.active_profile = Some(preset.clone());
+                        view.profile_source = Some(ProfileSource::Preset(id));
+                        view.profile_dirty  = false;
+                        view.save_profile_open = false;
+                        view.profile_notice = None;
+                        view.contract_sig   = None;
+                    }
+                }
+                ui.separator();
+                if ui.button(format!("{}  Load profile JSON…", icon::FOLDER_OPEN)).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load dataset profile")
+                        .add_filter("Profile JSON", &["json"])
+                        .pick_file()
+                    {
+                        match crate::profile::DatasetProfile::load_file(&path) {
+                            Ok(p) => {
+                                view.active_profile = Some(p);
+                                view.profile_source = Some(ProfileSource::User(path));
+                                view.profile_dirty  = false;
+                                view.save_profile_open = false;
+                                view.profile_notice = None;
+                                view.contract_sig   = None;
+                            }
+                            Err(e) => view.profile_notice = Some((false, format!("{e}"))),
+                        }
+                    }
+                }
+            });
+
+        if view.profile_dirty {
+            theme::chip_badge(ui, "modified", theme::warn());
+        }
+
+        let rule_n = view.active_profile.as_ref().map_or(0, |p| p.channels.rule_count());
+        let edit_lbl = if rule_n > 0 {
+            format!("{}  Edit ({rule_n})", icon::WRENCH)
+        } else {
+            format!("{}  Edit channels", icon::WRENCH)
+        };
+        if !ctx.base_channels.is_empty()
+            && ui.add(egui::Button::new(egui::RichText::new(edit_lbl).size(sz(theme::text::TICK)))
+                .selected(view.fixit_open)
+                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .clicked()
+        {
+            view.fixit_open = !view.fixit_open;
+        }
+
+        let can_save = view.active_profile.is_some()
+            && (view.profile_dirty || matches!(view.profile_source, Some(ProfileSource::Custom)));
+        if can_save
+            && ui.add(egui::Button::new(egui::RichText::new("Save…").size(sz(theme::text::TICK)))
+                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .clicked()
+        {
+            view.save_profile_open = !view.save_profile_open;
+            view.confirm_folder_profile_overwrite = false;
+            if view.save_profile_open {
+                view.save_profile_name = view.active_profile.as_ref()
+                    .map(|p| p.name.clone())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| format!("{} profile", ctx.file_stem));
+            }
+        }
+
+        if view.active_profile.is_some()
+            && ui.add(egui::Button::new(egui::RichText::new("Clear").size(sz(theme::text::TICK)))
+                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .on_hover_text("Remove the active dataset profile for this pane")
+                .clicked()
+        {
+            view.active_profile = None;
+            view.profile_source = None;
+            view.profile_dirty  = false;
+            view.save_profile_open = false;
+            view.confirm_folder_profile_overwrite = false;
+            view.profile_notice = None;
+            view.contract_sig   = None;
+        }
+    });
+}
+
+/// Inline save strip for writing the active profile to `<user_dir>/profiles/` or beside a dataset.
+fn profile_save_bar(ui: &mut egui::Ui, view: &mut InferView, ctx: &InferContext) {
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Name").size(sz(theme::text::TICK)).color(theme::text_faint()));
+            ui.add(egui::TextEdit::singleline(&mut view.save_profile_name)
+                .desired_width(170.0)
+                .hint_text("e.g. Lab OpenBCI 16ch"));
+
+            let name_ok = !view.save_profile_name.trim().is_empty();
+            if ui.add_enabled(name_ok, egui::Button::new("Save to profiles")
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .on_hover_text("Save into Phasic's user profiles folder for reuse across datasets")
+                .clicked()
+            {
+                if let Some(mut prof) = view.active_profile.clone() {
+                    prof.name = view.save_profile_name.trim().to_string();
+                    match crate::paths::user_profiles_dir() {
+                        Some(dir) => {
+                            let path = dir.join(format!("{}.json", crate::profile::DatasetProfile::slug(&prof.name)));
+                            match prof.save_file(&path) {
+                                Ok(()) => {
+                                    invalidate_user_profiles();
+                                    view.active_profile = Some(prof);
+                                    view.profile_source = Some(ProfileSource::User(path.clone()));
+                                    view.profile_dirty  = false;
+                                    view.save_profile_open = false;
+                                    view.profile_notice = Some((true, format!("Saved {}", path.display())));
+                                    view.contract_sig   = None;
+                                }
+                                Err(e) => view.profile_notice = Some((false, format!("Save failed: {e}"))),
+                            }
+                        }
+                        None => view.profile_notice = Some((false, "Could not resolve user profiles directory.".into())),
+                    }
+                }
+            }
+
+            if let Some(dir) = ctx.doc_path.as_deref().and_then(crate::paths::dataset_profile_dir) {
+                let target = dir.join(crate::profile::FOLDER_PROFILE_NAME);
+                if view.confirm_folder_profile_overwrite {
+                    ui.label(egui::RichText::new("Overwrite phasic-profile.json?")
+                        .size(sz(theme::text::TICK)).color(theme::warn()));
+                    if ui.add(egui::Button::new(egui::RichText::new("Overwrite").color(theme::warn()))
+                            .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                        .clicked()
+                    {
+                        save_folder_profile(view, &target);
+                    }
+                    if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                        .clicked()
+                    {
+                        view.confirm_folder_profile_overwrite = false;
+                    }
+                } else if ui.add_enabled(name_ok, egui::Button::new("Save beside dataset")
+                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                    .on_hover_text(format!("Write {} so recordings in this folder auto-load it", target.display()))
+                    .clicked()
+                {
+                    if target.exists() {
+                        view.confirm_folder_profile_overwrite = true;
+                    } else {
+                        save_folder_profile(view, &target);
+                    }
+                }
+            }
+
+            if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                view.save_profile_open = false;
+                view.confirm_folder_profile_overwrite = false;
+            }
+        });
+    });
+}
+
+fn save_folder_profile(view: &mut InferView, target: &std::path::Path) {
+    if let Some(mut prof) = view.active_profile.clone() {
+        prof.name = view.save_profile_name.trim().to_string();
+        match prof.save_file(target) {
+            Ok(()) => {
+                view.active_profile = Some(prof);
+                view.profile_source = Some(ProfileSource::Folder(target.to_path_buf()));
+                view.profile_dirty  = false;
+                view.save_profile_open = false;
+                view.confirm_folder_profile_overwrite = false;
+                view.profile_notice = Some((true, format!("Saved {}", target.display())));
+                view.contract_sig   = None;
+            }
+            Err(e) => view.profile_notice = Some((false, format!("Save failed: {e}"))),
+        }
+    }
+}
+
+/// Ensure `view.active_profile` is populated before mutating it inline.
+fn ensure_profile_mut<'a>(view: &'a mut InferView, ctx: &InferContext) -> &'a mut crate::profile::DatasetProfile {
+    if view.active_profile.is_none() {
+        view.active_profile = Some(crate::profile::DatasetProfile::empty(
+            format!("{} profile", ctx.file_stem),
+        ));
+        view.profile_source = Some(ProfileSource::Custom);
+    }
+    view.active_profile.as_mut().unwrap()
+}
+
+/// Positional channel names requested by `manifest`, missing ones first (skipping large
+/// `AnyOf` alias tables so dropdowns stay focused and fast).
+fn target_name_suggestions(manifest: &ModelManifest, missing_named: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: &str| {
+        if !s.trim().is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            out.push(s.to_string());
+        }
+    };
+    for m in missing_named { push_unique(m); }
+    for g in &manifest.groups {
+        if !g.names_are_a_set() {
+            for n in g.names() { push_unique(n); }
+        }
+    }
+    out
+}
+
+const FIXIT_KINDS: &[crate::signal::ChannelKind] = &[
+    crate::signal::ChannelKind::Eeg,
+    crate::signal::ChannelKind::Eog,
+    crate::signal::ChannelKind::Ecg,
+    crate::signal::ChannelKind::Emg,
+    crate::signal::ChannelKind::Resp,
+    crate::signal::ChannelKind::Spo2,
+    crate::signal::ChannelKind::Snore,
+    crate::signal::ChannelKind::Temp,
+    crate::signal::ChannelKind::Position,
+    crate::signal::ChannelKind::Ppg,
+    crate::signal::ChannelKind::Eda,
+    crate::signal::ChannelKind::Accel,
+    crate::signal::ChannelKind::Gyro,
+    crate::signal::ChannelKind::Mag,
+    crate::signal::ChannelKind::Audio,
+    crate::signal::ChannelKind::Misc,
+];
+
+fn kind_short_label(k: crate::signal::ChannelKind) -> &'static str {
+    use crate::signal::ChannelKind::*;
+    match k {
+        Eeg => "EEG", Eog => "EOG", Ecg => "ECG", Emg => "EMG",
+        Resp => "Resp", Spo2 => "SpO2", Snore => "Snore", Temp => "Temp",
+        Position => "Pos", Ppg => "PPG", Eda => "EDA",
+        Accel => "Accel", Gyro => "Gyro", Mag => "Mag",
+        Quat => "Quat", Euler => "Euler", Audio => "Audio", Misc => "Misc",
+    }
+}
+
+const SCALE_PRESETS: &[(f64, &str)] = &[
+    (1.0,     "1×"),
+    (1000.0,  "×1000 (mV→µV)"),
+    (1e6,     "×1e6 (V→µV)"),
+    (0.001,   "×0.001 (µV→mV)"),
+    (-1.0,    "×-1 (flip)"),
+];
+
+fn fmt_scale(fac: f64) -> String {
+    for &(v, lbl) in SCALE_PRESETS {
+        if (fac - v).abs() <= 1e-9 * v.abs().max(1.0) {
+            return lbl.to_string();
+        }
+    }
+    format!("×{fac}")
+}
+
+/// Inline channel Fix-It drawer inside CONTRACT: lets the user remap, retype, scale, or
+/// drop channels ephemerally for inference (without altering Plot/Topomap/ICA edits).
+fn profile_fixit_drawer(
+    ui:            &mut egui::Ui,
+    view:          &mut InferView,
+    manifest:      &ModelManifest,
+    ctx:           &InferContext,
+    missing_named: &[String],
+) {
+    use crate::profile::{
+        is_dropped, rename_of, scale_factor_for, set_dropped_exact, set_rename,
+        set_retype_exact, set_scale_exact, CapTemplate, ReferenceKind,
+    };
+
+    let suggestions = target_name_suggestions(manifest, missing_named);
+    let mut changed = false;
+
+    theme::drawer_body(ui, |ui| {
+        // Metadata bar: Reference / Cap / Mains Hz.
+        let cur_ref   = view.active_profile.as_ref().map_or(ReferenceKind::Unknown, |p| p.reference);
+        let cur_cap   = view.active_profile.as_ref().map_or(CapTemplate::Auto, |p| p.cap_template);
+        let cur_mains = view.active_profile.as_ref().and_then(|p| p.mains_hz);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Ref").size(sz(theme::text::TICK)).color(theme::text_faint()));
+            egui::ComboBox::from_id_salt(ui.id().with("prof_ref"))
+                .selected_text(egui::RichText::new(cur_ref.label()).size(sz(theme::text::TICK)))
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for &r in ReferenceKind::ALL {
+                        if ui.selectable_label(cur_ref == r, r.label()).clicked() && cur_ref != r {
+                            ensure_profile_mut(view, ctx).reference = r;
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.label(egui::RichText::new("Cap").size(sz(theme::text::TICK)).color(theme::text_faint()));
+            egui::ComboBox::from_id_salt(ui.id().with("prof_cap"))
+                .selected_text(egui::RichText::new(cur_cap.label()).size(sz(theme::text::TICK)))
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for &c in CapTemplate::ALL {
+                        if ui.selectable_label(cur_cap == c, c.label()).clicked() && cur_cap != c {
+                            ensure_profile_mut(view, ctx).cap_template = c;
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.label(egui::RichText::new("Mains").size(sz(theme::text::TICK)).color(theme::text_faint()));
+            for (val, lbl) in [(None, "—"), (Some(50.0_f32), "50 Hz"), (Some(60.0_f32), "60 Hz")] {
+                let sel = match (cur_mains, val) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                    _ => false,
+                };
+                if ui.selectable_label(sel, egui::RichText::new(lbl).size(sz(theme::text::TICK))).clicked() && !sel {
+                    ensure_profile_mut(view, ctx).mains_hz = val;
+                    changed = true;
+                }
+            }
+        });
+
+        if !missing_named.is_empty() {
+            ui.add_space(theme::space::XS);
+            let shown = if missing_named.len() > 8 {
+                format!("Missing: {}, … (+{} more)", missing_named[..8].join(", "), missing_named.len() - 8)
+            } else {
+                format!("Missing: {}", missing_named.join(", "))
+            };
+            ui.label(egui::RichText::new(shown).size(sz(theme::text::TICK)).color(theme::warn()));
+        }
+
+        ui.add_space(theme::space::XS);
+        egui::ScrollArea::vertical()
+            .id_salt(ui.id().with("fixit_scroll"))
+            .max_height(240.0)
+            .show(ui, |ui| {
+                egui::Grid::new(ui.id().with("fixit_grid"))
+                    .num_columns(5)
+                    .spacing([theme::space::SM, theme::space::XS])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in ["Source", "Map to", "Kind", "Scale", "Drop"] {
+                            ui.label(egui::RichText::new(h)
+                                .size(theme::text::MICRO).strong().color(theme::text_faint()));
+                        }
+                        ui.end_row();
+
+                        for (idx, base) in ctx.base_channels.iter().enumerate() {
+                            let orig = &base.name;
+                            let cs_snap = view.active_profile.as_ref().map(|p| &p.channels);
+                            let cur_rename = cs_snap.and_then(|c| rename_of(c, orig)).map(str::to_string);
+                            let eff_name = cur_rename.as_deref().unwrap_or(orig.as_str()).to_string();
+                            let cur_kind = cs_snap.map(|c| {
+                                let mut k = base.kind;
+                                for r in &c.retype {
+                                    if crate::recipe::glob_match(&r.pattern, orig) { k = r.kind; }
+                                }
+                                k
+                            }).unwrap_or(base.kind);
+                            let cur_scale = cs_snap.map_or(1.0, |c| scale_factor_for(orig, c));
+                            let cur_drop  = cs_snap.is_some_and(|c| is_dropped(c, &eff_name));
+
+                            // Col 1: source name + unit hover
+                            let mut src_lbl = ui.label(
+                                egui::RichText::new(orig).size(sz(theme::text::TICK))
+                                    .color(if cur_drop { theme::text_faint() } else { theme::text_primary() }));
+                            if !base.unit.is_empty() {
+                                src_lbl = src_lbl.on_hover_text(format!(
+                                    "Unit: {} ({})",
+                                    base.unit,
+                                    if base.unit_declared { "declared" } else { "inferred" },
+                                ));
+                            }
+                            let _ = src_lbl;
+
+                            // Col 2: Map to (editable text + quick suggestion picker)
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let mut edit_txt = cur_rename.clone().unwrap_or_default();
+                                let te = ui.add(egui::TextEdit::singleline(&mut edit_txt)
+                                    .desired_width(88.0)
+                                    .hint_text(orig));
+                                if te.changed() {
+                                    let p = ensure_profile_mut(view, ctx);
+                                    set_rename(&mut p.channels, orig, Some(&edit_txt));
+                                    changed = true;
+                                }
+                                if !suggestions.is_empty() {
+                                    egui::ComboBox::from_id_salt(ui.id().with(("map_sug", idx)))
+                                        .selected_text("▾")
+                                        .width(24.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(cur_rename.is_none(), "(keep)").clicked() {
+                                                let p = ensure_profile_mut(view, ctx);
+                                                set_rename(&mut p.channels, orig, None);
+                                                changed = true;
+                                            }
+                                            for s in &suggestions {
+                                                let sel = cur_rename.as_deref()
+                                                    .is_some_and(|r| r.eq_ignore_ascii_case(s));
+                                                if ui.selectable_label(sel, s).clicked() {
+                                                    let p = ensure_profile_mut(view, ctx);
+                                                    set_rename(&mut p.channels, orig, Some(s));
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+
+                            // Col 3: Kind
+                            egui::ComboBox::from_id_salt(ui.id().with(("kind_cb", idx)))
+                                .selected_text(egui::RichText::new(kind_short_label(cur_kind))
+                                    .size(sz(theme::text::TICK)))
+                                .width(64.0)
+                                .show_ui(ui, |ui| {
+                                    for &k in FIXIT_KINDS {
+                                        if ui.selectable_label(cur_kind == k, kind_short_label(k)).clicked()
+                                            && cur_kind != k
+                                        {
+                                            let p = ensure_profile_mut(view, ctx);
+                                            let target = (k != base.kind).then_some(k);
+                                            set_retype_exact(&mut p.channels, orig, target);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                            // Col 4: Scale
+                            egui::ComboBox::from_id_salt(ui.id().with(("scale_cb", idx)))
+                                .selected_text(egui::RichText::new(fmt_scale(cur_scale))
+                                    .size(sz(theme::text::TICK)))
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    for &(fac, lbl) in SCALE_PRESETS {
+                                        let sel = (cur_scale - fac).abs() <= 1e-9 * fac.abs().max(1.0);
+                                        if ui.selectable_label(sel, lbl).clicked() && !sel {
+                                            let p = ensure_profile_mut(view, ctx);
+                                            set_scale_exact(&mut p.channels, orig, Some(fac));
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                            // Col 5: Drop toggle
+                            let drop_lbl = if cur_drop { "Dropped" } else { "Keep" };
+                            if ui.add(egui::Button::new(egui::RichText::new(drop_lbl)
+                                    .size(theme::text::MICRO)
+                                    .color(if cur_drop { theme::warn() } else { theme::text_muted() }))
+                                .selected(cur_drop))
+                                .clicked()
+                            {
+                                let p = ensure_profile_mut(view, ctx);
+                                set_dropped_exact(&mut p.channels, &eff_name, !cur_drop);
+                                changed = true;
+                            }
+
+                            ui.end_row();
+                        }
+                    });
+            });
+    });
+
+    if changed {
+        view.profile_dirty = true;
+        view.contract_sig  = None;
+        view.profile_notice = None;
+    }
+}
+
 /// The CONTRACT header's LED and its one-line outcome.
 ///
 /// Three states, because the question has three answers: it fits exactly, it fits but
@@ -1908,7 +2963,7 @@ fn fmt_bytes(b: usize) -> String {
 fn contract_verdict(state: Option<&ContractState>) -> (StageStatus, String) {
     match state {
         None => (StageStatus::Off, String::new()),
-        Some(ContractState::Failed(_)) => (StageStatus::Error, "cannot run".into()),
+        Some(ContractState::Failed { .. }) => (StageStatus::Error, "cannot run".into()),
         Some(ContractState::Fits(plan)) => {
             let n = plan.adaptations.len();
             if n == 0 { (StageStatus::On, "fits exactly".into()) }
@@ -2014,6 +3069,12 @@ fn contract_body(ui: &mut egui::Ui, m: &ModelManifest,
         callout(ui, theme::warn(), icon::WARNING,
                 "ASR cleaning is enabled but did not complete — uncleaned signal will be scored.");
     }
+    for a in &plan.adaptations {
+        if let crate::infer::Adaptation::ProvenanceWarning { detail } = a {
+            ui.add_space(theme::space::XS);
+            callout(ui, theme::warn(), icon::WARNING, detail);
+        }
+    }
 }
 
 /// Rate, scaling and length — including the normalization the old module never mentioned.
@@ -2058,54 +3119,141 @@ fn contract_signal(ui: &mut egui::Ui, m: &ModelManifest,
                Some(&format!("{windows} window{}", if windows == 1 { "" } else { "s" })),
                theme::text_faint());
     }
+    for a in &plan.adaptations {
+        match a {
+            crate::infer::Adaptation::BipolarDerived { derived, total, .. } => {
+                kv_row(ui, "Montage", &format!("bipolar ({derived}/{total})"),
+                       Some("auto-derived"), theme::warn());
+            }
+            crate::infer::Adaptation::ReReferenced { n_channels, .. } => {
+                kv_row(ui, "Montage", &format!("CAR ({n_channels} ch)"),
+                       Some("auto-derived"), theme::warn());
+            }
+            crate::infer::Adaptation::Interpolated { channels, total, over_cap, .. } => {
+                let preview = if channels.len() <= 3 {
+                    channels.join(", ")
+                } else {
+                    format!("{}, +{}", channels[..2].join(", "), channels.len() - 2)
+                };
+                kv_row(
+                    ui,
+                    "Spline",
+                    &format!("{}/{total} ({preview})", channels.len()),
+                    Some(if *over_cap { "over cap" } else { "synthesized" }),
+                    if *over_cap { theme::error() } else { theme::warn() },
+                );
+            }
+            crate::infer::Adaptation::UnitScaled { to, n_channels } => {
+                kv_row(ui, "Units", &format!("{n_channels} ch → {to}"),
+                       Some("auto-scaled"), theme::warn());
+            }
+            crate::infer::Adaptation::Filtered { summary } => {
+                kv_row(ui, "Prep", summary, Some("ephemeral"), theme::warn());
+            }
+            crate::infer::Adaptation::FilterSkipped { what } => {
+                kv_row(ui, "Prep", what, Some("already applied"), theme::text_faint());
+            }
+            crate::infer::Adaptation::WindowNormalized { mode } => {
+                kv_row(ui, "Window", &format!("{mode:?}"), Some("per-window"), theme::warn());
+            }
+            _ => {}
+        }
+    }
+    let omitted: Vec<&str> = plan.adaptations.iter().filter_map(|a| match a {
+        crate::infer::Adaptation::GroupOmitted { group } => Some(group.as_str()),
+        _ => None,
+    }).collect();
+    if !omitted.is_empty() {
+        kv_row(ui, "Optional", &omitted.join(", "), Some("absent · masked"), theme::warn());
+    }
     if ctx.baked_applied.is_some() {
         kv_row(ui, "Source", "baked tab", Some("prior steps carried over"), theme::text_faint());
     }
 }
 
-/// Which of this recording's channels the model will actually see, per group.
-///
-/// This is the module's reason to exist.  `TensorPlan` resolves the source channel behind
-/// every tensor row (`None` = zero padding) and the row range of every group; the old module
-/// reduced all of it to a chip reading `all × BAS`.  Group resolution is subtle — an explicit
-/// channel name beats a kind inference precisely so a chin EMG declared in µV is not
-/// swallowed by a brain-signal group listed first — and a mis-assignment produces a
-/// plausible wrong answer, which is the worst failure this pane can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind { Normal, Derived, Interpolated, Pad }
+
 fn contract_channels(ui: &mut egui::Ui, plan: &crate::infer::tensorize::TensorPlan,
                      ctx: &InferContext, span: Span) {
-    let rows   = plan.rows();
-    let used   = rows.iter().flatten().count();
-    let total  = ctx.channel_names.len();
-    sub_head(ui, "CHANNELS", Some((format!("{used} of {total} matched"),
-                                   if used == total { theme::success() } else { theme::warn() })));
+    use crate::infer::RowSource;
+
+    let rows  = plan.row_sources();
+    let total = ctx.channel_names.len();
+    let mut claimed = vec![false; total];
+    let mut any_derived = false;
+    let mut real_rows = 0usize;
+    for r in rows {
+        match r {
+            RowSource::Pad => {}
+            RowSource::Direct(i) => {
+                real_rows += 1;
+                if *i < total { claimed[*i] = true; }
+            }
+            RowSource::Derived { terms, .. } => {
+                real_rows += 1;
+                any_derived = true;
+                for &(i, _) in terms {
+                    if i < total { claimed[i] = true; }
+                }
+            }
+        }
+    }
+    let src_used = claimed.iter().filter(|c| **c).count();
+    let header_right = if any_derived {
+        (format!("{real_rows} rows · {src_used}/{total} ch"), theme::warn())
+    } else {
+        (format!("{src_used} of {total} matched"),
+         if src_used == total { theme::success() } else { theme::warn() })
+    };
+    sub_head(ui, "CHANNELS", Some(header_right));
     ui.add_space(theme::space::XS);
 
-    let mut claimed = vec![false; total];
     for (gi, (name, range)) in plan.groups().iter().enumerate() {
-        let members: Vec<&str> = range.clone().filter_map(|r| rows.get(r).copied().flatten())
-            .map(|i| { if i < total { claimed[i] = true; } ctx.channel_names[i].as_str() })
-            .collect();
-        let pad = range.len() - members.len();
-        group_row(ui, theme::categorical(gi), name, members.len(), pad, &members, span);
+        let mut members: Vec<(String, TagKind)> = Vec::new();
+        let mut pad = 0usize;
+        for r in range.clone() {
+            match rows.get(r) {
+                Some(RowSource::Direct(i)) => {
+                    let lbl = ctx.channel_names.get(*i).cloned().unwrap_or_else(|| format!("ch{i}"));
+                    members.push((lbl, TagKind::Normal));
+                }
+                Some(RowSource::Derived { label, interpolated, .. }) => {
+                    let kind = if *interpolated { TagKind::Interpolated } else { TagKind::Derived };
+                    members.push((label.clone(), kind));
+                }
+                Some(RowSource::Pad) | None => pad += 1,
+            }
+        }
+        let optional_omitted = range.is_empty();
+        group_row(ui, theme::categorical(gi), name, members.len(), pad, optional_omitted, &members, span);
     }
 
     // Channels no group took.  Shown rather than omitted: "my EOG is missing from the
     // result" is answered here, and nowhere else.
-    let spare: Vec<&str> = claimed.iter().enumerate().filter(|(_, c)| !**c)
-        .map(|(i, _)| ctx.channel_names[i].as_str()).collect();
+    let spare: Vec<(String, TagKind)> = claimed.iter().enumerate().filter(|(_, c)| !**c)
+        .map(|(i, _)| (ctx.channel_names[i].clone(), TagKind::Normal)).collect();
     if !spare.is_empty() {
-        group_row(ui, theme::led_off(), "not used", spare.len(), 0, &spare, span);
+        group_row(ui, theme::led_off(), "not used", spare.len(), 0, false, &spare, span);
     }
 }
 
 /// One group of the channel map: swatch, name, count, then its channels.
+#[allow(clippy::too_many_arguments)]
 fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
-             n: usize, pad: usize, members: &[&str], span: Span) {
+             n: usize, pad: usize, optional_omitted: bool,
+             members: &[(String, TagKind)], span: Span) {
     let head = |ui: &mut egui::Ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH, SWATCH), egui::Sense::hover());
         ui.painter().rect_filled(sw, 2.0, color);
         ui.label(egui::RichText::new(name).size(sz(theme::text::TICK)).strong());
-        let count = if pad > 0 { format!("{n} + {pad} pad") } else { n.to_string() };
+        let count = if optional_omitted {
+            "0 · optional (masked)".to_string()
+        } else if pad > 0 {
+            format!("{n} + {pad} pad")
+        } else {
+            n.to_string()
+        };
         ui.label(egui::RichText::new(count).size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
     };
@@ -2116,8 +3264,8 @@ fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
                 ui.label(egui::RichText::new("—").size(sz(theme::text::TICK))
                              .color(theme::text_faint()));
             }
-            for c in members { chan_tag(ui, c, false); }
-            for _ in 0..pad  { chan_tag(ui, "zero-pad", true); }
+            for (c, kind) in members { chan_tag(ui, c, *kind); }
+            for _ in 0..pad          { chan_tag(ui, "zero-pad", TagKind::Pad); }
         });
     };
 
@@ -2139,18 +3287,22 @@ fn group_row(ui: &mut egui::Ui, color: egui::Color32, name: &str,
     ui.add_space(theme::space::XS);
 }
 
-/// One channel name in the map.  A padded row is dashed and muted — it is a row the model
-/// will read as zeros, which is worth looking different from a real signal.
-fn chan_tag(ui: &mut egui::Ui, text: &str, pad: bool) {
-    let col    = if pad { theme::text_faint() } else { theme::text_muted() };
+/// One channel name in the map.  Padded, derived, and interpolated rows each carry a
+/// distinct visual cue so nothing is substituted silently.
+fn chan_tag(ui: &mut egui::Ui, text: &str, kind: TagKind) {
+    let (col, fill, stroke) = match kind {
+        TagKind::Normal       => (theme::text_muted(), Some(theme::control()), theme::border()),
+        TagKind::Derived      => (theme::text_primary(), Some(theme::control()), theme::accent()),
+        TagKind::Interpolated => (theme::warn(), Some(theme::control()), theme::warn()),
+        TagKind::Pad          => (theme::text_faint(), None, theme::border_strong()),
+    };
     let font   = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
     let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, col));
     let padxy  = egui::vec2(4.0, 1.0);
     let (rect, _) = ui.allocate_exact_size(galley.size() + padxy * 2.0, egui::Sense::hover());
     let p = ui.painter();
-    if !pad { p.rect_filled(rect, 2.0, theme::control()); }
-    p.rect_stroke(rect, 2.0, egui::Stroke::new(theme::BORDER_W,
-                  if pad { theme::border_strong() } else { theme::border() }));
+    if let Some(f) = fill { p.rect_filled(rect, 2.0, f); }
+    p.rect_stroke(rect, 2.0, egui::Stroke::new(theme::BORDER_W, stroke));
     p.galley(rect.min + padxy, galley, col);
 }
 
@@ -2280,9 +3432,7 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
          .on_hover_text("Download a model from its authors and convert it on this computer")
          .clicked()
     {
-        super::model_library::open(ui.ctx());
-        // The window is drawn by `App` after the panes; without this it would only appear
-        // on the next input event.
+        view.open_library_request = true;
         ui.ctx().request_repaint();
     }
 
@@ -2520,13 +3670,18 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                 view.contract_sig = None;
                 view.error = None;
                 view.confirm_sidecar_overwrite = false;
+                view.allow_interp = false;
+                view.override_interp_cap = false;
+                view.qc_sig = None;
+                view.qc_report = None;
+                view.qc_rx = None;
             }
             if ui.add(egui::Button::new(format!("{}  Get models…", icon::DOWNLOAD_SIMPLE))
                       .min_size(egui::vec2(0.0, theme::CONTROL_H)))
                  .on_hover_text("Download, convert, or import models")
                  .clicked()
             {
-                super::model_library::open(ui.ctx());
+                view.open_library_request = true;
                 ui.ctx().request_repaint();
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2907,9 +4062,13 @@ fn fmt_dur(d: std::time::Duration) -> String {
 ///
 /// The **whole run** happens here, including the model: an ONNX session is perfectly happy
 /// on a worker thread, and keeping it here is what stops a slow model from freezing the UI.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_run(
     plan:          super::document::ExportPlan,
     model:         LoadedModel,
+    profile:       Option<crate::profile::DatasetProfile>,
+    compile_opts:  crate::infer::CompileOptions,
+    mains_hz:      f64,
     edit_sig:      u64,
     baked_applied: Option<crate::infer::tensorize::Applied>,
     progress:      std::sync::Arc<Progress>,
@@ -2917,7 +4076,9 @@ pub(crate) fn spawn_run(
 ) -> std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let out = run_blocking(plan, model, edit_sig, baked_applied, &progress, &ctx);
+        let out = run_blocking(
+            plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied, &progress, &ctx,
+        );
         let _ = tx.send(out);
         ctx.request_repaint();
     });
@@ -2958,16 +4119,21 @@ fn verify_graph_files(model: &LoadedModel) -> Result<(), String> {
 
 /// Bake → tensorize → load → run → decode, off the render thread.  Errors come back as
 /// text because that is all the pane can do with them.
+#[allow(clippy::too_many_arguments)]
 fn run_blocking(
     plan:          super::document::ExportPlan,
     model:         LoadedModel,
+    profile:       Option<crate::profile::DatasetProfile>,
+    compile_opts:  crate::infer::CompileOptions,
+    mains_hz:      f64,
     edit_sig:      u64,
     baked_applied: Option<crate::infer::tensorize::Applied>,
     progress:      &Progress,
     ctx:           &egui::Context,
 ) -> Result<Option<Box<DocPredictions>>, String> {
     use std::sync::atomic::Ordering::Relaxed;
-    use crate::infer::tensorize::{Applied, Recording};
+    use crate::infer::tensorize::Recording;
+    use crate::profile::ScaleMode;
 
     // Fail fast if a graph file is missing before spending seconds baking a whole night.
     verify_graph_files(&model)?;
@@ -2979,13 +4145,43 @@ fn run_blocking(
     let resampled_now = plan.actually_resampled();
     let super::document::ExportPlan {
         source, asr_clean, interp, montage, is_csd, proj, filters, filter_scope,
-        preprocess, kind_overrides,
+        preprocess, kind_overrides, electrodes, reference: plan_reference,
+        provenance: mut plan_prov,
     } = plan;
     let offset_s = source.export_offset_s();
 
+    let prev = baked_applied.unwrap_or_default();
+
+    // Wire `DatasetProfile` channel scale rules into `BakeOptions::channel_scales` whenever
+    // channels map 1-to-1 to source channels (no montage replacing channels) so scaling runs
+    // *before* filters/resample/normalize — avoiding scaling already-normalized outputs.
+    let (source_scales, post_scale_mode) = match profile.as_ref() {
+        Some(p) if !p.channels.scale.is_empty() && montage.is_none() => {
+            let src_names = source.channel_names();
+            let mut scales = vec![1.0_f64; src_names.len()];
+            if let Some(proj_rows) = proj.as_ref() {
+                for (src_idx, disp_name) in proj_rows {
+                    if *src_idx < scales.len() {
+                        scales[*src_idx] = crate::profile::scale_factor_for(disp_name, &p.channels);
+                    }
+                }
+            } else {
+                for (src_idx, name) in src_names.iter().enumerate() {
+                    scales[src_idx] = crate::profile::scale_factor_for(name, &p.channels);
+                }
+            }
+            (Some(scales), ScaleMode::Skip)
+        }
+        Some(p) if !p.channels.scale.is_empty() => {
+            let norm_on = preprocess.normalize.is_on() || prev.normalize.is_on();
+            (None, if norm_on { ScaleMode::SignOnly } else { ScaleMode::Full })
+        }
+        _ => (None, ScaleMode::Skip),
+    };
+
     progress.set_phase(Phase::Bake, ms());
     ctx.request_repaint();
-    let data = crate::io::bake::bake_with_options(
+    let mut data = crate::io::bake::bake_with_options(
         &*source,
         &crate::io::bake::BakeOptions {
             asr_channels:    asr_clean.as_ref().map(|c| c.channels.as_slice()),
@@ -3002,15 +4198,26 @@ fn run_blocking(
             normalize_clamp: preprocess.normalize_clamp,
             proj:            proj.as_deref(),
             kind_overrides:  Some(&kind_overrides),
-            channel_scales:  None,
+            channel_scales:  source_scales.as_deref(),
         },
     ).map_err(|e| format!("bake failed: {e}"))?;
 
     if progress.cancelled() { return Ok(None); }
 
+    // Apply active ephemeral dataset profile (retype, remaining scale, virtual bipolar, rename, drop).
+    let mut profile_notes: Vec<String> = Vec::new();
+    if let Some(p) = profile.as_ref() {
+        if p.is_active() {
+            profile_notes.push(format!("profile \"{}\"", p.name));
+        }
+        if p.channels.is_active() {
+            let warns = crate::profile::apply_export_data(&mut data, &p.channels, post_scale_mode);
+            profile_notes.extend(warns);
+        }
+    }
+
     // Merge pre-existing `baked_applied` provenance with what `bake` just applied,
     // matching `Document::dry_channels()` identically.
-    let prev = baked_applied.unwrap_or_default();
     let resampled = resampled_now || prev.resampled;
     let resample_method = if resampled_now {
         Some(crate::dsp::ResampleMethod::default())
@@ -3026,16 +4233,30 @@ fn run_blocking(
     progress.set_phase(Phase::Tensorize, ms());
     ctx.request_repaint();
     let manifest = &model.manifest;
-    let (input, adaptations) = {
+    let profile_name = profile.as_ref().filter(|p| p.is_active()).map(|p| p.name.clone());
+    let (prep, adaptations, prov_snapshot) = {
         use crate::io::ChannelRefs;
-        let refs = data.channel_refs();
-        let rec = Recording::new(&refs, data.sfreq, Applied {
-            resampled, resample_method, normalize, normalize_scope, normalize_clamp,
-        });
-        let compiled = manifest.compile(&rec).map_err(|e| e.to_string())?;
-        let adaptations: Vec<String> = compiled.adaptations.iter().map(|a| a.to_string()).collect();
-        let input = compiled.run(&rec);
-        (input, adaptations)
+        let ch_names: Vec<String> = data.channels.iter().map(|c| c.name.clone()).collect();
+        let positions = crate::interp::positions_for(&ch_names, electrodes.as_deref());
+        let refs = data.channel_refs_with_positions(&positions);
+        plan_prov.resampled       = resampled;
+        plan_prov.resample_method = resample_method;
+        plan_prov.normalize       = normalize;
+        plan_prov.normalize_scope = normalize_scope;
+        plan_prov.normalize_clamp = normalize_clamp;
+        plan_prov.reference       = effective_reference(plan_reference, profile.as_ref());
+        if plan_prov.mains_hz.is_none() {
+            plan_prov.mains_hz = profile.as_ref()
+                .and_then(|p| p.mains_hz.map(f64::from))
+                .or(Some(mains_hz));
+        }
+        let prov_snapshot = plan_prov.clone();
+        let rec = Recording::new(&refs, data.sfreq, plan_prov);
+        let compiled = manifest.compile_with(&rec, compile_opts).map_err(|e| e.to_string())?;
+        let mut adaptations = profile_notes;
+        adaptations.extend(compiled.adaptations.iter().map(|a| a.to_string()));
+        let prep = compiled.prepare(&rec);
+        (prep, adaptations, prov_snapshot)
     };
     // Release raw signal buffers before allocating ONNX sessions to reduce peak RAM.
     drop(data);
@@ -3062,7 +4283,7 @@ fn run_blocking(
         if progress.cancelled() { std::ops::ControlFlow::Break(()) }
         else                    { std::ops::ControlFlow::Continue(()) }
     };
-    let scored = pipeline.run(&input, crate::infer::runner::DEFAULT_BATCH, &mut tick)
+    let scored = pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
         .map_err(|e| format!("{e:#}"))?;
     let Some(mut preds) = scored else { return Ok(None) };
 
@@ -3078,8 +4299,8 @@ fn run_blocking(
     progress.set_phase(Phase::Done, ms());
     Ok(Some(Box::new(DocPredictions::new(
         manifest.name.clone(), model.path.clone(), presentation, edit_sig,
-        preds, adaptations, started.elapsed(), input.n,
-        Some(progress.phase_secs()),
+        preds, adaptations, started.elapsed(), prep.n,
+        Some(progress.phase_secs()), prov_snapshot, profile_name,
     ))))
 }
 
@@ -3143,7 +4364,7 @@ fn model_dialog(title: &str) -> rfd::FileDialog {
 /// the same promotion to the front of the recents list.  A recent that fails to parse (the
 /// file moved, or was edited into invalidity) reports the failure and leaves the previously
 /// loaded model alone.
-fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
+pub(crate) fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
     let parsed = std::fs::read_to_string(&manifest_path)
         .map_err(|e| e.to_string())
         .and_then(|s| serde_json::from_str::<ModelManifest>(&s).map_err(|e| e.to_string()));
@@ -3180,9 +4401,116 @@ fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
     view.model = Some(LoadedModel { manifest: m, path: manifest_path, graph });
     view.error = None;
     view.confirm_sidecar_overwrite = false;
+    view.allow_interp = false;
+    view.override_interp_cap = false;
+    view.qc_sig = None;
+    view.qc_report = None;
+    view.qc_rx = None;
     // The contract's verdict is a function of (model, recording); a new model invalidates it.
     view.contract = None;
     view.contract_sig = None;
+}
+
+/// Poll or launch the lightweight background Signal QC probe (`8 × 4 s` via `read_raw`).
+pub(crate) fn poll_qc(
+    view:     &mut InferView,
+    doc:      &super::Document,
+    mains_hz: f64,
+    ctx:      &egui::Context,
+) {
+    if let Some(rx) = view.qc_rx.as_ref() {
+        match rx.try_recv() {
+            Ok((sig, rep)) => {
+                if view.qc_sig == Some(sig) {
+                    view.qc_report = Some(rep);
+                }
+                view.qc_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => { view.qc_rx = None; }
+        }
+    }
+
+    let (Some(model), Some(source)) = (view.model.as_ref(), doc.source.as_ref()) else {
+        view.qc_sig = None;
+        view.qc_report = None;
+        view.qc_rx = None;
+        return;
+    };
+    if doc.is_live() { return; }
+    let Some(dry) = doc.dry_channels() else { return };
+
+    let mut sig = effective_edit_sig(dry.sig(), view.active_profile.as_ref(), view.compile_options());
+    for b in model.path.to_string_lossy().as_bytes() {
+        sig = (sig ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
+    for b in mains_hz.to_bits().to_le_bytes() {
+        sig = (sig ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    if view.qc_sig == Some(sig) { return; }
+
+    view.qc_sig = Some(sig);
+    view.qc_report = None;
+    let source = std::sync::Arc::clone(source);
+    let src_names = source.channel_names().to_vec();
+    let src_meta = doc.source_meta(&src_names);
+    let profile = view.active_profile.clone();
+    let prep_unit = model.manifest.input.prep.as_ref().and_then(|p| p.unit.as_deref());
+    let prep_scope = model.manifest.input.prep.as_ref().map(|p| p.filter_scope);
+    let mut qc_channels: Vec<crate::infer::qc::QcChannelMeta> = src_names.iter().enumerate().map(|(i, nm)| {
+        let m = src_meta.get(i);
+        let mut kind = m.map_or(crate::signal::ChannelKind::Eeg, |x| x.kind);
+        let scale = profile.as_ref().map_or(1.0, |p| crate::profile::scale_factor_for(nm, &p.channels));
+        if let Some(p) = &profile {
+            for r in &p.channels.retype {
+                if crate::recipe::glob_match(&r.pattern, nm) {
+                    kind = r.kind;
+                }
+            }
+        }
+        crate::infer::qc::QcChannelMeta {
+            name:          nm.clone(),
+            kind,
+            unit:          m.map_or_else(String::new, |x| x.unit.clone()),
+            unit_declared: m.is_some_and(|x| x.unit_declared),
+            scale,
+        }
+    }).collect();
+    // Fold declared-unit auto-conversion from `prep.unit` into QC scale so QC inspects
+    // post-conversion amplitudes and never suggests double-scaling declared mV/V files.
+    if let (Some(target_u), Some(scope)) = (prep_unit.filter(|s| !s.trim().is_empty()), prep_scope) {
+        let mask = scope.mask_kinds(qc_channels.iter().map(|c| c.kind));
+        for (ch, in_scope) in qc_channels.iter_mut().zip(mask) {
+            if in_scope && ch.unit_declared {
+                if let Some(u_fac) = crate::infer::voltage_unit_scale(&ch.unit, target_u) {
+                    ch.scale *= u_fac;
+                }
+            }
+        }
+    }
+    let applied = dry.applied();
+    let eff_mains = applied.mains_hz
+        .or_else(|| profile.as_ref().and_then(|p| p.mains_hz.map(f64::from)))
+        .or(Some(mains_hz));
+    let qc_ctx = crate::infer::qc::QcContext {
+        sfreq:              source.sfreq(),
+        target_sfreq:       Some(model.manifest.input.sfreq_hz),
+        expected_unit:      model.manifest.input.prep.as_ref().and_then(|p| p.unit.clone()),
+        mains_hz:           eff_mains,
+        notches_hz:         applied.notches_hz,
+        already_normalized: applied.normalize.is_on(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx_bg = ctx.clone();
+    std::thread::spawn(move || {
+        let (chunks, _) = crate::infer::qc::sample_source(
+            source.as_ref(), crate::infer::qc::QC_WINDOWS, crate::infer::qc::QC_WIN_S,
+        );
+        let rep = crate::infer::qc::analyze_samples(&qc_channels, &chunks, &qc_ctx);
+        let _ = tx.send((sig, rep));
+        ctx_bg.request_repaint();
+    });
+    view.qc_rx = Some(rx);
 }
 
 /// Recompile the loaded model's contract against this document, if anything it depends on
@@ -3192,27 +4520,119 @@ fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
 /// worker — so the pane can say *before* a run which channels land where, what will be
 /// adapted, and whether it can run at all.  Because the verdict and the run go through the
 /// same [`ModelManifest::compile`], the two cannot disagree.
-pub(crate) fn refresh_contract(view: &mut InferView, doc: &super::Document) {
+pub(crate) fn refresh_contract(view: &mut InferView, doc: &super::Document, mains_hz: f64) {
+    // Auto-check for a folder/BIDS `phasic-profile.json` once per document path.
+    if view.profile_doc_path != doc.path {
+        view.profile_doc_path = doc.path.clone();
+        view.profile_auto_checked = false;
+    }
+    if !view.profile_auto_checked {
+        view.profile_auto_checked = true;
+        if view.active_profile.is_none() {
+            if let Some(path) = doc.path.as_deref().and_then(crate::paths::folder_profile_for) {
+                match crate::profile::DatasetProfile::load_file(&path) {
+                    Ok(p) => {
+                        view.active_profile = Some(p);
+                        view.profile_source = Some(ProfileSource::Folder(path));
+                        view.profile_dirty  = false;
+                        view.contract_sig   = None;
+                    }
+                    Err(e) => {
+                        view.profile_notice = Some((false, format!("Ignored {}: {e}", path.display())));
+                    }
+                }
+            }
+        }
+    }
+
     let Some(model) = view.model.as_ref() else {
         view.contract = None;
         view.contract_sig = None;
+        view.effective_channels.clear();
         return;
     };
     let Some(dry) = doc.dry_channels() else {
         // A live stream has no finite channel set to compile against; RUN reports why.
         view.contract = None;
         view.contract_sig = None;
+        view.effective_channels.clear();
         return;
     };
-    let sig = dry.sig();
+
+    let compile_opts = view.compile_options();
+    let mut sig = effective_edit_sig(dry.sig(), view.active_profile.as_ref(), compile_opts);
+    for b in model.path.to_string_lossy().as_bytes() {
+        sig = (sig ^ *b as u64).wrapping_mul(0x100000001b3);
+    }
     if view.contract_sig == Some(sig) && view.contract.is_some() { return; }
 
-    let refs = dry.refs();
-    let rec  = crate::infer::Recording::dry(&refs, dry.sfreq, dry.n_samples, dry.applied());
-    view.contract = Some(match model.manifest.compile(&rec) {
+    let base = dry.dry_channel_metas();
+    let eff = match view.active_profile.as_ref() {
+        Some(p) if p.channels.is_active() =>
+            crate::profile::apply_dry(&base, &p.channels, doc.electrodes.as_deref()),
+        _ => base,
+    };
+    let refs: Vec<crate::infer::ChannelRef<'_>> = eff.iter().map(|c| crate::infer::ChannelRef {
+        name:          &c.name,
+        kind:          c.kind,
+        unit:          &c.unit,
+        unit_declared: c.unit_declared,
+        pos:           c.pos,
+        samples:       &[],
+    }).collect();
+    let mut applied = dry.applied();
+    applied.reference = effective_reference(applied.reference, view.active_profile.as_ref());
+    if applied.mains_hz.is_none() {
+        applied.mains_hz = view.active_profile.as_ref()
+            .and_then(|p| p.mains_hz.map(f64::from))
+            .or(Some(mains_hz));
+    }
+    let rec = crate::infer::Recording::dry(&refs, dry.sfreq, dry.n_samples, applied);
+    view.contract = Some(match model.manifest.compile_with(&rec, compile_opts) {
         Ok(plan) => ContractState::Fits(Box::new(plan)),
-        Err(e)   => ContractState::Failed(e.to_string()),
+        Err(e)   => {
+            let (missing_named, interp_offer) = match &e {
+                crate::infer::ContractError::MissingNamed { missing, .. } => {
+                    let offer = if !view.allow_interp {
+                        let probe = crate::infer::CompileOptions {
+                            allow_interpolate_on_error: true,
+                            ..Default::default()
+                        };
+                        match model.manifest.compile_with(&rec, probe) {
+                            Ok(probe_plan) => probe_plan.adaptations.iter().find_map(|a| match a {
+                                crate::infer::Adaptation::Interpolated { channels, total, .. } =>
+                                    Some(InterpOffer::WithinCap { channels: channels.clone(), total: *total }),
+                                _ => None,
+                            }),
+                            Err(crate::infer::ContractError::InterpolationCapExceeded {
+                                missing, missing_count, total_count, max_frac, ..
+                            }) => Some(InterpOffer::OverCap {
+                                missing, missing_count, total_count, max_frac,
+                            }),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (missing.clone(), offer)
+                }
+                crate::infer::ContractError::InterpolationCapExceeded {
+                    missing, missing_count, total_count, max_frac, ..
+                } => (
+                    missing.clone(),
+                    Some(InterpOffer::OverCap {
+                        missing: missing.clone(),
+                        missing_count: *missing_count,
+                        total_count: *total_count,
+                        max_frac: *max_frac,
+                    }),
+                ),
+                _ => (Vec::new(), None),
+            };
+            ContractState::Failed { message: e.to_string(), missing_named, interp_offer }
+        }
     });
+    view.effective_channels = eff;
     view.contract_sig = Some(sig);
 }
 
@@ -3339,6 +4759,7 @@ mod tests {
             "TestModel".into(), std::path::PathBuf::from("test.json"),
             Presentation::StateSequence, 0, preds, Vec::new(),
             Duration::from_secs(1), 3, None,
+            crate::infer::SignalProvenance::default(), None,
         );
         let scored = dp.annotation_bouts_scored();
         assert_eq!(scored.len(), 2);
@@ -3366,6 +4787,7 @@ mod tests {
             "SeizureNet".into(), std::path::PathBuf::from("seiz.json"),
             Presentation::Detection, 0, preds, Vec::new(),
             Duration::from_secs(1), 4, None,
+            crate::infer::SignalProvenance::default(), None,
         );
         let scored = dp.annotation_bouts_scored();
         assert_eq!(scored.len(), 1);

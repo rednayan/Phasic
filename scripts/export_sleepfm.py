@@ -564,14 +564,16 @@ def write_manifest(out: Path, base_cfg: dict, stage_cfg: dict, channel_groups: d
                     "names": sorted(set(channel_groups[g])),
                     "kinds": GROUP_KINDS[g],
                 }},
-                # Upstream silently drops a recording missing any modality.  We refuse and
-                # name the group instead — a staging result from an absent modality would
-                # be meaningless but look entirely plausible.
+                # `BAS` (brain/EOG) stays required; `RESP`/`EKG`/`EMG` are optional
+                # because `staging.onnx`'s attention mask drops absent modalities cleanly
+                # (verified `max|Δ| = 0` under `mask = 1.0`).
                 "on_missing": "Error",
                 "input_name": "",
+                "optional": g != "BAS",
             }
             for g in base_cfg["modality_types"]
         ],
+        "min_groups": 1,
         "stages": [
             {
                 "id": "encode",

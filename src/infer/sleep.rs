@@ -83,6 +83,19 @@ fn role_of(label: &str) -> Option<Role> {
     })
 }
 
+/// Map a sleep-stage label (AASM, R&K, Sleep-EDF) to its canonical short code
+/// (`"W"`, `"R"`, `"N1"`, `"N2"`, `"N3"`, `"N4"`), or `None` when unrecognised.
+pub fn canonical_stage_label(label: &str) -> Option<&'static str> {
+    Some(match role_of(label)? {
+        Role::Wake => "W",
+        Role::Rem  => "R",
+        Role::N1   => "N1",
+        Role::N2   => "N2",
+        Role::N3   => "N3",
+        Role::N4   => "N4",
+    })
+}
+
 /// Recognise a sleep-stage label set, or `None` when this is not one.
 ///
 /// Deliberately strict: **every** label must map to a role, and the set must contain wake

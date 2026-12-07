@@ -19,6 +19,10 @@ mod recipe_view;
 mod replay;
 mod spectrogram_view;
 #[cfg(feature = "onnx")]
+mod batch_infer;
+#[cfg(feature = "onnx")]
+mod batch_infer_ui;
+#[cfg(feature = "onnx")]
 mod infer_view;
 #[cfg(feature = "onnx")]
 pub(crate) mod model_install;
@@ -311,6 +315,9 @@ pub struct App {
     pub(crate) pending_recipe_applies: Vec<batch_ui::PendingRecipeApply>,
     /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
     pub(crate) batch: Option<Batch>,
+    /// Batch Cohort Inference modal dialog (BIDS or plain folder), when open.
+    #[cfg(feature = "onnx")]
+    pub(crate) batch_infer: Option<batch_infer_ui::BatchInferDialog>,
     /// In-flight background Save As + move/copy for finalized live XDF recordings, so the
     /// live plot keeps scrolling smoothly while the user picks a file or copies across drives.
     pub(crate) rec_saving:
@@ -473,6 +480,8 @@ impl Default for App {
             recipe_path: None,
             pending_recipe_applies: Vec::new(),
             batch: None,
+            #[cfg(feature = "onnx")]
+            batch_infer: None,
             rec_saving: Vec::new(),
             plot_screenshot: None,
             png_saving: Vec::new(),
@@ -1352,8 +1361,7 @@ impl App {
         // its next frame — where it has the egui context and the document it needs.
         #[cfg(feature = "onnx")]
         if cmd.infer_get_models {
-            model_library::open(ctx);
-            ctx.request_repaint();
+            self.add_model_library_pane(self.focused_doc_id(), ctx);
         }
         #[cfg(feature = "onnx")]
         if cmd.infer_load_model {
@@ -1368,6 +1376,13 @@ impl App {
                 self.add_infer_pane(id);
                 if let Some(v) = self.infer_view_mut(id) { v.pending = Some(PendingInfer::Run); }
             }
+        }
+        #[cfg(feature = "onnx")]
+        if cmd.infer_batch {
+            let model = self.focused_doc_id()
+                .and_then(|id| self.infer_view_mut(id))
+                .and_then(|v| v.model.as_ref().map(|m| m.path.clone()));
+            self.open_batch_infer_dialog(model, None);
         }
         if cmd.open_shortcuts {
             self.show_shortcuts = !self.show_shortcuts;
@@ -1866,6 +1881,8 @@ impl App {
             let mut want_open = false;
             let mut want_dataset = false;
             let mut want_lsl = false;
+            #[cfg(feature = "onnx")]
+            let mut want_models = false;
             let mut want_recent: Option<usize> = None;
             let recent_snapshot: Vec<std::path::PathBuf> = self.recent.iter().take(5).cloned().collect();
 
@@ -1882,7 +1899,8 @@ impl App {
                 } else {
                     34.0 + recent_snapshot.len() as f32 * 30.0
                 };
-                let block_h = 68.0 + 3.0 * 64.0 + 2.0 * 10.0 + recent_h;
+                let n_cards = if cfg!(feature = "onnx") { 4.0 } else { 3.0 };
+                let block_h = 68.0 + n_cards * 64.0 + (n_cards - 1.0) * 10.0 + recent_h;
                 let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
                 let left_x = avail.center().x - card_w * 0.5;
 
@@ -2036,6 +2054,20 @@ impl App {
                     ) {
                         want_lsl = true;
                     }
+                    #[cfg(feature = "onnx")]
+                    {
+                        ui.add_space(10.0);
+                        if action_card(
+                            ui,
+                            "welcome_models",
+                            icon::CPU,
+                            "Manage / Get Models…",
+                            "Install, import, or manage local ONNX biosignal models",
+                            false,
+                        ) {
+                            want_models = true;
+                        }
+                    }
 
                     // ── Recent files (shown when history exists) ──────────────
                     if !recent_snapshot.is_empty() {
@@ -2122,6 +2154,10 @@ impl App {
                 self.show_lsl = true;
                 self.resolve_lsl();
             }
+            #[cfg(feature = "onnx")]
+            if want_models {
+                self.add_model_library_pane(None, ctx);
+            }
             if let Some(idx) = want_recent {
                 if let Some(path) = self.recent.get(idx).cloned() {
                     self.open_paths(vec![path]);
@@ -2149,6 +2185,14 @@ impl App {
         let mut open_bci_req: Option<DocId> = None;
         let mut open_annotations_req = false;
         let mut start_replay_req: Option<DocId> = None;
+        #[cfg(feature = "onnx")]
+        let mut open_model_library_req = false;
+        #[cfg(feature = "onnx")]
+        let mut use_model_manifest_req: Option<(Option<DocId>, std::path::PathBuf)> = None;
+        #[cfg(feature = "onnx")]
+        let mut open_infer_recipe_req: Option<(DocId, crate::recipe::Recipe)> = None;
+        #[cfg(feature = "onnx")]
+        let mut open_batch_infer_req: Option<Option<std::path::PathBuf>> = None;
         let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
@@ -2209,6 +2253,14 @@ impl App {
                     start_replay_doc: &mut start_replay_req,
                     wgpu,
                     mains_hz,
+                    #[cfg(feature = "onnx")]
+                    open_model_library: &mut open_model_library_req,
+                    #[cfg(feature = "onnx")]
+                    use_model_manifest: &mut use_model_manifest_req,
+                    #[cfg(feature = "onnx")]
+                    open_infer_recipe: &mut open_infer_recipe_req,
+                    #[cfg(feature = "onnx")]
+                    open_batch_infer: &mut open_batch_infer_req,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -2229,6 +2281,39 @@ impl App {
         }
         if let Some((doc_id, meta)) = recipe_meta {
             self.handle_recipe_meta(ctx, doc_id, meta);
+        }
+        #[cfg(feature = "onnx")]
+        if open_model_library_req {
+            self.add_model_library_pane(self.focused_doc_id(), ctx);
+        }
+        #[cfg(feature = "onnx")]
+        if let Some((pref_doc, manifest_path)) = use_model_manifest_req {
+            infer_view::push_recent(&manifest_path);
+            let target_doc = pref_doc.or_else(|| self.focused_doc_id()).or_else(|| {
+                self.open_file();
+                self.focused_doc_id()
+            });
+            if let Some(id) = target_doc {
+                self.add_infer_pane(id);
+                if let Some(v) = self.infer_view_mut(id) {
+                    infer_view::load_manifest(v, manifest_path);
+                }
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(feature = "onnx")]
+        if let Some((doc_id, recipe)) = open_infer_recipe_req {
+            let prev = self.recipe.clone();
+            self.push_recipe_undo(prev);
+            self.recipe = recipe;
+            self.invalidate_recipe_panes();
+            self.add_recipe_pane(Some(doc_id));
+            ctx.request_repaint();
+        }
+        #[cfg(feature = "onnx")]
+        if let Some(model_path) = open_batch_infer_req {
+            self.open_batch_infer_dialog(model_path, None);
+            ctx.request_repaint();
         }
         if let Some((rect, stem)) = export_png_req {
             self.plot_screenshot = Some((rect, stem, false));
@@ -2484,6 +2569,12 @@ impl App {
             self.show_batch_window(ctx);
         }
 
+        // Batch Cohort Inference modal (BIDS dataset or plain folder).
+        #[cfg(feature = "onnx")]
+        if self.batch_infer.is_some() {
+            self.show_batch_infer_window(ctx);
+        }
+
         // LSL live-stream connect browser.
         if self.show_lsl {
             self.show_lsl_window(ctx);
@@ -2492,9 +2583,9 @@ impl App {
         // XDF stream picker: which of a scanned file's streams to open.
         self.show_xdf_window(ctx);
 
-        // "Get models" — the licence-clean model installer.
+        // Poll background Model Library jobs even when the Models tab is not active.
         #[cfg(feature = "onnx")]
-        model_library::show(ctx);
+        model_library::poll_background(ctx);
 
         // Channel-types editor (manual kind/unit overrides).
         if self.show_channel_types {
@@ -3117,10 +3208,6 @@ impl App {
             return;
         }
         // When a modal dialog is open, let it own keyboard input (Escape etc.).
-        #[cfg(feature = "onnx")]
-        if model_library::is_open() {
-            return;
-        }
         if self.export_dialog.is_some()
             || self.show_lsl
             || self.batch.is_some()

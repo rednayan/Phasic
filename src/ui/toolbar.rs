@@ -340,6 +340,13 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                         ui.close_menu();
                                     }
                                     ui.separator();
+                                    if ui.button(format!("{}  Batch folder / BIDS…", icon::FOLDERS))
+                                         .on_hover_text("Score a whole BIDS dataset or plain folder with zero-decode preflight")
+                                         .clicked()
+                                    {
+                                        cmd.infer_batch = true;
+                                        ui.close_menu();
+                                    }
                                     if ui.button(format!("{}  Open panel", icon::CPU))
                                          .on_hover_text("Open the inference panel")
                                          .clicked()

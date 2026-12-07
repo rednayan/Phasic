@@ -215,6 +215,13 @@ pub(crate) struct Document {
     /// Parsed BIDS sidecars awaiting application, set when opening a recording and
     /// consumed once the source finishes loading (channel names arrive then).
     pub(crate) pending_sidecars: Option<crate::io::bids::Sidecars>,
+    /// BIDS `_eeg.json` `SoftwareFilters` summary, `EEGReference` kind, and `_channels.tsv` bad names.
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub(crate) bids_filters:      crate::io::bids::SoftwareFilterSummary,
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub(crate) bids_reference:    crate::profile::ReferenceKind,
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub(crate) bids_bad_channels: Vec<String>,
     /// Cached whole-recording PSD (per displayed channel), built in the background
     /// for spectrum panes in "Whole recording" scope.  `None` until first built or
     /// while a rebuild is in flight.
@@ -299,6 +306,10 @@ pub(crate) struct Document {
 pub(crate) struct DryChannels {
     pub(crate) names:           Vec<String>,
     pub(crate) kinds:           Vec<crate::signal::ChannelKind>,
+    pub(crate) units:           Vec<String>,
+    pub(crate) unit_declared:   Vec<bool>,
+    pub(crate) positions:       Vec<Option<[f32; 3]>>,
+    pub(crate) source_indices:  Vec<Option<usize>>,
     pub(crate) sfreq:           f32,
     pub(crate) n_samples:       usize,
     /// What the edit chain will already have applied — the tensorizer must not redo it.
@@ -310,28 +321,37 @@ pub(crate) struct DryChannels {
     /// Number of source channels hidden by the channel-visibility projection (and therefore
     /// excluded from the baked tensor).
     pub(crate) hidden_count:    usize,
+    /// Spatial reference implied by the document's active montage or baked tab provenance.
+    pub(crate) reference:       crate::profile::ReferenceKind,
+    /// Full signal provenance (filters, notches, mains, ASR/ICA, bad/interpolated channels).
+    pub(crate) provenance:      crate::infer::SignalProvenance,
 }
 
 #[cfg(feature = "onnx")]
 impl DryChannels {
-    /// Borrow this as a [`Recording`](crate::infer::Recording) for
-    /// [`compile`](crate::infer::ModelManifest::compile).  The refs carry **no samples**;
-    /// only `compile` may be called on the result.
-    pub(crate) fn refs(&self) -> Vec<crate::infer::ChannelRef<'_>> {
-        self.names.iter().zip(&self.kinds)
-            .map(|(name, &kind)| crate::infer::ChannelRef { name, kind, samples: &[] })
-            .collect()
+    /// Build owned per-channel metadata for [`crate::profile::apply_dry`].
+    pub(crate) fn dry_channel_metas(&self) -> Vec<crate::profile::DryChannelMeta> {
+        (0..self.names.len()).map(|i| crate::profile::DryChannelMeta {
+            name:          self.names[i].clone(),
+            kind:          self.kinds[i],
+            unit:          self.units.get(i).cloned().unwrap_or_default(),
+            unit_declared: self.unit_declared.get(i).copied().unwrap_or(false),
+            pos:           self.positions.get(i).copied().flatten(),
+            scale:         1.0,
+            source_idx:    self.source_indices.get(i).copied().flatten(),
+        }).collect()
     }
 
     /// What the edit chain has already done to these samples, for the contract's benefit.
-    pub(crate) fn applied(&self) -> crate::infer::tensorize::Applied {
-        crate::infer::tensorize::Applied {
-            resampled:       self.resampled,
-            resample_method: self.resample_method,
-            normalize:       self.normalize,
-            normalize_scope: self.normalize_scope,
-            normalize_clamp: self.normalize_clamp,
-        }
+    pub(crate) fn applied(&self) -> crate::infer::SignalProvenance {
+        let mut p = self.provenance.clone();
+        p.resampled       = self.resampled;
+        p.resample_method = self.resample_method;
+        p.normalize       = self.normalize;
+        p.normalize_scope = self.normalize_scope;
+        p.normalize_clamp = self.normalize_clamp;
+        p.reference       = self.reference;
+        p
     }
 
     /// A cheap signature of everything a contract compiles against, so the inference pane can
@@ -342,9 +362,14 @@ impl DryChannels {
         let mut eat = |bytes: &[u8]| {
             for b in bytes { h = (h ^ *b as u64).wrapping_mul(0x100000001b3); }
         };
-        for (n, k) in self.names.iter().zip(&self.kinds) {
+        for (i, (n, k)) in self.names.iter().zip(&self.kinds).enumerate() {
             eat(n.as_bytes());
             eat(&[*k as u8, 0xff]);
+            if let Some(u) = self.units.get(i) { eat(u.as_bytes()); }
+            eat(&[u8::from(self.unit_declared.get(i).copied().unwrap_or(false))]);
+            if let Some(Some(p)) = self.positions.get(i) {
+                for &v in p { if v.is_finite() { eat(&v.to_bits().to_le_bytes()); } }
+            }
         }
         eat(&self.sfreq.to_le_bytes());
         eat(&self.n_samples.to_le_bytes());
@@ -353,9 +378,19 @@ impl DryChannels {
             self.normalize_scope as u8,
             self.resampled as u8,
             self.resample_method.map_or(255u8, |m| m as u8),
+            self.reference as u8,
         ]);
         eat(&self.normalize_clamp.unwrap_or(-1.0).to_bits().to_le_bytes());
         eat(&self.hidden_count.to_le_bytes());
+        eat(&self.provenance.bandpass_hz.0.unwrap_or(-1.0).to_bits().to_le_bytes());
+        eat(&self.provenance.bandpass_hz.1.unwrap_or(-1.0).to_bits().to_le_bytes());
+        for &f in &self.provenance.notches_hz {
+            eat(&f.to_bits().to_le_bytes());
+        }
+        eat(&self.provenance.mains_hz.unwrap_or(-1.0).to_bits().to_le_bytes());
+        eat(&[u8::from(self.provenance.asr_applied), u8::from(self.provenance.ica_applied)]);
+        for s in &self.provenance.bad_channels { eat(s.as_bytes()); eat(&[0xfe]); }
+        for s in &self.provenance.interpolated_channels { eat(s.as_bytes()); eat(&[0xfd]); }
         h
     }
 }
@@ -375,6 +410,25 @@ pub(crate) struct ExportPlan {
     pub(crate) filter_scope:   crate::dsp::FilterScope,
     pub(crate) preprocess:     crate::app::edits::Preprocess,
     pub(crate) kind_overrides: Vec<crate::signal::ChannelKind>,
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub(crate) electrodes:     Option<Arc<std::collections::HashMap<String, crate::topo::Electrode>>>,
+    #[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+    pub(crate) reference:      crate::profile::ReferenceKind,
+    #[cfg(feature = "onnx")]
+    pub(crate) provenance:     crate::infer::SignalProvenance,
+}
+
+/// Map a document's [`MontageSpec`] to the [`crate::profile::ReferenceKind`] it produces.
+pub(crate) fn reference_from_montage(spec: &crate::montage::MontageSpec) -> crate::profile::ReferenceKind {
+    use crate::montage::MontageSpec;
+    use crate::profile::ReferenceKind;
+    match spec {
+        MontageSpec::Csd { .. }                     => ReferenceKind::Csd,
+        MontageSpec::Average                        => ReferenceKind::CommonAverage,
+        MontageSpec::Reference { refs } if !refs.is_empty()   => ReferenceKind::Monopolar,
+        MontageSpec::Bipolar { pairs } if !pairs.is_empty()   => ReferenceKind::Bipolar,
+        MontageSpec::Reference { .. } | MontageSpec::Bipolar { .. } => ReferenceKind::Unknown,
+    }
 }
 
 impl ExportPlan {
@@ -511,6 +565,9 @@ impl Document {
             montage_ch_sig:   0,
             electrodes:       None,
             pending_sidecars: None,
+            bids_filters:     Default::default(),
+            bids_reference:   crate::profile::ReferenceKind::Unknown,
+            bids_bad_channels: Vec::new(),
             spectrum:         Default::default(),
             spectrum_cancel:  None,
             topo_psd:         Default::default(),
@@ -829,6 +886,55 @@ impl Document {
             .into_iter()
             .map(|m| m.kind)
             .collect();
+        let edit_ref = self.edits.montage.as_ref()
+            .map(reference_from_montage)
+            .filter(|r| *r != crate::profile::ReferenceKind::Unknown);
+        #[cfg(feature = "onnx")]
+        let reference = edit_ref
+            .or_else(|| self.baked_applied.as_ref().map(|a| a.reference).filter(|r| *r != crate::profile::ReferenceKind::Unknown))
+            .unwrap_or(self.bids_reference);
+        #[cfg(not(feature = "onnx"))]
+        let reference = edit_ref.unwrap_or(self.bids_reference);
+        #[cfg(feature = "onnx")]
+        let provenance = {
+            let mut p = self.baked_applied.clone().unwrap_or_default();
+            p.reference = reference;
+            p.merge_bids_filters(&self.bids_filters);
+            p.merge_filter_specs(&self.edits.filters);
+            if let Some(z) = self.edits.zapline.filter(|z| z.enabled) {
+                p.add_notch(z.line_hz);
+            }
+            if let Some(hz) = self.info.as_ref().and_then(|i| i.power_line_hz) {
+                p.mains_hz = Some(hz);
+            }
+            p.asr_applied |= self.asr_clean.is_some() && self.edits.asr.is_some_and(|a| a.enabled);
+            p.ica_applied |= self.edits.ica.as_ref().is_some_and(|s| !s.is_empty());
+            let src_names = source.channel_names();
+            let pos = crate::interp::positions_for(src_names, self.electrodes.as_deref());
+            let mut interp_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(interp_spec) = &self.edits.interp {
+                for &bi in &interp_spec.bad {
+                    if let Some(nm) = src_names.get(bi) {
+                        if pos.get(bi).and_then(|x| *x).is_some() {
+                            if !p.interpolated_channels.contains(nm) {
+                                p.interpolated_channels.push(nm.clone());
+                            }
+                            interp_set.insert(nm.clone());
+                        } else if !p.bad_channels.contains(nm) {
+                            p.bad_channels.push(nm.clone());
+                        }
+                    }
+                }
+            }
+            for nm in &self.bids_bad_channels {
+                if !interp_set.contains(nm) && !p.interpolated_channels.contains(nm)
+                    && !p.bad_channels.contains(nm)
+                {
+                    p.bad_channels.push(nm.clone());
+                }
+            }
+            p
+        };
         Some(ExportPlan {
             source, asr_clean, interp, montage,
             is_csd:       self.is_csd_active(),
@@ -837,6 +943,10 @@ impl Document {
             filter_scope: self.edits.filter_scope,
             preprocess:   self.edits.preprocess,
             kind_overrides,
+            electrodes:   self.electrodes.clone(),
+            reference,
+            #[cfg(feature = "onnx")]
+            provenance,
         })
     }
 
@@ -851,35 +961,69 @@ impl Document {
         let plan   = self.export_plan()?;
         let source = &plan.source;
         let src_names = source.channel_names();
+        let src_meta  = self.source_meta(src_names);
         let kind_of = |i: usize| plan.kind_overrides.get(i).copied().unwrap_or_default();
+        let unit_of = |i: usize| src_meta.get(i).map(|m| (m.unit.clone(), m.unit_declared))
+            .unwrap_or_else(|| (String::new(), false));
 
         // A montage owns the channel set; otherwise the hide/reorder/rename projection does;
         // otherwise the channels are the source's own.  Same precedence as `bake`.
         let mut hidden_count = 0usize;
-        let (names, kinds) = if let Some(m) = plan.montage.as_ref() {
-            let m_kinds: Vec<crate::signal::ChannelKind> = m.iter().map(|mc| {
-                mc.terms.iter()
+        let (names, kinds, units, unit_declared, source_indices) = if let Some(m) = plan.montage.as_ref() {
+            let mut m_kinds = Vec::with_capacity(m.len());
+            let mut m_units = Vec::with_capacity(m.len());
+            let mut m_decl  = Vec::with_capacity(m.len());
+            for mc in m {
+                let dom = mc.terms.iter()
                     .fold(None::<(usize, f64)>, |best, &(si, w)| match best {
                         Some((_, bw)) if w.abs() <= bw.abs() => best,
                         _ => Some((si, w)),
                     })
-                    .map(|(si, _)| kind_of(si))
-                    .unwrap_or_else(|| kind_of(0))
-            }).collect();
+                    .map(|(si, _)| si)
+                    .unwrap_or(0);
+                m_kinds.push(kind_of(dom));
+                let (u, d) = unit_of(dom);
+                m_units.push(u);
+                m_decl.push(d);
+            }
             if let Some(p) = plan.proj.as_ref() {
                 hidden_count = m.len().saturating_sub(p.len());
                 (p.iter().map(|(_, n)| n.clone()).collect(),
-                 p.iter().map(|&(i, _)| m_kinds.get(i).copied().unwrap_or_default()).collect())
+                 p.iter().map(|&(i, _)| m_kinds.get(i).copied().unwrap_or_default()).collect(),
+                 p.iter().map(|&(i, _)| m_units.get(i).cloned().unwrap_or_default()).collect(),
+                 p.iter().map(|&(i, _)| m_decl.get(i).copied().unwrap_or(false)).collect(),
+                 vec![None; p.len()])
             } else {
-                (m.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), m_kinds)
+                (m.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                 m_kinds, m_units, m_decl, vec![None; m.len()])
             }
         } else if let Some(p) = plan.proj.as_ref() {
             hidden_count = src_names.len().saturating_sub(p.len());
+            let mut u_vec = Vec::with_capacity(p.len());
+            let mut d_vec = Vec::with_capacity(p.len());
+            for &(i, _) in p {
+                let (u, d) = unit_of(i);
+                u_vec.push(u);
+                d_vec.push(d);
+            }
             (p.iter().map(|(_, n)| n.clone()).collect(),
-             p.iter().map(|(i, _)| kind_of(*i)).collect())
+             p.iter().map(|(i, _)| kind_of(*i)).collect(),
+             u_vec, d_vec,
+             p.iter().map(|&(i, _)| Some(i)).collect())
         } else {
-            (src_names.to_vec(), (0..src_names.len()).map(&kind_of).collect())
+            let mut u_vec = Vec::with_capacity(src_names.len());
+            let mut d_vec = Vec::with_capacity(src_names.len());
+            for i in 0..src_names.len() {
+                let (u, d) = unit_of(i);
+                u_vec.push(u);
+                d_vec.push(d);
+            }
+            (src_names.to_vec(),
+             (0..src_names.len()).map(&kind_of).collect(),
+             u_vec, d_vec,
+             (0..src_names.len()).map(Some).collect())
         };
+        let positions = crate::interp::positions_for(&names, self.electrodes.as_deref());
 
         // Rate and length after the preprocess stage, which is the last thing `bake` does
         // that a contract can observe.
@@ -894,7 +1038,7 @@ impl Document {
             (source.sfreq(), src_n)
         };
 
-        let baked = self.baked_applied.unwrap_or_default();
+        let baked = self.baked_applied.clone().unwrap_or_default();
         let resampled = resampled_now || baked.resampled;
         let resample_method = if resampled_now {
             Some(crate::dsp::ResampleMethod::default())
@@ -908,9 +1052,12 @@ impl Document {
         };
 
         Some(DryChannels {
-            names, kinds, sfreq, n_samples,
+            names, kinds, units, unit_declared, positions, source_indices,
+            sfreq, n_samples,
             normalize, normalize_scope, normalize_clamp,
             resampled, resample_method, hidden_count,
+            reference: plan.reference,
+            provenance: plan.provenance,
         })
     }
 
@@ -978,6 +1125,9 @@ impl Document {
                 .unwrap_or_else(|| names.iter().map(|n| crate::signal::ChannelMeta::eeg(n)).collect());
             let (bids_meta, bad_indices) = crate::io::bids::resolve_channel_meta(&names, &base, &sc.channels);
             self.bids_ch_meta = bids_meta;
+            self.bids_bad_channels = bad_indices.iter()
+                .filter_map(|&bi| names.get(bi).cloned())
+                .collect();
             if !bad_indices.is_empty() && self.edits.interp.is_none() {
                 self.edits.interp = Some(crate::interp::InterpSpec { bad: bad_indices });
             }
@@ -996,7 +1146,11 @@ impl Document {
         if !sc.electrodes.is_empty() {
             self.electrodes = Some(Arc::new(crate::topo::place_measured(&sc.electrodes)));
         }
-        // _eeg.json → info-panel provenance fields.
+        // _eeg.json → info-panel provenance fields + filter/reference provenance.
+        self.bids_filters = sc.eeg.software_filters.clone();
+        if let Some(ref r) = sc.eeg.eeg_reference {
+            self.bids_reference = crate::io::bids::infer_reference_kind(r);
+        }
         if let Some(info) = self.info.as_mut() {
             info.power_line_hz = sc.eeg.power_line_frequency;
             info.reference     = sc.eeg.eeg_reference.clone();

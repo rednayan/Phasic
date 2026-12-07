@@ -14,6 +14,88 @@
 //! never disagree.
 
 use sha2::{Digest, Sha256};
+use crate::signal::ChannelKind;
+
+/// Broad task bucket used for catalog filtering and display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TaskCategory {
+    Sleep,
+    Seizure,
+    Pathology,
+    Artifacts,
+    Erp,
+    Bci,
+    Foundation,
+    Other,
+}
+
+impl TaskCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Sleep, Self::Seizure, Self::Pathology, Self::Artifacts,
+        Self::Erp, Self::Bci, Self::Foundation, Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sleep      => "Sleep",
+            Self::Seizure    => "Seizure",
+            Self::Pathology  => "Pathology",
+            Self::Artifacts  => "Artifacts",
+            Self::Erp        => "ERP",
+            Self::Bci        => "BCI",
+            Self::Foundation => "Foundation",
+            Self::Other      => "Other",
+        }
+    }
+
+    /// Best-effort category inference for imported or local-zoo manifests that carry no
+    /// explicit category tag.
+    pub fn infer(name: &str, task: &str, labels: &[String], is_embedding: bool) -> Self {
+        if is_embedding { return Self::Foundation; }
+        if super::sleep::stage_roles(labels).is_some() { return Self::Sleep; }
+        let hay = format!("{} {} {}", name, task, labels.join(" ")).to_ascii_lowercase();
+        if hay.contains("sleep") || hay.contains("staging") { return Self::Sleep; }
+        if hay.contains("seizure") || hay.contains("epilep") || hay.contains("ictal") { return Self::Seizure; }
+        if hay.contains("abnormal") || hay.contains("patholog") || hay.contains("diagnos") { return Self::Pathology; }
+        if hay.contains("artifact") || hay.contains("artefact") || hay.contains("blink") { return Self::Artifacts; }
+        if hay.contains("erp") || hay.contains("p300") || hay.contains("n400") || hay.contains("evoked") { return Self::Erp; }
+        if hay.contains("motor") || hay.contains("imagery") || hay.contains("ssvep") || hay.contains("bci") { return Self::Bci; }
+        Self::Other
+    }
+}
+
+/// How a catalog recipe reaches disk on the user's machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallKind {
+    /// Downloads upstream source + weights and converts to ONNX locally (required for
+    /// restricted-licence models Phasic cannot redistribute).
+    LocalConvert,
+    /// Downloads pre-converted ONNX graphs directly and verifies SHA-256 (permissive licences).
+    DirectOnnx,
+}
+
+impl InstallKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalConvert => "local convert",
+            Self::DirectOnnx   => "direct download",
+        }
+    }
+}
+
+/// Lightweight input/output summary carried by a recipe before anything is downloaded, so
+/// the Model Library can display requirements and estimate compatibility pre-install.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelSpecs {
+    pub sfreq_hz:         f32,
+    pub window_s:         f64,
+    pub span_s:           Option<f64>,
+    pub channels_summary: &'static str,
+    pub modalities:       &'static [ChannelKind],
+    pub classes:          &'static [&'static str],
+    /// Approximate installed ONNX size on disk (MB), excluding temporary conversion tools.
+    pub output_mb:        u32,
+}
 
 /// The licence a model is distributed under, as the user must see it before installing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,13 +170,18 @@ pub struct Approx {
 }
 
 /// Everything needed to install one model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InstallRecipe {
     /// Directory name under the user model dir, and the recipe's identity.
     pub id:           &'static str,
     pub display_name: &'static str,
     /// One line on what the model does.
     pub task:         &'static str,
+    pub category:     TaskCategory,
+    pub install_kind: InstallKind,
+    pub specs:        ModelSpecs,
+    /// Practical guidance and caveats shown in the Model Library inspector.
+    pub notes:        &'static str,
     pub licence:      Licence,
     /// The credit the licence requires, shown before install and recorded after.
     pub attribution:  &'static str,
@@ -121,6 +208,7 @@ pub enum RecipeError {
     /// meaningfully consent to terms they were not shown.
     MissingTerms,
     EmptyConverter,
+    BadSpecs(&'static str),
 }
 
 impl std::fmt::Display for RecipeError {
@@ -135,6 +223,7 @@ impl std::fmt::Display for RecipeError {
             Self::DuplicatePath { path }  => write!(f, "{path}: pinned twice"),
             Self::MissingTerms            => write!(f, "restricted licence without attribution or licence link"),
             Self::EmptyConverter          => write!(f, "converter script or lock is empty"),
+            Self::BadSpecs(what)          => write!(f, "invalid model specs: {what}"),
         }
     }
 }
@@ -213,6 +302,12 @@ impl InstallRecipe {
         }
         if self.converter.script.trim().is_empty() || self.converter.lock.trim().is_empty() {
             return Err(RecipeError::EmptyConverter);
+        }
+        if !self.specs.sfreq_hz.is_finite() || self.specs.sfreq_hz <= 0.0 {
+            return Err(RecipeError::BadSpecs("sfreq_hz must be finite and > 0"));
+        }
+        if !self.specs.window_s.is_finite() || self.specs.window_s <= 0.0 {
+            return Err(RecipeError::BadSpecs("window_s must be finite and > 0"));
         }
         Ok(())
     }
@@ -303,6 +398,19 @@ pub const SLEEPFM: InstallRecipe = InstallRecipe {
     id:           "sleepfm",
     display_name: "SleepFM-clinical — sleep staging",
     task:         "Sleep staging (Wake, N1, N2, N3, REM) from PSG: brain, respiratory, ECG and EMG channels",
+    category:     TaskCategory::Sleep,
+    install_kind: InstallKind::LocalConvert,
+    specs: ModelSpecs {
+        sfreq_hz:         128.0,
+        window_s:         300.0,
+        span_s:           Some(5.0),
+        channels_summary: "Dynamic: EEG/EOG (BAS), Resp, ECG, EMG",
+        modalities:       &[ChannelKind::Eeg, ChannelKind::Eog, ChannelKind::Resp, ChannelKind::Ecg, ChannelKind::Emg],
+        classes:          &["Wake", "N1", "N2", "N3", "REM"],
+        output_mb:        41,
+    },
+    notes:        "Expected agreement with human scoring is ~70–80% (human inter-scorer agreement is ~82%). \
+                   Requires 5-minute (300 s) contiguous windows and all four PSG channel groups.",
     licence: Licence {
         name:          "CC BY-NC 4.0",
         url:           "https://creativecommons.org/licenses/by-nc/4.0/",
@@ -484,5 +592,26 @@ mod tests {
             assert!(uv_archive(t).unwrap().0.ends_with(&format!("uv-{t}.tar.gz")));
         }
         assert!(uv_archive("x86_64-pc-windows-msvc").is_none());
+    }
+
+    #[test]
+    fn task_category_infers_known_domains() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(TaskCategory::infer("SleepFM", "", &s(&["Wake", "N1", "N2", "N3", "REM"]), false), TaskCategory::Sleep);
+        assert_eq!(TaskCategory::infer("BIOT", "seizure detection", &s(&["non_seizure", "seizure"]), false), TaskCategory::Seizure);
+        assert_eq!(TaskCategory::infer("BIOT TUAB", "abnormal EEG", &s(&["normal", "abnormal"]), false), TaskCategory::Pathology);
+        assert_eq!(TaskCategory::infer("REVE-base", "", &[], true), TaskCategory::Foundation);
+        assert_eq!(TaskCategory::infer("Custom", "unknown", &s(&["a", "b"]), false), TaskCategory::Other);
+    }
+
+    #[test]
+    fn sleepfm_specs_are_valid() {
+        assert_eq!(SLEEPFM.category, TaskCategory::Sleep);
+        assert_eq!(SLEEPFM.install_kind, InstallKind::LocalConvert);
+        assert!(SLEEPFM.specs.sfreq_hz > 0.0 && SLEEPFM.specs.window_s > 0.0);
+        assert_eq!(SLEEPFM.specs.classes.len(), 5);
+        assert!(!SLEEPFM.specs.modalities.is_empty());
+        let bad = InstallRecipe { specs: ModelSpecs { sfreq_hz: 0.0, ..SLEEPFM.specs }, ..SLEEPFM };
+        assert!(matches!(bad.validate(), Err(RecipeError::BadSpecs(_))));
     }
 }

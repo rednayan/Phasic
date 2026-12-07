@@ -843,9 +843,10 @@ fn replace_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 // ── management ────────────────────────────────────────────────────────────────────────────
 
-/// Is `id` installed for this user?
-pub(crate) fn installed(id: &str) -> bool {
-    crate::paths::user_models_dir().is_some_and(|d| d.join(id).join("manifest.json").is_file())
+/// Path to `<user_models_dir>/<id>/manifest.json` when installed for this user.
+pub(crate) fn installed_manifest_path(id: &str) -> Option<PathBuf> {
+    let p = crate::paths::user_models_dir()?.join(id).join("manifest.json");
+    p.is_file().then_some(p)
 }
 
 /// Delete an installed model.  Only ever under the user model dir, and only a known recipe id.
@@ -857,6 +858,37 @@ pub(crate) fn remove(id: &str) -> std::io::Result<()> {
     let target = dir.join(id);
     if std::fs::symlink_metadata(&target).is_ok() { std::fs::remove_dir_all(target)?; }
     Ok(())
+}
+
+/// Delete an imported non-builtin model directory strictly under the user model dir.
+pub(crate) fn remove_user_model(dir_name: &str) -> std::io::Result<()> {
+    let Some(base) = crate::paths::user_models_dir() else { return Ok(()) };
+    remove_user_model_in(&base, dir_name)
+}
+
+fn remove_user_model_in(base: &Path, dir_name: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !catalog::is_safe_relative(dir_name) || dir_name.contains('/') {
+        return Err(Error::new(ErrorKind::InvalidInput, format!("invalid model directory: {dir_name:?}")));
+    }
+    let target = base.join(dir_name);
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "refusing to delete non-directory or symlink"));
+    }
+    if !target.join("manifest.json").is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "directory does not contain a manifest.json"));
+    }
+    let canon_base   = base.canonicalize()?;
+    let canon_target = target.canonicalize()?;
+    if !canon_target.starts_with(&canon_base) || canon_target == canon_base {
+        return Err(Error::new(ErrorKind::InvalidInput, "model directory resolves outside user models dir"));
+    }
+    std::fs::remove_dir_all(&canon_target)
 }
 
 /// Bytes the conversion tools occupy (uv, Python, packages, cached downloads).
@@ -1036,6 +1068,18 @@ mod tests {
             .collect();
         InstallRecipe {
             id: "fake", display_name: "Fake", task: "test",
+            category: catalog::TaskCategory::Other,
+            install_kind: catalog::InstallKind::LocalConvert,
+            specs: catalog::ModelSpecs {
+                modalities: &[crate::signal::ChannelKind::Eeg],
+                sfreq_hz: 128.0,
+                window_s: 30.0,
+                span_s: None,
+                channels_summary: "1 EEG channel",
+                classes: &["A", "B"],
+                output_mb: 1,
+            },
+            notes: "",
             licence: Licence { name: "CC BY-NC 4.0", url: "https://example.invalid/l", commercial_ok: false },
             attribution: "Fake authors",
             upstream: Upstream { repo: "someone/fakemodel", commit: COMMIT },
@@ -1335,5 +1379,25 @@ mod tests {
                    Some((0.55, "converting".into())));
         assert_eq!(parse_progress("Downloading torch"), None);
         assert!(exit_message(Some(3)).contains("not installed"));
+    }
+
+    #[test]
+    fn remove_user_model_in_guards_paths_and_deletes_valid_model() {
+        let base = std::env::temp_dir().join(format!("phasic-rm-user-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("custom_model")).unwrap();
+        std::fs::write(base.join("custom_model/manifest.json"), "{}").unwrap();
+        std::fs::create_dir_all(base.join("not_a_model")).unwrap();
+
+        assert!(remove_user_model_in(&base, "../escape").is_err());
+        assert!(remove_user_model_in(&base, "a/b").is_err());
+        assert!(remove_user_model_in(&base, "not_a_model").is_err());
+        assert!(base.join("not_a_model").is_dir());
+
+        remove_user_model_in(&base, "custom_model").expect("valid imported model removed");
+        assert!(!base.join("custom_model").exists());
+        // Already absent is a no-op.
+        remove_user_model_in(&base, "custom_model").expect("absent is ok");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

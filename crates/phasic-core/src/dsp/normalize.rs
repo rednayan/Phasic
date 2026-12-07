@@ -142,6 +142,53 @@ pub fn apply(x: &mut [f32], mode: Normalize, clamp: f32) {
     }
 }
 
+/// Scale by the `q`-th quantile of `|x|` (`x / max(quantile(|x|, q), eps)`), matching
+/// per-window p95 normalization used by BIOT and similar EEG models.  Non-finite samples
+/// are ignored when computing the quantile and left untouched.
+pub fn quantile_abs(x: &mut [f32], q: f64, eps: f32) {
+    let mut abs_finite: Vec<f32> = x.iter().copied()
+        .filter(|v| v.is_finite())
+        .map(f32::abs)
+        .collect();
+    if abs_finite.is_empty() { return; }
+    let q = if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.95 };
+    let s = percentile_select(&mut abs_finite, q);
+    let eps = if eps.is_finite() && eps > 0.0 { eps as f64 } else { 0.0 };
+    let denom = s.max(eps);
+    if denom <= 1e-12 { return; }
+    for v in x.iter_mut() {
+        if !v.is_finite() { continue; }
+        *v = (*v as f64 / denom) as f32;
+    }
+}
+
+/// Linearly rescale finite samples from `[min, max]` into `[low, high]`.  Constant slices
+/// map to the midpoint `0.5 * (low + high)` (zero-variance-safe); non-finite samples are
+/// left untouched.
+pub fn minmax(x: &mut [f32], low: f32, high: f32) {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in x.iter() {
+        if v.is_finite() {
+            let vf = v as f64;
+            if vf < min_v { min_v = vf; }
+            if vf > max_v { max_v = vf; }
+        }
+    }
+    if !min_v.is_finite() { return; }
+    let span = max_v - min_v;
+    let mid = 0.5 * (low as f64 + high as f64);
+    let out_span = high as f64 - low as f64;
+    for v in x.iter_mut() {
+        if !v.is_finite() { continue; }
+        *v = if span <= 1e-12 {
+            mid as f32
+        } else {
+            (low as f64 + ((*v as f64 - min_v) / span) * out_span) as f32
+        };
+    }
+}
+
 /// Linear-interpolated percentile of an ascending-sorted slice (numpy's default
 /// method, which scikit-learn's `RobustScaler` uses), `q ∈ [0, 1]`.
 pub fn percentile(sorted: &[f32], q: f64) -> f32 {
@@ -247,5 +294,38 @@ mod tests {
                 assert!((v_got - want).abs() < 1e-5, "n={n}: got {v_got}, want {want}");
             }
         }
+    }
+
+    #[test]
+    fn quantile_abs_scales_by_p95_respects_eps_and_preserves_nan() {
+        let mut x: Vec<f32> = (0..=20).map(|i| i as f32 - 10.0).collect(); // |x| max = 10, p95 = 10
+        x.push(f32::NAN);
+        quantile_abs(&mut x, 0.95, 1e-8);
+        assert!(x.last().unwrap().is_nan());
+        assert!((x[0] + 1.0).abs() < 1e-5, "x[0]={}", x[0]);
+        assert!((x[20] - 1.0).abs() < 1e-5, "x[20]={}", x[20]);
+
+        // Flat zero stays zero; tiny signal clamped by `eps` doesn't blow up.
+        let mut flat = vec![0.0_f32; 8];
+        quantile_abs(&mut flat, 0.95, 1e-8);
+        assert_eq!(flat, vec![0.0_f32; 8]);
+
+        let mut tiny = vec![1e-10_f32; 8];
+        quantile_abs(&mut tiny, 0.95, 1e-4);
+        assert!((tiny[0] - 1e-6).abs() < 1e-9, "tiny[0]={}", tiny[0]);
+    }
+
+    #[test]
+    fn minmax_maps_range_and_handles_constant_and_nan() {
+        let mut x = vec![2.0, 4.0, f32::NAN, 6.0, 10.0];
+        minmax(&mut x, -1.0, 1.0);
+        assert!(x[2].is_nan());
+        assert!((x[0] + 1.0).abs() < 1e-6);
+        assert!((x[3] - 0.0).abs() < 1e-6);
+        assert!((x[4] - 1.0).abs() < 1e-6);
+
+        let mut flat = vec![5.0_f32; 4];
+        minmax(&mut flat, 0.0, 1.0);
+        assert_eq!(flat, vec![0.5_f32; 4]);
     }
 }

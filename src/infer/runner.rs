@@ -33,8 +33,50 @@ use anyhow::{bail, Context, Result};
 
 use super::manifest::{BindDtype, GraphRef, InputBinding, InputRole, ModelManifest, StageKind};
 use super::onnx::{Binding, OnnxModel};
-use super::predict::{decode, Predictions};
-use super::{Dtype, ModelInput, Tensor, TensorData};
+use super::predict::{decode_with_geometry, Predictions};
+use super::{Dtype, ModelInput, PreparedSignal, Tensor, TensorData};
+
+/// Abstraction over a whole materialized [`ModelInput`] and a streaming [`PreparedSignal`]
+/// so `Pipeline::run` and `Pipeline::run_streaming` share one execution path.
+trait BatchSource {
+    fn n(&self) -> usize;
+    fn n_rows(&self) -> usize;
+    fn groups(&self) -> &[(String, Range<usize>)];
+    fn channel_mask(&self) -> &[bool];
+    fn valid_len(&self) -> &[usize];
+    fn starts(&self) -> &[usize];
+    fn window_len(&self) -> usize;
+    fn sfreq(&self) -> f32;
+    fn slice_rows(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor;
+}
+
+impl BatchSource for ModelInput {
+    fn n(&self) -> usize { self.n }
+    fn n_rows(&self) -> usize { self.tensor.shape.get(1).copied().unwrap_or(0) }
+    fn groups(&self) -> &[(String, Range<usize>)] { &self.groups }
+    fn channel_mask(&self) -> &[bool] { &self.channel_mask }
+    fn valid_len(&self) -> &[usize] { &self.valid_len }
+    fn starts(&self) -> &[usize] { &self.starts }
+    fn window_len(&self) -> usize { self.window_len }
+    fn sfreq(&self) -> f32 { self.sfreq }
+    fn slice_rows(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
+        slice_rows(self, rows, start, take)
+    }
+}
+
+impl BatchSource for PreparedSignal {
+    fn n(&self) -> usize { self.n }
+    fn n_rows(&self) -> usize { self.n_rows() }
+    fn groups(&self) -> &[(String, Range<usize>)] { &self.groups }
+    fn channel_mask(&self) -> &[bool] { &self.channel_mask }
+    fn valid_len(&self) -> &[usize] { &self.valid_len }
+    fn starts(&self) -> &[usize] { &self.starts }
+    fn window_len(&self) -> usize { self.window_len }
+    fn sfreq(&self) -> f32 { self.sfreq }
+    fn slice_rows(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
+        self.slice_batch(rows, start, take)
+    }
+}
 
 /// Resolve a manifest-declared relative graph path inside `dir`, rejecting path traversal
 /// (`..`, absolute paths, Windows separators, NULs) and symlinks escaping `dir`.
@@ -164,6 +206,27 @@ impl Pipeline {
         batch:    usize,
         progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
     ) -> Result<Option<Predictions>> {
+        self.run_source(input, batch, progress)
+    }
+
+    /// Stream window batches directly from a [`PreparedSignal`] without materializing the
+    /// full `[N_total, C, ...]` tensor.  Produces bit-for-bit identical predictions to
+    /// [`Self::run`].
+    pub fn run_streaming(
+        &mut self,
+        prep:     &PreparedSignal,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Predictions>> {
+        self.run_source(prep, batch, progress)
+    }
+
+    fn run_source(
+        &mut self,
+        input:    &dyn BatchSource,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Predictions>> {
         let batch = batch.max(1);
         let total = self.total_units(input);
         let mut done = 0usize;
@@ -187,7 +250,10 @@ impl Pipeline {
                    else { values.len() / tail.iter().product::<usize>() };
         let mut shape = vec![rows];
         shape.extend(tail);
-        decode(input, &self.manifest.output, &shape, &values)
+        decode_with_geometry(
+            input.n(), input.starts(), input.window_len(), input.sfreq(),
+            &self.manifest.output, &shape, &values,
+        )
             .map(Some)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("decoding model output into predictions")
@@ -196,11 +262,12 @@ impl Pipeline {
     /// Work units the run will report, so the progress fraction is monotone rather than
     /// restarting at each stage.  A batched stage counts one unit per window (times the
     /// number of groups it visits); a one-shot stage counts the recording once.
-    fn total_units(&self, input: &ModelInput) -> usize {
+    fn total_units(&self, input: &dyn BatchSource) -> usize {
         self.manifest.stages().iter().map(|s| match s.kind {
-            StageKind::Windows { .. }  => input.n,
-            StageKind::PerGroup { .. } => input.n * input.groups.len().max(1),
-            StageKind::Sequence { .. } => input.n,
+            StageKind::Windows { .. }  => input.n(),
+            StageKind::PerGroup { .. } =>
+                input.n() * input.groups().iter().filter(|(_, r)| !r.is_empty()).count().max(1),
+            StageKind::Sequence { .. } => input.n(),
         }).sum()
     }
 }
@@ -209,7 +276,7 @@ impl Pipeline {
 #[allow(clippy::too_many_arguments)]
 fn run_stage(
     stage:    &mut LoadedStage,
-    input:    &ModelInput,
+    input:    &dyn BatchSource,
     flow:     Flow,
     batch:    usize,
     done:     &mut usize,
@@ -221,7 +288,7 @@ fn run_stage(
             if !matches!(flow, Flow::Signal) {
                 bail!("a Windows stage must consume raw signal input, not a previous stage's output");
             }
-            let batched = run_batched(input, batch, done, total, progress, |start, take| {
+            let batched = run_batched(input.n(), batch, done, total, progress, |start, take| {
                 let bindings = bind_windows(&l.graph, input, start, take)?;
                 let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
                     .map(|(n, b)| (n.as_str(), borrow(b))).collect();
@@ -235,17 +302,24 @@ fn run_stage(
             if !matches!(flow, Flow::Signal) {
                 bail!("a PerGroup stage must consume raw signal input, not a previous stage's output");
             }
-            let mut names = Vec::new();
-            let mut values = Vec::new();
+            let mut names = Vec::with_capacity(input.groups().len());
+            let mut values: Vec<Option<Vec<f32>>> = Vec::with_capacity(input.groups().len());
             let (mut dim, mut seq_len, mut tokens_per_window) = (0usize, 0usize, 0usize);
 
-            for (name, rows) in &input.groups {
+            for (name, rows) in input.groups() {
+                names.push(name.clone());
+                if rows.is_empty() {
+                    // Optional dynamic group with 0 channels: skip encoder and zero-fill
+                    // once `(seq_len, dim)` is known; `bind_sequence` masks it as padding.
+                    values.push(None);
+                    continue;
+                }
                 let l = match single.as_mut() {
                     Some(s) if rows.len() == 1 => s,
                     _ => &mut *many,
                 };
                 let batched =
-                    run_batched(input, batch, done, total, progress, |start, take| {
+                    run_batched(input.n(), batch, done, total, progress, |start, take| {
                         let bindings = bind_group(&l.graph, input, rows, start, take)?;
                         let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
                             .map(|(n, b)| (n.as_str(), borrow(b))).collect();
@@ -262,18 +336,20 @@ fn run_stage(
                 if t == 0 || d == 0 {
                     bail!("group \"{name}\" produced an empty embedding shape [{t}, {d}]");
                 }
-                let len = input.n * t;
+                let len = input.n() * t;
                 if seq_len != 0 && (len != seq_len || d != dim || t != tokens_per_window) {
                     bail!("group \"{name}\" produced {len}×{d} embeddings but an earlier \
                            group produced {seq_len}×{dim} — the groups must agree");
                 }
                 (dim, seq_len, tokens_per_window) = (d, len, t);
-                names.push(name.clone());
-                values.push(vals);
+                values.push(Some(vals));
             }
-            if names.is_empty() {
-                bail!("PerGroup stage had no channel groups to encode");
+            if seq_len == 0 || dim == 0 {
+                bail!("PerGroup stage had no non-empty channel groups to encode");
             }
+            let values: Vec<Vec<f32>> = values.into_iter()
+                .map(|v| v.unwrap_or_else(|| vec![0.0_f32; seq_len * dim]))
+                .collect();
             Ok(Some(Flow::Groups { names, dim, seq_len, tokens_per_window, values }))
         }
 
@@ -299,7 +375,7 @@ fn run_stage(
             if oshape.len() < 2 || oshape[0] != 1 {
                 bail!("sequence stage returned unexpected shape {oshape:?} (expected [1, seq, ...])");
             }
-            *done = (*done + input.n).min(total);
+            *done = (*done + input.n()).min(total);
             if progress(*done, total).is_break() {
                 return Ok(None);
             }
@@ -313,19 +389,19 @@ fn run_stage(
 /// Drive `call` over batches of windows, concatenating the outputs and checking that every
 /// batch agreed on the shape of one row.
 fn run_batched(
-    input:    &ModelInput,
-    batch:    usize,
-    done:     &mut usize,
-    total:    usize,
-    progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
-    mut call: impl FnMut(usize, usize) -> Result<(Vec<usize>, Vec<f32>)>,
+    n_windows: usize,
+    batch:     usize,
+    done:      &mut usize,
+    total:     usize,
+    progress:  &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    mut call:  impl FnMut(usize, usize) -> Result<(Vec<usize>, Vec<f32>)>,
 ) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
     let mut values: Vec<f32> = Vec::new();
     let mut tail: Option<Vec<usize>> = None;
     let mut at = 0usize;
 
-    while at < input.n {
-        let take = batch.min(input.n - at);
+    while at < n_windows {
+        let take = batch.min(n_windows - at);
         let (oshape, vals) = call(at, take)
             .with_context(|| format!("running windows {at}..{}", at + take))?;
 
@@ -353,16 +429,16 @@ fn run_batched(
 /// named group's rows, per [`InputBinding::group`].
 fn bind_windows(
     graph: &GraphRef,
-    input: &ModelInput,
+    input: &dyn BatchSource,
     start: usize,
     take:  usize,
 ) -> Result<Vec<(String, OwnedBinding)>> {
     let by_name: HashMap<&str, &Range<usize>> =
-        input.groups.iter().map(|(n, r)| (n.as_str(), r)).collect();
+        input.groups().iter().map(|(n, r)| (n.as_str(), r)).collect();
 
     graph.inputs.iter().map(|b| {
         let rows = match &b.group {
-            None => 0..input.tensor.shape.get(1).copied().unwrap_or(0),
+            None => 0..input.n_rows(),
             Some(g) => (*by_name.get(g.as_str())
                 .with_context(|| format!("binding names group \"{g}\", which the contract \
                                           did not produce"))?).clone(),
@@ -374,7 +450,7 @@ fn bind_windows(
 /// Bind a per-group stage to one specific group's rows.
 fn bind_group(
     graph: &GraphRef,
-    input: &ModelInput,
+    input: &dyn BatchSource,
     rows:  &Range<usize>,
     start: usize,
     take:  usize,
@@ -391,24 +467,27 @@ fn bind_sequence(
     shape:             Vec<usize>,
     data:              Vec<f32>,
     mask_shape:        Vec<usize>,
-    input:             &ModelInput,
+    input:             &dyn BatchSource,
     tokens_per_window: usize,
 ) -> Result<Vec<(String, OwnedBinding)>> {
     let g_count = mask_shape.get(1).copied().unwrap_or(0);
     let seq_len = mask_shape.get(2).copied().unwrap_or(0);
+    let channel_mask = input.channel_mask();
+    let valid_len = input.valid_len();
+    let window_len = input.window_len();
     let group_real: Vec<bool> = (0..g_count).map(|gi| {
-        input.groups.get(gi).is_some_and(|(_, rows)| {
-            rows.clone().any(|r| input.channel_mask.get(r).copied().unwrap_or(false))
+        input.groups().get(gi).is_some_and(|(_, rows)| {
+            rows.clone().any(|r| channel_mask.get(r).copied().unwrap_or(false))
         })
     }).collect();
     let token_real: Vec<bool> = (0..seq_len).map(|tok| {
-        if tokens_per_window == 0 || input.window_len == 0 {
+        if tokens_per_window == 0 || window_len == 0 {
             return true;
         }
         let w = tok / tokens_per_window;
         let k = tok % tokens_per_window;
-        let valid = input.valid_len.get(w).copied().unwrap_or(input.window_len);
-        valid > 0 && k * input.window_len < valid * tokens_per_window
+        let valid = valid_len.get(w).copied().unwrap_or(window_len);
+        valid > 0 && k * window_len < valid * tokens_per_window
     }).collect();
 
     let mut out = Vec::with_capacity(graph.inputs.len());
@@ -462,19 +541,20 @@ fn out_name(graph: &GraphRef) -> Option<&str> {
 /// Build one binding's value for a batch of windows over `rows`.
 fn owned_binding(
     b:     &InputBinding,
-    input: &ModelInput,
+    input: &dyn BatchSource,
     rows:  &Range<usize>,
     start: usize,
     take:  usize,
 ) -> OwnedBinding {
     match b.role {
-        InputRole::Data => OwnedBinding::Tensor(slice_rows(input, rows, start, take)),
+        InputRole::Data => OwnedBinding::Tensor(input.slice_rows(rows, start, take)),
         // Per-row validity, repeated for every window in the batch.  Our mask is
         // `true = real`; a graph exported from a PyTorch `key_padding_mask` wants the
         // opposite, and `padding_is_true` is what keeps the two straight.
         InputRole::Mask { padding_is_true } => {
+            let channel_mask = input.channel_mask();
             let real: Vec<bool> = rows.clone()
-                .map(|r| input.channel_mask.get(r).copied().unwrap_or(false)).collect();
+                .map(|r| channel_mask.get(r).copied().unwrap_or(false)).collect();
             let n = take * real.len();
             mask_binding(b.dtype, vec![take, real.len()], n,
                          |i| real[i % real.len()] != padding_is_true)
@@ -598,13 +678,13 @@ mod tests {
         let groups = if multi {
             vec![
                 GroupSpec { name: "a".into(), count: Some(3), select: sel(ChannelKind::Eeg),
-                            on_missing: OnMissing::Pad, input_name: "a".into() },
+                            on_missing: OnMissing::Pad, input_name: "a".into(), optional: false },
                 GroupSpec { name: "b".into(), count: Some(3), select: sel(ChannelKind::Ecg),
-                            on_missing: OnMissing::Pad, input_name: "b".into() },
+                            on_missing: OnMissing::Pad, input_name: "b".into(), optional: false },
             ]
         } else {
             vec![GroupSpec { name: "a".into(), count: Some(3), select: sel(ChannelKind::Eeg),
-                             on_missing: OnMissing::Pad, input_name: String::new() }]
+                             on_missing: OnMissing::Pad, input_name: String::new(), optional: false }]
         };
         ModelManifest {
             version: MANIFEST_VERSION,
@@ -614,6 +694,7 @@ mod tests {
                                  dtype: Dtype::F32, input_name: String::new(),
                                  ..InputSpec::default() },
             groups,
+            min_groups: None,
             stages:  Vec::new(),
             output:  OutputSpec { kind: OutputKind::Logits, dim: 3,
                                   labels: ["W", "N", "R"].iter().map(|s| s.to_string()).collect(),
@@ -627,11 +708,11 @@ mod tests {
         let b: Vec<Vec<f32>> = vec![vec![1.0; 12], vec![0.0; 12], vec![0.0; 12]];
         let data: Vec<Vec<f32>> = if multi { a.iter().chain(&b).cloned().collect() } else { a };
         let names = ["a0", "a1", "a2", "b0", "b1", "b2"];
-        let refs: Vec<ChannelRef<'_>> = data.iter().enumerate().map(|(i, s)| ChannelRef {
-            name: names[i],
-            kind: if i < 3 { ChannelKind::Eeg } else { ChannelKind::Ecg },
-            samples: s,
-        }).collect();
+        let refs: Vec<ChannelRef<'_>> = data.iter().enumerate().map(|(i, s)| ChannelRef::new(
+            names[i],
+            if i < 3 { ChannelKind::Eeg } else { ChannelKind::Ecg },
+            s,
+        )).collect();
         let rec = Recording::new(&refs, 4.0, Applied::default());
         let input = tensorize(&rec, m).expect("recording meets the contract");
         (data.clone(), input)
@@ -841,14 +922,15 @@ mod tests {
                 GroupSpec {
                     name: "multi".into(), count: None,
                     select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] },
-                    on_missing: OnMissing::Error, input_name: String::new(),
+                    on_missing: OnMissing::Error, input_name: String::new(), optional: false,
                 },
                 GroupSpec {
                     name: "solo".into(), count: None,
                     select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Ecg] },
-                    on_missing: OnMissing::Error, input_name: String::new(),
+                    on_missing: OnMissing::Error, input_name: String::new(), optional: false,
                 },
             ],
+            min_groups: None,
             stages: vec![
                 StageSpec {
                     id: "encode".into(),
@@ -897,9 +979,9 @@ mod tests {
         let s1 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
         let s2 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
         let refs = [
-            ChannelRef { name: "C3",  kind: ChannelKind::Eeg, samples: &s0 },
-            ChannelRef { name: "C4",  kind: ChannelKind::Eeg, samples: &s1 },
-            ChannelRef { name: "ECG", kind: ChannelKind::Ecg, samples: &s2 },
+            ChannelRef::new("C3",  ChannelKind::Eeg, &s0),
+            ChannelRef::new("C4",  ChannelKind::Eeg, &s1),
+            ChannelRef::new("ECG", ChannelKind::Ecg, &s2),
         ];
         let input = tensorize(&Recording::new(&refs, 3.0, Applied::default()), &m).expect("tensorize");
         let mut p = pipeline(&m, &[
@@ -915,5 +997,294 @@ mod tests {
         assert_eq!(preds.items[1].label(&preds.labels), "R");
         assert_eq!((preds.items[0].start_s, preds.items[0].end_s), (0.0, 1.0));
         assert_eq!((preds.items[1].start_s, preds.items[1].end_s), (1.0, 2.0));
+    }
+
+    #[test]
+    fn v2_per_group_skips_empty_optional_group_and_masks_in_sequence() {
+        if skip_without_runtime("v2_per_group_skips_empty_optional_group_and_masks_in_sequence") { return; }
+        use crate::infer::graphs::{group_encoder_bytes, sequence_head_bytes};
+        use crate::infer::manifest::StageSpec;
+
+        // Group 0 ("missing_opt") is optional and empty; group 1 ("solo") has 1 real channel.
+        let m = ModelManifest {
+            version: MANIFEST_VERSION,
+            name:    "v2-opt-synth".into(),
+            input:   InputSpec {
+                sfreq_hz: 3.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
+                patch: None, normalize: Normalize::Off, clamp: None,
+                dtype: Dtype::F32, input_name: String::new(), ..InputSpec::default()
+            },
+            groups: vec![
+                GroupSpec {
+                    name: "missing_opt".into(), count: None,
+                    select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Resp] },
+                    on_missing: OnMissing::Error, input_name: String::new(), optional: true,
+                },
+                GroupSpec {
+                    name: "solo".into(), count: None,
+                    select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] },
+                    on_missing: OnMissing::Error, input_name: String::new(), optional: false,
+                },
+            ],
+            min_groups: Some(1),
+            stages: vec![
+                StageSpec {
+                    id: "encode".into(),
+                    kind: StageKind::PerGroup {
+                        graph: GraphRef {
+                            file: "enc.onnx".into(),
+                            output: "embedding".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                                InputBinding { name: "mask".into(), role: InputRole::Mask { padding_is_true: true }, dtype: BindDtype::Bool, group: None },
+                            ],
+                        },
+                        single_channel: Some(GraphRef {
+                            file: "enc_1ch.onnx".into(),
+                            output: "embedding".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                            ],
+                        }),
+                    },
+                },
+                StageSpec {
+                    id: "stage".into(),
+                    kind: StageKind::Sequence {
+                        graph: GraphRef {
+                            file: "seq.onnx".into(),
+                            output: "logits".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                                InputBinding { name: "mask".into(), role: InputRole::Mask { padding_is_true: true }, dtype: BindDtype::F32, group: None },
+                            ],
+                        },
+                    },
+                },
+            ],
+            output: OutputSpec {
+                kind: OutputKind::Logits, dim: 3,
+                labels: vec!["W".into(), "N".into(), "R".into()],
+                output_name: "logits".into(), span_s: Some(1.0), presentation: None,
+            },
+            license: None, source: None, verified: None,
+        };
+
+        let s0 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
+        let refs = [ChannelRef::new("C3", ChannelKind::Eeg, &s0)];
+        let input = tensorize(&Recording::new(&refs, 3.0, Applied::default()), &m).expect("tensorize");
+        assert_eq!(input.groups[0].1, 0..0);
+        assert_eq!(input.groups[1].1, 0..1);
+
+        let mut p = pipeline(&m, &[
+            ("enc.onnx",     group_encoder_bytes(3, true)),
+            ("enc_1ch.onnx", group_encoder_bytes(3, false)),
+            ("seq.onnx",     sequence_head_bytes(3)),
+        ]);
+        let preds = p.run(&input, 1, &mut |_, _| ControlFlow::Continue(()))
+            .expect("v2 pipeline with omitted optional group runs")
+            .expect("not cancelled");
+        assert_eq!(preds.len(), 2);
+        assert_eq!(preds.items[0].label(&preds.labels), "W");
+        assert_eq!(preds.items[1].label(&preds.labels), "R");
+    }
+
+    #[test]
+    fn biot_auto_bipolar_matches_native_bipolar_logits() {
+        let manifest_path = std::path::Path::new("models/chbmit/manifest.json");
+        let graph_path    = std::path::Path::new("models/chbmit/classifier.onnx");
+        if !manifest_path.is_file() || !graph_path.is_file() {
+            eprintln!("skipping biot_auto_bipolar_matches_native_bipolar_logits: local BIOT model absent");
+            return;
+        }
+        if skip_without_runtime("biot_auto_bipolar_matches_native_bipolar_logits") { return; }
+
+        let m: ModelManifest = serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+        let mono_names = [
+            "Fp1", "F7", "T7", "P7", "O1", "Fp2", "F8", "T8",
+            "P8", "O2", "F3", "C3", "P3", "F4", "C4", "P4",
+        ];
+        let pairs = [
+            ("FP1-F7", 0, 1), ("F7-T7", 1, 2), ("T7-P7", 2, 3), ("P7-O1", 3, 4),
+            ("FP2-F8", 5, 6), ("F8-T8", 6, 7), ("T8-P8", 7, 8), ("P8-O2", 8, 9),
+            ("FP1-F3", 0, 10), ("F3-C3", 10, 11), ("C3-P3", 11, 12), ("P3-O1", 12, 4),
+            ("FP2-F4", 5, 13), ("F4-C4", 13, 14), ("C4-P4", 14, 15), ("P4-O2", 15, 9),
+        ];
+        let n = 2000usize; // 10 s at 200 Hz
+        let mono_data: Vec<Vec<f32>> = (0..16).map(|ci| {
+            let f = 2.0 + ci as f32 * 1.1;
+            (0..n).map(|t| (2.0 * std::f32::consts::PI * f * t as f32 / 200.0).sin() * 25.0).collect()
+        }).collect();
+        let mono_refs: Vec<ChannelRef<'_>> = mono_names.iter().zip(&mono_data)
+            .map(|(nm, d)| ChannelRef::new(nm, ChannelKind::Eeg, d))
+            .collect();
+        let mono_rec = Recording::new(&mono_refs, 200.0, Applied::default());
+        let mono_plan = m.compile(&mono_rec).expect("BIOT compiles on monopolar 10-20");
+        assert!(mono_plan.adaptations.contains(&crate::infer::Adaptation::BipolarDerived {
+            group: "eeg16".into(), derived: 16, total: 16,
+        }));
+        let mono_in = mono_plan.run(&mono_rec);
+
+        let bip_data: Vec<Vec<f32>> = pairs.iter()
+            .map(|&(_, a, b)| mono_data[a].iter().zip(&mono_data[b]).map(|(va, vb)| va - vb).collect())
+            .collect();
+        let bip_refs: Vec<ChannelRef<'_>> = pairs.iter().zip(&bip_data)
+            .map(|(&(nm, _, _), d)| ChannelRef::new(nm, ChannelKind::Eeg, d))
+            .collect();
+        let bip_rec = Recording::new(&bip_refs, 200.0, Applied::default());
+        let bip_plan = m.compile(&bip_rec).expect("BIOT compiles on native bipolar");
+        assert!(bip_plan.is_exact());
+        let bip_in = bip_plan.run(&bip_rec);
+
+        let mut pipe = Pipeline::load(&m, manifest_path.parent().unwrap()).expect("load BIOT");
+        let p_mono = pipe.run(&mono_in, 1, &mut |_, _| ControlFlow::Continue(())).unwrap().unwrap();
+        let p_bip  = pipe.run(&bip_in,  1, &mut |_, _| ControlFlow::Continue(())).unwrap().unwrap();
+        assert_eq!(p_mono.items.len(), p_bip.items.len());
+        let mut max_diff = 0.0_f32;
+        for (a, b) in p_mono.items.iter().zip(&p_bip.items) {
+            for (pa, pb) in a.probs.iter().zip(&b.probs) {
+                max_diff = max_diff.max((pa - pb).abs());
+            }
+        }
+        assert!(max_diff < 1e-5, "BIOT auto-bipolar vs native parity max_diff={max_diff}");
+    }
+
+    #[test]
+    fn sleepfm_staging_mask_invariance_gate() {
+        let staging_path = std::path::Path::new("models/sleepfm/staging.onnx");
+        if !staging_path.is_file() {
+            eprintln!("skipping sleepfm_staging_mask_invariance_gate: models/sleepfm/staging.onnx absent");
+            return;
+        }
+        if skip_without_runtime("sleepfm_staging_mask_invariance_gate") { return; }
+
+        let mut model = OnnxModel::from_path(staging_path).expect("load SleepFM staging.onnx");
+        let (g, seq, dim) = (4usize, 4usize, 128usize);
+        let base_x = |fill_g1: f32, fill_g23: f32| -> Vec<f32> {
+            let mut x = vec![0.0_f32; g * seq * dim];
+            // Group 0 (BAS): deterministic non-zero signal
+            for ti in 0..seq {
+                for di in 0..dim {
+                    x[ti * dim + di] = ((ti * 31 + di * 7) % 19) as f32 * 0.05 - 0.4;
+                }
+            }
+            for ti in 0..seq {
+                for di in 0..dim {
+                    x[(seq + ti) * dim + di] = fill_g1;
+                    x[(2 * seq + ti) * dim + di] = fill_g23;
+                    x[(3 * seq + ti) * dim + di] = fill_g23;
+                }
+            }
+            x
+        };
+        let run_case = |model: &mut OnnxModel, x: &[f32], mask: &[f32]| -> Vec<f32> {
+            let (_, out) = model.run_bound(
+                &[
+                    ("x",    Binding::F32 { shape: &[1, g, seq, dim], data: x }),
+                    ("mask", Binding::F32 { shape: &[1, g, seq],      data: mask }),
+                ],
+                Some("logits"),
+            ).expect("run staging.onnx");
+            out
+        };
+
+        // Case 1: mask group 1 (RESP) = 1.0, vary its input 0.0 vs +50.0.
+        let mut mask_g1 = vec![0.0_f32; g * seq];
+        for ti in 0..seq { mask_g1[seq + ti] = 1.0; }
+        let out_a = run_case(&mut model, &base_x(0.0,  0.1), &mask_g1);
+        let out_b = run_case(&mut model, &base_x(50.0, 0.1), &mask_g1);
+        let finite_1 = out_a.iter().chain(&out_b).all(|v| v.is_finite());
+        let diff_1 = out_a.iter().zip(&out_b).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+
+        // Case 2: mask groups 1, 2, 3 (BAS-only) = 1.0, vary their input 0.0 vs +50.0.
+        let mut mask_bas_only = vec![0.0_f32; g * seq];
+        for gi in 1..g {
+            for ti in 0..seq { mask_bas_only[gi * seq + ti] = 1.0; }
+        }
+        let out_c = run_case(&mut model, &base_x(0.0,  0.0),  &mask_bas_only);
+        let out_d = run_case(&mut model, &base_x(50.0, 50.0), &mask_bas_only);
+        let finite_2 = out_c.iter().chain(&out_d).all(|v| v.is_finite());
+        let diff_2 = out_c.iter().zip(&out_d).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+
+        // Positive control: when group 1 (RESP) is UNMASKED (`0.0`), changing its input
+        // from 0.0 to +50.0 must genuinely move the logits (proving `mask = 1.0` is active).
+        let mask_none = vec![0.0_f32; g * seq];
+        let out_u0 = run_case(&mut model, &base_x(0.0,  0.1), &mask_none);
+        let out_u1 = run_case(&mut model, &base_x(50.0, 0.1), &mask_none);
+        let diff_unmasked = out_u0.iter().zip(&out_u1).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+
+        eprintln!(
+            "SleepFM staging.onnx mask gate: unmasked Δ={diff_unmasked:.3e}; \
+             single-masked finite={finite_1} max|Δ|={diff_1:.3e}; \
+             BAS-only finite={finite_2} max|Δ|={diff_2:.3e}"
+        );
+        assert!(finite_1 && finite_2, "staging.onnx produced non-finite logits under masking");
+        assert!(diff_unmasked > 1e-2, "unmasked RESP had no effect (Δ={diff_unmasked:.3e})");
+        assert!(diff_1 < 1e-4, "single-masked RESP was not invariant: max|Δ|={diff_1:.3e}");
+        assert!(diff_2 < 1e-4, "BAS-only masking was not invariant: max|Δ|={diff_2:.3e}");
+    }
+
+    #[test]
+    fn run_streaming_matches_full_run_across_batch_sizes() {
+        if skip_without_runtime("run_streaming_matches_full_run_across_batch_sizes") { return; }
+        let m = ModelManifest {
+            version: MANIFEST_VERSION,
+            name:    "stream-parity".into(),
+            input:   InputSpec {
+                sfreq_hz:  10.0,
+                window_s:  1.0,
+                hop_s:     0.5,
+                pad_last:  true,
+                normalize: Normalize::Off,
+                clamp:     None,
+                dtype:     Dtype::F32,
+                ..InputSpec::default()
+            },
+            groups: vec![GroupSpec {
+                name:       "eeg".into(),
+                count:      Some(2),
+                select:     ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] },
+                on_missing: OnMissing::Pad,
+                input_name: String::new(),
+                optional:   false,
+            }],
+            min_groups: None,
+            stages:     Vec::new(),
+            output:     OutputSpec {
+                kind:         OutputKind::Logits,
+                dim:          2,
+                labels:       vec!["neg".into(), "pos".into()],
+                output_name:  String::new(),
+                span_s:       None,
+                presentation: None,
+            },
+            license: None, source: None, verified: None,
+        };
+        let graph = mean_classifier_bytes(2, 10);
+        let sig: Vec<f32> = (0..45).map(|i| (i as f32 * 0.23).sin() * 5.0 - 0.3).collect();
+        let refs = [ChannelRef::new("C3", ChannelKind::Eeg, &sig)];
+        let rec = Recording::new(&refs, 10.0, Applied::default());
+        let plan = m.compile(&rec).unwrap();
+        let full_in = plan.run(&rec);
+        let prep = plan.prepare(&rec);
+
+        let mut p_full = pipeline(&m, &[("", graph.clone())]);
+        let expected = p_full.run(&full_in, 3, &mut |_, _| ControlFlow::Continue(()))
+            .unwrap().unwrap();
+
+        for batch in [1, 2, 7] {
+            let mut p_stream = pipeline(&m, &[("", graph.clone())]);
+            let got = p_stream.run_streaming(&prep, batch, &mut |_, _| ControlFlow::Continue(()))
+                .unwrap().unwrap();
+            assert_eq!(got.items.len(), expected.items.len());
+            for (g, e) in got.items.iter().zip(&expected.items) {
+                assert_eq!(g.class, e.class);
+                assert!((g.start_s - e.start_s).abs() < 1e-9);
+                assert!((g.end_s - e.end_s).abs() < 1e-9);
+                for (&a, &b) in g.probs.iter().zip(&e.probs) {
+                    assert!((a - b).abs() < 1e-6, "batch={batch} mismatch {a} vs {b}");
+                }
+            }
+        }
     }
 }

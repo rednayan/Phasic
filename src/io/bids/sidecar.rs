@@ -107,6 +107,43 @@ pub fn format_events_tsv_with_provenance(
     out
 }
 
+/// Companion BIDS `_events.json` sidecar path for a given `_events.tsv` path.
+pub fn companion_events_json_path(events_tsv: &Path) -> std::path::PathBuf {
+    events_tsv.with_extension("json")
+}
+
+/// Format a valid BIDS `_events.json` sidecar describing the standard columns
+/// (`onset`, `duration`, `trial_type`, `confidence`, `source_model`) plus an optional
+/// nested `"PhasicProvenance"` object.
+pub fn format_events_json_sidecar(phasic_provenance: Option<&Value>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("onset".into(), serde_json::json!({
+        "Description": "Onset (in seconds) of the event measured from the beginning of the acquisition.",
+        "Units": "s",
+    }));
+    obj.insert("duration".into(), serde_json::json!({
+        "Description": "Duration of the event (measured from onset).",
+        "Units": "s",
+    }));
+    obj.insert("trial_type".into(), serde_json::json!({
+        "Description": "Primary categorisation of each event or predicted class label.",
+    }));
+    obj.insert("confidence".into(), serde_json::json!({
+        "Description": "Model predicted probability or duration-weighted mean confidence for the event (0 to 1, n/a for non-model annotations).",
+        "Units": "n/a",
+    }));
+    obj.insert("source_model".into(), serde_json::json!({
+        "Description": "Name of the ONNX model that generated the event, or n/a for recording/manual annotations.",
+    }));
+    if let Some(prov) = phasic_provenance {
+        obj.insert("PhasicProvenance".into(), prov.clone());
+    }
+    let mut s = serde_json::to_string_pretty(&Value::Object(obj))
+        .unwrap_or_else(|_| "{}".to_string());
+    s.push('\n');
+    s
+}
+
 fn sanitize_tsv_cell(raw: &str) -> String {
     let safe: String = raw.chars()
         .map(|c| match c { '\t' | '\r' | '\n' => ' ', _ => c })
@@ -254,6 +291,43 @@ pub fn parse_dataset_description(path: &Path) -> DatasetDescription {
 
 // ── _eeg.json ────────────────────────────────────────────────────────────────
 
+/// High-level filter summary extracted from BIDS `_eeg.json` `SoftwareFilters`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SoftwareFilterSummary {
+    pub highpass_hz: Option<f64>,
+    pub lowpass_hz:  Option<f64>,
+    pub notches_hz:  Vec<f64>,
+}
+
+impl SoftwareFilterSummary {
+    pub fn is_empty(&self) -> bool {
+        self.highpass_hz.is_none() && self.lowpass_hz.is_none() && self.notches_hz.is_empty()
+    }
+
+    /// Merge another filter summary into `self`, keeping the tightest bandpass bounds
+    /// (`max` high-pass, `min` low-pass) and deduplicated sorted notch frequencies.
+    pub fn merge_from(&mut self, other: &Self) {
+        if let Some(hp) = other.highpass_hz {
+            if hp.is_finite() && hp > 0.0 {
+                self.highpass_hz = Some(self.highpass_hz.map_or(hp, |a| a.max(hp)));
+            }
+        }
+        if let Some(lp) = other.lowpass_hz {
+            if lp.is_finite() && lp > 0.0 {
+                self.lowpass_hz = Some(self.lowpass_hz.map_or(lp, |a| a.min(lp)));
+            }
+        }
+        for &f in &other.notches_hz {
+            if f.is_finite() && f > 0.0
+                && !self.notches_hz.iter().any(|&x| (x - f).abs() <= 0.1)
+            {
+                self.notches_hz.push(f);
+            }
+        }
+        self.notches_hz.sort_by(|a, b| a.total_cmp(b));
+    }
+}
+
 /// The `_eeg.json` fields we consume.  `PowerLineFrequency` is a number or the
 /// string `"n/a"`; the latter yields `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -263,6 +337,136 @@ pub struct EegJson {
     pub eeg_reference:        Option<String>,
     pub task_name:            Option<String>,
     pub manufacturer:         Option<String>,
+    pub software_filters:     SoftwareFilterSummary,
+}
+
+fn push_notch_unique(out: &mut Vec<f64>, f: f64) {
+    if f.is_finite() && f > 0.0 && !out.iter().any(|&x| (x - f).abs() <= 0.1) {
+        out.push(f);
+    }
+}
+
+/// Best-effort extraction of high-pass, low-pass, and notch frequencies from a BIDS
+/// `_eeg.json` `"SoftwareFilters"` object (handles MNE-BIDS, EEGLAB, BrainVision, and
+/// FieldTrip conventions; `"n/a"` and malformed entries are ignored safely).
+pub fn parse_software_filters(v: &serde_json::Value) -> SoftwareFilterSummary {
+    let mut out = SoftwareFilterSummary::default();
+    let Some(sf) = v.get("SoftwareFilters").and_then(|x| x.as_object()) else {
+        return out;
+    };
+    let mut set_hp = |hp: f64| {
+        if hp.is_finite() && hp > 0.0 {
+            out.highpass_hz = Some(out.highpass_hz.map_or(hp, |a| a.max(hp)));
+        }
+    };
+    let mut set_lp = |lp: f64| {
+        if lp.is_finite() && lp > 0.0 {
+            out.lowpass_hz = Some(out.lowpass_hz.map_or(lp, |a| a.min(lp)));
+        }
+    };
+
+    for (fname, params) in sf {
+        let Some(obj) = params.as_object() else { continue };
+        let fl = fname.to_ascii_lowercase();
+        let is_notch_name = fl.contains("notch") || fl.contains("line")
+            || fl.contains("zapline") || fl.contains("bandstop");
+        let is_hp_name = fl.contains("highpass") || fl.contains("high-pass")
+            || fl.contains("high_pass") || fl.contains("high pass") || fl == "hp";
+        let is_lp_name = fl.contains("lowpass") || fl.contains("low-pass")
+            || fl.contains("low_pass") || fl.contains("low pass")
+            || fl.contains("anti-alias") || fl.contains("antialias") || fl == "lp";
+
+        for (k, val) in obj {
+            let kl = k.to_ascii_lowercase();
+            let pos_num = || val.as_f64().filter(|x| x.is_finite() && *x > 0.0);
+            let pos_arr = || -> Option<Vec<f64>> {
+                let arr = val.as_array()?;
+                let nums: Vec<f64> = arr.iter()
+                    .filter_map(|x| x.as_f64().filter(|v| v.is_finite() && *v > 0.0))
+                    .collect();
+                (!nums.is_empty()).then_some(nums)
+            };
+
+            if kl.contains("highpass") || kl.contains("high_pass") || kl.contains("lowercutoff")
+                || kl.contains("lower_cutoff") || kl.contains("lowcutoff")
+            {
+                if let Some(n) = pos_num() { set_hp(n); }
+            } else if kl.contains("lowpass") || kl.contains("low_pass") || kl.contains("uppercutoff")
+                || kl.contains("upper_cutoff") || kl.contains("highcutoff")
+            {
+                if let Some(n) = pos_num() { set_lp(n); }
+            } else if kl.contains("notch") || kl.contains("stopband")
+                || (is_notch_name && (kl.contains("freq") || kl.contains("cutoff") || kl.contains("hz")))
+            {
+                if let Some(nums) = pos_arr() {
+                    if kl.contains("stopband") && nums.len() == 2 && nums[0] < nums[1] {
+                        push_notch_unique(&mut out.notches_hz, 0.5 * (nums[0] + nums[1]));
+                    } else {
+                        for n in nums { push_notch_unique(&mut out.notches_hz, n); }
+                    }
+                } else if let Some(n) = pos_num() {
+                    push_notch_unique(&mut out.notches_hz, n);
+                }
+            } else if kl.contains("cutoff") || kl.contains("cut_off") || kl.contains("passband") {
+                if let Some(nums) = pos_arr() {
+                    if nums.len() == 2 && nums[0] < nums[1] {
+                        if is_notch_name {
+                            push_notch_unique(&mut out.notches_hz, 0.5 * (nums[0] + nums[1]));
+                        } else {
+                            set_hp(nums[0]);
+                            set_lp(nums[1]);
+                        }
+                    } else if is_notch_name {
+                        for n in nums { push_notch_unique(&mut out.notches_hz, n); }
+                    }
+                } else if let Some(n) = pos_num() {
+                    if is_notch_name {
+                        push_notch_unique(&mut out.notches_hz, n);
+                    } else if is_hp_name {
+                        set_hp(n);
+                    } else if is_lp_name {
+                        set_lp(n);
+                    }
+                }
+            }
+        }
+    }
+    out.notches_hz.sort_by(|a, b| a.total_cmp(b));
+    out
+}
+
+/// Map a BIDS `EEGReference` string (e.g. `"Cz"`, `"average"`, `"bipolar"`, `"CSD"`,
+/// `"CMS/DRL"`, `"n/a"`) to [`crate::profile::ReferenceKind`].
+pub fn infer_reference_kind(eeg_reference: &str) -> crate::profile::ReferenceKind {
+    use crate::profile::ReferenceKind;
+    let trimmed = eeg_reference.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() || matches!(lower.as_str(), "n/a" | "unknown" | "none" | "other" | "various") {
+        return ReferenceKind::Unknown;
+    }
+    if lower.contains("csd") || lower.contains("laplacian")
+        || lower.contains("hjorth") || lower.contains("current source density")
+    {
+        return ReferenceKind::Csd;
+    }
+    if lower.contains("average") || lower == "car" || lower == "avg"
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == "car")
+    {
+        return ReferenceKind::CommonAverage;
+    }
+    if lower.contains("bipolar") || lower.contains("double banana") || lower.contains("double-banana")
+        || lower.contains("tcp") || lower.contains("longitudinal") || lower.contains("transverse")
+    {
+        return ReferenceKind::Bipolar;
+    }
+    if lower.contains("monopolar") || lower.contains("linked") || lower.contains("mastoid")
+        || lower.contains("ear") || lower.contains("cms") || lower.contains("nose")
+        || lower.contains("vertex") || lower.contains("single") || lower.contains("offline")
+        || crate::topo::lookup(trimmed).is_some()
+    {
+        return ReferenceKind::Monopolar;
+    }
+    ReferenceKind::Unknown
 }
 
 /// Parse and deep-merge a chain of `_eeg.json` files ordered least→most specific
@@ -276,6 +480,7 @@ pub fn parse_eeg_json(paths: &[std::path::PathBuf]) -> EegJson {
         if let Some(x) = str_field(&v, "EEGReference")        { out.eeg_reference        = Some(x); }
         if let Some(x) = str_field(&v, "TaskName")            { out.task_name            = Some(x); }
         if let Some(x) = str_field(&v, "Manufacturer")        { out.manufacturer         = Some(x); }
+        out.software_filters.merge_from(&parse_software_filters(&v));
     }
     out
 }
@@ -508,5 +713,65 @@ mod tests {
         assert!((ev[0].onset_s - 2990.0).abs() < 1e-6);
         assert!((ev[0].duration_s - 40.0).abs() < 1e-6);
         assert_eq!(ev[0].text, "seizure");
+    }
+
+    #[test]
+    fn software_filters_parse_and_merge_across_bids_sidecars() {
+        let root = tmp("sf_root_eeg.json", r#"{
+            "SoftwareFilters": {
+                "Anti-aliasing filter": { "HalfAmplitudeCutOffHz": 100.0 },
+                "HighPass": { "CutoffFrequency": 0.1 }
+            }
+        }"#);
+        let near = tmp("sf_near_eeg.json", r#"{
+            "SoftwareFilters": {
+                "BandPass": { "HalfAmplitudeCutOffHz": [0.5, 45.0] },
+                "NotchFilter": { "NotchFrequencies": [50.0, 100.0] }
+            }
+        }"#);
+        let na = tmp("sf_na_eeg.json", r#"{"SoftwareFilters": "n/a"}"#);
+
+        let merged = parse_eeg_json(&[root.clone(), near.clone(), na.clone()]);
+        std::fs::remove_file(&root).ok();
+        std::fs::remove_file(&near).ok();
+        std::fs::remove_file(&na).ok();
+
+        assert_eq!(merged.software_filters.highpass_hz, Some(0.5));
+        assert_eq!(merged.software_filters.lowpass_hz, Some(45.0));
+        assert_eq!(merged.software_filters.notches_hz, vec![50.0, 100.0]);
+    }
+
+    #[test]
+    fn infer_reference_kind_maps_common_bids_strings() {
+        use crate::profile::ReferenceKind;
+        assert_eq!(infer_reference_kind("Cz"), ReferenceKind::Monopolar);
+        assert_eq!(infer_reference_kind("CMS/DRL"), ReferenceKind::Monopolar);
+        assert_eq!(infer_reference_kind("linked mastoids"), ReferenceKind::Monopolar);
+        assert_eq!(infer_reference_kind("common average"), ReferenceKind::CommonAverage);
+        assert_eq!(infer_reference_kind("CAR"), ReferenceKind::CommonAverage);
+        assert_eq!(infer_reference_kind("bipolar double-banana"), ReferenceKind::Bipolar);
+        assert_eq!(infer_reference_kind("Surface Laplacian (CSD)"), ReferenceKind::Csd);
+        assert_eq!(infer_reference_kind("n/a"), ReferenceKind::Unknown);
+        assert_eq!(infer_reference_kind("custom unknown"), ReferenceKind::Unknown);
+    }
+
+    #[test]
+    fn events_json_sidecar_is_valid_bids_with_optional_provenance() {
+        let p = companion_events_json_path(Path::new("/data/sub-01_task-rest_events.tsv"));
+        assert_eq!(p, std::path::PathBuf::from("/data/sub-01_task-rest_events.json"));
+
+        let without = format_events_json_sidecar(None);
+        assert!(without.ends_with('\n'));
+        let v0: Value = serde_json::from_str(&without).expect("valid json without provenance");
+        for k in ["onset", "duration", "trial_type", "confidence", "source_model"] {
+            assert!(v0.get(k).is_some(), "missing BIDS column descriptor {k}");
+        }
+        assert!(v0.get("PhasicProvenance").is_none());
+
+        let prov = serde_json::json!({ "model_name": "BIOT", "windows": 42 });
+        let with = format_events_json_sidecar(Some(&prov));
+        let v1: Value = serde_json::from_str(&with).expect("valid json with provenance");
+        assert_eq!(v1["PhasicProvenance"]["model_name"], "BIOT");
+        assert_eq!(v1["PhasicProvenance"]["windows"], 42);
     }
 }

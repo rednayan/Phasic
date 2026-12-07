@@ -33,13 +33,37 @@ pub trait ChannelRefs {
     /// building the [`Recording`](crate::infer::Recording) — an `ExportData` cannot know which
     /// preprocessing its samples already went through.
     fn channel_refs(&self) -> Vec<crate::infer::ChannelRef<'_>>;
+
+    /// Borrow these channels using caller-supplied measured 3D electrode positions (falling
+    /// back to standard 10-20 lookup when an entry is `None`).
+    fn channel_refs_with_positions(&self, positions: &[Option<[f32; 3]>])
+        -> Vec<crate::infer::ChannelRef<'_>>;
 }
 
 #[cfg(feature = "onnx")]
 impl ChannelRefs for ExportData {
     fn channel_refs(&self) -> Vec<crate::infer::ChannelRef<'_>> {
         self.channels.iter().map(|ch| crate::infer::ChannelRef {
-            name: &ch.name, kind: ch.kind, samples: &ch.samples,
+            name:          &ch.name,
+            kind:          ch.kind,
+            unit:          &ch.unit,
+            unit_declared: !ch.unit.trim().is_empty(),
+            pos:           crate::topo::lookup(&ch.name).map(|e| e.pos3),
+            samples:       &ch.samples,
+        }).collect()
+    }
+
+    fn channel_refs_with_positions(&self, positions: &[Option<[f32; 3]>])
+        -> Vec<crate::infer::ChannelRef<'_>>
+    {
+        self.channels.iter().enumerate().map(|(i, ch)| crate::infer::ChannelRef {
+            name:          &ch.name,
+            kind:          ch.kind,
+            unit:          &ch.unit,
+            unit_declared: !ch.unit.trim().is_empty(),
+            pos:           positions.get(i).copied().flatten()
+                               .or_else(|| crate::topo::lookup(&ch.name).map(|e| e.pos3)),
+            samples:       &ch.samples,
         }).collect()
     }
 }

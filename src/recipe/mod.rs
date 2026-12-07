@@ -30,7 +30,7 @@ pub(crate) enum SelectedItem {
 }
 
 /// Case-insensitive glob matching supporting `*` wildcards (e.g. `EXG*`, `GSR*`, `Status`).
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.trim().to_ascii_lowercase().chars().collect();
     let t: Vec<char> = text.trim().to_ascii_lowercase().chars().collect();
     if p.is_empty() {
@@ -62,14 +62,14 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// Retype channels matching `pattern` (exact name or `*` glob) to `kind`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RetypeRule {
+pub struct RetypeRule {
     pub pattern: String,
     pub kind:    ChannelKind,
 }
 
 /// Rename a channel from `from` (case-insensitive exact match) to `to`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RenameRule {
+pub struct RenameRule {
     pub from: String,
     pub to:   String,
 }
@@ -77,7 +77,7 @@ pub(crate) struct RenameRule {
 /// Derive a virtual bipolar auxiliary channel (`name = pos - neg`, e.g. `HEOG = EXG1 - EXG2`)
 /// appended alongside unipolar scalp EEG without replacing the scalp montage.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct VirtualBipolar {
+pub struct VirtualBipolar {
     pub name: String,
     pub pos:  String,
     pub neg:  String,
@@ -86,14 +86,14 @@ pub(crate) struct VirtualBipolar {
 
 /// Multiply matching channels by `factor` (e.g. `-1.0` polarity flip, `1000.0` mV→µV).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ScaleRule {
+pub struct ScaleRule {
     pub pattern: String,
     pub factor:  f64,
 }
 
 /// Portable channel preparation rules (retype, rename, drop, virtual bipolar, scale).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ChannelSetupStep {
+pub struct ChannelSetupStep {
     #[serde(default)]
     pub retype:         Vec<RetypeRule>,
     #[serde(default)]
@@ -2654,6 +2654,91 @@ pub(crate) fn slugify_filename(name: &str) -> String {
     }
 }
 
+/// Synthesize a portable `Recipe v4` reproducing the ephemeral inference preparation
+/// `(doc edits + DatasetProfile + TensorPlan)` so users can inspect before/after waveforms
+/// in the Recipe Workbench or bake to a tab without double-processing on re-run.
+#[cfg(feature = "onnx")]
+pub(crate) fn synthesize_infer_recipe(
+    edits:     &Edits,
+    src_names: &[String],
+    eff_names: &[String],
+    profile:   Option<&crate::profile::DatasetProfile>,
+    manifest:  &crate::infer::ModelManifest,
+    plan:      &crate::infer::tensorize::TensorPlan,
+) -> Recipe {
+    let mut recipe = Recipe::from_edits_named(edits, src_names);
+    recipe.name = format!("Infer prep — {}", manifest.name);
+
+    // 1. Merge active `DatasetProfile` channel setup + any declared-unit auto-scaling.
+    let mut extra_cs = profile.map(|p| p.channels.clone()).unwrap_or_default();
+    for &(idx, factor) in plan.unit_scales() {
+        if let Some(nm) = eff_names.get(idx) {
+            extra_cs.scale.push(ScaleRule { pattern: nm.clone(), factor });
+        }
+    }
+    if extra_cs.is_active() {
+        if let Some(StepKind::ChannelSetup(existing)) = recipe.steps.first_mut().map(|s| &mut s.kind) {
+            existing.retype.extend(extra_cs.retype);
+            existing.scale.extend(extra_cs.scale);
+            existing.derive_bipolar.extend(extra_cs.derive_bipolar);
+            existing.rename.extend(extra_cs.rename);
+            existing.drop.extend(extra_cs.drop);
+        } else {
+            recipe.steps.insert(0, RecipeStep::new(StepKind::ChannelSetup(extra_cs)));
+        }
+    }
+
+    // 2. Auto-derived montage (CAR or bipolar pairs) if the document had no montage yet.
+    if edits.montage.is_none() {
+        let has_car = plan.adaptations.iter().any(|a| matches!(
+            a, crate::infer::Adaptation::ReReferenced { to: crate::infer::ModelReference::Average, .. }
+        ));
+        if has_car {
+            recipe.steps.push(RecipeStep::new(StepKind::Montage(RecipeMontage::Average)));
+        } else if !plan.derived_bipolar_pairs().is_empty() {
+            let pairs: Vec<(String, String)> = plan.derived_bipolar_pairs().iter()
+                .filter_map(|&(a, b)| Some((eff_names.get(a)?.clone(), eff_names.get(b)?.clone())))
+                .collect();
+            if !pairs.is_empty() {
+                recipe.steps.push(RecipeStep::new(StepKind::Montage(RecipeMontage::Bipolar { pairs })));
+            }
+        }
+    }
+
+    // 3. Scheduled ephemeral `prep` filters (bandpass / notch).
+    if !plan.scheduled_filters().is_empty() {
+        recipe.steps.push(RecipeStep::new(StepKind::Filters(FilterStep {
+            filters:          plan.scheduled_filters().to_vec(),
+            default_scope:    plan.filter_scope(),
+            notch_auto_mains: false,
+        })));
+    }
+
+    // 4. Resample (when recording rate differs from model rate).
+    if let Some(hz) = plan.resample_target_hz() {
+        recipe.steps.push(RecipeStep::new(StepKind::Resample(ResampleStep { target_hz: hz })));
+    }
+
+    // 5. Whole-channel normalization.
+    if plan.applies_normalize() {
+        recipe.steps.push(RecipeStep::new(StepKind::Normalize(NormalizeStep {
+            mode:  manifest.input.normalize,
+            scope: FilterScope::All,
+            clamp: manifest.input.clamp,
+        })));
+    }
+
+    if let Some(wn) = plan.window_norm() {
+        recipe.description = format!(
+            "Synthesized from {} contract. Note: per-window normalization ({wn:?}) runs inside the tensorizer after windowing.",
+            manifest.name,
+        );
+    } else {
+        recipe.description = format!("Synthesized from {} contract.", manifest.name);
+    }
+    recipe
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2875,5 +2960,132 @@ mod tests {
         r.move_step(0, 3);
         assert!(matches!(r.steps[2].kind, StepKind::Montage(_)));
         assert!(matches!(r.steps[0].kind, StepKind::Resample(_)));
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn synthesized_infer_recipe_matches_ephemeral_prep_and_skips_double_processing() {
+        use crate::infer::{
+            manifest::*, tensorize::SignalProvenance, ChannelRef, ModelManifest, Recording,
+        };
+        use crate::io::{bake::bake_with_options, bake::BakeOptions, ChannelRefs, ExportChannel, ExportData};
+        use crate::signal::ChannelKind;
+
+        // Synthetic 256 Hz EEG recording in mV with 10 Hz alpha + 50 Hz mains.
+        struct MemSrc { names: Vec<String>, ch: Vec<Vec<f32>>, sf: f32 }
+        impl crate::io::SignalSource for MemSrc {
+            fn duration_s(&self) -> f64 { self.ch[0].len() as f64 / self.sf as f64 }
+            fn sfreq(&self) -> f32 { self.sf }
+            fn channel_names(&self) -> &[String] { &self.names }
+            fn format(&self) -> &'static str { "TEST" }
+            fn start_time(&self) -> Option<String> { None }
+            fn n_samples(&self) -> usize { self.ch[0].len() }
+            fn read_raw(&self, i0: usize, i1: usize) -> Vec<Vec<f32>> {
+                self.ch.iter().map(|c| c[i0.min(c.len())..i1.min(c.len())].to_vec()).collect()
+            }
+            fn window_bytes(&self, _: f64, _: f64) -> usize { 0 }
+            fn decode_view_fast(&self, _: f64, _: f64, _: usize, _: Option<f64>) -> crate::data::PlotCache {
+                unimplemented!()
+            }
+        }
+        impl crate::io::FiniteSource for MemSrc {
+            fn file_size(&self) -> u64 { 0 }
+            fn export(&self) -> ExportData {
+                ExportData {
+                    channels: self.names.iter().zip(&self.ch).map(|(n, s)| ExportChannel {
+                        name: n.clone(), unit: "mV".into(), kind: ChannelKind::Eeg,
+                        samples: s.clone(), bdf: None,
+                    }).collect(),
+                    sfreq: self.sf, samples_per_record: 0, record_duration_s: 0.0,
+                    start: None, n_samples: self.ch[0].len(),
+                }
+            }
+        }
+
+        let sf = 256.0_f32;
+        let n = 512usize; // 2 s
+        let s0: Vec<f32> = (0..n).map(|i| {
+            let t = i as f32 / sf;
+            0.03 * (2.0 * std::f32::consts::PI * 10.0 * t).sin()
+                + 0.02 * (2.0 * std::f32::consts::PI * 50.0 * t).sin()
+        }).collect();
+        let src = MemSrc { names: vec!["Fp1".into()], ch: vec![s0.clone()], sf };
+
+        let manifest = ModelManifest {
+            version: MANIFEST_VERSION,
+            name:    "prep-parity".into(),
+            input:   InputSpec {
+                sfreq_hz: 128.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
+                normalize: crate::dsp::Normalize::ZScore, clamp: Some(16.0),
+                prep: Some(PrepSpec {
+                    bandpass_hz:  Some((Some(1.0), Some(40.0))),
+                    filter_order: Some(4),
+                    notch:        Some(NotchSpec::Fixed(vec![50.0])),
+                    notch_q:      Some(30.0),
+                    unit:         Some("uV".into()),
+                    filter_scope: FilterScope::Eeg,
+                    window_norm:  None,
+                }),
+                ..InputSpec::default()
+            },
+            groups: vec![GroupSpec {
+                name: "eeg".into(), count: Some(1),
+                select: ChannelSelect::Names { names: vec!["Fp1".into()] },
+                on_missing: OnMissing::Error, input_name: String::new(), optional: false,
+            }],
+            ..ModelManifest::default()
+        };
+
+        // Path A: ephemeral prep directly via `TensorPlan::run`.
+        let raw_refs = [ChannelRef {
+            name: "Fp1", kind: ChannelKind::Eeg, unit: "mV",
+            unit_declared: true, pos: None, samples: &s0,
+        }];
+        let raw_rec = Recording::new(&raw_refs, sf, SignalProvenance::default());
+        let plan_a = manifest.compile(&raw_rec).expect("ephemeral compiles");
+        let out_a = plan_a.run(&raw_rec);
+
+        // Path B: synthesize Recipe v4, bake through `io::bake`, then compile with provenance.
+        let names = vec!["Fp1".to_string()];
+        let recipe = synthesize_infer_recipe(&Edits::default(), &names, &names, None, &manifest, &plan_a);
+        let scales: Vec<f64> = vec![1000.0];
+        let baked = bake_with_options(&src, &BakeOptions {
+            filters:         plan_a.scheduled_filters(),
+            filter_scope:    plan_a.filter_scope(),
+            resample_hz:     plan_a.resample_target_hz(),
+            normalize:       manifest.input.normalize,
+            normalize_scope: FilterScope::All,
+            normalize_clamp: manifest.input.clamp,
+            channel_scales:  Some(&scales),
+            ..BakeOptions::default()
+        }).expect("bake succeeds");
+        assert!(recipe.steps.iter().any(|s| matches!(s.kind, StepKind::ChannelSetup(_))));
+        assert!(recipe.steps.iter().any(|s| matches!(s.kind, StepKind::Filters(_))));
+        assert!(recipe.steps.iter().any(|s| matches!(s.kind, StepKind::Resample(_))));
+        assert!(recipe.steps.iter().any(|s| matches!(s.kind, StepKind::Normalize(_))));
+
+        let mut baked_prov = SignalProvenance::default();
+        baked_prov.merge_filter_specs(plan_a.scheduled_filters());
+        baked_prov.resampled = true;
+        baked_prov.resample_method = Some(crate::dsp::ResampleMethod::default());
+        baked_prov.normalize = manifest.input.normalize;
+        baked_prov.normalize_scope = FilterScope::All;
+        baked_prov.normalize_clamp = manifest.input.clamp;
+
+        let mut baked_u = baked;
+        baked_u.channels[0].unit = "uV".into();
+        let baked_refs = baked_u.channel_refs();
+        let baked_rec = Recording::new(&baked_refs, baked_u.sfreq, baked_prov);
+        let plan_b = manifest.compile(&baked_rec).expect("baked compiles without conflict");
+        assert!(plan_b.scheduled_filters().is_empty(), "baked provenance skips double-filtering");
+        assert!(plan_b.resample_target_hz().is_none(), "baked provenance skips double-resampling");
+        assert!(!plan_b.applies_normalize(), "baked provenance skips double-normalizing");
+
+        let out_b = plan_b.run(&baked_rec);
+        let va = out_a.tensor.data.as_f32().unwrap();
+        let vb = out_b.tensor.data.as_f32().unwrap();
+        assert_eq!(va.len(), vb.len());
+        let max_err = va.iter().zip(vb).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-5, "ephemeral vs baked Recipe v4 parity max_err={max_err}");
     }
 }

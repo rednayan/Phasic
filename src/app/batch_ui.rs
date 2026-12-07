@@ -243,7 +243,7 @@ impl App {
         new_doc.electrodes = electrodes.clone();
         #[cfg(feature = "onnx")]
         {
-            let mut applied = doc.baked_applied.unwrap_or_default();
+            let mut applied = doc.baked_applied.clone().unwrap_or_default();
             let mut cur_sfreq = source.sfreq() as f64;
             for step in recipe.steps.iter().filter(|s| s.enabled) {
                 match &step.kind {
@@ -259,10 +259,48 @@ impl App {
                         applied.normalize_scope = n.scope;
                         applied.normalize_clamp = n.clamp;
                     }
+                    StepKind::Filters(f) => {
+                        applied.merge_filter_specs(&f.filters);
+                        if f.notch_auto_mains {
+                            if let Some(hz) = file_line_hz.or(Some(self.mains_hz)) {
+                                applied.add_notch(hz);
+                            }
+                        }
+                    }
+                    StepKind::ZapLine(z) if z.enabled => {
+                        applied.add_notch(z.line_mode.resolve(file_line_hz, self.mains_hz));
+                    }
+                    StepKind::Asr(a) if a.enabled => {
+                        applied.asr_applied = true;
+                    }
+                    StepKind::AutoIca(ica) if ica.enabled => {
+                        applied.ica_applied = true;
+                    }
+                    StepKind::Montage(rm) => {
+                        use crate::profile::ReferenceKind;
+                        use crate::recipe::RecipeMontage;
+                        let r = match rm {
+                            RecipeMontage::Average => ReferenceKind::CommonAverage,
+                            RecipeMontage::Reference { channels, fallback_car, .. } => {
+                                if !channels.is_empty() { ReferenceKind::Monopolar }
+                                else if *fallback_car   { ReferenceKind::CommonAverage }
+                                else                    { ReferenceKind::Unknown }
+                            }
+                            RecipeMontage::BipolarPreset { .. } => ReferenceKind::Bipolar,
+                            RecipeMontage::Bipolar { pairs } if !pairs.is_empty() => ReferenceKind::Bipolar,
+                            RecipeMontage::Bipolar { .. } => ReferenceKind::Unknown,
+                            RecipeMontage::Csd { .. } => ReferenceKind::Csd,
+                            RecipeMontage::LegacyIndices { spec } =>
+                                super::document::reference_from_montage(spec),
+                        };
+                        if r != ReferenceKind::Unknown {
+                            applied.reference = r;
+                        }
+                    }
                     _ => {}
                 }
             }
-            if applied.resampled || applied.normalize.is_on() {
+            if applied != crate::infer::SignalProvenance::default() {
                 new_doc.baked_applied = Some(applied);
             }
         }

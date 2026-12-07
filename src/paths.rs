@@ -148,9 +148,75 @@ pub fn user_dir() -> Option<PathBuf> {
 /// Models installed by the in-app installer (`app::model_install`) — `<user_dir>/models`.
 pub fn user_models_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("models")) }
 
+/// User-saved dataset profiles (`profile::DatasetProfile`) — `<user_dir>/profiles`.
+pub fn user_profiles_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("profiles")) }
+
 /// The installer's working area — the uv toolchain, its package cache, downloaded sources.
 /// Everything here is disposable: "Free conversion tools" deletes it wholesale.
 pub fn tools_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("tools")) }
+
+/// `*.json` profile files inside `dir`, sorted, skipping hidden / temporary / backup files.
+/// An absent or unreadable `dir` yields an empty list rather than an error.
+pub fn profiles_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_file() { return None; }
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with('.') || s.ends_with(".old") || s.ends_with(".phasic-tmp") {
+                return None;
+            }
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                .then_some(path)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Saved profile JSON files in the user's profiles directory, sorted by filename.
+pub fn user_profile_files() -> Vec<PathBuf> {
+    user_profiles_dir().map(|d| profiles_in(&d)).unwrap_or_default()
+}
+
+/// Target directory for "Save beside dataset": the enclosing BIDS root (up to 3 ancestors
+/// containing `dataset_description.json`) if present, else the recording's own parent folder.
+pub fn dataset_profile_dir(recording_path: &Path) -> Option<PathBuf> {
+    let parent = recording_path.parent()?;
+    for anc in parent.ancestors().take(4) {
+        if anc.join("dataset_description.json").is_file() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
+/// Locate an existing folder-level `phasic-profile.json` for `recording_path`: checks the
+/// recording's immediate parent first, then up to 3 parent ancestors **only** when that
+/// ancestor is a BIDS dataset root (`dataset_description.json` exists).
+pub fn folder_profile_for(recording_path: &Path) -> Option<PathBuf> {
+    const NAME: &str = "phasic-profile.json";
+    let parent = recording_path.parent()?;
+    let direct = parent.join(NAME);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for anc in parent.ancestors().skip(1).take(3) {
+        if anc.join("dataset_description.json").is_file() {
+            let candidate = anc.join(NAME);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            break;
+        }
+    }
+    None
+}
 
 /// `<dir>/*/manifest.json`, sorted, skipping hidden staging directories (`.import-*`,
 /// `.staging-*`) and backup directories (`*.old`).  An absent or unreadable `dir` is an
@@ -372,5 +438,50 @@ mod tests {
         assert!(!is_phasic_manifest(&dir.join("Cargo.toml")));
         assert!(!is_root(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn profiles_in_lists_sorted_json_and_skips_hidden_and_temp() {
+        let dir = std::env::temp_dir().join(format!("phasic-profiles-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("subdir.json")).unwrap();
+        for f in ["b.json", "a.json", ".hidden.json", "x.json.phasic-tmp", "y.json.old", "notes.txt"] {
+            std::fs::write(dir.join(f), "{}").unwrap();
+        }
+        assert_eq!(profiles_in(&dir), vec![dir.join("a.json"), dir.join("b.json")]);
+        assert!(profiles_in(&dir.join("missing")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn folder_profile_for_resolves_direct_and_bids_root_only() {
+        let root = std::env::temp_dir().join(format!("phasic-folder-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Plain folder with no BIDS marker: ancestor profile must NOT be picked up.
+        let plain_sub = root.join("plain/sub/eeg");
+        std::fs::create_dir_all(&plain_sub).unwrap();
+        std::fs::write(root.join("plain/phasic-profile.json"), "{}").unwrap();
+        let rec_plain = plain_sub.join("rec.edf");
+        assert_eq!(folder_profile_for(&rec_plain), None);
+        assert_eq!(dataset_profile_dir(&rec_plain), Some(plain_sub.clone()));
+
+        // Direct sibling in same folder wins.
+        let direct = plain_sub.join("phasic-profile.json");
+        std::fs::write(&direct, "{}").unwrap();
+        assert_eq!(folder_profile_for(&rec_plain), Some(direct));
+
+        // BIDS tree: sub-01/ses-01/eeg/file.edf finds dataset root profile via dataset_description.json.
+        let bids_root = root.join("bids");
+        let bids_eeg  = bids_root.join("sub-01/ses-01/eeg");
+        std::fs::create_dir_all(&bids_eeg).unwrap();
+        std::fs::write(bids_root.join("dataset_description.json"), "{}").unwrap();
+        let bids_prof = bids_root.join("phasic-profile.json");
+        std::fs::write(&bids_prof, "{}").unwrap();
+        let rec_bids = bids_eeg.join("sub-01_ses-01_task-rest_eeg.edf");
+        assert_eq!(dataset_profile_dir(&rec_bids), Some(bids_root.clone()));
+        assert_eq!(folder_profile_for(&rec_bids), Some(bids_prof));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -188,6 +188,9 @@ pub(crate) enum Pane {
     /// no code path can construct, route to or title one.
     #[cfg(feature = "onnx")]
     Infer(InferView),
+    /// Document-independent Model Library workspace tab (browse, search, install, inspect).
+    #[cfg(feature = "onnx")]
+    ModelLibrary(Box<super::model_library::ModelLibraryView>),
 }
 
 impl Pane {
@@ -204,15 +207,20 @@ impl Pane {
             Pane::Recipe(v)      => v.doc,
             #[cfg(feature = "onnx")]
             Pane::Infer(v)       => Some(v.doc),
+            #[cfg(feature = "onnx")]
+            Pane::ModelLibrary(v) => v.doc,
         }
     }
     /// Whether this pane should show the document's load error in place of its own content.
     ///
-    /// Two exceptions, both deliberate. **Plot** renders the error itself, inside its own chrome
-    /// (`ui::plot::PlotContent::Error`). **Recipe** is document-independent — it edits the shared
-    /// recipe and is perfectly usable beside a recording that failed, so blanking it would remove
-    /// a working pane to report something that does not affect it.
+    /// Three exceptions, all deliberate. **Plot** renders the error itself, inside its own chrome
+    /// (`ui::plot::PlotContent::Error`). **Recipe** and **ModelLibrary** are document-independent —
+    /// they work even with zero files open or beside a recording that failed.
     pub(crate) fn shows_load_error(&self) -> bool {
+        #[cfg(feature = "onnx")]
+        if matches!(self, Pane::ModelLibrary(_)) {
+            return false;
+        }
         !matches!(self, Pane::Plot(_) | Pane::Recipe(_))
     }
 
@@ -354,6 +362,18 @@ pub(crate) struct PaneBehavior<'a> {
     pub wgpu:          bool,
     /// Mains frequency for the live bar's one-click EEG filter (`App::mains_hz`).
     pub mains_hz:      f64,
+    /// Set when an Inference pane asks to open/focus the Model Library tab.
+    #[cfg(feature = "onnx")]
+    pub open_model_library: &'a mut bool,
+    /// Set when the Model Library asks to open/load a model manifest in an Inference pane.
+    #[cfg(feature = "onnx")]
+    pub use_model_manifest: &'a mut Option<(Option<DocId>, std::path::PathBuf)>,
+    /// Set when an Inference pane clicks "Open as Recipe / Preview".
+    #[cfg(feature = "onnx")]
+    pub open_infer_recipe:  &'a mut Option<(DocId, Recipe)>,
+    /// Set when an Inference pane clicks "Batch folder / BIDS…" (carrying the loaded model path, if any).
+    #[cfg(feature = "onnx")]
+    pub open_batch_infer:   &'a mut Option<Option<std::path::PathBuf>>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -478,8 +498,30 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             // Running a model attaches its predictions to the document, so this pane needs
             // mutable access (like the plot and ICA).
             #[cfg(feature = "onnx")]
-            Pane::Infer(view) => self.documents.iter_mut().find(|d| d.id == view.doc)
-                .is_some_and(|doc| render_infer_pane(ui, view, doc)),
+            Pane::Infer(view) => {
+                let mains_hz = self.mains_hz;
+                let hit = self.documents.iter_mut().find(|d| d.id == view.doc)
+                    .is_some_and(|doc| render_infer_pane(ui, view, doc, mains_hz, self.open_infer_recipe));
+                if std::mem::take(&mut view.open_library_request) {
+                    *self.open_model_library = true;
+                }
+                if std::mem::take(&mut view.open_batch_infer_request) {
+                    *self.open_batch_infer = Some(view.model.as_ref().map(|m| m.path.clone()));
+                }
+                hit
+            }
+            // Document-independent Model Library workspace tab.
+            #[cfg(feature = "onnx")]
+            Pane::ModelLibrary(view) => {
+                if let Some(id) = view.doc {
+                    if !self.documents.iter().any(|d| d.id == id) {
+                        view.doc = self.documents.first().map(|d| d.id);
+                    }
+                } else if let Some(first) = self.documents.first() {
+                    view.doc = Some(first.id);
+                }
+                super::model_library::render(ui, view, self.documents, self.use_model_manifest)
+            }
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -524,6 +566,14 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     analysis_title(icon::CPU, &lbl)
                 } else {
                     analysis_title(icon::CPU, "Model")
+                }
+            }
+            #[cfg(feature = "onnx")]
+            Pane::ModelLibrary(_) => {
+                if let Some(pct) = super::model_library::active_install_pct() {
+                    format!("{} Models · {pct}%", icon::STACK).into()
+                } else {
+                    format!("{} Models", icon::STACK).into()
                 }
             }
         }
@@ -4069,7 +4119,13 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
 /// render it, poll a running job, and store a finished result on the document so the plot
 /// pane can draw it.
 #[cfg(feature = "onnx")]
-fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document) -> bool {
+fn render_infer_pane(
+    ui:                &mut egui::Ui,
+    view:              &mut InferView,
+    doc:               &mut Document,
+    mains_hz:          f64,
+    open_infer_recipe: &mut Option<(DocId, Recipe)>,
+) -> bool {
     let egui_ctx = ui.ctx().clone();
 
     // Handle a toolbar-queued model pick *before* refreshing the contract so a newly chosen
@@ -4088,7 +4144,8 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
     // Compile the loaded model's contract against this recording *without decoding*, so
     // CONTRACT can state a verdict and RUN can refuse a job that would fail — both before
     // anything runs.  Cached on the view; this is a no-op unless the channel set moved.
-    super::infer_view::refresh_contract(view, doc);
+    super::infer_view::refresh_contract(view, doc, mains_hz);
+    super::infer_view::poll_qc(view, doc, mains_hz, &egui_ctx);
 
     let dry = doc.dry_channels();
     let plan = view.contract.as_ref().and_then(|c| c.plan());
@@ -4113,10 +4170,18 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
     let asr_enabled = doc.edits.asr.is_some_and(|a| a.enabled);
     let asr_failed = asr_enabled && !cleaning_busy && doc.asr_clean.is_none() && doc.source.is_some() && !doc.is_live();
 
+    let base_channels = dry.as_ref().map(|d| d.dry_channel_metas()).unwrap_or_default();
+    let channel_names: Vec<String> = if !view.effective_channels.is_empty() {
+        view.effective_channels.iter().map(|c| c.name.clone()).collect()
+    } else {
+        dry.as_ref().map(|d| d.names.clone()).unwrap_or_default()
+    };
+
     let ctx = super::infer_view::InferContext {
         file_name,
         file_stem,
         sidecar_path:      doc.path.as_deref().and_then(crate::io::bids::sibling_events_path),
+        doc_path:          doc.path.clone(),
         annotations_ready: doc.annotations_done || doc.is_live(),
         can_run:           doc.source.is_some() && !doc.is_live(),
         loading:         doc.loading.is_some(),
@@ -4124,21 +4189,24 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
         asr_failed,
         crop_count:      doc.edits.crops.len(),
         hidden_channels: dry.as_ref().map_or(0, |d| d.hidden_count),
-        edit_sig:        doc.infer_edit_sig(),
+        edit_sig:        super::infer_view::effective_edit_sig(
+                             doc.infer_edit_sig(), view.active_profile.as_ref(), view.compile_options()),
         dtype_f16,
-        baked_applied:   doc.baked_applied,
-        channel_names:   dry.as_ref().map(|d| d.names.clone()).unwrap_or_default(),
+        baked_applied:   doc.baked_applied.clone(),
+        base_channels,
+        channel_names,
         duration_s:      doc.source.as_ref().map(|s| s.duration_s()),
         windows:         forecast.map(|(n, ..)| n),
         tensor_bytes:    forecast.map(|(.., b)| b),
         tensor_shape:    forecast.map(|(_, rows, len, _)| (rows, len)),
+        annotations:     doc.edits.annotations_io(),
     };
 
     // A toolbar "Re-run last" action runs now that `contract` is up to date.
     if matches!(view.pending, Some(super::infer_view::PendingInfer::Run)) {
         view.pending = None;
         view.error = None;
-        start_infer(view, doc, &egui_ctx);
+        start_infer(view, doc, mains_hz, &egui_ctx);
     }
 
     let resp = ui.interact(ui.max_rect(), ui.id().with("infer"), egui::Sense::click());
@@ -4146,6 +4214,17 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
     theme::pane_bar_wrapped(ui, |ui| {
         ui.label(egui::RichText::new(icon::WAVEFORM).size(theme::text::SMALL).color(theme::text_faint()));
         ui.label(egui::RichText::new(&ctx.file_name).size(theme::text::SMALL).color(theme::text_muted()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(
+                egui::RichText::new(format!("{}  Batch folder / BIDS…", icon::FOLDERS))
+                    .size(theme::text::MICRO),
+            ))
+            .on_hover_text("Run a model across a whole BIDS dataset or plain folder")
+            .clicked()
+            {
+                view.open_batch_infer_request = true;
+            }
+        });
     });
 
     let model_before = view.model.as_ref().map(|m| m.path.clone());
@@ -4158,9 +4237,27 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
                                                        doc.overview.as_deref()))
         .inner;
     let model_after = view.model.as_ref().map(|m| m.path.clone());
-    if model_after != model_before {
-        super::infer_view::refresh_contract(view, doc);
+    if model_after != model_before || view.contract_sig.is_none() {
+        super::infer_view::refresh_contract(view, doc, mains_hz);
         ui.ctx().request_repaint();
+    }
+    if std::mem::take(&mut view.open_recipe_request) {
+        if let (Some(model), Some(super::infer_view::ContractState::Fits(plan))) =
+            (view.model.as_ref(), view.contract.as_ref())
+        {
+            let src_names: Vec<String> = doc.source.as_ref()
+                .map(|s| s.channel_names().to_vec())
+                .unwrap_or_default();
+            let eff_names: Vec<String> = if !view.effective_channels.is_empty() {
+                view.effective_channels.iter().map(|c| c.name.clone()).collect()
+            } else {
+                src_names.clone()
+            };
+            let recipe = crate::recipe::synthesize_infer_recipe(
+                &doc.edits, &src_names, &eff_names, view.active_profile.as_ref(), &model.manifest, plan,
+            );
+            *open_infer_recipe = Some((doc.id, recipe));
+        }
     }
 
     // Display changes from the RESULT module, applied now that `render_infer`'s borrow of
@@ -4178,6 +4275,7 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
         doc.predictions = None;
         view.notice = None;
         view.confirm_sidecar_overwrite = false;
+        view.scroll_to_result = false;
     }
     // Predictions → annotations as one undoable edit, deduplicating against existing markers.
     if std::mem::take(&mut view.annotate_request) {
@@ -4215,6 +4313,8 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
                 view.notice = Some("No bouts or detected events to save.".into());
             } else {
                 let model_name = p.model.clone();
+                let existing_anns = doc.edits.annotations_io();
+                let json = p.events_provenance(doc.file_name.as_deref(), &existing_anns).to_events_json();
                 let incoming: Vec<crate::io::Annotation> = scored.iter()
                     .map(|(a, _)| a.clone())
                     .filter(|c| !doc.edits.annotations.iter().any(|e| {
@@ -4243,17 +4343,33 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
                 let tsv = crate::io::bids::format_events_tsv_with_provenance(&rows);
                 match super::infer_view::write_atomic_text(&dst, &tsv) {
                     Ok(()) => {
+                        let dst_json = crate::io::bids::companion_events_json_path(&dst);
+                        let json_ok = match super::infer_view::write_atomic_text(&dst_json, &json) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                view.error = Some(format!(
+                                    "saved TSV, but could not write {}: {e}", dst_json.display()
+                                ));
+                                false
+                            }
+                        };
                         if let Some(info) = doc.info.as_mut() {
                             if !info.bids_sidecars.iter().any(|s| s == "_events.tsv") {
                                 info.bids_sidecars.push("_events.tsv".into());
                             }
+                            if json_ok && !info.bids_sidecars.iter().any(|s| s == "_events.json") {
+                                info.bids_sidecars.push("_events.json".into());
+                            }
                         }
                         let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("_events.tsv");
-                        view.error = None;
+                        if json_ok {
+                            view.error = None;
+                        }
                         view.notice = Some(format!(
-                            "Saved {} annotation{} to {fname} (auto-loads on reopen).",
+                            "Saved {} annotation{} to {fname}{} (auto-loads on reopen).",
                             rows.len(),
                             if rows.len() == 1 { "" } else { "s" },
+                            if json_ok { " + _events.json" } else { "" },
                         ));
                     }
                     Err(e) => {
@@ -4277,14 +4393,15 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
         view.error = None;
         view.notice = None;
         view.confirm_sidecar_overwrite = false;
-        start_infer(view, doc, &egui_ctx);
+        view.scroll_to_result = false;
+        start_infer(view, doc, mains_hz, &egui_ctx);
     }
     resp.clicked()
 }
 
 /// Kick off a run for this document.
 #[cfg(feature = "onnx")]
-fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
+fn start_infer(view: &mut InferView, doc: &Document, mains_hz: f64, egui_ctx: &egui::Context) {
     if view.job.is_some() { return; }
     if doc.is_live() {
         view.error = Some("live streams cannot be scored offline".into());
@@ -4315,11 +4432,14 @@ fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
         return;
     }
     let running_model = model.path.clone();
-    let edit_sig = doc.infer_edit_sig();
-    let baked_applied = doc.baked_applied;
+    let compile_opts = view.compile_options();
+    let edit_sig = super::infer_view::effective_edit_sig(
+        doc.infer_edit_sig(), view.active_profile.as_ref(), compile_opts);
+    let baked_applied = doc.baked_applied.clone();
+    let profile = view.active_profile.clone();
     let progress = std::sync::Arc::new(super::infer_view::Progress::default());
     let rx = super::infer_view::spawn_run(
-        plan, model, edit_sig, baked_applied, progress.clone(), egui_ctx.clone());
+        plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied, progress.clone(), egui_ctx.clone());
     view.job = Some(super::infer_view::InferJob { rx, progress, running_model });
 }
 
@@ -6242,6 +6362,12 @@ mod tests {
         ];
         #[cfg(feature = "onnx")]
         cases.push(("Infer", Pane::Infer(InferView::new(d)), true));
+        #[cfg(feature = "onnx")]
+        cases.push((
+            "ModelLibrary",
+            Pane::ModelLibrary(Box::new(crate::app::model_library::ModelLibraryView::new(Some(d)))),
+            false,
+        ));
         for (name, pane, want) in &cases {
             assert_eq!(pane.shows_load_error(), *want,
                        "the {name} pane should {} a failed load",

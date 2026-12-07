@@ -15,7 +15,7 @@ use std::f64::consts::PI;
 /// One filter's type and its parameters.  `order` is the Butterworth order
 /// (rounded up to the next even number, min 2) realised as a cascade of
 /// second-order sections.
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FilterKind {
     /// Removes frequencies below `cutoff_hz` (DC / baseline drift).
     HighPass { cutoff_hz: f64, order: u32 },
@@ -30,7 +30,7 @@ pub enum FilterKind {
 
 /// A single filter in the chain: its kind, enable flag, and optional per-filter
 /// modality scope (`None` inherits the chain's global `FilterScope`).
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FilterSpec {
     pub kind:    FilterKind,
     pub enabled: bool,

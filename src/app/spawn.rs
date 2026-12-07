@@ -192,6 +192,31 @@ impl App {
         self.open_or_focus_pane(|p| matches!(p, Pane::Infer(v) if v.doc == doc_id),
                                 || Pane::Infer(InferView::new(doc_id)));
     }
+
+    /// Open (or focus) the document-independent Model Library workspace tab.
+    /// Works with zero files open (`doc_id == None`).
+    #[cfg(feature = "onnx")]
+    pub(crate) fn add_model_library_pane(&mut self, doc_id: Option<DocId>, ctx: &eframe::egui::Context) {
+        super::model_library::refresh(ctx);
+        ctx.request_repaint();
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::ModelLibrary(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::ModelLibrary(v))) = self.tree.tiles.get_mut(tid) {
+                if doc_id.is_some() {
+                    v.doc = doc_id;
+                }
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        self.open_or_focus_pane(
+            |p| matches!(p, Pane::ModelLibrary(_)),
+            || Pane::ModelLibrary(Box::new(super::model_library::ModelLibraryView::new(doc_id))),
+        );
+    }
     /// Insert `pane` into the tree (as a new tab of the root container, creating
     /// the root if needed) and focus it.
     pub(super) fn insert_pane(&mut self, pane: Pane) {
