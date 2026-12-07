@@ -72,6 +72,11 @@ pub(crate) struct Document {
     /// not authored by the user, so it lives here rather than in `Edits`.
     #[cfg(feature = "onnx")]
     pub(crate) predictions: Option<super::DocPredictions>,
+    /// Model-front-end preprocessing already baked into `source` when this tab was created
+    /// by "Bake to tab" (e.g. already resampled or normalized), so `dry_channels()` and
+    /// inference runs never double-resample or double-normalize a baked tab.
+    #[cfg(feature = "onnx")]
+    pub(crate) baked_applied: Option<crate::infer::tensorize::Applied>,
     /// A moment some pane asked every view of this document to show — set by clicking an
     /// epoch in the inference result, consumed by each `PlotView` on its next update.
     ///
@@ -285,10 +290,6 @@ pub(crate) struct Document {
     pub(crate) bci_overlays:    Vec<crate::ui::plot::BciOverlaySpan>,
 }
 
-/// The compiled processing plan for baking a document's signal on export — everything but the
-/// per-region crop, which the caller applies afterward.  Produced by [`Document::export_plan`]
-/// and consumed by [`crate::io::bake::bake`]; shared by single-file and session export so both
-/// paths bake identically.
 /// The channel set, rate and length a model would be handed, derived from the edit chain
 /// without decoding a sample.  Produced by [`Document::dry_channels`].
 ///
@@ -296,13 +297,19 @@ pub(crate) struct Document {
 /// one and recompiles against it whenever the edit chain changes.
 #[cfg(feature = "onnx")]
 pub(crate) struct DryChannels {
-    pub(crate) names:     Vec<String>,
-    pub(crate) kinds:     Vec<crate::signal::ChannelKind>,
-    pub(crate) sfreq:     f32,
-    pub(crate) n_samples: usize,
+    pub(crate) names:           Vec<String>,
+    pub(crate) kinds:           Vec<crate::signal::ChannelKind>,
+    pub(crate) sfreq:           f32,
+    pub(crate) n_samples:       usize,
     /// What the edit chain will already have applied — the tensorizer must not redo it.
-    pub(crate) normalize: crate::io::Normalize,
-    pub(crate) resampled: bool,
+    pub(crate) normalize:       crate::io::Normalize,
+    pub(crate) normalize_scope: crate::dsp::FilterScope,
+    pub(crate) normalize_clamp: Option<f32>,
+    pub(crate) resampled:       bool,
+    pub(crate) resample_method: Option<crate::dsp::ResampleMethod>,
+    /// Number of source channels hidden by the channel-visibility projection (and therefore
+    /// excluded from the baked tensor).
+    pub(crate) hidden_count:    usize,
 }
 
 #[cfg(feature = "onnx")]
@@ -318,7 +325,13 @@ impl DryChannels {
 
     /// What the edit chain has already done to these samples, for the contract's benefit.
     pub(crate) fn applied(&self) -> crate::infer::tensorize::Applied {
-        crate::infer::tensorize::Applied { resampled: self.resampled, normalize: self.normalize }
+        crate::infer::tensorize::Applied {
+            resampled:       self.resampled,
+            resample_method: self.resample_method,
+            normalize:       self.normalize,
+            normalize_scope: self.normalize_scope,
+            normalize_clamp: self.normalize_clamp,
+        }
     }
 
     /// A cheap signature of everything a contract compiles against, so the inference pane can
@@ -335,11 +348,22 @@ impl DryChannels {
         }
         eat(&self.sfreq.to_le_bytes());
         eat(&self.n_samples.to_le_bytes());
-        eat(&[self.normalize as u8, self.resampled as u8]);
+        eat(&[
+            self.normalize as u8,
+            self.normalize_scope as u8,
+            self.resampled as u8,
+            self.resample_method.map_or(255u8, |m| m as u8),
+        ]);
+        eat(&self.normalize_clamp.unwrap_or(-1.0).to_bits().to_le_bytes());
+        eat(&self.hidden_count.to_le_bytes());
         h
     }
 }
 
+/// The compiled processing plan for baking a document's signal on export — everything but the
+/// per-region crop, which the caller applies afterward.  Produced by [`Document::export_plan`]
+/// and consumed by [`crate::io::bake::bake`]; shared by single-file and session export so both
+/// paths bake identically.
 pub(crate) struct ExportPlan {
     pub(crate) source:      Arc<dyn crate::io::FiniteSource>,
     pub(crate) asr_clean:   Option<Arc<crate::asr::AsrClean>>,
@@ -349,12 +373,19 @@ pub(crate) struct ExportPlan {
     pub(crate) proj:        Option<Vec<(usize, String)>>,
     pub(crate) filters:        Vec<crate::dsp::FilterSpec>,
     pub(crate) filter_scope:   crate::dsp::FilterScope,
-    #[cfg(feature = "onnx")]
-    pub(crate) resample_hz:    Option<f32>,
-    #[cfg(feature = "onnx")]
-    pub(crate) normalize:      crate::io::Normalize,
     pub(crate) preprocess:     crate::app::edits::Preprocess,
     pub(crate) kind_overrides: Vec<crate::signal::ChannelKind>,
+}
+
+impl ExportPlan {
+    /// True when `preprocess.resample_hz` will actually resample `source` (positive target
+    /// rate distinct from `source.sfreq()`).
+    #[cfg(feature = "onnx")]
+    pub(crate) fn actually_resampled(&self) -> bool {
+        self.preprocess.resample_hz.is_some_and(|hz| {
+            hz.is_finite() && hz > 0.0 && (hz as f64 - self.source.sfreq() as f64).abs() >= 1e-6
+        })
+    }
 }
 
 /// Live-ASR working state — a **handle** to a background worker.  The online finalizer runs
@@ -430,6 +461,8 @@ impl Document {
             ch_kinds_sig:   0,
             #[cfg(feature = "onnx")]
             predictions: None,
+            #[cfg(feature = "onnx")]
+            baked_applied: None,
             seek_request: None,
             live_active:     false,
             live_scale_auto: true,
@@ -802,10 +835,6 @@ impl Document {
             proj,
             filters:      self.edits.filters.clone(),
             filter_scope: self.edits.filter_scope,
-            #[cfg(feature = "onnx")]
-            resample_hz:  self.edits.preprocess.resample_hz,
-            #[cfg(feature = "onnx")]
-            normalize:    self.edits.preprocess.normalize,
             preprocess:   self.edits.preprocess,
             kind_overrides,
         })
@@ -813,68 +842,109 @@ impl Document {
 
     /// The channel set a model would see, **without decoding anything**.
     ///
-    /// This is what lets the inference pane compile a contract the moment a model is picked
-    /// and state a verdict — which channels land in which group, what will be resampled,
-    /// what will fail — instead of discovering it on a worker thread after Run.
-    /// [`ModelManifest::compile`](crate::infer::ModelManifest::compile) reads only names,
-    /// kinds, the rate and a length, so all four are all that need deriving.
-    ///
-    /// It **restates** what [`crate::io::bake::bake`] does to the channel set, and the two
-    /// must not drift: `bake` derives the names from the same `montage`/`proj` this reads
-    /// off [`Self::export_plan`], and mirrors `ExportData::apply_montage` in giving every
-    /// derived channel the first source channel's kind.  A test in `io::bake` holds the two
-    /// together.
+    /// Returns `None` while the document has no source or is actively streaming live.
     #[cfg(feature = "onnx")]
     pub(crate) fn dry_channels(&self) -> Option<DryChannels> {
+        if self.is_live() {
+            return None;
+        }
         let plan   = self.export_plan()?;
         let source = &plan.source;
         let src_names = source.channel_names();
+        let kind_of = |i: usize| plan.kind_overrides.get(i).copied().unwrap_or_default();
 
         // A montage owns the channel set; otherwise the hide/reorder/rename projection does;
         // otherwise the channels are the source's own.  Same precedence as `bake`.
+        let mut hidden_count = 0usize;
         let (names, kinds) = if let Some(m) = plan.montage.as_ref() {
-            // Each derived channel inherits its dominant source term's kind (mirroring
-            // `ExportData::apply_montage`), then applies any channel-preserving projection.
             let m_kinds: Vec<crate::signal::ChannelKind> = m.iter().map(|mc| {
                 mc.terms.iter()
                     .fold(None::<(usize, f64)>, |best, &(si, w)| match best {
                         Some((_, bw)) if w.abs() <= bw.abs() => best,
                         _ => Some((si, w)),
                     })
-                    .map(|(si, _)| self.kind_at(si))
-                    .unwrap_or_else(|| self.kind_at(0))
+                    .map(|(si, _)| kind_of(si))
+                    .unwrap_or_else(|| kind_of(0))
             }).collect();
             if let Some(p) = plan.proj.as_ref() {
+                hidden_count = m.len().saturating_sub(p.len());
                 (p.iter().map(|(_, n)| n.clone()).collect(),
                  p.iter().map(|&(i, _)| m_kinds.get(i).copied().unwrap_or_default()).collect())
             } else {
                 (m.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), m_kinds)
             }
         } else if let Some(p) = plan.proj.as_ref() {
+            hidden_count = src_names.len().saturating_sub(p.len());
             (p.iter().map(|(_, n)| n.clone()).collect(),
-             p.iter().map(|(i, _)| self.kind_at(*i)).collect())
+             p.iter().map(|(i, _)| kind_of(*i)).collect())
         } else {
-            (src_names.to_vec(), (0..src_names.len()).map(|i| self.kind_at(i)).collect())
+            (src_names.to_vec(), (0..src_names.len()).map(&kind_of).collect())
         };
 
         // Rate and length after the preprocess stage, which is the last thing `bake` does
         // that a contract can observe.
-        let (sfreq, n_samples) = match plan.resample_hz {
-            Some(hz) if hz > 0.0 => (hz, crate::dsp::resampled_len_with(
-                source.n_samples(), source.sfreq() as f64, hz as f64,
-                crate::dsp::ResampleMethod::default())),
-            _ => (source.sfreq(), source.n_samples()),
+        let src_n = source.export_n_samples();
+        let resampled_now = plan.actually_resampled();
+        let (sfreq, n_samples) = if resampled_now {
+            let hz = plan.preprocess.resample_hz.unwrap();
+            (hz, crate::dsp::resampled_len_with(
+                src_n, source.sfreq() as f64, hz as f64,
+                crate::dsp::ResampleMethod::default()))
+        } else {
+            (source.sfreq(), src_n)
         };
 
-        Some(DryChannels { names, kinds, sfreq, n_samples,
-                           normalize: plan.normalize, resampled: plan.resample_hz.is_some() })
+        let baked = self.baked_applied.unwrap_or_default();
+        let resampled = resampled_now || baked.resampled;
+        let resample_method = if resampled_now {
+            Some(crate::dsp::ResampleMethod::default())
+        } else {
+            baked.resample_method
+        };
+        let (normalize, normalize_scope, normalize_clamp) = if plan.preprocess.normalize.is_on() {
+            (plan.preprocess.normalize, plan.preprocess.normalize_scope, plan.preprocess.normalize_clamp)
+        } else {
+            (baked.normalize, baked.normalize_scope, baked.normalize_clamp)
+        };
+
+        Some(DryChannels {
+            names, kinds, sfreq, n_samples,
+            normalize, normalize_scope, normalize_clamp,
+            resampled, resample_method, hidden_count,
+        })
     }
 
-    /// Resolved kind of source channel `i`, falling back to the default for a document whose
-    /// channels never needed resolving (a plain-EEG file leaves `ch_meta` empty).
+    /// Stable hash of every document edit that affects what a model receives on Run
+    /// (channel set, filters, montage, interp, ICA, ASR, ZapLine, preprocess).
+    /// Stored on [`DocPredictions`](super::DocPredictions) so the inference pane can flag
+    /// results as stale whenever the user changes processing after scoring.
     #[cfg(feature = "onnx")]
-    fn kind_at(&self, i: usize) -> crate::signal::ChannelKind {
-        self.ch_meta.get(i).map(|m| m.kind).unwrap_or_default()
+    pub(crate) fn infer_edit_sig(&self) -> u64 {
+        let mut h = self.dry_channels().map_or(0xcbf29ce484222325u64, |d| d.sig());
+        let mut eat = |bytes: &[u8]| {
+            for b in bytes { h = (h ^ *b as u64).wrapping_mul(0x100000001b3); }
+        };
+        eat(&self.edits.ch_kinds_sig().to_le_bytes());
+        eat(&[self.edits.filter_scope as u8]);
+        if let Ok(v) = serde_json::to_vec(&self.edits.filters) { eat(&v); }
+        if let Ok(v) = serde_json::to_vec(&self.edits.montage) { eat(&v); }
+        if let Some(interp) = self.edits.interp.as_ref() {
+            eat(&interp.bad.len().to_le_bytes());
+            for &b in &interp.bad {
+                eat(&b.to_le_bytes());
+            }
+        }
+        if let Some(ica) = self.edits.ica.as_ref() {
+            eat(&(Arc::as_ptr(&ica.model) as usize).to_le_bytes());
+            for &c in &ica.rejected {
+                eat(&c.to_le_bytes());
+            }
+        }
+        eat(&self.asr_clean.as_ref().map_or(0usize, |a| Arc::as_ptr(a) as usize).to_le_bytes());
+        if let Ok(v) = serde_json::to_vec(&self.edits.asr)     { eat(&v); }
+        if let Ok(v) = serde_json::to_vec(&self.edits.zapline) { eat(&v); }
+        eat(&[self.edits.preprocess.detrend as u8, self.edits.preprocess.detrend_scope as u8]);
+        h
     }
 
     /// The live-ASR calibration window to shade on the plot, in local seconds

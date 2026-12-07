@@ -39,7 +39,11 @@ fn runtime_candidates() -> Vec<PathBuf> {
             roots.push(dir.to_path_buf());          // beside the binary
             roots.push(dir.join("runtime"));        // <exe>/runtime/
             roots.push(dir.join("lib"));            // <exe>/lib/
-            if let Some(up) = dir.parent() { roots.push(up.join("lib")); } // …/../lib (unix bundles)
+            if let Some(up) = dir.parent() {
+                roots.push(up.to_path_buf());       // <exe>/../
+                roots.push(up.join("lib"));         // <exe>/../lib (unix bundles)
+                roots.push(up.join("Frameworks"));  // macOS Contents/Frameworks
+            }
         }
     }
     roots.push(crate::paths::runtime_dir());        // vendored copy under the app root
@@ -47,35 +51,52 @@ fn runtime_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// The first candidate that exists on disk, if any.
+/// The first candidate that is an existing file on disk, if any.
 fn locate_runtime() -> Option<PathBuf> {
-    runtime_candidates().into_iter().find(|p| p.exists())
+    runtime_candidates().into_iter().find(|p| p.is_file())
 }
 
 /// Point `ort` at the app-bundled runtime the first time a model is loaded, and fail loudly
-/// when there is none.  `ort`'s `load-dynamic` reads `ORT_DYLIB_PATH` lazily, so setting it
-/// here (once, before the first session) is enough; an already-valid value is left untouched.
-///
-/// **The error branch is the load-bearing half.**  Handed no library to find, `ort` does not
-/// return an error — it blocks, so an inference run hangs with nothing reported at all.  It
-/// runs on a worker thread, which makes that worse rather than better: the UI stays
-/// responsive and the job simply never finishes, which reads as "slow", not "broken".
-/// `runtime/` is gitignored, so *every* fresh clone starts in exactly that state.  Failing
-/// here turns an unbounded hang into one sentence the reader can act on.
+/// when there is none.  On Linux (`load-dynamic`), initializes `ort` via `ort::init_from`
+/// without mutating process environment variables, and retries if the runtime is installed
+/// later in the same session.  On Windows/macOS, `ort` links statically so this is a no-op.
+#[cfg(target_os = "linux")]
 fn ensure_runtime() -> Result<()> {
-    static RESOLVED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let found = RESOLVED.get_or_init(|| {
-        let found = locate_runtime();
-        if let Some(p) = &found {
-            if std::env::var_os("ORT_DYLIB_PATH").is_none() { std::env::set_var("ORT_DYLIB_PATH", p); }
+    static RESOLVED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut guard = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+    if let Some(raw) = std::env::var_os("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(&raw);
+        if !p.is_file() {
+            bail!(
+                "ORT_DYLIB_PATH is set to \"{}\", which is not an existing file.",
+                p.display()
+            );
         }
-        found
-    });
-    if found.is_some() { return Ok(()); }
+        ort::init_from(&p)
+            .with_context(|| format!("loading ONNX Runtime from {}", p.display()))?
+            .commit();
+        *guard = Some(p);
+        return Ok(());
+    }
+    if let Some(p) = locate_runtime() {
+        ort::init_from(&p)
+            .with_context(|| format!("loading ONNX Runtime from {}", p.display()))?
+            .commit();
+        *guard = Some(p);
+        return Ok(());
+    }
     let tried: String = runtime_candidates().iter().map(|p| format!("\n  {}", p.display())).collect();
     bail!("ONNX Runtime ({}) not found, so no model can be loaded.  Looked in:{}\n\
            Install it once with `./runtime/fetch.sh`, or point ORT_DYLIB_PATH at a copy.",
           runtime_lib_name(), tried);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_runtime() -> Result<()> {
+    Ok(())
 }
 
 /// Whether an ONNX Runtime is installed, for tests that need a real session.
@@ -189,36 +210,45 @@ impl OnnxModel {
         if inputs.is_empty() {
             bail!("no inputs given to run");
         }
-        let dims = |shape: &[usize]| -> Vec<i64> { shape.iter().map(|&d| d as i64).collect() };
+        let dims = |shape: &[usize]| -> Result<Vec<i64>> {
+            shape.iter()
+                .map(|&d| i64::try_from(d).with_context(|| format!("dimension {d} overflows i64")))
+                .collect()
+        };
         let mut values: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
             Vec::with_capacity(inputs.len());
         for (name, binding) in inputs {
             let value: ort::session::SessionInputValue<'_> = match binding {
                 Binding::Tensor(t) => {
-                    let data: Vec<f32> = match &t.data {
-                        TensorData::F32(v) => v.clone(),
+                    let slice: &[f32] = match &t.data {
+                        TensorData::F32(v) => v.as_slice(),
                         TensorData::F16(_) =>
                             bail!("input \"{name}\" is F16; this runner needs F32 (cast it first)"),
                     };
-                    ort::value::Tensor::from_array((dims(&t.shape), data))
+                    ort::value::TensorRef::from_array_view((dims(&t.shape)?, slice))
                         .with_context(|| format!("building input tensor \"{name}\""))?.into()
                 }
                 Binding::F32 { shape, data } =>
-                    ort::value::Tensor::from_array((dims(shape), data.to_vec()))
+                    ort::value::TensorRef::from_array_view((dims(shape)?, *data))
                         .with_context(|| format!("building input tensor \"{name}\""))?.into(),
                 Binding::Bool { shape, data } =>
-                    ort::value::Tensor::from_array((dims(shape), data.to_vec()))
+                    ort::value::TensorRef::from_array_view((dims(shape)?, *data))
                         .with_context(|| format!("building bool input \"{name}\""))?.into(),
             };
             values.push(((*name).into(), value));
         }
 
-        // Resolve the output name *before* running: `run` borrows the session mutably for
-        // as long as `outputs` lives, so the graph's metadata is unreachable after it.
-        // Naming it also keeps both branches on one `&Value` type (`SessionOutputs::iter`
-        // yields a `ValueRef`, `get` yields a `&Value`).
+        // Resolve and validate the output name *before* running: `run` borrows the session
+        // mutably for as long as `outputs` lives, and checking early avoids running an
+        // expensive graph only to fail looking up a misspelled output name.
         let name = match output {
-            Some(n) => n.to_string(),
+            Some(n) => {
+                if !self.session.outputs().iter().any(|o| o.name() == n) {
+                    let avail: Vec<&str> = self.session.outputs().iter().map(|o| o.name()).collect();
+                    bail!("model has no output named \"{n}\" (available: {})", avail.join(", "));
+                }
+                n.to_string()
+            }
             None => self.session.outputs().first()
                 .context("model declares no outputs")?.name().to_string(),
         };
@@ -228,7 +258,10 @@ impl OnnxModel {
         let picked = outputs.get(&name)
             .with_context(|| format!("model has no output named \"{name}\""))?;
         let (oshape, odata) = picked.try_extract_tensor::<f32>().context("extracting f32 output")?;
-        Ok((oshape.iter().map(|&d| d as usize).collect(), odata.to_vec()))
+        let out_shape: Vec<usize> = oshape.iter()
+            .map(|&d| usize::try_from(d).with_context(|| format!("negative output dimension {d}")))
+            .collect::<Result<_>>()?;
+        Ok((out_shape, odata.to_vec()))
     }
 }
 

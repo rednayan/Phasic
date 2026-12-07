@@ -13,8 +13,12 @@ set -euo pipefail
 bundle="${1:?usage: check_release.sh <bundle_dir>}"
 [ -d "$bundle" ] || { echo "not a directory: $bundle" >&2; exit 2; }
 
-bad=$(find "$bundle" -type f \( -iname '*.onnx' -o -iname '*.pt' -o -iname '*.pth' \
-        -o -iname '*.ckpt' -o -iname '*.safetensors' -o -name 'manifest.json' \) | sort)
+bad=$(find "$bundle" \( -type f -o -type l \) \( \
+        -iname '*.onnx' -o -iname '*.onnx.data' \
+        -o -iname '*.pt' -o -iname '*.pth' -o -iname '*.ckpt' \
+        -o -iname '*.safetensors' -o -iname '*.bin' -o -iname '*.pkl' \
+        -o -iname '*.h5' -o -iname '*.hdf5' -o -iname '*.edf' -o -iname '*.py' \
+        -o -iname 'manifest.json' \) | sort)
 
 if [ -n "$bad" ]; then
     echo "RELEASE BLOCKED — model files must not ship (users install them via Get models):" >&2

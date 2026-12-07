@@ -107,7 +107,7 @@ pub(crate) fn identity_bytes(dims: &[i64]) -> Vec<u8> {
           vec![value_info("x", &dims)], vec![value_info("y", &dims)])
 }
 
-/// A `[N,C,T] → ReduceMean → [N,C]` classifier without the `Abs`, so a test can predict the
+/// A `[N,C,T] → ReduceMean(axis=2) → [N,C]` classifier, so a test can predict the
 /// output by hand from signed input.
 pub(crate) fn mean_classifier_bytes(channels: i64, time: i64) -> Vec<u8> {
     let inp = [Dim::Sym("N"), Dim::Fixed(channels), Dim::Fixed(time)];
@@ -132,4 +132,48 @@ pub(crate) fn two_input_bytes(channels: i64, time: i64) -> Vec<u8> {
     model(vec![reduce("a", "ra"), reduce("b", "rb"), add],
           vec![value_info("a", &inp), value_info("b", &inp)],
           vec![value_info("y", &out)])
+}
+
+/// Typed `ValueInfoProto` helper (elem_type: 1 = FLOAT, 9 = BOOL).
+fn value_info_typed(name: &str, elem_type: u64, dims: &[Dim]) -> Vec<u8> {
+    let mut tt = Vec::new();
+    pb_varint(1, elem_type, &mut tt);
+    pb_bytes(2, &tensor_shape(dims), &mut tt);
+    let mut t = Vec::new();
+    pb_bytes(1, &tt, &mut t);
+    let mut v = Vec::new();
+    pb_str(1, name, &mut v);
+    pb_bytes(2, &t, &mut v);
+    v
+}
+
+/// Synthetic v2 per-group encoder: `[N, C, T] → ReduceMean(axis=1, keepdims=1) → [N, 1, T]`,
+/// optionally declaring a `BOOL` channel mask input `[N, C]`.
+pub(crate) fn group_encoder_bytes(time: i64, with_bool_mask: bool) -> Vec<u8> {
+    let inp = [Dim::Sym("N"), Dim::Sym("C"), Dim::Fixed(time)];
+    let out = [Dim::Sym("N"), Dim::Fixed(1), Dim::Fixed(time)];
+    let mut inputs = vec![value_info("x", &inp)];
+    if with_bool_mask {
+        inputs.push(value_info_typed("mask", 9, &[Dim::Sym("N"), Dim::Sym("C")]));
+    }
+    model(
+        vec![node1("ReduceMean", "x", "embedding",
+                   &[attr_ints("axes", &[1]), attr_int("keepdims", 1)])],
+        inputs,
+        vec![value_info("embedding", &out)],
+    )
+}
+
+/// Synthetic v2 sequence head: `[1, G, S, D]` (+ f32 `mask` `[1, G, S]`) →
+/// `ReduceMean(axis=1, keepdims=0)` → `[1, S, D]`.
+pub(crate) fn sequence_head_bytes(dim: i64) -> Vec<u8> {
+    let inp = [Dim::Fixed(1), Dim::Sym("G"), Dim::Sym("S"), Dim::Fixed(dim)];
+    let msk = [Dim::Fixed(1), Dim::Sym("G"), Dim::Sym("S")];
+    let out = [Dim::Fixed(1), Dim::Sym("S"), Dim::Fixed(dim)];
+    model(
+        vec![node1("ReduceMean", "x", "logits",
+                   &[attr_ints("axes", &[1]), attr_int("keepdims", 0)])],
+        vec![value_info("x", &inp), value_info("mask", &msk)],
+        vec![value_info("logits", &out)],
+    )
 }

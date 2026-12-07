@@ -241,6 +241,31 @@ impl App {
         let mut new_doc = Document::loading(id, Some(tab_title), None, rx);
         new_doc.loading_status = Some(Arc::clone(&status));
         new_doc.electrodes = electrodes.clone();
+        #[cfg(feature = "onnx")]
+        {
+            let mut applied = doc.baked_applied.unwrap_or_default();
+            let mut cur_sfreq = source.sfreq() as f64;
+            for step in recipe.steps.iter().filter(|s| s.enabled) {
+                match &step.kind {
+                    StepKind::Resample(r) if r.target_hz.is_finite() && r.target_hz > 0.0
+                        && (r.target_hz as f64 - cur_sfreq).abs() > 1e-3 =>
+                    {
+                        applied.resampled = true;
+                        applied.resample_method = Some(crate::dsp::ResampleMethod::default());
+                        cur_sfreq = r.target_hz as f64;
+                    }
+                    StepKind::Normalize(n) if n.mode.is_on() => {
+                        applied.normalize = n.mode;
+                        applied.normalize_scope = n.scope;
+                        applied.normalize_clamp = n.clamp;
+                    }
+                    _ => {}
+                }
+            }
+            if applied.resampled || applied.normalize.is_on() {
+                new_doc.baked_applied = Some(applied);
+            }
+        }
         self.documents.push(new_doc);
         self.add_pane(id);
 

@@ -11,12 +11,24 @@
 //! and a repaint request on every change.  Every step is idempotent and the install is
 //! atomic — a failure or cancel at any point leaves no half-installed model behind.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::infer::catalog::{self, InstallRecipe};
+
+const MAX_SOURCE_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PINNED_FILE_BYTES:    u64 = 512 * 1024 * 1024;
+const MAX_UV_ARCHIVE_BYTES:     u64 = 128 * 1024 * 1024;
+const MAX_UV_BINARY_BYTES:      u64 = 128 * 1024 * 1024;
+const DOWNLOAD_READ_TIMEOUT_SECS:  u64 = 4;
+const DOWNLOAD_STALL_TIMEOUT_SECS: u64 = 60;
+const DOWNLOAD_MAX_TOTAL_SECS:     u64 = 1800;
+const LOG_TAIL_MAX_BYTES:          u64 = 32 * 1024;
 
 // ── progress ──────────────────────────────────────────────────────────────────────────────
 
@@ -116,15 +128,18 @@ pub(crate) enum Runner {
 /// Everything the job touches outside the recipe — injectable so the tests run against a
 /// local server, a temp dir and a fake converter, with no network and no Python.
 pub(crate) struct Env {
-    pub models_dir:  PathBuf,
-    pub tools_dir:   PathBuf,
+    pub models_dir:   PathBuf,
+    pub tools_dir:    PathBuf,
     /// Where to fetch the upstream source.  The recipe's own URL in production.
-    pub tarball_url: String,
+    pub tarball_url:  String,
     /// `None` = find or fetch uv (production).
-    pub runner:      Option<Runner>,
+    pub runner:       Option<Runner>,
     /// When the user accepted the licence (Unix seconds) — set by the consent step, recorded
     /// in the installed manifest.  `None` for a permissive model, or no interactive consent.
     pub consented_at: Option<u64>,
+    /// Require HTTPS (including redirects).  Always `true` in production; `false` only for
+    /// local TCP test fixtures.
+    pub https_only:   bool,
 }
 
 impl Env {
@@ -132,7 +147,13 @@ impl Env {
     pub(crate) fn for_user(recipe: &InstallRecipe, consented_at: Option<u64>) -> Result<Env, InstallError> {
         let (Some(models_dir), Some(tools_dir)) = (crate::paths::user_models_dir(), crate::paths::tools_dir())
         else { return Err(fail(Step::Prepare, "this platform has no per-user data directory")) };
-        Ok(Env { models_dir, tools_dir, tarball_url: recipe.upstream.tarball_url(), runner: None, consented_at })
+        Ok(Env {
+            models_dir, tools_dir,
+            tarball_url: recipe.upstream.tarball_url(),
+            runner: None,
+            consented_at,
+            https_only: true,
+        })
     }
 }
 
@@ -172,7 +193,13 @@ pub(crate) fn install(
     progress.set(Step::Prepare, 0.0, "checking the recipe");
     tick();
     recipe.validate().map_err(|e| fail(Step::Prepare, format!("the built-in recipe is invalid: {e}")))?;
-    let work = env.tools_dir.join("work").join(recipe.id);
+    if matches!(env.runner, None | Some(Runner::Uv(_))) {
+        catalog::check_convert_platform().map_err(|e| fail(Step::Prepare, e))?;
+    }
+    let pid = std::process::id();
+    let legacy_work = env.tools_dir.join("work").join(recipe.id);
+    let _ = std::fs::remove_dir_all(&legacy_work);
+    let work = env.tools_dir.join("work").join(format!("{}-{pid}", recipe.id));
     let _ = std::fs::remove_dir_all(&work);              // a previous failed attempt
     for d in [&env.models_dir, &env.tools_dir, &work] {
         std::fs::create_dir_all(d)
@@ -182,6 +209,28 @@ pub(crate) fn install(
     let result = install_in(recipe, env, progress, tick, &work, &check);
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// Remove a staging directory on drop unless explicitly disarmed after a successful swap.
+struct DirGuard(Option<PathBuf>);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() { let _ = std::fs::remove_dir_all(p); }
+    }
+}
+
+/// Remove a `.part` temp file on drop unless disarmed after a successful rename.
+struct FileGuard(Option<PathBuf>);
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() { let _ = std::fs::remove_file(p); }
+    }
+}
+
+fn append_os(base: &Path, suffix: &str) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 fn install_in(
@@ -200,7 +249,7 @@ fn install_in(
         Some(Runner::Uv(p))   => Runner::Uv(p.clone()),
         #[cfg(test)]
         Some(Runner::Fake(p)) => Runner::Fake(p.clone()),
-        None                  => Runner::Uv(find_or_fetch_uv(&env.tools_dir, progress, tick, check)?),
+        None                  => Runner::Uv(find_or_fetch_uv(&env.tools_dir, env.https_only, progress, tick, check)?),
     };
 
     // ── download ──
@@ -211,17 +260,16 @@ fn install_in(
     std::fs::create_dir_all(&cache).map_err(|e| fail(Step::Download, e.to_string()))?;
     let tarball = cache.join(format!("{}-{}.tar.gz", recipe.id, recipe.upstream.commit));
     if !tarball.is_file() {
-        download(&env.tarball_url, &tarball, Step::Download, progress, tick, check)?;
+        download(&env.tarball_url, &tarball, MAX_SOURCE_TARBALL_BYTES, env.https_only,
+                 Step::Download, progress, tick, check)?;
     }
 
     // ── verify ──
     check()?;
-    progress.set(Step::Verify, 0.0, "unpacking the pinned files");
+    progress.set(Step::Verify, 0.0, "unpacking and verifying pinned files");
     tick();
     let src = work.join("src");
-    let verified = extract_pinned(recipe, &tarball, &src)
-        .and_then(|()| verify_pinned(recipe, &src));
-    if let Err(e) = verified {
+    if let Err(e) = extract_and_verify_pinned(recipe, &tarball, &src) {
         // A corrupt or changed download must not be reused on the next attempt.
         let _ = std::fs::remove_file(&tarball);
         return Err(fail(Step::Verify, e));
@@ -231,7 +279,10 @@ fn install_in(
 
     // ── convert ──
     check()?;
-    let out = work.join("out");
+    // Stage output inside `models_dir` so `replace_dir` stays on the same filesystem (no EXDEV).
+    let out = env.models_dir.join(format!(".staging-{}-{}", recipe.id, std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let mut out_guard = DirGuard(Some(out.clone()));
     convert(recipe, &runner, env, work, &src, &out, progress, tick, check)?;
 
     // ── install ──
@@ -241,6 +292,7 @@ fn install_in(
     let manifest = finish(recipe, &src, &out, env.consented_at).map_err(|e| fail(Step::Install, e))?;
     let dest = env.models_dir.join(recipe.id);
     replace_dir(&out, &dest).map_err(|e| fail(Step::Install, format!("cannot install into {}: {e}", dest.display())))?;
+    out_guard.0 = None;
     progress.set(Step::Install, 1.0, "installed");
     tick();
     Ok(dest.join(manifest.file_name().unwrap_or_default()))
@@ -248,41 +300,74 @@ fn install_in(
 
 // ── download ──────────────────────────────────────────────────────────────────────────────
 
-fn agent() -> ureq::Agent {
+fn agent(https_only: bool) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(20))
-        .timeout_read(std::time::Duration::from_secs(60))
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(DOWNLOAD_READ_TIMEOUT_SECS))
+        .redirects(5)
+        .https_only(https_only)
+        .try_proxy_from_env(true)
         .user_agent(concat!("phasic-model-installer/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
 /// Stream `url` to `dest` (via a `.part` file renamed on completion, so an interrupted
 /// download is never mistaken for a finished one).
+#[allow(clippy::too_many_arguments)]
 fn download(
-    url:      &str,
-    dest:     &Path,
-    step:     Step,
-    progress: &InstallProgress,
-    tick:     &dyn Fn(),
-    check:    &dyn Fn() -> Result<(), InstallError>,
+    url:        &str,
+    dest:       &Path,
+    max_bytes:  u64,
+    https_only: bool,
+    step:       Step,
+    progress:   &InstallProgress,
+    tick:       &dyn Fn(),
+    check:      &dyn Fn() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
-    let resp = agent().get(url).call().map_err(|e| fail(step, match e {
+    if https_only && !url.starts_with("https://") {
+        return Err(fail(step, format!("refusing non-HTTPS download URL: {url}")));
+    }
+    let resp = agent(https_only).get(url).call().map_err(|e| fail(step, match e {
         ureq::Error::Status(code, _) => format!("the server answered {code} for {url}"),
         ureq::Error::Transport(t)    => format!("could not reach the server ({t}). Check the internet connection"),
     }))?;
     let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
-    let part = dest.with_extension("part");
+    if let Some(t) = total {
+        if t > max_bytes {
+            return Err(fail(step, format!("download exceeds size limit ({t} > {max_bytes} bytes)")));
+        }
+    }
+    let part = append_os(dest, &format!(".part-{}", std::process::id()));
+    let mut part_guard = FileGuard(Some(part.clone()));
     let mut file = std::fs::File::create(&part).map_err(|e| fail(step, e.to_string()))?;
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 1 << 16];
     let mut got: u64 = 0;
-    let mut last_tick = std::time::Instant::now();
+    let started = Instant::now();
+    let mut last_data = Instant::now();
+    let mut last_tick = Instant::now();
     loop {
-        if let Err(e) = check() { drop(file); let _ = std::fs::remove_file(&part); return Err(e); }
-        let n = reader.read(&mut buf).map_err(|e| fail(step, format!("the download was interrupted ({e})")))?;
+        check()?;
+        if started.elapsed() > Duration::from_secs(DOWNLOAD_MAX_TOTAL_SECS) {
+            return Err(fail(step, "the download exceeded the maximum allowed duration"));
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if last_data.elapsed() > Duration::from_secs(DOWNLOAD_STALL_TIMEOUT_SECS) {
+                    return Err(fail(step, "the download stalled (timed out waiting for data)"));
+                }
+                continue;
+            }
+            Err(e) => return Err(fail(step, format!("the download was interrupted ({e})"))),
+        };
         if n == 0 { break; }
+        last_data = Instant::now();
+        got = got.saturating_add(n as u64);
+        if got > max_bytes {
+            return Err(fail(step, format!("download exceeded size limit ({max_bytes} bytes)")));
+        }
         file.write_all(&buf[..n]).map_err(|e| fail(step, format!("cannot write the download ({e})")))?;
-        got += n as u64;
         if last_tick.elapsed().as_millis() > 100 {
             let mb = got as f64 / 1e6;
             let (within, text) = match total {
@@ -291,66 +376,100 @@ fn download(
             };
             progress.set(step, within, text);
             tick();
-            last_tick = std::time::Instant::now();
+            last_tick = Instant::now();
         }
     }
     file.flush().map_err(|e| fail(step, e.to_string()))?;
     drop(file);
-    std::fs::rename(&part, dest).map_err(|e| fail(step, e.to_string()))
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(dest);
+    std::fs::rename(&part, dest).map_err(|e| fail(step, e.to_string()))?;
+    part_guard.0 = None;
+    Ok(())
 }
 
 // ── extract + verify ──────────────────────────────────────────────────────────────────────
 
-/// Unpack **only** the recipe's pinned files from the GitHub archive into `dest`, stripping
-/// the archive's `<name>-<commit>/` wrapper.  Nothing else in the archive is ever written —
-/// so no unverified upstream file can be imported or executed later.
-fn extract_pinned(recipe: &InstallRecipe, tarball: &Path, dest: &Path) -> Result<(), String> {
+/// Unpack **only** the recipe's pinned regular files from the GitHub archive into `dest`,
+/// streaming each entry directly to disk while hashing it in one pass (no unbounded RAM
+/// buffering).  Every pinned file must be present and byte-identical to its pinned sha256.
+fn extract_and_verify_pinned(recipe: &InstallRecipe, tarball: &Path, dest: &Path) -> Result<(), String> {
     let f = std::fs::File::open(tarball).map_err(|e| e.to_string())?;
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
     let prefix = recipe.upstream.root_prefix();
     let entries = ar.entries().map_err(|e| format!("the download is not a valid archive ({e})"))?;
+    let mut verified = std::collections::HashSet::<String>::new();
+    let mut buf = vec![0u8; 1 << 16];
     for entry in entries {
-        let mut entry = entry.map_err(|e| format!("the download is damaged ({e})"))?;
+        let entry = entry.map_err(|e| format!("the download is damaged ({e})"))?;
         if !entry.header().entry_type().is_file() { continue; }
         let path = entry.path().map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
         let Some(rel) = path.strip_prefix(&prefix) else { continue };
-        if recipe.expected(rel).is_none() { continue; }
+        let Some(expected_sha) = recipe.expected(rel) else { continue };
         // `rel` equals a pinned path, which `validate` proved is a safe relative path.
         let out = dest.join(rel);
         if let Some(parent) = out.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
+        let mut out_file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        let mut limited = entry.take(MAX_PINNED_FILE_BYTES + 1);
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            written = written.saturating_add(n as u64);
+            if written > MAX_PINNED_FILE_BYTES {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out);
+                return Err(format!("{rel} exceeds the maximum allowed extracted file size"));
+            }
+            out_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+        }
+        out_file.flush().map_err(|e| e.to_string())?;
+        drop(out_file);
+        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got != expected_sha {
+            let _ = std::fs::remove_file(&out);
+            return Err(format!("{rel} does not match its pinned hash — the download is damaged, \
+                                or the authors' files changed. Nothing was installed"));
+        }
+        verified.insert(rel.to_string());
     }
-    Ok(())
-}
-
-/// Every pinned file present and byte-identical to what the recipe expects.
-fn verify_pinned(recipe: &InstallRecipe, src: &Path) -> Result<(), String> {
     for f in recipe.files {
-        let bytes = std::fs::read(src.join(f.path))
-            .map_err(|_| format!("{} is missing from the download", f.path))?;
-        if catalog::sha256_hex(&bytes) != f.sha256 {
-            return Err(format!("{} does not match its pinned hash — the download is damaged, \
-                                or the authors' files changed. Nothing was installed", f.path));
+        if !verified.contains(f.path) {
+            return Err(format!("{} is missing from the download", f.path));
         }
     }
     Ok(())
 }
 
+/// Stream-hash a file on disk without loading it into RAM.
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 // ── uv ────────────────────────────────────────────────────────────────────────────────────
 
-/// A uv we can use: one already on PATH (new enough), a previously fetched copy, or the
-/// pinned release downloaded now and verified against its hash.
+/// A uv we can use: a previously fetched (hash-verified) copy first, then one on PATH
+/// (new enough), or the pinned release downloaded now and verified against its hash.
 fn find_or_fetch_uv(
-    tools:    &Path,
-    progress: &InstallProgress,
-    tick:     &dyn Fn(),
-    check:    &dyn Fn() -> Result<(), InstallError>,
+    tools:      &Path,
+    https_only: bool,
+    progress:   &InstallProgress,
+    tick:       &dyn Fn(),
+    check:      &dyn Fn() -> Result<(), InstallError>,
 ) -> Result<PathBuf, InstallError> {
     let exe = if cfg!(windows) { "uv.exe" } else { "uv" };
     let cached = tools.join("uv").join(exe);
-    for candidate in [PathBuf::from(exe), cached.clone()] {
+    for candidate in [cached.clone(), PathBuf::from(exe)] {
         if let Some(v) = uv_version(&candidate) {
             if v >= catalog::UV_MIN {
                 progress.set(Step::Tools, 1.0, format!("using uv {}.{}.{}", v.0, v.1, v.2));
@@ -365,32 +484,52 @@ fn find_or_fetch_uv(
     };
     progress.set(Step::Tools, 0.1, format!("downloading uv {}", catalog::UV_PIN));
     tick();
-    let archive = tools.join(format!("uv-{}.tar.gz", catalog::UV_PIN));
-    download(&url, &archive, Step::Tools, progress, tick, check)?;
-    let bytes = std::fs::read(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
-    if catalog::sha256_hex(&bytes) != sha {
-        let _ = std::fs::remove_file(&archive);
+    let archive = tools.join(format!("uv-{}-{}.tar.gz", catalog::UV_PIN, std::process::id()));
+    let _archive_guard = FileGuard(Some(archive.clone()));
+    download(&url, &archive, MAX_UV_ARCHIVE_BYTES, https_only, Step::Tools, progress, tick, check)?;
+    let got_sha = sha256_file_hex(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
+    if got_sha != sha {
         return Err(fail(Step::Tools, "the uv download does not match its pinned hash"));
     }
-    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+    let f = std::fs::File::open(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
     let mut found = false;
+    let mut buf = vec![0u8; 1 << 16];
     for entry in ar.entries().map_err(|e| fail(Step::Tools, e.to_string()))? {
-        let mut entry = entry.map_err(|e| fail(Step::Tools, e.to_string()))?;
+        let entry = entry.map_err(|e| fail(Step::Tools, e.to_string()))?;
+        if !entry.header().entry_type().is_file() { continue; }
         let is_uv = entry.path().ok().and_then(|p| p.file_name().map(|n| n == exe)).unwrap_or(false);
         if !is_uv { continue; }
         std::fs::create_dir_all(cached.parent().unwrap_or(tools)).map_err(|e| fail(Step::Tools, e.to_string()))?;
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|e| fail(Step::Tools, e.to_string()))?;
-        std::fs::write(&cached, data).map_err(|e| fail(Step::Tools, e.to_string()))?;
+        let tmp = append_os(&cached, &format!(".tmp-{}", std::process::id()));
+        let mut tmp_guard = FileGuard(Some(tmp.clone()));
+        let mut out_file = std::fs::File::create(&tmp).map_err(|e| fail(Step::Tools, e.to_string()))?;
+        let mut written: u64 = 0;
+        let mut limited = entry.take(MAX_UV_BINARY_BYTES + 1);
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| fail(Step::Tools, e.to_string()))?;
+            if n == 0 { break; }
+            written = written.saturating_add(n as u64);
+            if written > MAX_UV_BINARY_BYTES {
+                return Err(fail(Step::Tools, "extracted uv binary exceeds size limit"));
+            }
+            out_file.write_all(&buf[..n]).map_err(|e| fail(Step::Tools, e.to_string()))?;
+        }
+        out_file.flush().map_err(|e| fail(Step::Tools, e.to_string()))?;
+        drop(out_file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| fail(Step::Tools, e.to_string()))?;
         }
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&cached);
+        std::fs::rename(&tmp, &cached).map_err(|e| fail(Step::Tools, e.to_string()))?;
+        tmp_guard.0 = None;
         found = true;
         break;
     }
-    let _ = std::fs::remove_file(&archive);
     if !found { return Err(fail(Step::Tools, "the uv download did not contain uv")); }
     progress.set(Step::Tools, 1.0, format!("uv {} ready", catalog::UV_PIN));
     tick();
@@ -398,9 +537,29 @@ fn find_or_fetch_uv(
 }
 
 fn uv_version(uv: &Path) -> Option<(u32, u32, u32)> {
-    let out = std::process::Command::new(uv).arg("--version").output().ok()?;
-    if !out.status.success() { return None; }
-    catalog::parse_uv_version(&String::from_utf8_lossy(&out.stdout))
+    let mut child = std::process::Command::new(uv)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() { return None; }
+                let mut out = String::new();
+                if let Some(mut s) = child.stdout.take() { let _ = s.read_to_string(&mut out); }
+                return catalog::parse_uv_version(&out);
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 // ── convert ───────────────────────────────────────────────────────────────────────────────
@@ -435,9 +594,20 @@ fn convert(
     let log_path = work.join("convert.log");
     let log = std::fs::File::create(&log_path).map_err(|e| fail(Step::Convert, e.to_string()))?;
 
+    let tmp_dir = work.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| fail(Step::Convert, e.to_string()))?;
+
     let mut cmd = match runner {
         Runner::Uv(uv) => {
             let mut c = std::process::Command::new(uv);
+            // Scrub inherited Python / uv variables so the user's environment cannot hijack
+            // imports, TLS checks, or package/interpreter mirrors.
+            for (k, _) in std::env::vars_os() {
+                let s = k.to_string_lossy();
+                if s.starts_with("PYTHON") || s.starts_with("UV_") || s == "VIRTUAL_ENV" {
+                    c.env_remove(&k);
+                }
+            }
             c.args(["run", "--no-config", "--locked", "--script"]).arg(&script)
              .arg("--repo").arg(src).arg("--out").arg(out).arg("--json-progress")
              // Keep everything the conversion downloads in the tools dir, so "free conversion
@@ -445,7 +615,9 @@ fn convert(
              .env("UV_CACHE_DIR", env.tools_dir.join("uv-cache"))
              .env("UV_PYTHON_INSTALL_DIR", env.tools_dir.join("python"))
              .env("UV_PYTHON_PREFERENCE", "only-managed")
-             .env("UV_NO_PROGRESS", "1");
+             .env("UV_NO_PROGRESS", "1")
+             .env("PYTHONUTF8", "1")
+             .env("PYTHONIOENCODING", "utf-8");
             c
         }
         #[cfg(test)]
@@ -455,6 +627,7 @@ fn convert(
             c
         }
     };
+    cmd.env("TMPDIR", &tmp_dir).env("TEMP", &tmp_dir).env("TMP", &tmp_dir);
     cmd.stdout(std::process::Stdio::piped()).stderr(log).stdin(std::process::Stdio::null());
     // Its own process group, so a cancel reaches the Python process uv starts, not only uv.
     #[cfg(unix)]
@@ -495,8 +668,12 @@ fn convert(
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None)     => std::thread::sleep(std::time::Duration::from_millis(150)),
-            Err(e)       => return Err(fail(Step::Convert, e.to_string())),
+            Ok(None)     => std::thread::sleep(Duration::from_millis(150)),
+            Err(e)       => {
+                kill_tree(&mut child);
+                drop(reader);
+                return Err(fail(Step::Convert, e.to_string()));
+            }
         }
     };
     let _ = reader.join();
@@ -505,7 +682,7 @@ fn convert(
     }
     check()?;
     if !status.success() {
-        let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let tail = read_log_tail(&log_path, LOG_TAIL_MAX_BYTES);
         let tail: Vec<&str> = tail.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
         let mut msg = exit_message(status.code());
         if !tail.is_empty() {
@@ -519,14 +696,36 @@ fn convert(
     Ok(())
 }
 
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    if let Ok(len) = f.metadata().map(|m| m.len()) {
+        if len > max_bytes { let _ = f.seek(SeekFrom::End(-(max_bytes as i64))); }
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(max_bytes).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 /// Stop the converter and everything it started.  On Unix it leads its own process group
 /// (see `convert`), so signalling the group reaches uv's Python child too.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: `child` leads its own process group (`process_group(0)`), and `pid` is
+            // strictly positive, so `-(pid as i32) < 0` targets only that process group.
+            unsafe { kill(-(pid as i32), SIGKILL); }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     let _ = child.kill();
@@ -545,6 +744,26 @@ fn parse_progress(line: &str) -> Option<(f32, String)> {
 
 pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn validate_manifest_graph_paths(m: &crate::infer::ModelManifest) -> Result<(), String> {
+    use crate::infer::manifest::StageKind;
+    for stage in m.stages() {
+        let check = |file: &str| {
+            if !file.is_empty() && !catalog::is_safe_relative(file) {
+                return Err(format!("unsafe graph path in manifest: {file:?}"));
+            }
+            Ok(())
+        };
+        match &stage.kind {
+            StageKind::Windows { graph } | StageKind::Sequence { graph } => check(&graph.file)?,
+            StageKind::PerGroup { graph, single_channel } => {
+                check(&graph.file)?;
+                if let Some(sc) = single_channel { check(&sc.file)?; }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stamp provenance into the converted manifest, check it parses as a model, and put the
@@ -568,27 +787,57 @@ fn finish(recipe: &InstallRecipe, src: &Path, out: &Path, consented_at: Option<u
         "consent_unix_time": consented_at,
     }));
     let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
-    serde_json::from_str::<crate::infer::ModelManifest>(&text)
+    let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
         .map_err(|e| format!("the converted manifest is not a valid model ({e})"))?;
+    validate_manifest_graph_paths(&parsed)?;
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
-    if let Ok(lic) = std::fs::read(src.join("LICENSE")) {
-        std::fs::write(out.join("LICENSE"), lic).map_err(|e| e.to_string())?;
+    match std::fs::read(src.join("LICENSE")) {
+        Ok(lic) => std::fs::write(out.join("LICENSE"), lic).map_err(|e| e.to_string())?,
+        Err(e) if !recipe.licence.commercial_ok => {
+            return Err(format!("could not copy upstream LICENSE ({e})"));
+        }
+        Err(_) => {}
     }
     Ok(path)
 }
 
+fn is_cross_device(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    { err.raw_os_error() == Some(18) }
+    #[cfg(windows)]
+    { err.raw_os_error() == Some(17) }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = err; false }
+}
+
 /// Move `from` into place as `to`, replacing any previous install only once the new one is
-/// fully in position.  Both live under the user dir, so the renames stay on one filesystem.
+/// fully in position.  Appends `.old` to the path string (never `with_extension`, which
+/// breaks names containing dots or `.old`) and falls back to a sibling copy on `EXDEV`.
 fn replace_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    let old = to.with_extension("old");
-    let _ = std::fs::remove_dir_all(&old);
-    let had = to.exists();
+    let old = append_os(to, ".old");
+    if std::fs::symlink_metadata(&old).is_ok() { let _ = std::fs::remove_dir_all(&old); }
+    let had = std::fs::symlink_metadata(to).is_ok();
     if had { std::fs::rename(to, &old)?; }
-    if let Err(e) = std::fs::rename(from, to) {
+    let moved = match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device(&e) => {
+            let sib = append_os(to, &format!(".xfer-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sib);
+            let mut sib_guard = DirGuard(Some(sib.clone()));
+            let res = copy_dir(from, &sib).and_then(|()| std::fs::rename(&sib, to));
+            if res.is_ok() {
+                sib_guard.0 = None;
+                let _ = std::fs::remove_dir_all(from);
+            }
+            res
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = moved {
         if had { let _ = std::fs::rename(&old, to); }
         return Err(e);
     }
-    let _ = std::fs::remove_dir_all(&old);
+    if std::fs::symlink_metadata(&old).is_ok() { let _ = std::fs::remove_dir_all(&old); }
     Ok(())
 }
 
@@ -599,12 +848,14 @@ pub(crate) fn installed(id: &str) -> bool {
     crate::paths::user_models_dir().is_some_and(|d| d.join(id).join("manifest.json").is_file())
 }
 
-/// Delete an installed model.  Only ever under the user model dir, and only a recipe id.
+/// Delete an installed model.  Only ever under the user model dir, and only a known recipe id.
 pub(crate) fn remove(id: &str) -> std::io::Result<()> {
+    if !catalog::is_safe_relative(id) || id.contains('/') || catalog::find(id).is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown model id: {id:?}")));
+    }
     let Some(dir) = crate::paths::user_models_dir() else { return Ok(()) };
-    if !catalog::is_safe_relative(id) || id.contains('/') { return Ok(()); }
     let target = dir.join(id);
-    if target.exists() { std::fs::remove_dir_all(target)?; }
+    if std::fs::symlink_metadata(&target).is_ok() { std::fs::remove_dir_all(target)?; }
     Ok(())
 }
 
@@ -637,26 +888,67 @@ fn disk_usage(dir: &Path) -> u64 {
 /// the tools again.
 pub(crate) fn free_tools() -> std::io::Result<()> {
     match crate::paths::tools_dir() {
-        Some(d) if d.exists() => std::fs::remove_dir_all(d),
+        Some(d) if std::fs::symlink_metadata(&d).is_ok() => std::fs::remove_dir_all(d),
         _ => Ok(()),
     }
 }
 
+/// If importing `src` would overwrite an already-installed folder in `user_models_dir()`,
+/// return that folder's name so the UI can ask for confirmation first.
+pub(crate) fn import_target_exists(src: &Path) -> Option<String> {
+    let name = src.file_name()?.to_str()?;
+    if !catalog::is_safe_relative(name) || name.contains('/') || name.starts_with('.') || name.ends_with(".old") {
+        return None;
+    }
+    let dir = crate::paths::user_models_dir()?;
+    let dest = dir.join(name);
+    if std::fs::symlink_metadata(&dest).is_ok() { Some(name.to_string()) } else { None }
+}
+
 /// Copy an already-converted model folder (one with a `manifest.json`) into the user model
 /// dir — the offline route.  Returns the installed manifest.
-pub(crate) fn import_folder(src: &Path) -> Result<PathBuf, String> {
+pub(crate) fn import_folder(src: &Path, allow_overwrite: bool) -> Result<PathBuf, String> {
+    let dir = crate::paths::user_models_dir().ok_or("this platform has no per-user data directory")?;
+    import_folder_into(src, &dir, allow_overwrite)
+}
+
+fn import_folder_into(src: &Path, dir: &Path, allow_overwrite: bool) -> Result<PathBuf, String> {
     let manifest = src.join("manifest.json");
     let text = std::fs::read_to_string(&manifest)
         .map_err(|_| format!("{} has no manifest.json", src.display()))?;
-    serde_json::from_str::<crate::infer::ModelManifest>(&text)
+    let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
         .map_err(|e| format!("manifest.json is not a valid model ({e})"))?;
+    validate_manifest_graph_paths(&parsed)?;
     let name = src.file_name().and_then(|n| n.to_str()).ok_or("the folder has no name")?;
-    let dir = crate::paths::user_models_dir().ok_or("this platform has no per-user data directory")?;
-    let tmp = dir.join(format!(".import-{name}"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    copy_dir(src, &tmp).map_err(|e| e.to_string())?;
+    if !catalog::is_safe_relative(name) || name.contains('/') || name.starts_with('.') || name.ends_with(".old") {
+        return Err(format!("invalid model folder name: {name:?}"));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let canon_src = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    if canon_src == canon_dir || canon_dir.starts_with(&canon_src) {
+        return Err("cannot import the models directory or one of its ancestors".into());
+    }
     let dest = dir.join(name);
+    if let Ok(canon_dest) = std::fs::canonicalize(&dest) {
+        if canon_src == canon_dest {
+            return Err(format!("{} is already installed in place", name));
+        }
+    }
+    if std::fs::symlink_metadata(&dest).is_ok() && !allow_overwrite {
+        return Err(format!("model \"{name}\" is already installed"));
+    }
+    let tmp = dir.join(format!(".import-{name}-{}", std::process::id()));
+    if let Ok(canon_tmp) = std::fs::canonicalize(&tmp) {
+        if canon_src == canon_tmp {
+            return Err("cannot import from the installer's staging folder".into());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut tmp_guard = DirGuard(Some(tmp.clone()));
+    copy_dir(src, &tmp).map_err(|e| e.to_string())?;
     replace_dir(&tmp, &dest).map_err(|e| e.to_string())?;
+    tmp_guard.0 = None;
     Ok(dest.join("manifest.json"))
 }
 
@@ -664,22 +956,51 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to import symlink {}", e.path().display()),
+            ));
+        }
         let t = to.join(e.file_name());
-        if e.file_type()?.is_dir() { copy_dir(&e.path(), &t)?; } else { std::fs::copy(e.path(), t)?; }
+        if ft.is_dir() {
+            copy_dir(&e.path(), &t)?;
+        } else if ft.is_file() {
+            std::fs::copy(e.path(), t)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to import non-regular file {}", e.path().display()),
+            ));
+        }
     }
     Ok(())
+}
+
+fn shell_quote(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// The terminal equivalent of the in-app install, for a converter saved at `script`.
 /// Running it by hand skips the hash checks the app does, so the commit is pinned here too.
 pub(crate) fn manual_command(recipe: &InstallRecipe, script: &Path, models: &Path) -> String {
     let name = recipe.upstream.repo.rsplit('/').next().unwrap_or(recipe.id);
-    format!("# {display} — {licence}\n\
-             git clone https://github.com/{repo} && git -C {name} checkout {commit}\n\
-             uv run --locked --script \"{script}\" --repo {name} --out \"{out}\"",
+    let url = format!("https://github.com/{}", recipe.upstream.repo);
+    format!("# {display} — {licence} (manual run skips SHA-256 verification; keep upstream LICENSE)\n\
+             git clone -- {url} && git -C {name} checkout {commit}\n\
+             uv run --no-config --locked --script {script} --repo {name} --out {out}",
             display = recipe.display_name, licence = recipe.licence.name,
-            repo = recipe.upstream.repo, commit = recipe.upstream.commit,
-            script = script.display(), out = models.join(recipe.id).display())
+            url = shell_quote(&url), name = shell_quote(name), commit = shell_quote(recipe.upstream.commit),
+            script = shell_quote(&script.display().to_string()),
+            out = shell_quote(&models.join(recipe.id).display().to_string()))
 }
 
 // ── the global job, for the UI ────────────────────────────────────────────────────────────
@@ -688,6 +1009,16 @@ pub(crate) fn manual_command(recipe: &InstallRecipe, script: &Path, models: &Pat
 /// for the same reason as the model recents: the pane is drawn inside an `egui_tiles`
 /// behaviour with no route to `App`.
 pub(crate) static JOB: Mutex<Option<InstallJob>> = Mutex::new(None);
+
+/// Cancel any in-flight model install when the application exits so `uv`/Python cannot
+/// survive as orphaned background processes.
+pub(crate) fn shutdown_active_job() {
+    let active = JOB.lock().ok().and_then(|mut g| g.take());
+    if let Some(j) = active {
+        j.progress.cancel();
+        let _ = j.rx.recv_timeout(Duration::from_millis(1200));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -774,7 +1105,8 @@ mod tests {
         let url = serve(tarball(&all));
         let conv = fake_converter(&dir, converter);
         let env = Env { models_dir: dir.join("models"), tools_dir: dir.join("tools"),
-                        tarball_url: url, runner: Some(Runner::Fake(conv)), consented_at: Some(1_700_000_000) };
+                        tarball_url: url, runner: Some(Runner::Fake(conv)),
+                        consented_at: Some(1_700_000_000), https_only: false };
         Fixture { dir, env }
     }
 
@@ -869,6 +1201,82 @@ mod tests {
         std::fs::remove_dir_all(&fx.dir).unwrap();
     }
 
+    #[test]
+    fn https_only_rejects_http_url_and_size_cap_cleans_part() {
+        let dir = std::env::temp_dir().join(format!("phasic-dl-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        let err = download("http://127.0.0.1:9/a", &dest, 1024, true,
+                           Step::Download, &InstallProgress::default(), &|| {}, &|| Ok(())).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Download, .. }));
+
+        let url = serve(vec![b'x'; 2048]);
+        let err = download(&url, &dest, 1024, false,
+                           Step::Download, &InstallProgress::default(), &|| {}, &|| Ok(())).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Download, .. }));
+        assert!(!dest.exists());
+        assert!(!append_os(&dest, &format!(".part-{}", std::process::id())).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replace_dir_handles_dots_and_dot_old_names() {
+        let dir = std::env::temp_dir().join(format!("phasic-rdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["model-v1.2", "model.old"] {
+            let from = dir.join(format!("src-{name}"));
+            let to = dir.join(name);
+            std::fs::create_dir_all(&from).unwrap();
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::write(from.join("new.txt"), b"new").unwrap();
+            std::fs::write(to.join("old.txt"), b"old").unwrap();
+            replace_dir(&from, &to).unwrap();
+            assert!(to.join("new.txt").is_file());
+            assert!(!to.join("old.txt").exists());
+            assert!(!append_os(&to, ".old").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_folder_rejects_symlinks_and_ancestor_recursion() {
+        let dir = std::env::temp_dir().join(format!("phasic-imp-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+
+        // Ancestor recursion check: `dir` contains `models` and has a manifest.json.
+        std::fs::write(dir.join("manifest.json"), MANIFEST).unwrap();
+        let err = import_folder_into(&dir, &models, true).unwrap_err();
+        assert!(err.contains("ancestor"), "{err}");
+
+        // Symlink check: reject symlink inside imported folder.
+        let src = dir.join("good_model");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("manifest.json"), MANIFEST).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", src.join("leak")).unwrap();
+        let err = import_folder_into(&src, &models, true).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manual_command_quotes_shell_metacharacters_and_remove_rejects_unknown_id() {
+        let r = recipe(FILES);
+        let cmd = manual_command(&r, Path::new("/tmp/a$(id) `x` 'y'/conv.py"), Path::new("/tmp/m\"z"));
+        assert!(cmd.contains("--no-config"));
+        #[cfg(unix)]
+        {
+            assert!(cmd.contains("'/tmp/a$(id) `x` '\\''y'\\''/conv.py'"), "{cmd}");
+            assert!(cmd.contains("'/tmp/m\"z/fake'"), "{cmd}");
+        }
+        assert!(remove("../etc").is_err());
+        assert!(remove("not-a-real-recipe").is_err());
+    }
+
     /// The real thing: network, uv, Python, PyTorch, the authors' files, parity checks.
     /// Minutes and ≈1.4 GB on a cold cache, so opt-in:
     ///   PHASIC_INSTALL_TEST_DIR=/some/scratch cargo test --features onnx -- --ignored real_sleepfm
@@ -878,7 +1286,7 @@ mod tests {
         let base = PathBuf::from(std::env::var("PHASIC_INSTALL_TEST_DIR").expect("set PHASIC_INSTALL_TEST_DIR"));
         let env = Env { models_dir: base.join("models"), tools_dir: base.join("tools"),
                         tarball_url: catalog::SLEEPFM.upstream.tarball_url(), runner: None,
-                        consented_at: None };
+                        consented_at: None, https_only: true };
         let p = InstallProgress::default();
         let last = Mutex::new(String::new());
         let manifest = install(&catalog::SLEEPFM, &env, &p, &|| {

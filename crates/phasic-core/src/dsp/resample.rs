@@ -49,7 +49,9 @@ pub fn resample(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
 /// Resample by a named [`ResampleMethod`].  The degenerate cases (equal or non-positive
 /// rates) short-circuit identically for both, so a caller need not special-case them.
 pub fn resample_with(x: &[f64], fs_in: f64, fs_out: f64, method: ResampleMethod) -> Vec<f64> {
-    if fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9 {
+    if !fs_in.is_finite() || !fs_out.is_finite()
+        || fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9
+    {
         return x.to_vec();
     }
     match method {
@@ -73,7 +75,9 @@ pub fn resampled_len(n: usize, fs_in: f64, fs_out: f64) -> usize {
 /// length — polyphase rounds the rational ratio up, linear truncates a duration — so a
 /// validator must ask about the method it will actually use.
 pub fn resampled_len_with(n: usize, fs_in: f64, fs_out: f64, method: ResampleMethod) -> usize {
-    if fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9 {
+    if !fs_in.is_finite() || !fs_out.is_finite()
+        || fs_in <= 0.0 || fs_out <= 0.0 || (fs_in - fs_out).abs() < 1e-9
+    {
         return n;
     }
     match method {
@@ -84,7 +88,7 @@ pub fn resampled_len_with(n: usize, fs_in: f64, fs_out: f64, method: ResampleMet
             if up == 1 && down == 1 || n == 0 {
                 return n;
             }
-            (n * up).div_ceil(down)
+            ((n as u128 * up as u128).div_ceil(down as u128)).min(usize::MAX as u128) as usize
         }
         // `int(duration * fs_out)` — truncation, not rounding.
         ResampleMethod::Linear => (n as f64 / fs_in * fs_out) as usize,
@@ -144,10 +148,8 @@ fn interp_at(x: &[f64], fs_in: f64, t: f64) -> f64 {
 /// reference's `filter_signal` (`butter(4, …)` + `filtfilt`).
 ///
 /// The signal is odd-extended by `padlen` samples each side before filtering and trimmed
-/// after, which is `scipy.signal.filtfilt`'s default `padtype="odd"`.  Without it a
-/// transient at each end leaks into the first and last samples; with it the two agree
-/// except for scipy's steady-state initial conditions (`lfilter_zi`), which our biquad
-/// cascade does not model — a residual difference confined to the recording's very edges.
+/// after, matching `scipy.signal.filtfilt`'s default `padtype="odd"` (`FilterChain` also
+/// primes steady-state `BiquadState::steady` initial conditions).
 fn antialias(x: &[f64], fs_in: f64, fs_out: f64) -> Vec<f64> {
     let cutoff = (fs_out / 2.0).min(fs_in / 2.0);
     let chain = FilterChain::design(
@@ -199,7 +201,7 @@ pub fn resample_poly(x: &[f64], up: usize, down: usize) -> Vec<f64> {
     // group delay is removed and the kept region aligns with the input.  Padding
     // `h` on the left by `n_pre_pad` makes the removal offset an integer number of
     // *output* samples, so the slice below is exact.
-    let n_out = (x.len() * up).div_ceil(down);
+    let n_out = ((x.len() as u128 * up as u128).div_ceil(down as u128)) as usize;
     let n_pre_pad = down - half_len % down;
     let n_pre_remove = (half_len + n_pre_pad) / down;
 
@@ -539,6 +541,24 @@ mod tests {
             let got = resample_with(&x, 256.0, 128.0, ResampleMethod::Linear);
             assert_eq!(got.len(), resampled_len_with(n, 256.0, 128.0, ResampleMethod::Linear));
             assert!(got.iter().all(|v| v.is_finite()), "n={n} produced non-finite output");
+        }
+    }
+
+    #[test]
+    fn non_finite_or_non_positive_sfreq_is_identity() {
+        let x = vec![1.0, 2.0, 3.0, 4.0];
+        for (a, b) in [
+            (f64::NAN, 128.0),
+            (128.0, f64::NAN),
+            (f64::INFINITY, 128.0),
+            (128.0, f64::NEG_INFINITY),
+            (0.0, 128.0),
+            (128.0, -1.0),
+        ] {
+            for method in [ResampleMethod::Polyphase, ResampleMethod::Linear] {
+                assert_eq!(resampled_len_with(x.len(), a, b, method), x.len());
+                assert_eq!(resample_with(&x, a, b, method), x);
+            }
         }
     }
 }

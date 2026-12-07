@@ -28,42 +28,94 @@ const USER_PREFIX: &str = "@user/";
 /// MacOS/phasic`) without ever climbing out to `/`.
 const MAX_CLIMB: usize = 6;
 
-/// Does this directory look like the app root?
-///
-/// `Cargo.toml` marks the source tree; `runtime/` and `models/` mark an unpacked build,
-/// which ships those two directories and no manifest.  Any one of them is enough — a fresh
-/// clone has no `models/` (it is generated and gitignored) and a shipped bundle has no
-/// `Cargo.toml`.
-fn is_root(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file() || dir.join("runtime").is_dir() || dir.join("models").is_dir()
+/// Does this directory look like a system or shared-temp root that `climb()` must never
+/// claim as Phasic's app root?
+fn is_unsafe_climb_dir(dir: &Path) -> bool {
+    if dir.parent().is_none() { return true; }
+    if dir == std::env::temp_dir() { return true; }
+    #[cfg(unix)]
+    {
+        if matches!(
+            dir.to_str(),
+            Some("/tmp" | "/var/tmp" | "/usr" | "/usr/local" | "/opt" | "/Applications"
+                 | "/var" | "/etc" | "/home" | "/Users")
+        ) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(s) = dir.to_str() {
+            let low = s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if matches!(low.as_str(), "c:" | "c:\\program files" | "c:\\program files (x86)") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// The first ancestor of `start` (inclusive) that looks like a root.
+/// Does `manifest` look like Phasic's own `Cargo.toml` (not an unrelated Rust project)?
+fn is_phasic_manifest(manifest: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(manifest) else { return false };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = f.read(&mut buf) else { return false };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.lines().any(|l| l.trim() == r#"name = "phasic""#)
+}
+
+/// Does this directory look like the app root?
+///
+/// Phasic's `Cargo.toml` marks the source tree; `runtime/` and `models/` mark an unpacked
+/// build, which ships those two directories and no manifest.  System and shared-temp roots
+/// are rejected so an installed binary can never claim `/tmp` or `/usr`.
+fn is_root(dir: &Path) -> bool {
+    if is_unsafe_climb_dir(dir) { return false; }
+    is_phasic_manifest(&dir.join("Cargo.toml"))
+        || dir.join("runtime").is_dir()
+        || dir.join("models").is_dir()
+}
+
+/// The first ancestor of `start` (inclusive) that looks like a root, stopping before
+/// system and shared-temp roots.
 fn climb(start: &Path) -> Option<PathBuf> {
-    start.ancestors().take(MAX_CLIMB + 1).find(|d| is_root(d)).map(Path::to_path_buf)
+    for d in start.ancestors().take(MAX_CLIMB + 1) {
+        if is_unsafe_climb_dir(d) { break; }
+        if is_root(d) { return Some(d.to_path_buf()); }
+    }
+    None
 }
 
 /// Locate the app root, once per process.
 ///
-/// Order: an explicit `PHASIC_HOME` override; the executable's own directory and its
-/// ancestors (covers both `cargo run` out of `target/…` and a shipped build sitting beside
-/// its `runtime/`); the working directory and its ancestors (covers `cargo test`, and
-/// running the binary from inside the tree); finally the build-time manifest directory,
-/// which is right in development and merely harmless anywhere else.
+/// Order: an explicit non-empty `PHASIC_HOME` override; the executable's own directory and
+/// its safe ancestors (covers `cargo run` out of `target/…` and a shipped build sitting
+/// beside its `runtime/`).  In debug/test builds only, falls back to the working directory
+/// and build-time manifest directory; installed release binaries fall back to the
+/// executable's directory so launching from an untrusted directory cannot hijack `runtime/`.
 fn discover() -> PathBuf {
     if let Some(p) = std::env::var_os("PHASIC_HOME") {
-        let p = PathBuf::from(p);
-        if p.is_dir() { return p; }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if let Some(root) = climb(dir) { return root; }
+        if !p.is_empty() {
+            let p = PathBuf::from(p);
+            if p.is_dir() { return p; }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = climb(&cwd) { return root; }
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    if let Some(dir) = exe_dir.as_deref() {
+        if let Some(root) = climb(dir) { return root; }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(root) = climb(&cwd) { return root; }
+        }
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        exe_dir.unwrap_or_else(|| PathBuf::from("."))
+    }
 }
 
 /// The directory the app's own files hang off — `models/`, `runtime/`, `assets/`.
@@ -88,7 +140,7 @@ pub fn runtime_dir() -> PathBuf { app_root().join("runtime") }
 /// with no notion of a home directory.
 pub fn user_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PHASIC_USER_DIR") {
-        return Some(PathBuf::from(p));
+        if !p.is_empty() { return Some(PathBuf::from(p)); }
     }
     eframe::storage_dir("Phasic")
 }
@@ -100,12 +152,18 @@ pub fn user_models_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("models"
 /// Everything here is disposable: "Free conversion tools" deletes it wholesale.
 pub fn tools_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("tools")) }
 
-/// `<dir>/*/manifest.json`, sorted.  An absent or unreadable `dir` is an empty list — a
-/// model directory is optional, never an error.
+/// `<dir>/*/manifest.json`, sorted, skipping hidden staging directories (`.import-*`,
+/// `.staging-*`) and backup directories (`*.old`).  An absent or unreadable `dir` is an
+/// empty list — a model directory is optional, never an error.
 pub fn manifests_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            !s.starts_with('.') && !s.ends_with(".old")
+        })
         .map(|e| e.path().join("manifest.json"))
         .filter(|p| p.is_file())
         .collect();
@@ -142,36 +200,54 @@ fn portable_in(path: &Path, root: &Path, user: Option<&Path>) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Relative tail allowed after `@root/` or `@user/` in persisted paths.
+fn is_safe_rel_tail(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains(':')
+        && !rel.chars().any(char::is_control)
+        && rel.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
 /// Inverse of [`portable`], with a rescue for paths saved before this existed.
 ///
 /// A `@root/…` entry is re-anchored on the current root.  A plain absolute path is returned
 /// as-is when it still exists; when it does not, and it once pointed into a `models/`
-/// directory, the tail from that component is retried under the current root — which is
-/// exactly the case of a zoo entry saved before the project moved.
+/// directory, the tail from that component is retried under the current root (and user dir)
+/// — which is exactly the case of a zoo entry saved before the project moved.
 pub fn resolve(saved: &str) -> PathBuf {
     if let Some(rel) = saved.strip_prefix(ROOT_PREFIX) {
-        return app_root().join(rel);
+        return if is_safe_rel_tail(rel) { app_root().join(rel) } else { PathBuf::from(saved) };
     }
     if let Some(rel) = saved.strip_prefix(USER_PREFIX) {
-        // No user dir on this platform: hand back something that will simply not exist.
+        // No user dir on this platform (or unsafe tail): return something that will not exist.
+        if !is_safe_rel_tail(rel) { return PathBuf::from(saved); }
         return user_dir().map(|u| u.join(rel)).unwrap_or_else(|| PathBuf::from(saved));
     }
     let p = PathBuf::from(saved);
     if p.exists() { return p; }
     if let Some(tail) = tail_from_models(&p) {
-        let rehomed = app_root().join(tail);
+        let rehomed = app_root().join(&tail);
         if rehomed.exists() { return rehomed; }
+        if let Some(user_rehomed) = user_dir().map(|u| u.join(&tail)) {
+            if user_rehomed.exists() { return user_rehomed; }
+        }
     }
     p
 }
 
 /// The `models/…` suffix of a path, if it has one — `/old/place/models/sleepfm/manifest.json`
-/// → `models/sleepfm/manifest.json`.  The *last* such component wins, so a project that
-/// itself sits under a directory called `models` re-anchors on the inner one.
+/// → `models/sleepfm/manifest.json`.  The *last* such component wins, and only normal
+/// components are accepted after `models/`.
 fn tail_from_models(path: &Path) -> Option<PathBuf> {
     let parts: Vec<_> = path.components().collect();
     let at = parts.iter().rposition(|c| c.as_os_str() == "models")?;
-    Some(parts[at..].iter().collect())
+    let tail = &parts[at..];
+    if !tail.iter().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(tail.iter().collect())
 }
 
 #[cfg(test)]
@@ -264,5 +340,37 @@ mod tests {
     fn a_missing_path_with_no_models_component_is_returned_unchanged() {
         let p = "/no/such/file/anywhere.edf";
         assert_eq!(resolve(p), PathBuf::from(p));
+    }
+
+    #[test]
+    fn manifests_in_skips_staging_and_old_backups() {
+        let dir = std::env::temp_dir().join(format!("phasic-manifests-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["real", ".import-tmp", ".staging-x", "sleepfm.old"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("manifest.json"), "{}").unwrap();
+        }
+        assert_eq!(manifests_in(&dir), vec![dir.join("real/manifest.json")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_refuses_traversal_and_absolute_tails() {
+        for bad in ["@root/../../etc/passwd", "@root//etc/passwd", "@user/../secret", "@root/"] {
+            assert_eq!(resolve(bad), PathBuf::from(bad), "{bad}");
+        }
+        assert_eq!(tail_from_models(Path::new("/a/models/../secret")), None);
+    }
+
+    #[test]
+    fn climb_stops_before_temp_dir_and_rejects_unrelated_cargo_toml() {
+        assert_eq!(climb(&std::env::temp_dir()), None);
+        let dir = std::env::temp_dir().join(format!("phasic-fake-crate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        assert!(!is_phasic_manifest(&dir.join("Cargo.toml")));
+        assert!(!is_root(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

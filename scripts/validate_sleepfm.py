@@ -179,7 +179,7 @@ def reference_hypnogram(repo: Path, edf: Path, models: Path) -> np.ndarray:
 def rust_hypnogram(root: Path, edf: Path, models: Path) -> np.ndarray:
     """Run our Rust pipeline via the example binary and read back its per-epoch classes."""
     out = models / "_validate" / "rust.csv"
-    cmd = ["cargo", "run", "--release", "--quiet", "--example", "sleepfm_run", "--",
+    cmd = ["cargo", "run", "--release", "--quiet", "--features", "onnx", "--example", "sleepfm_run", "--",
            str(edf), str(models), "--csv", str(out)]
     print("  $ " + " ".join(cmd[:6]) + " …")
     subprocess.run(cmd, cwd=root, check=True)

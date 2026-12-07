@@ -134,10 +134,11 @@ pub fn window_starts(total: usize, spec: WindowSpec) -> Vec<usize> {
     let mut starts = Vec::new();
     if spec.len == 0 || total == 0 { return starts; }
     let hop = spec.hop.max(1);
-    let mut s = 0;
-    while s + spec.len <= total {
+    let mut s = 0usize;
+    while s.checked_add(spec.len).is_some_and(|end| end <= total) {
         starts.push(s);
-        s += hop;
+        let Some(next) = s.checked_add(hop) else { return starts; };
+        s = next;
     }
     // A partial window remains when the next start `s` still sits inside the signal but
     // can't fit a full `len`.  Emit it (zero-padded) only when asked, and only if it
@@ -155,8 +156,8 @@ pub fn n_windows(total: usize, spec: WindowSpec) -> usize {
     let hop = spec.hop.max(1);
     let full = if total >= spec.len { (total - spec.len) / hop + 1 } else { 0 };
     // Start of the first window that didn't fit fully.
-    let next = full * hop;
-    full + usize::from(spec.pad_last && next < total)
+    let has_tail = spec.pad_last && full.checked_mul(hop).is_some_and(|next| next < total);
+    full + usize::from(has_tail)
 }
 
 /// Slice a continuous multichannel `signal` (`C` channels, each a time series) into
@@ -185,7 +186,9 @@ pub fn window(signal: &[Vec<f32>], spec: WindowSpec, patch: Option<PatchSpec>, d
         None => (l, None),
     };
 
-    let mut buf = vec![0.0f32; n * c * inner];
+    let total_elems = n.checked_mul(c).and_then(|v| v.checked_mul(inner))
+        .expect("tensor window allocation overflow");
+    let mut buf = vec![0.0f32; total_elems];
     let mut valid_len = vec![0usize; n];
 
     for (wi, &s) in starts.iter().enumerate() {
@@ -220,14 +223,14 @@ pub fn window(signal: &[Vec<f32>], spec: WindowSpec, patch: Option<PatchSpec>, d
 
 /// Assemble a channel group to a fixed `target` count for a model that expects exactly
 /// that many channels in a modality slot.  Fewer channels are zero-padded (with a
-/// zero-length row matched to the others), more are truncated; the returned mask flags
+/// zero-filled row matched to the others), more are truncated; the returned mask flags
 /// which output rows are real signal vs padding.
 ///
 /// This is the mechanical padding primitive; *which* channels belong to a group (by
 /// [`crate::signal::ChannelKind`]) and what each group's `target` is come from a
 /// model's contract, owned by the inference layer.
 pub fn pad_channels(channels: &[Vec<f32>], target: usize) -> (Vec<Vec<f32>>, Vec<bool>) {
-    let t = channels.first().map_or(0, Vec::len);
+    let t = channels.iter().map(Vec::len).max().unwrap_or(0);
     let mut out  = Vec::with_capacity(target);
     let mut mask = Vec::with_capacity(target);
     for i in 0..target {

@@ -5,7 +5,7 @@
 //! feed them the same way the reference does.  Together they close the loop from EDF to
 //! predicted stages without any Python in the path.
 //!
-//!     cargo run --release --example sleepfm_run
+//!     cargo run --release --features onnx --example sleepfm_run -- <file.edf> <model_dir> [--csv out.csv]
 //!
 //! On the repo's `demo_psg.edf` the expected answer is **100% Wake** — matching both the
 //! PyTorch reference and the upstream notebook's own stored output (`F1 Wake 0.538`, and
@@ -17,27 +17,37 @@ use std::time::Instant;
 use phasic::infer::runner::{Pipeline, DEFAULT_BATCH};
 use phasic::infer::tensorize::{Applied, Recording};
 use phasic::infer::{ModelManifest, Predictions};
+use phasic::io::bake::{bake_with_options, BakeOptions};
 use phasic::io::bdf::BdfReader;
 use phasic::io::SignalSource;
-use phasic::dsp::Normalize;
+use phasic::dsp::{DetrendMode, FilterScope, Normalize};
 
 fn main() -> anyhow::Result<()> {
     // Discovered at run time, not baked in: the example keeps working after the project is
     // moved, even against a `target/` dir that was not rebuilt.
     let root = phasic::paths::app_root();
+    let mut positional: Vec<std::path::PathBuf> = Vec::new();
+    let mut csv: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
-    let edf = args.next().map(std::path::PathBuf::from).unwrap_or_else(|| {
+    while let Some(arg) = args.next() {
+        if arg == "--csv" {
+            let p = args.next().ok_or_else(|| anyhow::anyhow!("--csv requires an output path"))?;
+            csv = Some(std::path::PathBuf::from(p));
+        } else if arg.starts_with("--") {
+            anyhow::bail!("unknown option: {arg} (usage: sleepfm_run [file.edf] [model_dir] [--csv out.csv])");
+        } else {
+            positional.push(std::path::PathBuf::from(arg));
+        }
+    }
+    if positional.len() > 2 {
+        anyhow::bail!("unexpected extra argument: {}", positional[2].display());
+    }
+    let edf = positional.first().cloned().unwrap_or_else(|| {
         root.parent().unwrap()
             .join("third-party/sleepfm-clinical/notebooks/demo_data/demo_psg.edf")
     });
-    let dir = args.next().map(std::path::PathBuf::from)
+    let dir = positional.get(1).cloned()
         .unwrap_or_else(|| phasic::paths::models_dir().join("sleepfm"));
-    // `--csv <path>` writes the per-epoch classes so another tool can diff them against a
-    // reference run or a technician's scoring — see `scripts/validate_sleepfm.py`.
-    let csv = match (args.next().as_deref(), args.next()) {
-        (Some("--csv"), Some(p)) => Some(std::path::PathBuf::from(p)),
-        _ => None,
-    };
 
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.exists() {
@@ -62,14 +72,29 @@ fn main() -> anyhow::Result<()> {
     // The same bake an export would do — nothing applied, so the tensorizer owns the
     // resampling and normalization the contract asks for.
     let t = Instant::now();
-    let data = phasic::io::bake::bake(&src, None, None, None, &[], None, Normalize::Off, None);
+    let data = bake_with_options(&src, &BakeOptions {
+        asr_channels:    None,
+        interp:          None,
+        montage:         None,
+        is_csd:          false,
+        detrend:         DetrendMode::Off,
+        detrend_scope:   FilterScope::Eeg,
+        filters:         &[],
+        filter_scope:    FilterScope::Eeg,
+        resample_hz:     None,
+        normalize:       Normalize::Off,
+        normalize_scope: FilterScope::All,
+        normalize_clamp: None,
+        proj:            None,
+        kind_overrides:  None,
+        channel_scales:  None,
+    }).map_err(|e| anyhow::anyhow!("bake failed: {e}"))?;
     println!("bake      {:?}", t.elapsed());
 
     let t = Instant::now();
     use phasic::io::ChannelRefs;
     let refs = data.channel_refs();
-    let rec = Recording::new(&refs, data.sfreq,
-                             Applied { resampled: false, normalize: Normalize::Off });
+    let rec = Recording::new(&refs, data.sfreq, Applied::default());
     let plan = manifest.compile(&rec).map_err(|e| anyhow::anyhow!("{e}"))?;
     for a in &plan.adaptations {
         println!("            adapted: {a}");
@@ -114,15 +139,25 @@ fn main() -> anyhow::Result<()> {
 /// can put every window in one class and still match the reference perfectly on `class`
 /// while differing materially underneath.  The probabilities are what a port comparison
 /// actually has to agree on.  Kept out of `score`'s column so existing readers still parse.
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 fn write_csv(preds: &Predictions, path: &std::path::Path) -> anyhow::Result<()> {
     use std::fmt::Write as _;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let mut s = String::from("start_s,class,label,score,probs\n");
     for p in &preds.items {
         write!(s, "{},{},{},{:.9},",
-               p.start_s, p.class, p.label(&preds.labels), p.score)?;
+               p.start_s, p.class, csv_escape(p.label(&preds.labels)), p.score)?;
         for (i, v) in p.probs.iter().enumerate() {
             write!(s, "{}{:.9}", if i == 0 { "" } else { "|" }, v)?;
         }

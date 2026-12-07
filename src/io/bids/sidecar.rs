@@ -76,17 +76,78 @@ pub fn format_events_tsv(anns: &[crate::io::Annotation]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("onset\tduration\ttrial_type\n");
     for a in anns {
-        let safe: String = a.text.chars()
-            .map(|c| match c { '\t' | '\r' | '\n' => ' ', _ => c })
-            .collect();
-        let label = if safe.trim().is_empty() { "n/a" } else { safe.trim() };
+        let label = sanitize_tsv_cell(&a.text);
         let _ = writeln!(out, "{:.6}\t{:.6}\t{label}", a.onset_s.max(0.0), a.duration_s.max(0.0));
     }
     out
 }
 
-/// Parse annotations from either a BIDS `_events.tsv` (tab-separated) or a simple
-/// headered `.csv` (`onset,duration,trial_type|label|description|value`).
+/// Format annotations as a BIDS `_events.tsv` with optional model provenance columns
+/// (`onset\tduration\ttrial_type\tconfidence\tsource_model`).  Extra columns are valid
+/// under BIDS and ignored cleanly by standard readers while preserving model attribution.
+pub fn format_events_tsv_with_provenance(
+    rows: &[(crate::io::Annotation, Option<f32>, Option<&str>)],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("onset\tduration\ttrial_type\tconfidence\tsource_model\n");
+    for (a, conf, model) in rows {
+        let label = sanitize_tsv_cell(&a.text);
+        let onset = if a.onset_s.is_finite() { a.onset_s.max(0.0) } else { 0.0 };
+        let dur   = if a.duration_s.is_finite() { a.duration_s.max(0.0) } else { 0.0 };
+        let conf_s = match conf {
+            Some(c) if c.is_finite() => format!("{c:.6}"),
+            _ => "n/a".to_string(),
+        };
+        let model_s = match model {
+            Some(m) => sanitize_tsv_cell(m),
+            None    => "n/a".to_string(),
+        };
+        let _ = writeln!(out, "{onset:.6}\t{dur:.6}\t{label}\t{conf_s}\t{model_s}");
+    }
+    out
+}
+
+fn sanitize_tsv_cell(raw: &str) -> String {
+    let safe: String = raw.chars()
+        .map(|c| match c { '\t' | '\r' | '\n' => ' ', _ => c })
+        .collect();
+    let trimmed = safe.trim();
+    if trimmed.is_empty() { "n/a".to_string() } else { trimmed.to_string() }
+}
+
+/// Split one RFC-4180 CSV line, handling quoted fields containing commas and `""` escapes.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if !in_quotes && cur.trim().is_empty() => {
+                cur.clear();
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// Parse annotations from either a BIDS `_events.tsv` (tab-separated) or a headered `.csv`
+/// (`onset|time|start_s`, `duration|dur|duration_s` or `end_s`, `trial_type|label|description|value|class`).
 pub fn parse_events_file(path: &Path) -> Vec<crate::io::Annotation> {
     let is_csv = path.extension()
         .and_then(|e| e.to_str())
@@ -97,27 +158,41 @@ pub fn parse_events_file(path: &Path) -> Vec<crate::io::Annotation> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let Some(hdr_line) = lines.next() else { return Vec::new() };
-    let hdr: Vec<String> = hdr_line.trim_start_matches('\u{feff}')
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+    let hdr: Vec<String> = split_csv_line(hdr_line.trim_start_matches('\u{feff}'))
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
         .collect();
     let col = |name: &str| hdr.iter().position(|h| h == name);
-    let onset_i = col("onset").or_else(|| col("time"));
-    let dur_i   = col("duration").or_else(|| col("dur"));
+    let onset_i = col("onset").or_else(|| col("time")).or_else(|| col("start_s"));
+    let dur_i   = col("duration").or_else(|| col("dur")).or_else(|| col("duration_s"));
+    let end_i   = col("end_s");
     let text_i  = col("trial_type")
         .or_else(|| col("label"))
         .or_else(|| col("description"))
-        .or_else(|| col("value"));
+        .or_else(|| col("value"))
+        .or_else(|| col("class"));
     lines.filter_map(|line| {
-        let cells: Vec<&str> = line.split(',').map(|s| s.trim().trim_matches('"')).collect();
+        let cells = split_csv_line(line);
         let onset: f64 = cells.get(onset_i?)?.parse().ok()?;
-        let duration = dur_i.and_then(|i| cells.get(i))
+        if !onset.is_finite() {
+            return None;
+        }
+        let duration = dur_i
+            .and_then(|i| cells.get(i))
             .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                end_i
+                    .and_then(|i| cells.get(i))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|end| (end - onset).max(0.0))
+            })
             .unwrap_or(0.0)
             .max(0.0);
         let text = text_i.and_then(|i| cells.get(i))
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("n/a"))
-            .map(|s| s.to_string())
+            .cloned()
             .unwrap_or_else(|| "event".to_string());
         Some(crate::io::Annotation { onset_s: onset.max(0.0), duration_s: duration, text })
     }).collect()
@@ -388,5 +463,50 @@ mod tests {
         assert!((csv[0].duration_s - 1.0).abs() < 1e-9);
         assert_eq!(csv[1].text, "Artifact");
         assert_eq!(csv[1].duration_s, 0.0);
+    }
+
+    #[test]
+    fn provenance_events_tsv_and_model_csv_round_trip() {
+        let rows = vec![
+            (crate::io::Annotation { onset_s: 0.0, duration_s: 30.0, text: "Wake".into() },
+             Some(0.95f32), Some("SleepFM\tv2")),
+            (crate::io::Annotation { onset_s: 30.0, duration_s: 0.0, text: "Manual\nmarker".into() },
+             None, None),
+        ];
+        let tsv = format_events_tsv_with_provenance(&rows);
+        assert!(tsv.starts_with("onset\tduration\ttrial_type\tconfidence\tsource_model\n"));
+        assert!(tsv.contains("0.950000\tSleepFM v2\n"));
+        assert!(tsv.contains("Manual marker\tn/a\tn/a\n"));
+
+        let ptsv = tmp("prov_events.tsv", &tsv);
+        let back = parse_events(&ptsv);
+        std::fs::remove_file(&ptsv).ok();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].text, "Wake");
+        assert!((back[0].duration_s - 30.0).abs() < 1e-6);
+        assert_eq!(back[1].text, "Manual marker");
+
+        // Model-pane epochs CSV (`start_s,end_s,class,...`) with quoted comma & escaped quote.
+        let epochs_csv = "start_s,end_s,class,p_Wake,p_N2\n\
+                          0.000,30.000,\"Sleep, \"\"stage\"\" 2\",0.10,0.90\n\
+                          30.000,60.000,REM,0.05,0.95\n";
+        let pep = tmp("model_epochs.csv", epochs_csv);
+        let ep = parse_events_file(&pep);
+        std::fs::remove_file(&pep).ok();
+        assert_eq!(ep.len(), 2);
+        assert_eq!(ep[0].text, "Sleep, \"stage\" 2");
+        assert!((ep[0].duration_s - 30.0).abs() < 1e-6);
+        assert_eq!(ep[1].text, "REM");
+
+        // Model-pane detection events CSV (`start_s,end_s,duration_s,class,peak_p,threshold`).
+        let events_csv = "start_s,end_s,duration_s,class,peak_p,threshold\n\
+                          2990.000,3030.000,40.000,seizure,0.880000,0.500\n";
+        let pev = tmp("model_events.csv", events_csv);
+        let ev = parse_events_file(&pev);
+        std::fs::remove_file(&pev).ok();
+        assert_eq!(ev.len(), 1);
+        assert!((ev[0].onset_s - 2990.0).abs() < 1e-6);
+        assert!((ev[0].duration_s - 40.0).abs() < 1e-6);
+        assert_eq!(ev[0].text, "seizure");
     }
 }

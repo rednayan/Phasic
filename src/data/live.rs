@@ -419,6 +419,16 @@ impl crate::io::SignalSource for LiveSource {
 impl crate::io::FiniteSource for LiveSource {
     fn file_size(&self) -> u64 { 0 }
 
+    fn export_offset_s(&self) -> f64 {
+        let r = lock(&self.ring);
+        if r.sfreq > 0.0 { r.dropped as f64 / r.sfreq as f64 } else { 0.0 }
+    }
+
+    fn export_n_samples(&self) -> usize {
+        let r = lock(&self.ring);
+        r.total.saturating_sub(r.dropped)
+    }
+
     /// Best-effort export of the samples still retained in the ring (aged-out
     /// samples are gone from RAM — the complete recording lives in the disk spool,
     /// which is reopened as a `BdfReader` on stop).

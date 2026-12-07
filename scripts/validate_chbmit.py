@@ -161,7 +161,7 @@ def onnx_reference(windows: np.ndarray, models: Path) -> np.ndarray:
 def rust_pipeline(root: Path, edf: Path, models: Path) -> tuple[np.ndarray, np.ndarray]:
     """B — the app.  Returns (start_s, P(seizure)) straight out of the example binary."""
     out = models / "_validate" / "rust.csv"
-    cmd = ["cargo", "run", "--release", "--quiet", "--example", "sleepfm_run", "--",
+    cmd = ["cargo", "run", "--release", "--quiet", "--features", "onnx", "--example", "sleepfm_run", "--",
            str(edf), str(models), "--csv", str(out)]
     print("  $ " + " ".join(cmd[:7]) + " …")
     subprocess.run(cmd, cwd=root, check=True)

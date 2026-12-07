@@ -515,7 +515,17 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::Bci(_)         => analysis_title(icon::BRAIN,         "BCI"),
             Pane::Recipe(_)      => analysis_title(icon::FLASK,         "Recipe"),
             #[cfg(feature = "onnx")]
-            Pane::Infer(_)       => analysis_title(icon::CPU,           "Model"),
+            Pane::Infer(v) => {
+                if v.job.is_some() {
+                    let lbl = match v.progress() {
+                        Some((d, t)) if t > 0 => format!("Model · {}%", (d * 100) / t),
+                        _ => format!("Model · {}…", v.phase().map_or("running", super::infer_view::Phase::verb)),
+                    };
+                    analysis_title(icon::CPU, &lbl)
+                } else {
+                    analysis_title(icon::CPU, "Model")
+                }
+            }
         }
     }
 
@@ -4062,6 +4072,19 @@ fn render_ica(ui: &mut egui::Ui, view: &mut IcaView, doc: &mut Document) -> bool
 fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document) -> bool {
     let egui_ctx = ui.ctx().clone();
 
+    // Handle a toolbar-queued model pick *before* refreshing the contract so a newly chosen
+    // model compiles on this very frame without flashing a stale "blocked" state.
+    if matches!(view.pending, Some(super::infer_view::PendingInfer::PickModel)) {
+        view.pending = None;
+        view.pick_model_dialog();
+    }
+
+    // Ensure embedded / sidecar annotations are loaded even if no Plot pane is open yet,
+    // so "Save beside file (_events.tsv)" always merges existing recording markers.
+    if !doc.is_live() && doc.source.is_some() {
+        doc.ensure_annotations();
+    }
+
     // Compile the loaded model's contract against this recording *without decoding*, so
     // CONTRACT can state a verdict and RUN can refuse a job that would fail — both before
     // anything runs.  Cached on the view; this is a no-op unless the channel set moved.
@@ -4069,33 +4092,63 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
 
     let dry = doc.dry_channels();
     let plan = view.contract.as_ref().and_then(|c| c.plan());
-    // Tensor forecast: `[windows, rows, window_len]` f32, allocated in one piece.  Every
-    // term is known from the compiled plan, so the size can be stated before committing.
+    let dtype_f16 = view.model.as_ref()
+        .is_some_and(|m| m.manifest.input.dtype == crate::infer::Dtype::F16);
+    let elem_bytes = if dtype_f16 { 2usize } else { std::mem::size_of::<f32>() };
+    // Tensor forecast: `[windows, rows, window_len]`, using saturating arithmetic.
     let forecast = plan.zip(dry.as_ref()).map(|(p, d)| {
         let (n, rows, len) = (p.n_windows(d.n_samples), p.n_rows(), p.window_len());
-        (n, rows, len, n * rows * len * std::mem::size_of::<f32>())
+        let bytes = n.saturating_mul(rows).saturating_mul(len).saturating_mul(elem_bytes);
+        (n, rows, len, bytes)
     });
 
+    let file_name = doc.file_name.clone().unwrap_or_else(|| "(unsaved)".into());
+    let file_stem = std::path::Path::new(&file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recording")
+        .to_string();
+    let cleaning_busy = doc.asr_rx.is_some();
+    let asr_enabled = doc.edits.asr.is_some_and(|a| a.enabled);
+    let asr_failed = asr_enabled && !cleaning_busy && doc.asr_clean.is_none() && doc.source.is_some() && !doc.is_live();
+
     let ctx = super::infer_view::InferContext {
-        file_name: doc.file_name.clone().unwrap_or_else(|| "(unsaved)".into()),
-        // A live stream has no finite source to bake, so there is nothing to score offline.
-        can_run:   doc.source.is_some() && !doc.is_live(),
-        channel_names: dry.as_ref().map(|d| d.names.clone()).unwrap_or_default(),
-        duration_s:    doc.source.as_ref().map(|s| s.duration_s()),
-        windows:       forecast.map(|(n, ..)| n),
-        tensor_bytes:  forecast.map(|(.., b)| b),
-        tensor_shape:  forecast.map(|(_, rows, len, _)| (rows, len)),
+        file_name,
+        file_stem,
+        sidecar_path:      doc.path.as_deref().and_then(crate::io::bids::sibling_events_path),
+        annotations_ready: doc.annotations_done || doc.is_live(),
+        can_run:           doc.source.is_some() && !doc.is_live(),
+        loading:         doc.loading.is_some(),
+        cleaning_busy,
+        asr_failed,
+        crop_count:      doc.edits.crops.len(),
+        hidden_channels: dry.as_ref().map_or(0, |d| d.hidden_count),
+        edit_sig:        doc.infer_edit_sig(),
+        dtype_f16,
+        baked_applied:   doc.baked_applied,
+        channel_names:   dry.as_ref().map(|d| d.names.clone()).unwrap_or_default(),
+        duration_s:      doc.source.as_ref().map(|s| s.duration_s()),
+        windows:         forecast.map(|(n, ..)| n),
+        tensor_bytes:    forecast.map(|(.., b)| b),
+        tensor_shape:    forecast.map(|(_, rows, len, _)| (rows, len)),
     };
 
-    // A toolbar quick action may have queued work for this pane; act on it now that we hold
-    // the egui context and the document.
-    match view.pending.take() {
-        Some(super::infer_view::PendingInfer::PickModel) => view.pick_model_dialog(),
-        Some(super::infer_view::PendingInfer::Run) => { view.error = None; start_infer(view, doc, &egui_ctx); }
-        None => {}
+    // A toolbar "Re-run last" action runs now that `contract` is up to date.
+    if matches!(view.pending, Some(super::infer_view::PendingInfer::Run)) {
+        view.pending = None;
+        view.error = None;
+        start_infer(view, doc, &egui_ctx);
     }
 
     let resp = ui.interact(ui.max_rect(), ui.id().with("infer"), egui::Sense::click());
+    // Target-recording pane bar — flush with the pane edges, matching other analysis panes.
+    theme::pane_bar_wrapped(ui, |ui| {
+        ui.label(egui::RichText::new(icon::WAVEFORM).size(theme::text::SMALL).color(theme::text_faint()));
+        ui.label(egui::RichText::new(&ctx.file_name).size(theme::text::SMALL).color(theme::text_muted()));
+    });
+
+    let model_before = view.model.as_ref().map(|m| m.path.clone());
     // A comfortable inner margin so the rack breathes instead of jamming the pane edges.
     let run = egui::Frame::none()
         .inner_margin(egui::Margin { left: theme::space::MD, right: theme::space::MD,
@@ -4104,52 +4157,151 @@ fn render_infer_pane(ui: &mut egui::Ui, view: &mut InferView, doc: &mut Document
                                                        doc.predictions.as_ref(),
                                                        doc.overview.as_deref()))
         .inner;
+    let model_after = view.model.as_ref().map(|m| m.path.clone());
+    if model_after != model_before {
+        super::infer_view::refresh_contract(view, doc);
+        ui.ctx().request_repaint();
+    }
 
     // Display changes from the RESULT module, applied now that `render_infer`'s borrow of
     // the result has ended.
     if let Some(req) = view.epoch_request.take() {
-        if let Some(p) = doc.predictions.as_mut() { p.epoch_s = req; }
+        if let Some(p) = doc.predictions.as_mut() { p.set_epoch_s(req); }
     }
     if let Some(req) = view.threshold_request.take() {
         if let Some(p) = doc.predictions.as_mut() { p.threshold = req.clamp(0.0, 1.0); }
     }
-    // Predictions → annotations.  They enter the ordinary undoable edit model rather than
-    // staying locked in a read-only result, so they can be corrected like any other marker.
+    if std::mem::take(&mut view.toggle_lane_request) {
+        if let Some(p) = doc.predictions.as_mut() { p.lane_visible = !p.lane_visible; }
+    }
+    if std::mem::take(&mut view.clear_request) {
+        doc.predictions = None;
+        view.notice = None;
+        view.confirm_sidecar_overwrite = false;
+    }
+    // Predictions → annotations as one undoable edit, deduplicating against existing markers.
     if std::mem::take(&mut view.annotate_request) {
         if let Some(p) = doc.predictions.as_ref() {
-            let bouts: Vec<(f64, f64, String)> = p.spans.iter()
-                .map(|(s, l)| (s.start_s, s.end_s - s.start_s, l.clone())).collect();
-            for (onset, dur, text) in bouts {
-                doc.edits.add_annotation(onset, text);
-                if let Some(a) = doc.edits.annotations.last().map(|a| a.id) {
-                    doc.edits.set_duration(a, dur);
-                }
+            let candidates = p.annotation_bouts();
+            let incoming: Vec<crate::io::Annotation> = candidates.into_iter()
+                .filter(|c| !doc.edits.annotations.iter().any(|e| {
+                    (e.onset_s - c.onset_s).abs() < 1e-3
+                        && (e.duration_s - c.duration_s).abs() < 1e-3
+                        && e.text == c.text
+                }))
+                .collect();
+            let added = incoming.len();
+            if added > 0 {
+                doc.commit(|e| e.merge_annotations(&incoming));
+                view.notice = Some(format!(
+                    "Added {added} annotation{} (undoable with Ctrl+Z; use Export -> Save beside file to persist).",
+                    if added == 1 { "" } else { "s" },
+                ));
+            } else {
+                view.notice = Some("All bouts are already present as annotations.".into());
             }
-            doc.dirty = true;
         }
     }
-    // A click in the result moves every plot view of this document to that moment — the
-    // "the model says REM at 3:20, show me the signal" loop the old pane had no answer for.
+    // Save merged recording + model annotations to `<prefix>_events.tsv` beside the recording.
+    if std::mem::take(&mut view.save_sidecar_request) {
+        if !doc.annotations_done && !doc.is_live() {
+            view.error = Some("existing annotations are still loading — try again in a moment".into());
+        } else if let (Some(p), Some(dst)) = (
+            doc.predictions.as_ref(),
+            doc.path.as_deref().and_then(crate::io::bids::sibling_events_path),
+        ) {
+            let scored = p.annotation_bouts_scored();
+            if scored.is_empty() {
+                view.notice = Some("No bouts or detected events to save.".into());
+            } else {
+                let model_name = p.model.clone();
+                let incoming: Vec<crate::io::Annotation> = scored.iter()
+                    .map(|(a, _)| a.clone())
+                    .filter(|c| !doc.edits.annotations.iter().any(|e| {
+                        (e.onset_s - c.onset_s).abs() < 1e-3
+                            && (e.duration_s - c.duration_s).abs() < 1e-3
+                            && e.text == c.text
+                    }))
+                    .collect();
+                if !incoming.is_empty() {
+                    doc.commit(|e| e.merge_annotations(&incoming));
+                }
+                let all_ann = doc.edits.annotations_io();
+                let rows: Vec<(crate::io::Annotation, Option<f32>, Option<&str>)> = all_ann.into_iter()
+                    .map(|a| {
+                        let matched = scored.iter().find(|(b, _)| {
+                            (b.onset_s - a.onset_s).abs() < 1e-3
+                                && (b.duration_s - a.duration_s).abs() < 1e-3
+                                && b.text == a.text
+                        });
+                        match matched {
+                            Some((_, conf)) => (a, Some(*conf), Some(model_name.as_str())),
+                            None => (a, None, None),
+                        }
+                    })
+                    .collect();
+                let tsv = crate::io::bids::format_events_tsv_with_provenance(&rows);
+                match super::infer_view::write_atomic_text(&dst, &tsv) {
+                    Ok(()) => {
+                        if let Some(info) = doc.info.as_mut() {
+                            if !info.bids_sidecars.iter().any(|s| s == "_events.tsv") {
+                                info.bids_sidecars.push("_events.tsv".into());
+                            }
+                        }
+                        let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("_events.tsv");
+                        view.error = None;
+                        view.notice = Some(format!(
+                            "Saved {} annotation{} to {fname} (auto-loads on reopen).",
+                            rows.len(),
+                            if rows.len() == 1 { "" } else { "s" },
+                        ));
+                    }
+                    Err(e) => {
+                        view.error = Some(format!("could not write {}: {e}", dst.display()));
+                    }
+                }
+            }
+        }
+    }
+    // A click in the result moves every plot view of this document to that moment.
     if let Some(t) = view.seek_request.take() {
         doc.seek_request = Some(t);
+        ui.ctx().request_repaint();
     }
     if let Some(finished) = view.poll(ui.ctx()) {
         doc.predictions = Some(*finished);
+        view.notice = None;
+        view.confirm_sidecar_overwrite = false;
     }
     if run {
         view.error = None;
+        view.notice = None;
+        view.confirm_sidecar_overwrite = false;
         start_infer(view, doc, &egui_ctx);
     }
     resp.clicked()
 }
 
 /// Kick off a run for this document.
-///
-/// There used to be a second arm here for a build without the runtime, which set a "built
-/// without ONNX support" error. It could only be reached from a pane that now does not exist in
-/// such a build, so it is gone rather than kept as unreachable code.
 #[cfg(feature = "onnx")]
 fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
+    if view.job.is_some() { return; }
+    if doc.is_live() {
+        view.error = Some("live streams cannot be scored offline".into());
+        return;
+    }
+    if doc.loading.is_some() {
+        view.error = Some("recording is still loading".into());
+        return;
+    }
+    if doc.asr_rx.is_some() {
+        view.error = Some("wait for ASR / ZapLine cleaning to finish before scoring".into());
+        return;
+    }
+    if !matches!(view.contract, Some(super::infer_view::ContractState::Fits(_))) {
+        view.error = Some("this recording does not satisfy the model's contract".into());
+        return;
+    }
     let Some(plan) = doc.export_plan() else {
         view.error = Some("this document has no file to score".into());
         return;
@@ -4158,12 +4310,17 @@ fn start_infer(view: &mut InferView, doc: &Document, egui_ctx: &egui::Context) {
         view.error = Some("no model loaded".into());
         return;
     };
-    // The whole run — bake, tensorize, load, score — happens on the worker.  The pane
-    // holds only the receiver and the shared progress counters.
+    if model.manifest.input.dtype == crate::infer::Dtype::F16 {
+        view.error = Some("this manifest requests F16 input, which is not yet supported by the ONNX runner".into());
+        return;
+    }
+    let running_model = model.path.clone();
+    let edit_sig = doc.infer_edit_sig();
+    let baked_applied = doc.baked_applied;
     let progress = std::sync::Arc::new(super::infer_view::Progress::default());
     let rx = super::infer_view::spawn_run(
-        plan, model, progress.clone(), egui_ctx.clone());
-    view.job = Some(super::infer_view::InferJob { rx, progress });
+        plan, model, edit_sig, baked_applied, progress.clone(), egui_ctx.clone());
+    view.job = Some(super::infer_view::InferJob { rx, progress, running_model });
 }
 
 /// Render the Recipe Workbench pane: draw the two-column editor against the shared
@@ -4823,24 +4980,26 @@ fn render_pane(
         // Without the `onnx` feature there are never any, and the lanes stay empty — the plot's
         // drawing code already treats "no predictions" as "no track", so nothing else changes.
         #[cfg(feature = "onnx")]
-        let (pred_spans, pred_points, pred_track, pred_label) = {
-            let p = doc.predictions.as_ref();
+        let (pred_spans, pred_points, pred_track, pred_thr, pred_label) = {
+            let p = doc.predictions.as_ref().filter(|p| p.lane_visible);
             let spans: Vec<ui::plot::PredSpan> = p
-                .map(|p| p.spans.iter().map(|(span, label)| ui::plot::PredSpan {
+                .filter(|p| p.display_curve().is_none())
+                .map(|p| p.display_spans().iter().map(|(span, label)| ui::plot::PredSpan {
                     start_s: span.start_s, end_s: span.end_s, class: span.class, label,
                 }).collect())
                 .unwrap_or_default();
-            // A detector's lane draws the probability instead; built from the *unmerged*
-            // windows, so it survives the `merge_runs` above rather than being collapsed by it.
-            let points: Vec<(f64, f64, f32)> = p
-                .and_then(|p| p.track_class.map(|c| p.raw.class_curve(c)))
-                .unwrap_or_default();
-            (spans, points, p.and_then(|p| p.track_class), p.map(|p| p.lane_label()).unwrap_or_default())
+            let (track, points, thr) = match p.and_then(|p| p.display_curve().map(|(c, pts)| (c, pts, p.is_detection().then_some(p.threshold)))) {
+                Some((c, pts, thr)) => (Some(c), pts.to_vec(), thr),
+                None => (None, Vec::new(), None),
+            };
+            (spans, points, track, thr, p.map(|p| p.lane_label()).unwrap_or_default())
         };
         #[cfg(not(feature = "onnx"))]
-        let (pred_spans, pred_points, pred_track, pred_label): (Vec<ui::plot::PredSpan>, Vec<(f64, f64, f32)>, Option<usize>, String)
+        let (pred_spans, pred_points, pred_track, pred_thr, pred_label): (Vec<ui::plot::PredSpan>, Vec<(f64, f64, f32)>, Option<usize>, Option<f32>, String)
             = Default::default();
-        let pred_curve = pred_track.map(|class| ui::plot::PredCurve { points: &pred_points, class });
+        let pred_curve = pred_track.map(|class| ui::plot::PredCurve {
+            points: &pred_points, class, threshold: pred_thr,
+        });
 
         let has_asr = doc.asr_for.is_some() || doc.asr_live.is_some();
         let has_zap = doc.zapline_for.is_some();

@@ -14,12 +14,16 @@
 //! `io::bake`'s order exactly (normalizing before resampling would change the very
 //! statistics the normalization just fixed).
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::{Component, Path};
 
-use crate::dsp::{self, Normalize};
+use rayon::prelude::*;
+
+use crate::dsp::{self, FilterScope, Normalize, ResampleMethod};
 use crate::signal::ChannelKind;
-use super::manifest::{GroupSpec, ModelManifest, OnMissing, MANIFEST_VERSION};
-use super::{f16_to_f32, window, window_starts, Dtype, PatchSpec, Tensor, TensorData, WindowSpec};
+use super::manifest::{GroupSpec, ModelManifest, OnMissing, StageKind, MANIFEST_VERSION};
+use super::{window, window_starts, Dtype, PatchSpec, Tensor, TensorData, WindowSpec};
 
 /// One borrowed channel of a recording — the pure input to the tensorizer.  Borrowed so
 /// a caller can hand over an `io::ExportData` (via `ExportData::channel_refs`) without
@@ -77,10 +81,28 @@ impl<'a> Recording<'a> {
 /// samples is completely invisible in the data.  The rate is at least observable via
 /// [`Recording::sfreq`]; the normalization is not, which is what makes this token
 /// load-bearing.  Default is "nothing applied".
-#[derive(Clone, Copy, PartialEq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Applied {
-    pub resampled: bool,
-    pub normalize: Normalize,
+    pub resampled:       bool,
+    /// Resampler used when `resampled` is true (`None` if unknown or not resampled).
+    pub resample_method: Option<ResampleMethod>,
+    pub normalize:       Normalize,
+    /// Which channels were normalized by `bake` (defaults to `FilterScope::All`).
+    pub normalize_scope: FilterScope,
+    /// Clamp bound baked into normalized channels (`None` = unclamped).
+    pub normalize_clamp: Option<f32>,
+}
+
+impl Default for Applied {
+    fn default() -> Self {
+        Self {
+            resampled:       false,
+            resample_method: None,
+            normalize:       Normalize::Off,
+            normalize_scope: FilterScope::All,
+            normalize_clamp: None,
+        }
+    }
 }
 
 /// Why a manifest cannot be met by a recording.
@@ -203,8 +225,11 @@ pub struct TensorPlan {
     /// Which resampler to use — the manifest's, so a model trained on a specific
     /// preprocessing chain is fed by that chain and not merely a better one.
     resample_method: dsp::ResampleMethod,
-    /// Normalization still to apply — [`Normalize::Off`] when the edit chain already did it.
+    /// Normalization still to apply (summary across rows; [`Normalize::Off`] when all
+    /// rows were already normalized by the edit chain).
     normalize:       Normalize,
+    /// Per-row normalization to apply in [`TensorPlan::run`], respecting `Applied::normalize_scope`.
+    row_normalize:   Vec<Normalize>,
     /// Clamp bound; `None` = no clamping, realised as an infinite bound so the clamp is a
     /// true identity rather than a silent truncation.
     clamp:           Option<f32>,
@@ -273,6 +298,8 @@ pub struct ModelInput {
     pub groups:       Vec<(String, Range<usize>)>,
     /// Each window's start index **on the resampled grid**; `len == n`.
     pub starts:       Vec<usize>,
+    /// Nominal window length in samples on the resampled grid (exact even with overlapping patches).
+    pub window_len:   usize,
     /// The tensor's sample rate, so a window maps back to wall clock.
     pub sfreq:        f32,
     pub adaptations:  Vec<Adaptation>,
@@ -299,22 +326,19 @@ impl ModelInput {
         out_shape[1] = rows.len();
 
         // Row-major `[N, C, inner]`: each window contributes one contiguous run per row.
-        let take = |get: &dyn Fn(usize) -> f32| -> Vec<f32> {
-            let mut v = Vec::with_capacity(self.n * rows.len() * inner);
-            for w in 0..self.n {
+        fn slice_group<T: Copy>(src: &[T], n: usize, c: usize, inner: usize, rows: Range<usize>) -> Vec<T> {
+            let mut v = Vec::with_capacity(n * rows.len() * inner);
+            for w in 0..n {
                 for r in rows.clone() {
                     let base = (w * c + r) * inner;
-                    v.extend((0..inner).map(|k| get(base + k)));
+                    v.extend_from_slice(&src[base..base + inner]);
                 }
             }
             v
-        };
+        }
         let data = match &self.tensor.data {
-            TensorData::F32(src) => TensorData::F32(take(&|i| src[i])),
-            // Re-cast rather than reinterpret: `take` works in f32, and the bits round-trip
-            // exactly because they came from an f16 in the first place.
-            TensorData::F16(src) => TensorData::F16(
-                take(&|i| f16_to_f32(src[i])).into_iter().map(super::f16_bits).collect()),
+            TensorData::F32(src) => TensorData::F32(slice_group(src, self.n, c, inner, rows)),
+            TensorData::F16(src) => TensorData::F16(slice_group(src, self.n, c, inner, rows)),
         };
         Some(Tensor { shape: out_shape, data })
     }
@@ -325,13 +349,7 @@ impl ModelInput {
     pub fn window_span_s(&self, i: usize) -> (f64, f64) {
         let sf = self.sfreq as f64;
         let start = self.starts.get(i).copied().unwrap_or(0) as f64 / sf;
-        let len = self.tensor.shape.get(2).copied().unwrap_or(0);
-        // Patched tensors carry the window length across the last two axes.
-        let len = match self.tensor.shape.len() {
-            4 => len * self.tensor.shape[3],
-            _ => len,
-        };
-        (start, start + len as f64 / sf)
+        (start, start + self.window_len as f64 / sf)
     }
 }
 
@@ -343,21 +361,70 @@ pub fn tensorize(rec: &Recording<'_>, manifest: &ModelManifest)
     Ok(manifest.compile(rec)?.run(rec))
 }
 
-/// Normalise a channel name for matching: lowercase, and split on anything that is not
-/// alphanumeric.  `"EEG C3-M2"` → `["eeg", "c3", "m2"]`, so a manifest asking for `"C3"`
-/// finds it.  Deliberately *not* `topo`'s electrode matcher, which knows the 10-20 name
-/// set and would reject anything outside it.
+/// Canonicalise legacy 10–20 electrode tokens (`T3/T4/T5/T6`) to modern 10–10 (`T7/T8/P7/P8`).
+fn canonical_1020(tok: &str) -> &str {
+    match tok {
+        "t3" => "t7",
+        "t4" => "t8",
+        "t5" => "p7",
+        "t6" => "p8",
+        _    => tok,
+    }
+}
+
+/// Strip an EDF+ modality prefix (`"EEG "`, `"EOG "`, `"EMG "`, `"ECG "`, `"EKG "`,
+/// `"RESP "`, `"MISC "`) when followed by whitespace, so `"EEG FP1-F7"` matches `"FP1-F7"`.
+fn strip_modality_prefix(name: &str) -> &str {
+    let s = name.trim();
+    for pfx in ["eeg ", "eog ", "emg ", "ecg ", "ekg ", "resp ", "misc "] {
+        if s.as_bytes().get(..pfx.len()).is_some_and(|b| b.eq_ignore_ascii_case(pfx.as_bytes())) {
+            return s[pfx.len()..].trim_start();
+        }
+    }
+    s
+}
+
+/// Normalise a channel name for matching: lowercase, split on anything that is not
+/// alphanumeric, and canonicalise legacy 10–20 tokens.  `"EEG C3-M2"` → `["eeg", "c3", "m2"]`.
+/// Deliberately *not* `topo`'s electrode matcher, which knows the 10-20 name set and would
+/// reject anything outside it.
 fn name_tokens(name: &str) -> Vec<String> {
     name.split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| canonical_1020(&s.to_ascii_lowercase()).to_string())
         .collect()
 }
 
-/// The whole name, normalised — used for an exact match before falling back to tokens, so
-/// a channel literally called `"M2"` wins over the `"M2"` inside `"EEG C3-M2"`.
+/// The whole name, normalised (with legacy 10–20 tokens canonicalised) — used for an exact
+/// match before falling back to tokens, so a channel literally called `"M2"` wins over the
+/// `"M2"` inside `"EEG C3-M2"`.
 fn name_key(name: &str) -> String {
-    name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase()
+    name_tokens(name).concat()
+}
+
+/// Exact key after stripping an EDF+ modality prefix (e.g. `"EEG FP1-F7"` → `"fp1f7"`).
+fn stripped_key(name: &str) -> String {
+    name_key(strip_modality_prefix(name))
+}
+
+/// True when `file` is a safe relative path (non-empty, no `..`, no root/prefix, no `\` or NUL).
+pub(crate) fn is_safe_relative_path(file: &str) -> bool {
+    if file.is_empty() || file.contains('\0') || file.contains('\\') {
+        return false;
+    }
+    let p = Path::new(file);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 impl ModelManifest {
@@ -366,28 +433,63 @@ impl ModelManifest {
     /// Returns a [`TensorPlan`] — whose [`run`](TensorPlan::run) cannot fail — or the one
     /// specific reason the recording cannot feed this model.
     pub fn compile(&self, rec: &Recording<'_>) -> Result<TensorPlan, ContractError> {
-        if self.version > MANIFEST_VERSION {
+        if self.version == 0 || self.version > MANIFEST_VERSION {
             return Err(ContractError::UnsupportedVersion {
                 found: self.version, supported: MANIFEST_VERSION });
         }
         let inp = &self.input;
         let bad = |what, detail: String| ContractError::BadSpec { what, detail };
-        // `<= 0 || NaN` rather than `!(x > 0)`: a NaN in a hand-edited manifest must be
-        // rejected here, not turned into a zero-length window downstream.
-        let unset = |x: f64| x <= 0.0 || x.is_nan();
+        // Reject NaN, ±Inf, and non-positive values everywhere.
+        let unset = |x: f64| !x.is_finite() || x <= 0.0;
+        if unset(rec.sfreq as f64) {
+            return Err(bad("rec.sfreq", format!("recording sample rate must be finite and > 0, got {}", rec.sfreq)));
+        }
         if unset(inp.sfreq_hz as f64) {
-            return Err(bad("sfreq_hz", format!("must be > 0, got {}", inp.sfreq_hz)));
+            return Err(bad("sfreq_hz", format!("must be finite and > 0, got {}", inp.sfreq_hz)));
         }
         if unset(inp.window_s) {
-            return Err(bad("window_s", format!("must be > 0, got {}", inp.window_s)));
+            return Err(bad("window_s", format!("must be finite and > 0, got {}", inp.window_s)));
         }
         if unset(inp.hop_s) {
-            return Err(bad("hop_s", format!("must be > 0, got {}", inp.hop_s)));
+            return Err(bad("hop_s", format!("must be finite and > 0, got {}", inp.hop_s)));
+        }
+        if let Some(c) = inp.clamp {
+            if unset(c as f64) {
+                return Err(bad("clamp", format!("must be finite and > 0, got {c}")));
+            }
+        }
+        if let Some(p) = inp.patch {
+            if unset(p.len_s) || unset(p.hop_s) {
+                return Err(bad("patch", format!(
+                    "len_s ({}) and hop_s ({}) must be finite and > 0", p.len_s, p.hop_s)));
+            }
+        }
+        if let Some(s) = self.output.span_s {
+            if unset(s) {
+                return Err(bad("output.span_s", format!("must be finite and > 0, got {s}")));
+            }
+        }
+        if self.output.dim > 0 && !self.output.labels.is_empty()
+            && self.output.dim != self.output.labels.len()
+        {
+            return Err(bad("output", format!(
+                "output.dim ({}) does not match labels.len() ({})",
+                self.output.dim, self.output.labels.len())));
         }
         if self.groups.is_empty() {
             return Err(bad("groups", "a manifest needs at least one channel group".into()));
         }
+        let mut seen_groups: HashSet<&str> = HashSet::with_capacity(self.groups.len());
         for g in &self.groups {
+            if g.name.is_empty() {
+                return Err(bad("groups", "group name must not be empty".into()));
+            }
+            if !seen_groups.insert(g.name.as_str()) {
+                return Err(bad("groups", format!("duplicate group name \"{}\"", g.name)));
+            }
+            if g.count == Some(0) {
+                return Err(bad("count", format!("group \"{}\" has count = 0", g.name)));
+            }
             // Only a *positional* name list has to fit: it is a row layout, so more names
             // than rows means the manifest contradicts itself.  A name **set** is an alias
             // table and is expected to dwarf the row count (SleepFM lists 345 aliases for
@@ -400,15 +502,53 @@ impl ModelManifest {
                 }
             }
         }
-        // Per-group ONNX inputs are all-or-nothing: a half-named manifest would leave us
-        // guessing whether the unnamed groups belong to a shared tensor or were forgotten.
-        if self.is_multi_input() {
+        // Per-group ONNX inputs (v1) are all-or-nothing.
+        if self.stages.is_empty() && self.is_multi_input() {
             let unnamed: Vec<&str> = self.groups.iter()
                 .filter(|g| g.input_name.is_empty()).map(|g| g.name.as_str()).collect();
             if !unnamed.is_empty() {
                 return Err(bad("input_name", format!(
                     "some groups name an ONNX input and these do not: {}",
                     unnamed.join(", "))));
+            }
+        }
+        // Validate v2 stages (safe relative graph paths, group references, topology).
+        if !self.stages.is_empty() {
+            let validate_graph = |stage_id: &str, gr: &super::manifest::GraphRef| -> Result<(), ContractError> {
+                if !is_safe_relative_path(&gr.file) {
+                    return Err(bad("stages", format!(
+                        "stage \"{stage_id}\" has unsafe or empty graph path \"{}\"", gr.file)));
+                }
+                for b in &gr.inputs {
+                    if let Some(ref gname) = b.group {
+                        if !seen_groups.contains(gname.as_str()) {
+                            return Err(bad("stages", format!(
+                                "stage \"{stage_id}\" input \"{}\" references unknown group \"{gname}\"",
+                                b.name)));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            for (si, st) in self.stages.iter().enumerate() {
+                match &st.kind {
+                    StageKind::Windows { graph } => {
+                        validate_graph(&st.id, graph)?;
+                    }
+                    StageKind::PerGroup { graph, single_channel } => {
+                        validate_graph(&st.id, graph)?;
+                        if let Some(sc) = single_channel {
+                            validate_graph(&st.id, sc)?;
+                        }
+                    }
+                    StageKind::Sequence { graph } => {
+                        if si == 0 {
+                            return Err(bad("stages", format!(
+                                "stage \"{}\" is a Sequence stage and cannot be the first stage", st.id)));
+                        }
+                        validate_graph(&st.id, graph)?;
+                    }
+                }
             }
         }
 
@@ -426,56 +566,110 @@ impl ModelManifest {
             Some(rec.sfreq)
         };
 
-        // ── Normalization.  Unlike the rate this is not observable in the samples, so we
-        //    trust `applied` and refuse a conflicting second pass. ──
-        let normalize = match (rec.applied.normalize, inp.normalize) {
-            (b, w) if b == w => {
-                if w.is_on() { adaptations.push(Adaptation::NormalizeSkipped { mode: w }); }
-                Normalize::Off
-            }
-            (Normalize::Off, w) => {
-                if w.is_on() { adaptations.push(Adaptation::Normalized { mode: w, clamp: inp.clamp }); }
-                w
-            }
-            (b, w) => return Err(ContractError::NormalizeConflict { baked: b, wants: w }),
-        };
-
         // ── Rows.  Groups are resolved in order and a channel is claimed by the first
         //    group that takes it, so overlapping kind sets stay deterministic. ──
         //
         // But **a name beats a kind, whichever group asked first**.  Reserving the
-        // named channels up front is what makes that true: a group's kind fallback is
-        // a guess ("this is µV, so probably EEG"), while another group naming the same
-        // channel is a statement of fact.  Without this, group order decides — a chin
-        // EMG trace declared in µV is inferred as EEG, and a brain-signal group listed
-        // first swallows it before the EMG group is even consulted.
-        let reserved = reserve_by_name(&self.groups, rec);
+        // named channels up front (exact matches across all groups first, then token
+        // matches) is what makes that true.  Unclaimed / truncated reservations are
+        // released after each group finishes so later groups may still claim them.
+        let mut reserved = reserve_by_name(&self.groups, rec);
         let mut claimed = vec![false; rec.channels.len()];
         let mut rows: Vec<Option<usize>> = Vec::with_capacity(self.fixed_rows());
         let mut groups = Vec::with_capacity(self.groups.len());
         for (gi, g) in self.groups.iter().enumerate() {
             let start = rows.len();
             let picks = select_group(g, gi, &reserved, rec, &mut claimed, &mut adaptations)?;
+            // Release any reservation belonging to `gi` that `gi` did not actually claim
+            // (e.g. truncated channels) so subsequent groups can use them.
+            for (i, r) in reserved.iter_mut().enumerate() {
+                if *r == Some(gi) && !claimed[i] {
+                    *r = None;
+                }
+            }
             rows.extend(picks);
             groups.push((g.name.clone(), start..rows.len()));
         }
 
+        // ── Normalization (per-row, respecting `Applied::normalize_scope` and `normalize_clamp`). ──
+        // A channel that was NOT inside `normalize_scope` (e.g. Resp/SpO2 when the user
+        // normalized EEG only) still needs the manifest's normalization, while channels
+        // already normalized in-scope are checked for mode and irreversible-clamp conflicts.
+        let baked_norm_mask: Vec<bool> = if rec.applied.normalize.is_on() {
+            rec.applied.normalize_scope.mask_kinds(rec.channels.iter().map(|c| c.kind))
+        } else {
+            vec![false; rec.channels.len()]
+        };
+        let mut row_normalize = Vec::with_capacity(rows.len());
+        let mut any_skipped = false;
+        let mut any_to_apply = false;
+        for &src in &rows {
+            let baked_here = src.is_some_and(|i| baked_norm_mask.get(i).copied().unwrap_or(false));
+            if baked_here {
+                if rec.applied.normalize != inp.normalize {
+                    return Err(ContractError::NormalizeConflict {
+                        baked: rec.applied.normalize, wants: inp.normalize });
+                }
+                if let Some(bc) = rec.applied.normalize_clamp {
+                    if inp.clamp.is_none_or(|wc| (wc - bc).abs() > 1e-6) {
+                        return Err(ContractError::NormalizeConflict {
+                            baked: rec.applied.normalize, wants: inp.normalize });
+                    }
+                }
+                if inp.normalize.is_on() { any_skipped = true; }
+                row_normalize.push(Normalize::Off);
+            } else {
+                if src.is_some() && inp.normalize.is_on() { any_to_apply = true; }
+                row_normalize.push(inp.normalize);
+            }
+        }
+        // If every row was padded (no real source channel), still check global conflict if baked.
+        if rows.iter().all(Option::is_none) && rec.applied.normalize.is_on()
+            && rec.applied.normalize != inp.normalize
+        {
+            return Err(ContractError::NormalizeConflict {
+                baked: rec.applied.normalize, wants: inp.normalize });
+        }
+        if any_skipped {
+            adaptations.push(Adaptation::NormalizeSkipped { mode: inp.normalize });
+        }
+        if any_to_apply {
+            adaptations.push(Adaptation::Normalized { mode: inp.normalize, clamp: inp.clamp });
+        }
+        let normalize = if any_to_apply { inp.normalize } else { Normalize::Off };
+
         // ── Length.  `resampled_len` is exact, so this can never disagree with `run`. ──
-        let len = (inp.window_s * sf as f64).round().max(1.0) as usize;
-        let hop = (inp.hop_s * sf as f64).round().max(1.0) as usize;
+        const MAX_WINDOW_SAMPLES: f64 = 100_000_000.0;
+        let len_f = (inp.window_s * sf as f64).round();
+        let hop_f = (inp.hop_s * sf as f64).round();
+        if !len_f.is_finite() || len_f > MAX_WINDOW_SAMPLES {
+            return Err(bad("window_s", format!("window sample count out of range ({len_f})")));
+        }
+        if !hop_f.is_finite() || hop_f > MAX_WINDOW_SAMPLES {
+            return Err(bad("hop_s", format!("hop sample count out of range ({hop_f})")));
+        }
+        let len = len_f.max(1.0) as usize;
+        let hop = hop_f.max(1.0) as usize;
         let src_total = rec.n_samples;
         let total = match resample_from {
             Some(from) => dsp::resampled_len_with(src_total, from as f64, sf as f64, inp.resample),
             None       => src_total,
         };
-        if total < len && !inp.pad_last {
+        if total == 0 || (total < len && !inp.pad_last) {
             return Err(ContractError::TooShort { samples: total, needs: len });
         }
 
         let patch = match inp.patch {
             Some(p) => {
-                let plen = (p.len_s * sf as f64).round().max(1.0) as usize;
-                let phop = (p.hop_s * sf as f64).round().max(1.0) as usize;
+                let plen_f = (p.len_s * sf as f64).round();
+                let phop_f = (p.hop_s * sf as f64).round();
+                if !plen_f.is_finite() || plen_f > MAX_WINDOW_SAMPLES
+                    || !phop_f.is_finite() || phop_f > MAX_WINDOW_SAMPLES
+                {
+                    return Err(bad("patch", "patch sample count out of range".into()));
+                }
+                let plen = plen_f.max(1.0) as usize;
+                let phop = phop_f.max(1.0) as usize;
                 if plen > len {
                     return Err(bad("patch", format!(
                         "patch of {plen} sample(s) does not fit a {len}-sample window")));
@@ -486,7 +680,8 @@ impl ModelManifest {
         };
 
         Ok(TensorPlan {
-            sfreq: sf, resample_from, resample_method: inp.resample, normalize, clamp: inp.clamp,
+            sfreq: sf, resample_from, resample_method: inp.resample, normalize, row_normalize,
+            clamp: inp.clamp,
             window: WindowSpec { len, hop, pad_last: inp.pad_last },
             patch, dtype: inp.dtype, rows, groups, adaptations,
         })
@@ -511,20 +706,36 @@ fn select_group(
 
 /// Which group, if any, names each channel outright — index into `groups`.
 ///
-/// Computed before any group is resolved so that naming a channel reserves it *globally*,
-/// not merely against groups that happen to come later.  First namer wins, which keeps
-/// the existing "earlier group takes it" rule for the genuinely ambiguous case where two
-/// groups both name the same channel.
+/// Computed in two passes before any group is resolved:
+/// 1. Exact key match (whole normalized name or stripped EDF+ prefix) across ALL groups.
+/// 2. Token match across ALL groups for still-unreserved channels.
+///
+/// That way an exact match in a later group always beats an incidental token match in an
+/// earlier group.
 fn reserve_by_name(groups: &[GroupSpec], rec: &Recording<'_>) -> Vec<Option<usize>> {
     let mut reserved = vec![None; rec.channels.len()];
-    for (gi, g) in groups.iter().enumerate() {
-        if g.names().is_empty() {
-            continue;
-        }
-        let keys: std::collections::HashSet<String> =
-            g.names().iter().map(|n| name_key(n)).collect();
+    let group_keys: Vec<HashSet<String>> = groups.iter().map(|g| {
+        g.names().iter().flat_map(|n| {
+            let k1 = name_key(n);
+            let k2 = stripped_key(n);
+            [k1, k2].into_iter().filter(|k| !k.is_empty())
+        }).collect()
+    }).collect();
+
+    // Pass 1: exact match across all groups.
+    for (gi, keys) in group_keys.iter().enumerate() {
+        if keys.is_empty() { continue; }
         for (i, ch) in rec.channels.iter().enumerate() {
-            if reserved[i].is_none() && in_name_set(ch.name, &keys) {
+            if reserved[i].is_none() && exact_in_name_set(ch.name, keys) {
+                reserved[i] = Some(gi);
+            }
+        }
+    }
+    // Pass 2: token match across all groups.
+    for (gi, keys) in group_keys.iter().enumerate() {
+        if keys.is_empty() { continue; }
+        for (i, ch) in rec.channels.iter().enumerate() {
+            if reserved[i].is_none() && token_in_name_set(ch.name, keys) {
                 reserved[i] = Some(gi);
             }
         }
@@ -533,12 +744,6 @@ fn reserve_by_name(groups: &[GroupSpec], rec: &Recording<'_>) -> Vec<Option<usiz
 }
 
 /// A dynamically sized group: take **every** channel it matches and let that be its width.
-///
-/// This is the faithful shape for a set-based encoder, whose channel axis is genuinely
-/// variable — the reference pads only to a *batch* maximum, and within one recording every
-/// window has the same channels, so nothing is padded at all.  The consequence worth
-/// stating: [`ModelInput::channel_mask`] is all-true here, and a model's mask input is
-/// therefore all "real".
 fn select_dynamic(
     g:        &GroupSpec,
     gi:       usize,
@@ -552,15 +757,27 @@ fn select_dynamic(
     // `AnyOf` is a membership test, so it follows recording order like kinds do.
     if !g.names_are_a_set() {
         for want in g.names() {
-            if let Some(i) = find_named(want, rec, claimed) {
+            if let Some(i) = find_named(want, gi, reserved, rec, claimed) {
                 claimed[i] = true;
                 picks.push(i);
             }
         }
-    }
-    for i in matched_in_recording_order(g, gi, reserved, rec, claimed) {
-        claimed[i] = true;
-        picks.push(i);
+        // Only kind fallbacks remain for a positional selector — do not re-match via
+        // `reserved[i] == Some(gi)`, which would leak token-matched extras on `Names`.
+        let kinds = g.kinds();
+        if !kinds.is_empty() {
+            for (i, ch) in rec.channels.iter().enumerate() {
+                if !claimed[i] && reserved[i].is_none_or(|o| o == gi) && kinds.contains(&ch.kind) {
+                    claimed[i] = true;
+                    picks.push(i);
+                }
+            }
+        }
+    } else {
+        for i in matched_in_recording_order(g, gi, reserved, rec, claimed) {
+            claimed[i] = true;
+            picks.push(i);
+        }
     }
 
     if picks.is_empty() {
@@ -571,11 +788,6 @@ fn select_dynamic(
 }
 
 /// Unclaimed channels this group accepts, in **recording** order.
-///
-/// Name membership was settled up front by [`reserve_by_name`], so all that is left here
-/// is to honour those reservations and fall back to kinds for whatever no group named.
-/// Positional name selectors handle their own ordering in the caller, since it comes from
-/// the manifest rather than the recording.
 fn matched_in_recording_order(
     g:        &GroupSpec,
     gi:       usize,
@@ -587,27 +799,24 @@ fn matched_in_recording_order(
     (0..rec.channels.len())
         .filter(|&i| !claimed[i])
         .filter(|&i| match reserved[i] {
-            // Named by this group — take it regardless of what its kind was inferred as.
             Some(owner) if owner == gi => true,
-            // Named by a *different* group: leave it alone.  This is the case a kind
-            // fallback would otherwise steal.
             Some(_) => false,
-            // Unnamed anywhere: the kind fallback is all we have to go on.
             None => kinds.contains(&rec.channels[i].kind),
         })
         .collect()
 }
 
-/// Whether a channel's name is in an alias set.  Mirrors [`find_named`]'s two tiers —
-/// whole normalised name first, then any token — so `"C3-A2"` and `"EEG C3-M2"` both match
-/// a set containing `"C3"`, exactly as they would match it by name.
-fn in_name_set(name: &str, keys: &std::collections::HashSet<String>) -> bool {
-    if keys.is_empty() {
-        return false;
-    }
-    // A set, not a list: an alias table runs to hundreds of entries and is tested against
-    // every channel in the recording.
-    keys.contains(&name_key(name)) || name_tokens(name).iter().any(|t| keys.contains(t))
+fn exact_in_name_set(name: &str, keys: &HashSet<String>) -> bool {
+    if keys.is_empty() { return false; }
+    let k1 = name_key(name);
+    if !k1.is_empty() && keys.contains(&k1) { return true; }
+    let k2 = stripped_key(name);
+    !k2.is_empty() && keys.contains(&k2)
+}
+
+fn token_in_name_set(name: &str, keys: &HashSet<String>) -> bool {
+    if keys.is_empty() { return false; }
+    name_tokens(name).iter().any(|t| !t.is_empty() && keys.contains(t))
 }
 
 /// A fixed-width group: `count` rows, filled per the selector and then per `on_missing`.
@@ -650,7 +859,7 @@ fn select_fixed(
     // for a missing C3 is exactly the silent error a name selector exists to prevent.
     let named = g.names().len().min(count);
     for (slot, want) in g.names().iter().take(count).enumerate() {
-        match find_named(want, rec, claimed) {
+        match find_named(want, gi, reserved, rec, claimed) {
             Some(i) => { claimed[i] = true; picks[slot] = Some(i); }
             None    => missing_named.push(want.clone()),
         }
@@ -679,9 +888,10 @@ fn select_fixed(
     // unclaimed, so a later group may still use them.
     let left_over: Vec<String> = fill.map(|i| rec.channels[i].name.to_string()).collect();
     if !left_over.is_empty() {
+        let filled = picks.iter().filter(|p| p.is_some()).count();
         adaptations.push(Adaptation::Truncated {
             group:  g.name.clone(),
-            found:  matched_by_kind.len(),
+            found:  filled + left_over.len(),
             target: count,
             dropped: left_over,
         });
@@ -721,42 +931,90 @@ fn finish_fixed(
 }
 
 /// Find an unclaimed channel satisfying a manifest's requested name.  Prefers a whole-name
-/// match (`"M2"` → the channel called `M2`) before a token match (`"M2"` → `"EEG C3-M2"`),
-/// so a specific channel is never stolen by a compound name.
-fn find_named(want: &str, rec: &Recording<'_>, claimed: &[bool]) -> Option<usize> {
+/// or stripped-prefix match (`"M2"` → `"M2"`, `"FP1-F7"` → `"EEG FP1-F7"`) before a token
+/// match (`"M2"` → `"EEG C3-M2"`), and never lets a token fallback steal a channel reserved
+/// by a later group's exact match.
+fn find_named(
+    want:     &str,
+    gi:       usize,
+    reserved: &[Option<usize>],
+    rec:      &Recording<'_>,
+    claimed:  &[bool],
+) -> Option<usize> {
     let key = name_key(want);
+    let skey = stripped_key(want);
+    if key.is_empty() && skey.is_empty() {
+        return None;
+    }
     let free = |i: &usize| !claimed[*i];
+    let exact = |name: &str| {
+        let k1 = name_key(name);
+        let k2 = stripped_key(name);
+        (!key.is_empty() && (k1 == key || k2 == key))
+            || (!skey.is_empty() && (k1 == skey || k2 == skey))
+    };
     (0..rec.channels.len()).filter(free)
-        .find(|&i| name_key(rec.channels[i].name) == key)
-        .or_else(|| (0..rec.channels.len()).filter(free)
-            .find(|&i| name_tokens(rec.channels[i].name).contains(&key)))
+        .find(|&i| exact(rec.channels[i].name))
+        .or_else(|| (0..rec.channels.len())
+            .filter(free)
+            .filter(|&i| reserved[i].is_none_or(|o| o == gi))
+            .find(|&i| {
+                let toks = name_tokens(rec.channels[i].name);
+                (!key.is_empty() && toks.contains(&key))
+                    || (!skey.is_empty() && toks.contains(&skey))
+            }))
 }
 
 impl TensorPlan {
     /// Build the tensor.  Total by construction: [`ModelManifest::compile`] already
     /// resolved every row and rejected every contract this recording cannot satisfy.
     pub fn run(&self, rec: &Recording<'_>) -> ModelInput {
-        // Prepare each row's samples: resample, then normalize (bake's order).  A padding
-        // row is filled after we know the real length, below.
-        let prepared: Vec<Option<Vec<f32>>> = self.rows.iter().map(|src| {
+        // Prepare each row's samples in parallel: sanitize non-finite values, resample
+        // (with f64 DC-demean/restore on Polyphase to match `ExportData::resample`, while
+        // keeping Linear bit-identical for SleepFM parity), then normalize per row.
+        let prepared: Vec<Option<Vec<f32>>> = self.rows.par_iter().enumerate().map(|(row_idx, src)| {
             let ch = rec.channels.get((*src)?)?;
             let mut s: Vec<f32> = match self.resample_from {
                 Some(from) => {
-                    let x: Vec<f64> = ch.samples.iter().map(|&v| v as f64).collect();
-                    dsp::resample_with(&x, from as f64, self.sfreq as f64, self.resample_method)
-                        .into_iter().map(|v| v as f32).collect()
+                    if self.resample_method == ResampleMethod::Polyphase && !ch.samples.is_empty() {
+                        let mut sum = 0.0_f64;
+                        let mut count = 0usize;
+                        for &v in ch.samples {
+                            if v.is_finite() {
+                                sum += v as f64;
+                                count += 1;
+                            }
+                        }
+                        let mean = if count > 0 { sum / count as f64 } else { 0.0 };
+                        let x: Vec<f64> = ch.samples.iter()
+                            .map(|&v| if v.is_finite() { v as f64 - mean } else { 0.0 })
+                            .collect();
+                        dsp::resample_with(&x, from as f64, self.sfreq as f64, self.resample_method)
+                            .into_iter().map(|v| (v + mean) as f32).collect()
+                    } else {
+                        let x: Vec<f64> = ch.samples.iter()
+                            .map(|&v| if v.is_finite() { v as f64 } else { 0.0 })
+                            .collect();
+                        dsp::resample_with(&x, from as f64, self.sfreq as f64, self.resample_method)
+                            .into_iter().map(|v| v as f32).collect()
+                    }
                 }
-                None => ch.samples.to_vec(),
+                None => ch.samples.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect(),
             };
-            // No clamp bound → an infinite one, which `clamp` applies as an identity.
-            dsp::normalize::apply(&mut s, self.normalize, self.clamp.unwrap_or(f32::INFINITY));
+            let norm = self.row_normalize.get(row_idx).copied().unwrap_or(self.normalize);
+            dsp::normalize::apply(&mut s, norm, self.clamp.unwrap_or(f32::INFINITY));
             Some(s)
         }).collect();
 
-        // Padding rows are sized from the *widest real row*, not from the first row of
-        // their own group.  That is what lets a group with zero matching channels still
-        // occupy full-width zero rows instead of collapsing the tensor's time axis.
-        let t = prepared.iter().flatten().map(Vec::len).max().unwrap_or(0);
+        // Padding rows are sized from the *widest real row*, falling back to the recording's
+        // resampled length if every row was zero-padded.
+        let t = prepared.iter().flatten().map(Vec::len).max().unwrap_or_else(|| {
+            match self.resample_from {
+                Some(from) => dsp::resampled_len_with(
+                    rec.n_samples, from as f64, self.sfreq as f64, self.resample_method),
+                None => rec.n_samples,
+            }
+        });
         let signal: Vec<Vec<f32>> = prepared.into_iter()
             .map(|p| p.unwrap_or_else(|| vec![0.0; t]))
             .collect();
@@ -770,10 +1028,11 @@ impl TensorPlan {
             valid_len:    w.valid_len,
             channel_mask: self.rows.iter().map(Option::is_some).collect(),
             row_source:   self.rows.iter()
-                              .map(|r| r.map(|i| rec.channels[i].name.to_string()))
+                              .map(|r| r.and_then(|i| rec.channels.get(i).map(|c| c.name.to_string())))
                               .collect(),
             groups:       self.groups.clone(),
             starts,
+            window_len:   self.window.len,
             sfreq:        self.sfreq,
             adaptations:  self.adaptations.clone(),
         }
@@ -1208,7 +1467,7 @@ mod tests {
             vec![group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad)]);
         m.input.normalize = Normalize::ZScore;
 
-        let baked = |n| Recording::new(&r, 4.0, Applied { resampled: false, normalize: n });
+        let baked = |n| Recording::new(&r, 4.0, Applied { resampled: false, normalize: n, ..Default::default() });
         assert_eq!(m.compile(&baked(Normalize::Robust)).unwrap_err(),
                    ContractError::NormalizeConflict {
                        baked: Normalize::Robust, wants: Normalize::ZScore });
@@ -1450,8 +1709,11 @@ mod tests {
         m.input.normalize = Normalize::ZScore;
         let out = tensorize(&rec(&r, 4.0), &m).unwrap();
 
-        let x: Vec<f64> = raw.iter().map(|&v| v as f64).collect();
-        let mut want: Vec<f32> = dsp::resample(&x, 4.0, 2.0).into_iter().map(|v| v as f32).collect();
+        // Match `ExportData::resample` (f64 demean/restore around polyphase FIR).
+        let mean: f64 = raw.iter().map(|&v| v as f64).sum::<f64>() / raw.len() as f64;
+        let x: Vec<f64> = raw.iter().map(|&v| v as f64 - mean).collect();
+        let mut want: Vec<f32> = dsp::resample(&x, 4.0, 2.0)
+            .into_iter().map(|v| (v + mean) as f32).collect();
         dsp::normalize::zscore(&mut want, 16.0);
 
         let got = out.tensor.data.as_f32().unwrap();
@@ -1590,6 +1852,109 @@ mod tests {
         m.input.patch = Some(PatchSecs { len_s: 2.0, hop_s: 2.0 });
         let out = tensorize(&rec(&r, 4.0), &m).unwrap();
         assert_eq!(out.tensor.shape, vec![4, 1, 2, 8]);
+        assert_eq!(out.window_span_s(1), (4.0, 8.0));
+    }
+
+    #[test]
+    fn edf_prefix_and_legacy_1020_aliases_match() {
+        let c = chans(&[
+            ("EEG FP1-F7", ChannelKind::Eeg, &ramp(16, 1.0)),
+            ("T3-T5",      ChannelKind::Eeg, &ramp(16, 2.0)),
+        ]);
+        let r = c.refs();
+        let m = manifest(4.0, 2.0, 2.0, vec![
+            group("eeg", 2, names(&["FP1-F7", "T7-P7"]), OnMissing::Error),
+        ]);
+        let out = tensorize(&rec(&r, 4.0), &m).expect("prefix + T3/T5 alias should match");
+        assert_eq!(out.row_source, vec![Some("EEG FP1-F7".into()), Some("T3-T5".into())]);
+    }
+
+    #[test]
+    fn exact_match_in_later_group_beats_token_match_in_earlier_group() {
+        let c = chans(&[
+            ("C3-M2", ChannelKind::Eeg, &ramp(16, 1.0)),
+            ("M2",    ChannelKind::Eeg, &ramp(16, 2.0)),
+        ]);
+        let r = c.refs();
+        let m = manifest(4.0, 2.0, 2.0, vec![
+            group("g1", 1, names(&["C3"]), OnMissing::Error),
+            group("g2", 1, names(&["M2"]), OnMissing::Error),
+        ]);
+        let out = tensorize(&rec(&r, 4.0), &m).unwrap();
+        assert_eq!(out.row_source, vec![Some("C3-M2".into()), Some("M2".into())]);
+    }
+
+    #[test]
+    fn per_row_normalize_respects_scope_and_clamp_conflict() {
+        let c = chans(&[
+            ("C3",   ChannelKind::Eeg,  &[1.0, 2.0, 3.0, 4.0]),
+            ("Resp", ChannelKind::Resp, &[10.0, 20.0, 30.0, 40.0]),
+        ]);
+        let r = c.refs();
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg",  1, kinds(&[ChannelKind::Eeg]),  OnMissing::Error),
+            group("resp", 1, kinds(&[ChannelKind::Resp]), OnMissing::Error),
+        ]);
+        m.input.normalize = Normalize::ZScore;
+        m.input.clamp = None;
+
+        // Baked ZScore on EEG only with clamp=None → EEG skipped, Resp normalized!
+        let rec_ok = Recording::new(&r, 4.0, Applied {
+            resampled: false,
+            resample_method: None,
+            normalize: Normalize::ZScore,
+            normalize_scope: FilterScope::Eeg,
+            normalize_clamp: None,
+        });
+        let plan = m.compile(&rec_ok).expect("scoped unclamped ZScore should compile");
+        assert_eq!(plan.row_normalize, vec![Normalize::Off, Normalize::ZScore]);
+        assert!(plan.adaptations.contains(&Adaptation::NormalizeSkipped { mode: Normalize::ZScore }));
+        assert!(plan.adaptations.contains(&Adaptation::Normalized { mode: Normalize::ZScore, clamp: None }));
+
+        // Baked ZScore with clamp=Some(16.0) vs manifest clamp=None → irreversible conflict!
+        let rec_clipped = Recording::new(&r, 4.0, Applied {
+            resampled: false,
+            resample_method: None,
+            normalize: Normalize::ZScore,
+            normalize_scope: FilterScope::Eeg,
+            normalize_clamp: Some(16.0),
+        });
+        assert!(matches!(m.compile(&rec_clipped), Err(ContractError::NormalizeConflict { .. })));
+    }
+
+    #[test]
+    fn compile_rejects_zero_samples_bad_version_and_duplicate_groups() {
+        let c = chans(&[("Fp1", ChannelKind::Eeg, &[])]);
+        let r = c.refs();
+        let mut m = manifest(4.0, 1.0, 1.0, vec![
+            group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad),
+        ]);
+        m.input.pad_last = true;
+        assert!(matches!(m.compile(&Recording::dry(&r, 4.0, 0, Applied::default())),
+                         Err(ContractError::TooShort { samples: 0, .. })));
+
+        m.version = 0;
+        assert!(matches!(m.compile(&Recording::dry(&r, 4.0, 16, Applied::default())),
+                         Err(ContractError::UnsupportedVersion { found: 0, .. })));
+
+        m.version = MANIFEST_VERSION;
+        m.groups.push(group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad));
+        assert!(matches!(m.compile(&Recording::dry(&r, 4.0, 16, Applied::default())),
+                         Err(ContractError::BadSpec { what: "groups", .. })));
+    }
+
+    #[test]
+    fn window_span_s_uses_nominal_window_len_with_overlapping_patches() {
+        let c = chans(&[("Fp1", ChannelKind::Eeg, &ramp(32, 1.0))]);
+        let r = c.refs();
+        let mut m = manifest(4.0, 4.0, 4.0, vec![
+            group("eeg", 1, kinds(&[ChannelKind::Eeg]), OnMissing::Pad),
+        ]);
+        // 50% overlapping patches: 16-sample window → 3 patches of 8 (product 24 != 16)
+        m.input.patch = Some(PatchSecs { len_s: 2.0, hop_s: 1.0 });
+        let out = tensorize(&rec(&r, 4.0), &m).unwrap();
+        assert_eq!(out.tensor.shape, vec![2, 1, 3, 8]);
+        assert_eq!(out.window_span_s(0), (0.0, 4.0));
         assert_eq!(out.window_span_s(1), (4.0, 8.0));
     }
 }

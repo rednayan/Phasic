@@ -610,7 +610,7 @@ def write_manifest(out: Path, base_cfg: dict, stage_cfg: dict, channel_groups: d
         "_license": "CC BY-NC 4.0 — non-commercial use only",
         "_verified": {"max_abs_error_vs_pytorch": errors},
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 # ══ main ═══════════════════════════════════════════════════════════════════════════════
@@ -632,6 +632,10 @@ def main() -> None:
                     help="headless: JSON-lines progress on stdout, human output on stderr")
     a = ap.parse_args()
 
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     global _PROGRESS
     if a.json_progress:
         _PROGRESS, sys.stdout = sys.stdout, sys.stderr
@@ -651,10 +655,10 @@ def run(a) -> None:
     torch.manual_seed(0)
 
     ckpt = repo / "sleepfm" / "checkpoints"
-    base_cfg = json.loads((ckpt / "model_base" / "config.json").read_text())
-    stage_cfg = json.loads((ckpt / "model_sleep_staging" / "config.json").read_text())
+    base_cfg = json.loads((ckpt / "model_base" / "config.json").read_text(encoding="utf-8"))
+    stage_cfg = json.loads((ckpt / "model_sleep_staging" / "config.json").read_text(encoding="utf-8"))
     channel_groups = json.loads(
-        (repo / "sleepfm" / "configs" / "channel_groups.json").read_text())
+        (repo / "sleepfm" / "configs" / "channel_groups.json").read_text(encoding="utf-8"))
     groups = base_cfg["modality_types"]
 
     assert base_cfg["sampling_duration"] == CHUNK_MIN, base_cfg["sampling_duration"]

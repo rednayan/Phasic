@@ -13,10 +13,10 @@
 //! that wants "2 EOG rows then 6 EEG rows" cannot be expressed that way.  A manifest
 //! therefore states its groups explicitly, by kind set and/or by channel name.
 //!
-//! **v1 limitation:** one rate and one window for *all* groups.  A model wanting EEG at
-//! 128 Hz alongside respiration at 32 Hz cannot be expressed here — and could not be a
-//! single tensor anyway.  That is the trigger for a v2 manifest with per-group rate and
-//! window, not something to bolt on.
+//! **Current limitation:** one rate and one window for *all* groups (both v1 and v2).  A
+//! model wanting EEG at 128 Hz alongside respiration at 32 Hz would need per-group rates
+//! and windows in a future schema revision.  v2 adds multi-stage [`ModelManifest::stages`]
+//! pipelines (e.g. per-group encoder + sequence head).
 
 use crate::signal::ChannelKind;
 use super::Dtype;
@@ -367,11 +367,24 @@ impl ModelManifest {
     /// differently (`max_abs_error_vs_pytorch` here, something else next time) and the
     /// honest summary of "how far off is it" is the worst case, whatever it was called.
     pub fn max_abs_error(&self) -> Option<f64> {
+        fn is_meta_key(k: &str) -> bool {
+            let l = k.to_ascii_lowercase();
+            matches!(
+                l.as_str(),
+                "opset" | "opset_version" | "seed" | "n_samples" | "samples" | "version"
+                | "batch" | "batch_size" | "epochs" | "channels" | "n_channels" | "sfreq"
+                | "sfreq_hz" | "window_s" | "hop_s" | "dim" | "classes" | "params"
+                | "size" | "bytes" | "ms" | "seconds"
+            )
+        }
         fn worst(v: &serde_json::Value) -> Option<f64> {
             match v {
-                serde_json::Value::Number(n) => n.as_f64(),
-                serde_json::Value::Object(m) => m.values().filter_map(worst).reduce(f64::max),
-                serde_json::Value::Array(a)  => a.iter().filter_map(worst).reduce(f64::max),
+                serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(f64::abs),
+                serde_json::Value::Object(m) => m.iter()
+                    .filter(|(k, _)| !is_meta_key(k))
+                    .filter_map(|(_, val)| worst(val))
+                    .reduce(f64::max),
+                serde_json::Value::Array(a) => a.iter().filter_map(worst).reduce(f64::max),
                 _ => None,
             }
         }
@@ -404,7 +417,7 @@ impl ModelManifest {
             || (self.output.labels.is_empty() && self.output.dim == 2);
         if !binary { return Presentation::StateSequence; }
         match preds {
-            Some(p) if p.only_class().is_none() => Presentation::StateSequence,
+            Some(p) if !p.is_empty() && p.only_class().is_none() => Presentation::StateSequence,
             _ => Presentation::Detection,
         }
     }

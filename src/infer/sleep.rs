@@ -61,23 +61,24 @@ pub struct StageRoles {
     pub order: Vec<usize>,
 }
 
-/// One NREM depth, or the role a label plays.
+/// One NREM depth, or the role a label plays (supports both 5-stage AASM and 6-stage R&K).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Role { Wake, Rem, N1, N2, N3 }
+enum Role { Wake, Rem, N1, N2, N3, N4 }
 
-/// Map one label to a role, tolerating the spellings that actually occur in the wild.
+/// Map one label to a role, tolerating the spellings that actually occur in the wild
+/// (AASM, R&K, Sleep-EDF `"Sleep stage 1..4"`).
 fn role_of(label: &str) -> Option<Role> {
     // Strip anything that is not a letter or digit, so "Stage 2", "stage-2" and "N2" agree.
     let k: String = label.chars().filter(|c| c.is_alphanumeric())
                                  .map(|c| c.to_ascii_lowercase()).collect();
     Some(match k.as_str() {
-        "wake" | "w" | "awake" | "stagew" | "sleepstagew"                  => Role::Wake,
-        "rem"  | "r" | "stager" | "stagerem" | "sleepstager"               => Role::Rem,
-        "n1" | "s1" | "stage1" | "nrem1" | "sleepstagen1" | "light"        => Role::N1,
-        "n2" | "s2" | "stage2" | "nrem2" | "sleepstagen2"                  => Role::N2,
-        // S3 and S4 were merged into N3 by the AASM; a set carrying either means deep sleep.
-        "n3" | "s3" | "s4" | "stage3" | "stage4" | "nrem3" | "sws"
-            | "sleepstagen3" | "deep"                                      => Role::N3,
+        "wake" | "w" | "awake" | "stagew" | "sleepstagew"                          => Role::Wake,
+        "rem"  | "r" | "stager" | "stagerem" | "sleepstager"                       => Role::Rem,
+        "n1" | "s1" | "stage1" | "nrem1" | "sleepstagen1" | "sleepstage1" | "light" => Role::N1,
+        "n2" | "s2" | "stage2" | "nrem2" | "sleepstagen2" | "sleepstage2"          => Role::N2,
+        "n3" | "s3" | "stage3" | "nrem3" | "sws"
+            | "sleepstagen3" | "sleepstage3" | "deep"                              => Role::N3,
+        "n4" | "s4" | "stage4" | "nrem4" | "sleepstagen4" | "sleepstage4"          => Role::N4,
         _ => return None,
     })
 }
@@ -98,7 +99,7 @@ pub fn stage_roles(labels: &[String]) -> Option<StageRoles> {
     // Clinical top-to-bottom order, keeping only the roles this set actually has.  A
     // duplicated role (two labels both meaning N2) would make the display ambiguous.
     let mut order = Vec::with_capacity(labels.len());
-    for want in [Role::Wake, Role::Rem, Role::N1, Role::N2, Role::N3] {
+    for want in [Role::Wake, Role::Rem, Role::N1, Role::N2, Role::N3, Role::N4] {
         let hits: Vec<usize> = roles.iter().enumerate()
             .filter(|(_, r)| **r == want).map(|(i, _)| i).collect();
         match hits.as_slice() {
@@ -125,7 +126,7 @@ pub fn aggregate(items: &[Prediction], epoch_s: f64) -> Vec<Epoch> {
         start_s: p.start_s, end_s: p.end_s, class: p.class, probs: p.probs.clone(),
     };
     if items.is_empty() { return Vec::new(); }
-    if epoch_s <= 0.0 { return items.iter().map(native).collect(); }
+    if !epoch_s.is_finite() || epoch_s <= 0.0 { return items.iter().map(native).collect(); }
 
     let t0 = items[0].start_s;
     // A grid no finer than the source grain leaves the track alone.
@@ -139,8 +140,18 @@ pub fn aggregate(items: &[Prediction], epoch_s: f64) -> Vec<Epoch> {
     impl Bin {
         fn finish(self) -> Epoch {
             let total: f64 = self.dwell.iter().sum();
-            let class = self.dwell.iter().enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i);
+            // Highest dwell wins; break ties by highest probability sum, then lowest index.
+            let class = (0..self.dwell.len())
+                .max_by(|&a, &b| {
+                    self.dwell[a].total_cmp(&self.dwell[b])
+                        .then_with(|| {
+                            let pa = self.psum.get(a).copied().unwrap_or(0.0);
+                            let pb = self.psum.get(b).copied().unwrap_or(0.0);
+                            pa.total_cmp(&pb)
+                        })
+                        .then_with(|| b.cmp(&a))
+                })
+                .unwrap_or(0);
             let probs = if total > 0.0 { self.psum.iter().map(|v| (v / total) as f32).collect() }
                         else            { vec![0.0; self.psum.len()] };
             Epoch { start_s: self.start_s, end_s: self.end_s, class, probs }
@@ -156,17 +167,19 @@ pub fn aggregate(items: &[Prediction], epoch_s: f64) -> Vec<Epoch> {
         let d = (p.end_s - p.start_s).max(0.0);
         match &mut cur {
             Some(bin) if bin.index == b => {
-                if let Some(slot) = bin.dwell.get_mut(p.class) { *slot += d; }
+                if p.class >= bin.dwell.len() { bin.dwell.resize(p.class + 1, 0.0); }
+                if p.probs.len() > bin.psum.len() { bin.psum.resize(p.probs.len(), 0.0); }
+                bin.dwell[p.class] += d;
                 for (a, x) in bin.psum.iter_mut().zip(&p.probs) { *a += *x as f64 * d; }
                 bin.end_s = bin.end_s.max(p.end_s);
             }
             _ => {
                 if let Some(done) = cur.take() { out.push(done.finish()); }
                 let mut dwell = vec![0.0; n_classes.max(p.class + 1)];
-                if let Some(slot) = dwell.get_mut(p.class) { *slot += d; }
-                cur = Some(Bin { index: b, dwell,
-                                 psum: p.probs.iter().map(|x| *x as f64 * d).collect(),
-                                 start_s: p.start_s, end_s: p.end_s });
+                dwell[p.class] += d;
+                let mut psum = vec![0.0; n_classes.max(p.probs.len())];
+                for (a, x) in psum.iter_mut().zip(&p.probs) { *a = *x as f64 * d; }
+                cur = Some(Bin { index: b, dwell, psum, start_s: p.start_s, end_s: p.end_s });
             }
         }
     }
@@ -220,12 +233,14 @@ pub fn architecture(epochs: &[Epoch], n_classes: usize, wake: usize, rem: Option
     let mut a = Architecture { per_class_s: vec![0.0; n_classes], ..Default::default() };
     if epochs.is_empty() { return a; }
 
+    let mut wake_s = 0.0_f64;
     for e in epochs {
         let d = e.duration_s();
         a.tib_s += d;
+        if e.class == wake { wake_s += d; }
         if let Some(slot) = a.per_class_s.get_mut(e.class) { *slot += d; }
     }
-    a.tst_s = a.tib_s - a.per_class_s.get(wake).copied().unwrap_or(0.0);
+    a.tst_s = (a.tib_s - wake_s).max(0.0);
     a.efficiency = if a.tib_s > 0.0 { (a.tst_s / a.tib_s) as f32 } else { 0.0 };
 
     let t0 = epochs[0].start_s;
@@ -284,28 +299,33 @@ pub struct Agreement {
 /// compared over their common length, which is the only honest thing to do when a
 /// technician scored a slightly different span than the model did.
 pub fn agreement(pred: &[usize], truth: &[usize], n_classes: usize) -> Agreement {
-    let n = pred.len().min(truth.len());
-    let mut a = Agreement { n, recall: vec![None; n_classes], ..Default::default() };
-    if n == 0 { return a; }
+    let raw_n = pred.len().min(truth.len());
+    let mut a = Agreement { n: 0, recall: vec![None; n_classes], ..Default::default() };
+    if raw_n == 0 || n_classes == 0 { return a; }
 
-    let mut hits = 0usize;
+    let mut valid_n   = 0usize;
+    let mut hits      = 0usize;
     let mut per_pred  = vec![0usize; n_classes];
     let mut per_truth = vec![0usize; n_classes];
     let mut per_hit   = vec![0usize; n_classes];
-    for i in 0..n {
+    for i in 0..raw_n {
         let (p, t) = (pred[i], truth[i]);
-        if p == t { hits += 1; if t < n_classes { per_hit[t] += 1; } }
-        if p < n_classes { per_pred[p]  += 1; }
-        if t < n_classes { per_truth[t] += 1; }
+        if p >= n_classes || t >= n_classes { continue; }
+        valid_n += 1;
+        if p == t { hits += 1; per_hit[t] += 1; }
+        per_pred[p]  += 1;
+        per_truth[t] += 1;
     }
-    a.accuracy = hits as f32 / n as f32;
+    a.n = valid_n;
+    if valid_n == 0 { return a; }
+    a.accuracy = hits as f32 / valid_n as f32;
     a.recall = (0..n_classes)
         .map(|k| (per_truth[k] > 0).then(|| per_hit[k] as f32 / per_truth[k] as f32))
         .collect();
 
-    let po = hits as f64 / n as f64;
+    let po = hits as f64 / valid_n as f64;
     let pe: f64 = (0..n_classes)
-        .map(|k| (per_pred[k] as f64 / n as f64) * (per_truth[k] as f64 / n as f64))
+        .map(|k| (per_pred[k] as f64 / valid_n as f64) * (per_truth[k] as f64 / valid_n as f64))
         .sum();
     a.kappa = ((1.0 - pe).abs() > 1e-12).then(|| ((po - pe) / (1.0 - pe)) as f32);
     a
@@ -452,5 +472,36 @@ mod tests {
         assert_eq!(agreement(&[], &[], 3).n, 0);
         // Mismatched lengths compare the common prefix.
         assert_eq!(agreement(&[0, 1, 2], &[0, 1], 3).n, 2);
+    }
+
+    #[test]
+    fn stage_roles_supports_six_stage_rk_and_sleep_edf() {
+        let rk = stage_roles(&labels(&[
+            "Sleep stage W", "Sleep stage 1", "Sleep stage 2",
+            "Sleep stage 3", "Sleep stage 4", "Sleep stage R",
+        ])).expect("6-stage R&K / Sleep-EDF labels");
+        assert_eq!(rk.wake, 0);
+        assert_eq!(rk.rem, Some(5));
+        assert_eq!(rk.order, vec![0, 5, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn aggregate_handles_nan_epoch_and_tie_breaks_by_psum_then_low_index() {
+        let items = vec![
+            Prediction { window: 0, start_s: 0.0, end_s: 5.0, class: 0, score: 0.6, probs: vec![0.6, 0.4] },
+            Prediction { window: 1, start_s: 5.0, end_s: 10.0, class: 1, score: 0.9, probs: vec![0.1, 0.9] },
+        ];
+        assert_eq!(aggregate(&items, f64::NAN).len(), 2);
+        let agg = aggregate(&items, 10.0);
+        assert_eq!(agg.len(), 1);
+        // Equal dwell (5s each), class 1 has higher psum (0.4 + 0.9 = 1.3 vs 0.6 + 0.1 = 0.7).
+        assert_eq!(agg[0].class, 1);
+    }
+
+    #[test]
+    fn agreement_skips_out_of_range_labels() {
+        let a = agreement(&[0, 99, 1], &[0, 1, 1], 2);
+        assert_eq!(a.n, 2);
+        assert!((a.accuracy - 1.0).abs() < 1e-6);
     }
 }

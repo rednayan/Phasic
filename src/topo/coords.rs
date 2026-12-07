@@ -216,8 +216,8 @@ pub fn place_measured(electrodes: &[(String, [f64; 3])]) -> std::collections::Ha
 /// T3/T4/T5/T6 names onto their modern T7/T8/P7/P8 equivalents.
 fn normalize(name: &str) -> String {
     let mut s = name.trim();
-    // Drop a leading "EEG " channel-type marker (case-insensitive).
-    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("eeg ") {
+    // Drop a leading "EEG " channel-type marker (case-insensitive, byte-safe for non-ASCII labels).
+    if s.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"eeg ")) {
         s = s[4..].trim_start();
     }
     // A referential label ("Fp1-REF", "C3-A1") keeps only the electrode before '-'.
@@ -443,5 +443,14 @@ mod tests {
         for lbl in ["P9", "P10", "M1", "M2", "A1", "A2", "FT9", "FT10", "TP9", "TP10", "PO9", "PO10"] {
             assert!(lookup(lbl).is_some(), "expected standard 10-10 electrode {lbl} to resolve");
         }
+    }
+
+    #[test]
+    fn non_ascii_labels_do_not_panic() {
+        for lbl in ["SpO₂", "EEGµ", "Ch1°", "µV-Fp1"] {
+            let _ = lookup(lbl);
+            let _ = match_key(lbl);
+        }
+        assert!(lookup("EEG Fp1").is_some());
     }
 }

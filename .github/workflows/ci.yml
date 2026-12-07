@@ -26,13 +26,15 @@ jobs:
       - name: Check --no-default-features (offline viewer)
         run: cargo check --no-default-features --bins
 
-      - name: Check --features audio,onnx
-        run: cargo check --features audio,onnx --bins
+      - name: Check --features audio,onnx (lib, bins, examples, tests)
+        run: cargo check --features audio,onnx --lib --bins --examples --tests
 
       - name: Test phasic-core
         run: cargo test -p phasic-core
 
-      - name: Test phasic (lib + LSL smoke)
+      - name: Test phasic (lib + onnx + conformance + LSL smoke)
         run: |
           cargo test --lib
+          cargo test --features onnx --lib
+          cargo test --test xdf_conformance
           cargo test --test lsl_smoke

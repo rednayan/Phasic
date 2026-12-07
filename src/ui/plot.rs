@@ -41,6 +41,8 @@ pub struct PredCurve<'a> {
     pub points: &'a [(f64, f64, f32)],
     /// Class index — drives the colour via [`theme::categorical`].
     pub class: usize,
+    /// User-chosen detection threshold in `[0, 1]`, drawn as a highlighted horizontal line.
+    pub threshold: Option<f32>,
 }
 
 /// One BCI calibration window or live-decoding sliding bracket shaded onto the
@@ -263,10 +265,13 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
 
     // The prediction lane takes height only when there is something to draw, so an
     // unscored recording lays out byte-for-byte as it did before the lane existed.
-    let track_h = match (s.predictions.is_empty(), s.prediction_curve.is_some()) {
-        (true, _)      => 0.0,
-        (false, true)  => CURVE_H,
-        (false, false) => TRACK_H,
+    let has_curve = s.prediction_curve.as_ref().is_some_and(|c| !c.points.is_empty());
+    let track_h = if has_curve {
+        CURVE_H
+    } else if !s.predictions.is_empty() {
+        TRACK_H
+    } else {
+        0.0
     };
     let track_top = plot_bottom - AXIS_H - track_h;
 
@@ -536,29 +541,57 @@ fn draw_prediction_curve(painter: &egui::Painter, curve: &PredCurve<'_>,
                          top: f32, bot: f32, x0: f64, x1: f64,
                          to_px: &dyn Fn(f64) -> f32) {
     let h = bot - top;
-    if h <= 0.0 { return; }
+    if h <= 0.0 || x1 <= x0 { return; }
     let to_y = |p: f32| bot - p.clamp(0.0, 1.0) * h;
 
-    // The decision line argmax uses.  Drawn first so the curve sits over it, and drawn even
-    // when nothing reaches it — a flat curve well below this line is the point.
-    let mid = to_y(0.5);
-    painter.line_segment([egui::pos2(to_px(x0), mid), egui::pos2(to_px(x1), mid)],
-                         egui::Stroke::new(theme::BORDER_W, theme::grid()));
+    let px_l = to_px(x0);
+    let px_r = to_px(x1);
+    let plot_w = (px_r - px_l).max(1.0);
+    let cols = (plot_w.ceil() as usize).clamp(1, 4096);
+
+    // Aggregate per-pixel-column maximum so narrow above-threshold peaks never alias away
+    // when zoomed out over a long recording.
+    let mut col_max = vec![-1.0f32; cols];
+    let sp = x1 - x0;
+    for &(a, b, p) in curve.points {
+        if b < x0 || a > x1 || !p.is_finite() { continue; }
+        let ca = (((a.max(x0) - x0) / sp) * (cols as f64 - 1.0)).clamp(0.0, cols as f64 - 1.0) as usize;
+        let cb = (((b.min(x1) - x0) / sp) * (cols as f64 - 1.0)).clamp(0.0, cols as f64 - 1.0) as usize;
+        for slot in &mut col_max[ca..=cb.max(ca)] {
+            *slot = slot.max(p.clamp(0.0, 1.0));
+        }
+    }
 
     let color = theme::categorical(curve.class);
     let fill  = color.gamma_multiply(0.45);
-    for &(a, b, p) in curve.points {
-        if b < x0 || a > x1 { continue; }
-        let (l, r) = (to_px(a.max(x0)), to_px(b.min(x1)));
-        if r <= l { continue; }
+    let thr = curve.threshold.unwrap_or(0.5);
+    let warn = theme::warn();
+    let warn_fill = warn.gamma_multiply(0.65);
+
+    let col_w = plot_w / cols as f32;
+    for (c, &p) in col_max.iter().enumerate() {
+        if p < 0.0 { continue; }
+        let l = px_l + c as f32 * col_w;
+        let r = (l + col_w).max(l + 1.0);
         let y = to_y(p);
-        // Fill down to the baseline, then cap with a solid edge: at one pixel per window a
-        // fill alone washes out, and the edge is what makes a lone spike legible.
         painter.rect_filled(egui::Rect::from_min_max(egui::pos2(l, y), egui::pos2(r, bot)),
                             0.0, fill);
-        painter.line_segment([egui::pos2(l, y), egui::pos2(r.max(l + 1.0), y)],
-                             egui::Stroke::new(theme::TRACE_W, color));
+        if curve.threshold.is_some() && p >= thr {
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(l, y), egui::pos2(r, to_y(thr))),
+                                0.0, warn_fill);
+            painter.line_segment([egui::pos2(l, y), egui::pos2(r, y)],
+                                 egui::Stroke::new(theme::TRACE_W, warn));
+        } else {
+            painter.line_segment([egui::pos2(l, y), egui::pos2(r, y)],
+                                 egui::Stroke::new(theme::TRACE_W, color));
+        }
     }
+
+    // Threshold / decision line drawn over the fill so it stays crisp.
+    let thr_y = to_y(thr);
+    let thr_col = if curve.threshold.is_some() { warn } else { theme::grid() };
+    painter.line_segment([egui::pos2(px_l, thr_y), egui::pos2(px_r, thr_y)],
+                         egui::Stroke::new(theme::BORDER_W, thr_col));
 }
 
 fn draw_plot(

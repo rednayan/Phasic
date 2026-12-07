@@ -10,20 +10,79 @@ set -euo pipefail
 cd "$(dirname "$0")"
 VER="${ORT_VERSION:-1.24.3}"
 
+if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then
+  echo "Invalid ORT_VERSION: '$VER'" >&2
+  exit 1
+fi
+
 os="$(uname -s)"; arch="$(uname -m)"
-case "$os" in
-  Linux)  plat="linux"; lib="libonnxruntime.so";    [ "$arch" = "aarch64" ] && a="aarch64" || a="x64" ;;
-  Darwin) plat="osx";   lib="libonnxruntime.dylib"; [ "$arch" = "arm64" ]   && a="arm64"   || a="x86_64" ;;
-  *) echo "Unsupported OS '$os'.  On Windows, download onnxruntime-win-x64-$VER.zip from" >&2
-     echo "https://github.com/microsoft/onnxruntime/releases and copy onnxruntime.dll into this dir." >&2
-     exit 1 ;;
+case "$os:$arch" in
+  Linux:x86_64)  plat="linux"; lib="libonnxruntime.so";    a="x64" ;;
+  Linux:aarch64) plat="linux"; lib="libonnxruntime.so";    a="aarch64" ;;
+  Darwin:arm64)  plat="osx";   lib="libonnxruntime.dylib"; a="arm64" ;;
+  Darwin:x86_64) plat="osx";   lib="libonnxruntime.dylib"; a="x86_64" ;;
+  *)
+    echo "Unsupported OS/arch '$os/$arch'.  On Windows, download onnxruntime-win-x64-$VER.zip from" >&2
+    echo "https://github.com/microsoft/onnxruntime/releases and copy onnxruntime.dll into this dir." >&2
+    exit 1
+    ;;
 esac
+
+if [ "$os" = "Linux" ] && ldd --version 2>&1 | grep -qi musl; then
+  echo "Unsupported libc: official ONNX Runtime manylinux binaries require glibc (musl detected)." >&2
+  exit 1
+fi
+
+# Verified SHA-256 of extracted shared libraries for pinned versions.
+expected_lib_sha="${ORT_LIB_SHA256:-}"
+if [ -z "$expected_lib_sha" ]; then
+  case "$os:$arch:$VER" in
+    Linux:x86_64:1.24.3) expected_lib_sha="12e097b0705253189cd2cde73a091febefb7348edcfe606cd54aec010a4bab2b" ;;
+  esac
+fi
+expected_tgz_sha="${ORT_TARBALL_SHA256:-}"
+
+if [ -z "$expected_lib_sha" ] && [ -z "$expected_tgz_sha" ] && [ "${ORT_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+  echo "No pinned SHA-256 for $os/$arch ONNX Runtime $VER." >&2
+  echo "Provide ORT_TARBALL_SHA256 or ORT_LIB_SHA256, or set ORT_ALLOW_UNVERIFIED=1 to opt out." >&2
+  exit 1
+fi
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    echo "Neither sha256sum nor shasum found" >&2
+    exit 1
+  fi
+}
 
 pkg="onnxruntime-${plat}-${a}-${VER}"
 url="https://github.com/microsoft/onnxruntime/releases/download/v${VER}/${pkg}.tgz"
 echo "Fetching $url"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-curl -fSL "$url" -o "$tmp/ort.tgz"
-tar -xf "$tmp/ort.tgz" -C "$tmp"
-cp "$tmp/$pkg/lib/$lib"* "./$lib"
+curl -fSL --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 300 "$url" -o "$tmp/ort.tgz"
+
+if [ -n "$expected_tgz_sha" ]; then
+  got="$(sha256_file "$tmp/ort.tgz")"
+  if [ "$got" != "$expected_tgz_sha" ]; then
+    echo "SHA-256 mismatch for $pkg.tgz: expected $expected_tgz_sha, got $got" >&2
+    exit 1
+  fi
+fi
+
+tar --no-same-owner --no-same-permissions -xf "$tmp/ort.tgz" -C "$tmp"
+cp -L "$tmp/$pkg/lib/$lib" "$tmp/$lib.new"
+
+if [ -n "$expected_lib_sha" ]; then
+  got="$(sha256_file "$tmp/$lib.new")"
+  if [ "$got" != "$expected_lib_sha" ]; then
+    echo "SHA-256 mismatch for $lib: expected $expected_lib_sha, got $got" >&2
+    exit 1
+  fi
+fi
+
+mv "$tmp/$lib.new" "./$lib"
 echo "Installed ./$lib"

@@ -188,6 +188,9 @@ pub struct AppCmd {
     /// focused document.
     #[cfg(feature = "onnx")]
     pub open_infer: bool,
+    /// Open the "Get models" installer window (toolbar "Get models…").
+    #[cfg(feature = "onnx")]
+    pub infer_get_models: bool,
     /// Open the inference pane and immediately prompt for a model (toolbar "Load model…").
     #[cfg(feature = "onnx")]
     pub infer_load_model: bool,

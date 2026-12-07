@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod sidecar;
+pub use sidecar::format_events_tsv_with_provenance;
 
 /// Raw-signal extensions that start an EEG recording (a browser entry point).
 /// BrainVision's `.vmrk`/`.eeg` and EEGLAB's `.fdt` are companion files, not
@@ -176,6 +177,24 @@ pub struct Sidecars {
     pub loaded_files: Vec<String>,
 }
 
+/// Strip a trailing BIDS modality suffix (`_eeg`, `_ieeg`, `_meg`) from a recording stem.
+fn modality_prefix(stem: &str) -> &str {
+    stem.strip_suffix("_eeg")
+        .or_else(|| stem.strip_suffix("_ieeg"))
+        .or_else(|| stem.strip_suffix("_meg"))
+        .unwrap_or(stem)
+}
+
+/// Canonical sibling BIDS `_events.tsv` path for `path` (e.g. `tr03-0005.edf` →
+/// `tr03-0005_events.tsv`; `sub-01_task-rest_eeg.bdf` → `sub-01_task-rest_events.tsv`).
+/// Shared between sidecar auto-discovery and saving so both always agree.
+pub fn sibling_events_path(path: &Path) -> Option<PathBuf> {
+    let dir  = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let prefix = modality_prefix(stem);
+    Some(dir.join(format!("{prefix}_events.tsv")))
+}
+
 /// Look up BIDS sidecars for a standalone recording file (opened via *Open File…*
 /// or CLI).  If the file sits inside a BIDS dataset (`dataset_description.json`
 /// in an ancestor), resolves the full BIDS Inheritance Principle chain; otherwise
@@ -196,13 +215,9 @@ pub fn discover_sibling_sidecars(path: &Path) -> Option<Sidecars> {
 
     let dir  = path.parent()?;
     let stem = path.file_stem()?.to_str()?;
-    let prefix = stem
-        .strip_suffix("_eeg")
-        .or_else(|| stem.strip_suffix("_ieeg"))
-        .or_else(|| stem.strip_suffix("_meg"))
-        .unwrap_or(stem);
+    let prefix = modality_prefix(stem);
 
-    let events_p     = dir.join(format!("{prefix}_events.tsv"));
+    let events_p     = sibling_events_path(path)?;
     let channels_p   = dir.join(format!("{prefix}_channels.tsv"));
     let electrodes_p = dir.join(format!("{prefix}_electrodes.tsv"));
     let eeg_json_p   = dir.join(format!("{prefix}_eeg.json"));
@@ -581,5 +596,21 @@ mod tests {
         let mut items = vec!["sub-hc10", "sub-hc2", "sub-hc1", "sub-hc20", "sub-hc18"];
         items.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(items, vec!["sub-hc1", "sub-hc2", "sub-hc10", "sub-hc18", "sub-hc20"]);
+    }
+
+    #[test]
+    fn sibling_events_path_handles_plain_and_bids_names() {
+        assert_eq!(
+            sibling_events_path(Path::new("/data/tr03-0005.edf")),
+            Some(PathBuf::from("/data/tr03-0005_events.tsv"))
+        );
+        assert_eq!(
+            sibling_events_path(Path::new("/bids/sub-01/eeg/sub-01_task-rest_eeg.bdf")),
+            Some(PathBuf::from("/bids/sub-01/eeg/sub-01_task-rest_events.tsv"))
+        );
+        assert_eq!(
+            sibling_events_path(Path::new("/bids/sub-01/ieeg/sub-01_task-sz_ieeg.edf")),
+            Some(PathBuf::from("/bids/sub-01/ieeg/sub-01_task-sz_events.tsv"))
+        );
     }
 }

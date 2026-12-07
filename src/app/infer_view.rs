@@ -21,9 +21,12 @@
 use eframe::egui;
 use egui_phosphor::regular as icon;
 
+use crate::infer::manifest::Presentation;
 use crate::infer::{ModelManifest, Prediction, Predictions};
-use crate::ui::theme::{self, RichTextExt, StageStatus};
+use crate::ui::theme::{self, RichTextExt, StageStatus, UiExt};
 use super::DocId;
+
+pub(crate) type CurvePoint = (f64, f64, f32);
 
 /// Predictions attached to a document, prepared for drawing.
 ///
@@ -33,64 +36,124 @@ pub(crate) struct DocPredictions {
     /// Which model produced this — the lane's gutter caption, and the provenance a result
     /// must never lose.
     pub model:       String,
-    /// Merged contiguous spans with their label text resolved, ready to draw.
-    pub spans:       Vec<(Prediction, String)>,
+    /// Manifest path of the model that produced this result (for provenance gating).
+    pub model_path:  std::path::PathBuf,
+    /// Presentation mode resolved from the producing manifest + track.
+    pub presentation: Presentation,
+    /// Document edit signature when this run started (for staleness detection).
+    pub edit_sig:    u64,
+    /// Whether the prediction lane is visible in the plot pane.
+    pub lane_visible: bool,
     /// Draw the lane as this class's probability instead of argmax bars.  `None` = bars.
-    ///
-    /// Chosen when the result arrives rather than left to the user to discover: a track
-    /// whose argmax never changes draws as one edge-to-edge bar that states only what the
-    /// model *failed* to commit to.  See [`Self::default_track`].
     pub track_class: Option<usize>,
     /// The full per-window result, kept for export.
     pub raw:         Predictions,
     /// What the contract had to bend to fit this recording, already rendered to text.
     pub adaptations: Vec<String>,
     /// Wall-clock time the whole run took (bake → tensorize → load → score), measured on
-    /// the worker.  The RESULT module's "it did real work" readout.
+    /// the worker.
     pub elapsed:     std::time::Duration,
     /// How many windows were scored — the numerator of the run's throughput.
     pub windows:     usize,
     /// Seconds spent in each working phase, in [`Phase::WORKING`] order.
-    ///
-    /// The worker already stamped every transition; keeping the four turns "it took 3.2 s"
-    /// into "reading the recording took 1.4 s of it", which is the difference between
-    /// knowing a run was slow and knowing what to blame.
     pub phase_secs:  Option<[Option<f32>; 4]>,
     /// Epoch length the track is *displayed* at, in seconds; `0` means the model's own grain.
-    ///
-    /// A staging model predicting every 5 s produces several thousand steps over a night —
-    /// visual hash, and on a granularity nothing else uses.  Clinical scoring is 30 s, so a
-    /// recognised staging track defaults there: it is both the legible view and the only one
-    /// that can be compared against a technician's.
     pub epoch_s:     f64,
     /// Detector threshold on the positive class, in `[0, 1]`.
-    ///
-    /// The **user's** to set, not the model's to assume: a head trained on rare positives is
-    /// typically well-ranked and badly calibrated, so it can order a recording correctly
-    /// while never crossing 0.5.
     pub threshold:   f32,
+    /// Cached derived views (rebuilt only when `epoch_s` changes, never per frame).
+    cached_epochs:   Vec<crate::infer::sleep::Epoch>,
+    cached_spans:    Vec<(Prediction, String)>,
+    cached_arch:     Option<crate::infer::sleep::Architecture>,
+    cached_curve:    Option<(usize, Vec<CurvePoint>)>,
 }
 
 impl DocPredictions {
     /// Built by the inference worker.
-    pub(crate) fn new(model: String, raw: Predictions, adaptations: Vec<String>,
-                      elapsed: std::time::Duration, windows: usize,
-                      phase_secs: Option<[Option<f32>; 4]>) -> Self {
-        let spans = raw.merge_runs().into_iter()
-            .map(|p| { let l = p.label(&raw.labels).to_string(); (p, l) })
-            .collect();
-        let track_class = Self::default_track(&raw);
-        let epoch_s     = Self::default_epoch(&raw);
-        Self { model, spans, track_class, raw, adaptations, elapsed, windows, phase_secs,
-               epoch_s, threshold: 0.5 }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model:        String,
+        model_path:   std::path::PathBuf,
+        presentation: Presentation,
+        edit_sig:     u64,
+        raw:          Predictions,
+        adaptations:  Vec<String>,
+        elapsed:      std::time::Duration,
+        windows:      usize,
+        phase_secs:   Option<[Option<f32>; 4]>,
+    ) -> Self {
+        let track_class = if presentation == Presentation::Detection {
+            Some(Self::resolve_positive_class(&raw))
+        } else {
+            Self::default_track(&raw)
+        };
+        let epoch_s = Self::default_epoch(&raw);
+        let cached_curve = track_class.map(|c| (c, raw.class_curve(c)));
+        let mut out = Self {
+            model, model_path, presentation, edit_sig, lane_visible: true,
+            track_class, raw, adaptations, elapsed, windows, phase_secs,
+            epoch_s, threshold: 0.5,
+            cached_epochs: Vec::new(),
+            cached_spans: Vec::new(),
+            cached_arch: None,
+            cached_curve,
+        };
+        out.rebuild_epoch_caches();
+        out
+    }
+
+    fn resolve_positive_class(raw: &Predictions) -> usize {
+        raw.only_class()
+            .and_then(|c| raw.runner_up(c))
+            .unwrap_or_else(|| raw.labels.len().saturating_sub(1))
+    }
+
+    fn rebuild_epoch_caches(&mut self) {
+        self.cached_epochs = crate::infer::sleep::aggregate(&self.raw.items, self.epoch_s);
+        // Merge consecutive aggregated epochs of the same class for the plot lane & annotations,
+        // keeping a duration-weighted mean probability for exported confidence.
+        let mut merged: Vec<(Prediction, String, f64, f64)> = Vec::new();
+        for e in &self.cached_epochs {
+            let label = self.raw.labels.get(e.class).cloned().unwrap_or_else(|| "?".into());
+            let score = e.probs.get(e.class).copied().unwrap_or(0.0);
+            let dur = (e.end_s - e.start_s).max(0.0);
+            match merged.last_mut() {
+                Some((prev, _, w_sum, d_sum)) if prev.class == e.class && e.start_s <= prev.end_s + 1e-6 => {
+                    prev.end_s = prev.end_s.max(e.end_s);
+                    *w_sum += (score as f64) * dur;
+                    *d_sum += dur;
+                    prev.score = if *d_sum > 0.0 { (*w_sum / *d_sum) as f32 } else { score };
+                }
+                _ => {
+                    merged.push((
+                        Prediction {
+                            window: 0, start_s: e.start_s, end_s: e.end_s,
+                            class: e.class, score, probs: e.probs.clone(),
+                        },
+                        label,
+                        (score as f64) * dur,
+                        dur,
+                    ));
+                }
+            }
+        }
+        self.cached_spans = merged.into_iter().map(|(p, l, _, _)| (p, l)).collect();
+        self.cached_arch = crate::infer::sleep::stage_roles(&self.raw.labels).map(|r| {
+            crate::infer::sleep::architecture(
+                &self.cached_epochs, self.raw.labels.len(), r.wake, r.rem,
+            )
+        });
+    }
+
+    /// Update displayed epoch granularity and refresh cached epochs/spans/architecture.
+    pub(crate) fn set_epoch_s(&mut self, epoch_s: f64) {
+        if (self.epoch_s - epoch_s).abs() > 1e-9 {
+            self.epoch_s = epoch_s;
+            self.rebuild_epoch_caches();
+        }
     }
 
     /// The epoch length a fresh result is shown at.
-    ///
-    /// 30 s for a recognised staging track predicting finer than that; the model's own grain
-    /// otherwise.  Aggregating is only meaningful when the classes are sleep stages — a
-    /// majority vote over six windows of an arbitrary label set is not obviously the right
-    /// summary of them, so nothing else is touched.
     fn default_epoch(raw: &Predictions) -> f64 {
         let grain = raw.items.first().map_or(0.0, |p| p.end_s - p.start_s);
         if crate::infer::sleep::stage_roles(&raw.labels).is_some() && grain > 0.0 && grain < 30.0 {
@@ -100,24 +163,74 @@ impl DocPredictions {
         }
     }
 
-    /// The track re-gridded to [`Self::epoch_s`] — what every part of the RESULT module
-    /// reads, so the picture, the metrics and the export can never disagree.
-    pub(crate) fn epochs(&self) -> Vec<crate::infer::sleep::Epoch> {
-        crate::infer::sleep::aggregate(&self.raw.items, self.epoch_s)
+    /// Cached track re-gridded to [`Self::epoch_s`].
+    pub(crate) fn epochs(&self) -> &[crate::infer::sleep::Epoch] {
+        &self.cached_epochs
+    }
+
+    /// Cached sleep architecture summary (when labels are sleep stages).
+    pub(crate) fn architecture(&self) -> Option<&crate::infer::sleep::Architecture> {
+        self.cached_arch.as_ref()
+    }
+
+    pub(crate) fn is_detection(&self) -> bool {
+        self.presentation == Presentation::Detection
+    }
+
+    pub(crate) fn positive_class(&self) -> usize {
+        self.track_class.unwrap_or_else(|| Self::resolve_positive_class(&self.raw))
+    }
+
+    /// Probability curve for the plot lane when in detection / curve mode.
+    pub(crate) fn display_curve(&self) -> Option<(usize, &[CurvePoint])> {
+        self.cached_curve.as_ref().map(|(c, v)| (*c, v.as_slice()))
+    }
+
+    /// Merged spans matching the active epoch granularity for the plot lane.
+    pub(crate) fn display_spans(&self) -> &[(Prediction, String)] {
+        &self.cached_spans
+    }
+
+    /// Bouts with confidence scores (`0.0..=1.0`): thresholded events in detection mode
+    /// (`text = label`, confidence = `ev.peak`) or merged stage spans at the active epoch
+    /// grain in sequence mode (`text = label`, confidence = duration-weighted mean `score`).
+    pub(crate) fn annotation_bouts_scored(&self) -> Vec<(crate::io::Annotation, f32)> {
+        if self.is_detection() {
+            let pos = self.positive_class();
+            let label = self.raw.labels.get(pos).map(String::as_str).unwrap_or("event");
+            let curve = self.display_curve()
+                .map(|(_, pts)| pts.to_vec())
+                .unwrap_or_else(|| self.raw.class_curve(pos));
+            detect_events(&curve, self.threshold)
+                .into_iter()
+                .map(|ev| (
+                    crate::io::Annotation {
+                        onset_s:    ev.start_s,
+                        duration_s: (ev.end_s - ev.start_s).max(0.0),
+                        text:       label.to_string(),
+                    },
+                    ev.peak,
+                ))
+                .collect()
+        } else {
+            self.cached_spans.iter().map(|(s, l)| (
+                crate::io::Annotation {
+                    onset_s:    s.start_s,
+                    duration_s: (s.end_s - s.start_s).max(0.0),
+                    text:       l.clone(),
+                },
+                s.score,
+            )).collect()
+        }
+    }
+
+    /// Bouts to convert into editable document annotations: thresholded events in
+    /// detection mode, or merged stage spans at the active epoch grain in sequence mode.
+    pub(crate) fn annotation_bouts(&self) -> Vec<crate::io::Annotation> {
+        self.annotation_bouts_scored().into_iter().map(|(a, _)| a).collect()
     }
 
     /// Which class to plot as a curve, or `None` to draw argmax bars.
-    ///
-    /// The rule is narrow on purpose: **only** when argmax picked one class for the entire
-    /// recording.  A track whose class actually changes is telling the user something and
-    /// must keep its bars; a track that never changes is telling them nothing, and the
-    /// probabilities underneath are the only remaining signal.  That is not a hypothetical
-    /// — a detector trained on rare positives ranks a recording correctly while never
-    /// crossing 0.5, so bars show a flat "nothing here" over a perfectly located event.
-    ///
-    /// Picking the *runner-up* rather than the winner: the winning class is the flat one
-    /// (that is what made the track degenerate), so its probability is a near-constant line
-    /// near the top.  The class argmax never chose is the one carrying the variation.
     fn default_track(raw: &Predictions) -> Option<usize> {
         raw.runner_up(raw.only_class()?)
     }
@@ -285,8 +398,16 @@ impl Progress {
 /// is seconds of compute in the middle of a repaint.
 pub(crate) struct InferJob {
     /// `Ok(None)` means the run was cancelled — not a failure, so it carries no message.
-    pub rx:       std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>>,
-    pub progress: std::sync::Arc<Progress>,
+    pub rx:            std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>>,
+    pub progress:      std::sync::Arc<Progress>,
+    /// Manifest path of the running model (for UI provenance while scoring).
+    pub running_model: std::path::PathBuf,
+}
+
+impl Drop for InferJob {
+    fn drop(&mut self) {
+        self.progress.request_cancel();
+    }
 }
 
 /// A snapshot of live scoring performance, for the RUN module's readout.
@@ -330,7 +451,18 @@ pub(crate) struct InferView {
     /// A time the user clicked in the result, for the plot panes to navigate to.
     pub seek_request:      Option<f64>,
     /// Set when the user asked for the result's bouts to become annotations.
-    pub annotate_request:  bool,
+    pub annotate_request:          bool,
+    /// Set when the user asked to save merged recording + model annotations to the sibling
+    /// BIDS `_events.tsv` sidecar beside the recording.
+    pub save_sidecar_request:      bool,
+    /// Two-step inline overwrite confirmation when `<prefix>_events.tsv` already exists.
+    pub confirm_sidecar_overwrite: bool,
+    /// Set when the user asked to toggle the plot prediction lane.
+    pub toggle_lane_request:       bool,
+    /// Set when the user asked to clear the document's predictions.
+    pub clear_request:       bool,
+    /// Short feedback notice (e.g. "Added 12 annotations"), cleared on next run/clear.
+    pub notice:              Option<String>,
     /// The loaded model's contract, compiled against this document **without decoding**.
     ///
     /// Cached because it is recomputed whenever the model or the edit chain changes, not
@@ -363,6 +495,8 @@ impl InferView {
         Self { doc, model: None, job: None, error: None, pending: None,
                epoch_request: None, threshold_request: None,
                seek_request: None, annotate_request: false,
+               save_sidecar_request: false, confirm_sidecar_overwrite: false,
+               toggle_lane_request: false, clear_request: false, notice: None,
                contract: None, contract_sig: None }
     }
 
@@ -433,7 +567,9 @@ impl InferView {
         }
         // The worker also requests repaints as it progresses; this covers the gap before
         // its first one, so a just-started job still shows its progress bar.
-        if self.job.is_some() { ctx.request_repaint(); }
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         finished
     }
 }
@@ -441,9 +577,23 @@ impl InferView {
 /// What the pane needs to know about the document it targets, gathered by the caller so
 /// this module never borrows a `Document` while rendering.
 pub(crate) struct InferContext {
-    pub file_name: String,
-    /// `None` when the document has no finite source to bake (a live stream).
-    pub can_run:   bool,
+    pub file_name:       String,
+    /// File stem for default CSV export filenames (`{stem}_epochs.csv` / `{stem}_events.csv`).
+    pub file_stem:       String,
+    /// Sibling BIDS `_events.tsv` path beside the recording, if backed by a file on disk.
+    pub sidecar_path:    Option<std::path::PathBuf>,
+    /// `true` once any embedded / sidecar annotations have finished loading into the document.
+    pub annotations_ready: bool,
+    /// `false` when the document has no finite source to bake (a live stream).
+    pub can_run:         bool,
+    pub loading:         bool,
+    pub cleaning_busy:   bool,
+    pub asr_failed:      bool,
+    pub crop_count:      usize,
+    pub hidden_channels: usize,
+    pub edit_sig:        u64,
+    pub dtype_f16:       bool,
+    pub baked_applied:   Option<crate::infer::tensorize::Applied>,
     /// The channel names a model would see — **after** the edit chain, not the source's own,
     /// so the CONTRACT map names the channels the tensor will actually be built from.
     pub channel_names: Vec<String>,
@@ -529,6 +679,7 @@ pub(super) fn push_recent(path: &std::path::Path) {
         r.insert(0, path.to_path_buf());
         r.truncate(MODEL_RECENT_MAX);
     }
+    invalidate_model_list();
 }
 
 /// Serialise for persistence (newline-separated paths).
@@ -584,22 +735,15 @@ pub(crate) fn render_infer(
     let span = Span::of(ui.available_width());
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = theme::space::SM;
-
-        // Target recording — a small caption sitting above the rack.
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(icon::WAVEFORM).size(sz(theme::text::SMALL))
-                         .color(theme::text_faint()));
-            ui.label(egui::RichText::new(&ctx.file_name).size(sz(theme::text::SMALL))
-                         .color(theme::text_faint()));
-        });
 
         // ── MODEL ─────────────────────────────────────────────────────────────────
         // The *manifest* is what is picked: it names the model's graphs and describes the
         // contract.  Only a v1 manifest, which has no field for a filename, prompts for an
         // `.onnx` as well.
         let model_status = if view.model.is_some() { StageStatus::On } else { StageStatus::Off };
-        module(ui, icon::BRAIN, "MODEL", model_status, |ui| {
+        module(ui, icon::CPU, "MODEL", model_status, |ui| {
             match view.model.clone() {
                 Some(loaded) => model_card(ui, view, &loaded, span),
                 None         => model_empty(ui, view),
@@ -636,19 +780,23 @@ pub(crate) fn render_infer(
 
         // ── RUN ───────────────────────────────────────────────────────────────────
         let blocker = run_blocker(&manifest, ctx, view.contract.as_ref());
+        let matching_done = predictions.filter(|p| {
+            blocker.is_none()
+                && view.model.as_ref().is_some_and(|m| m.path == p.model_path)
+                && p.edit_sig == ctx.edit_sig
+        });
         let (run_status, run_verdict) =
             if view.job.is_some() {
                 let v = if view.cancelling() { "stopping" } else { view.phase().map_or("running", Phase::verb) };
                 (StageStatus::Busy, v.to_string())
-            } else if blocker.is_some()      { (StageStatus::Error, "blocked".into()) }
-              else if predictions.is_some()  { (StageStatus::On,    "done".into()) }
-              else                           { (StageStatus::Off,   "ready".into()) };
+            } else if manifest.is_none()       { (StageStatus::Off,   String::new()) }
+              else if blocker.is_some()        { (StageStatus::Error, "blocked".into()) }
+              else if matching_done.is_some()  { (StageStatus::On,    "done".into()) }
+              else                             { (StageStatus::Off,   "ready".into()) };
 
+        let multi_stage = manifest.as_ref().is_some_and(|m| m.stages().len() > 1);
         module_titled(ui, icon::PLAY, "RUN", run_status, &run_verdict, |ui| {
             if view.job.is_some() {
-                // One track for the whole run.  Finished segments are solid, the active one
-                // shimmers when its length is genuinely unknowable, and scoring fills for
-                // real — so there is always a position and it is never a fiction.
                 let phase = view.phase().unwrap_or(Phase::Bake);
                 phase_track(ui, phase, view.progress(), true);
                 ui.add_space(theme::space::SM);
@@ -657,9 +805,9 @@ pub(crate) fn render_infer(
                     ui.label(egui::RichText::new("Stopping after the current batch…")
                                  .size(sz(theme::text::TICK)).color(theme::warn()));
                 } else {
-                    live_line(ui, view, phase, ctx);
+                    live_line(ui, view, phase, ctx, multi_stage);
                     ui.add_space(theme::space::XS);
-                    if ui.add_sized([ui.available_width(), 0.0],
+                    if ui.add_sized([ui.available_width(), theme::CONTROL_H],
                                     egui::Button::new(egui::RichText::new("Cancel")
                                                           .color(theme::error())))
                          .on_hover_text("Stops at the next batch boundary; reading and \
@@ -669,10 +817,10 @@ pub(crate) fn render_infer(
                         view.cancel();
                     }
                 }
-            } else if let Some(p) = predictions.filter(|_| blocker.is_none()) {
-                // Finished: the same segments, keeping their widths and gaining their real
-                // times.  Reading a recording routinely costs more than scoring it, which
-                // the four equal LEDs actively obscured.
+            } else if manifest.is_none() {
+                ui.label(egui::RichText::new("Select a model above to run.")
+                             .size(sz(theme::text::SMALL)).color(theme::text_faint()));
+            } else if let Some(p) = matching_done {
                 phase_track(ui, Phase::Done, None, false);
                 if let Some(secs) = p.phase_secs {
                     ui.add_space(theme::space::XS);
@@ -681,7 +829,7 @@ pub(crate) fn render_infer(
                 ui.add_space(theme::space::SM);
                 run_summary(ui, p);
                 ui.add_space(theme::space::XS);
-                if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Re-run")).clicked() {
+                if ui.add_sized([ui.available_width(), theme::CONTROL_H], egui::Button::new("Re-run")).clicked() {
                     run_requested = true;
                 }
             } else {
@@ -690,15 +838,21 @@ pub(crate) fn render_infer(
                     ctx.windows.zip(ctx.tensor_shape).zip(ctx.tensor_bytes)
                        .map(|((n, s), b)| (n, s, b))
                 {
-                    forecast_box(ui, n, rows, len, bytes);
+                    let dtype_lbl = if ctx.dtype_f16 { "f16" } else { "f32" };
+                    forecast_box(ui, n, rows, len, bytes, dtype_lbl);
                     ui.add_space(theme::space::SM);
                 }
                 let enabled = blocker.is_none();
                 let label   = if predictions.is_some() { "Re-run" } else { "Run" };
-                if ui.add_enabled(enabled, egui::Button::new(label)
-                                      .min_size(egui::vec2(ui.available_width(), 0.0)))
-                     .clicked()
-                {
+                let clicked = if enabled {
+                    ui.allocate_ui(egui::vec2(ui.available_width(), theme::CONTROL_H), |ui| {
+                        ui.primary_button(label).clicked()
+                    }).inner
+                } else {
+                    ui.add_enabled(false, egui::Button::new(label)
+                        .min_size(egui::vec2(ui.available_width(), theme::CONTROL_H))).clicked()
+                };
+                if clicked {
                     run_requested = true;
                 }
                 if let Some(why) = &blocker {
@@ -710,44 +864,41 @@ pub(crate) fn render_infer(
 
         if let Some(e) = &view.error {
             ui.add_space(theme::space::XS);
-            ui.label(egui::RichText::new(e).size(sz(theme::text::TICK)).color(theme::error()));
+            callout(ui, theme::error(), icon::WARNING, e);
         }
 
         // ── RESULT ────────────────────────────────────────────────────────────────
         if let Some(p) = predictions {
-            // **Name the model that produced this.**  A result outlives the selection above
-            // it — switching models leaves the last run on the document — so the title
-            // carries its own provenance.
             let title = format!("RESULT · {}", p.model);
-            // Which instrument this result gets drawn on.  A staging track and a rare-event
-            // detector are not two styles of one picture: argmax over time *is* the content
-            // of the first, and is nearly always "no" for the second.
             let roles = crate::infer::sleep::stage_roles(&p.raw.labels);
-            let detection = manifest.as_ref()
-                .map(|m| m.presentation(Some(&p.raw)))
-                .unwrap_or(if p.raw.labels.len() == 2 && p.raw.only_class().is_some() {
-                    crate::infer::manifest::Presentation::Detection
-                } else {
-                    crate::infer::manifest::Presentation::StateSequence
-                }) == crate::infer::manifest::Presentation::Detection;
+            let stale = p.edit_sig != ctx.edit_sig;
+            let other_model = view.model.as_ref().is_none_or(|m| m.path != p.model_path);
+            let res_status = if stale || other_model { StageStatus::Busy } else { StageStatus::On };
+            let res_verdict = if stale { "stale" } else if other_model { "previous model" } else { "" };
 
-            module(ui, icon::CHART_BAR, &title, StageStatus::On, |ui| {
-                if manifest.as_ref().is_none_or(|m| m.name != p.model) {
-                    ui.label(egui::RichText::new(
-                        "This result is from a previous run, not the model loaded above.")
-                        .size(sz(theme::text::TICK)).color(theme::warn()));
+            module_titled(ui, icon::CHART_BAR, &title, res_status, res_verdict, |ui| {
+                if other_model {
+                    callout(ui, theme::warn(), icon::INFO,
+                            "This result is from a previous run, not the model loaded above.");
+                    ui.add_space(theme::space::XS);
+                }
+                if stale {
+                    callout(ui, theme::warn(), icon::WARNING,
+                            "Processing edits changed since this run — re-run to update predictions.");
                     ui.add_space(theme::space::XS);
                 }
 
-                if detection {
-                    detection_body(ui, view, p, span);
+                if p.is_detection() {
+                    detection_body(ui, view, p, ctx, span);
                 } else {
-                    sequence_body(ui, view, p, roles.as_ref(), overview, span);
+                    sequence_body(ui, view, p, ctx, roles.as_ref(), overview, span);
                 }
 
-                // Adaptations — what the contract had to bend to fit this recording.  Kept
-                // here as well as in CONTRACT because a result outlives the contract state
-                // that produced it: this list describes *this* run, whatever is loaded now.
+                if let Some(note) = &view.notice {
+                    ui.add_space(theme::space::XS);
+                    callout(ui, theme::success(), icon::CHECK, note);
+                }
+
                 if !p.adaptations.is_empty() {
                     ui.add_space(theme::space::MD);
                     adapt_callout(ui, &p.adaptations);
@@ -762,26 +913,28 @@ pub(crate) fn render_infer(
 /// The **state-sequence** presentation: a hypnogram, what the model was torn between, and
 /// what the night amounted to.
 fn sequence_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
+                 ctx: &InferContext,
                  roles: Option<&crate::infer::sleep::StageRoles>,
                  overview: Option<&crate::data::PlotCache>, span: Span) {
     let epochs = p.epochs();
     if epochs.is_empty() { return; }
     let grain = p.raw.items.first().map_or(0.0, |i| i.end_s - i.start_s);
 
-    // Epoch control.  Offered only when aggregating means something — a recognised staging
-    // track predicting finer than the clinical epoch.
+    // Epoch control using theme::segmented_tips.
     let aggregatable = roles.is_some() && grain > 0.0 && grain < 30.0;
     ui.horizontal(|ui| {
         if aggregatable {
-            let native = p.epoch_s == 0.0;
-            if ui.selectable_label(native, format!("{} native", fmt_secs(grain)))
-                 .on_hover_text("Every prediction the model made").clicked() {
-                view.epoch_request = Some(0.0);
-            }
-            if ui.selectable_label(!native, "30 s clinical")
-                 .on_hover_text("Majority vote onto the 30 s epochs sleep is scored in")
-                 .clicked() {
-                view.epoch_request = Some(30.0);
+            let native_lbl = format!("{} native", fmt_secs(grain));
+            let selected = if p.epoch_s == 0.0 { 0 } else { 1 };
+            if let Some(pick) = theme::segmented_tips(
+                ui,
+                &[
+                    (native_lbl.as_str(), "Every prediction the model made"),
+                    ("30 s clinical",     "Majority vote onto the 30 s epochs sleep is scored in"),
+                ],
+                selected,
+            ) {
+                view.epoch_request = Some(if pick == 0 { 0.0 } else { 30.0 });
             }
         }
         let total: f64 = epochs.iter().map(|e| e.duration_s()).sum();
@@ -792,30 +945,31 @@ fn sequence_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
     });
     ui.add_space(theme::space::SM);
 
+    // Compute shared dynamic left gutter from widest label so hypnogram and ribbon align.
+    let pad_l = measure_label_gutter(ui, &p.raw.labels, overview.filter(|_| span >= Span::Split));
+
     // The hypnogram, then the probability ribbon on the same axis.
-    if let Some(t) = draw_hypnogram(ui, p, &epochs, roles, overview, span) {
+    if let Some(t) = draw_hypnogram(ui, p, epochs, roles, overview, span, pad_l) {
         view.seek_request = Some(t);
     }
     ui.add_space(theme::space::XS);
-    draw_ribbon(ui, p, &epochs, roles);
+    draw_ribbon(ui, p, epochs, roles, pad_l);
 
     // Architecture — only for a track whose classes are actually sleep stages.
-    if let Some(r) = roles {
-        let arch = crate::infer::sleep::architecture(&epochs, p.raw.labels.len(), r.wake, r.rem);
+    if let (Some(r), Some(arch)) = (roles, p.architecture()) {
         ui.add_space(theme::space::MD);
         sub_head(ui, "ARCHITECTURE", Some((
             format!("from {} · {} epochs", p.model,
                     fmt_secs(if p.epoch_s > 0.0 { p.epoch_s } else { grain })),
             theme::text_faint())));
         ui.add_space(theme::space::XS);
-        arch_tiles(ui, &arch, span);
+        arch_tiles(ui, arch, span);
 
         ui.add_space(theme::space::MD);
         sub_head(ui, "STAGES", Some(("share of total sleep time".into(), theme::text_faint())));
         ui.add_space(theme::space::XS);
-        stage_rows(ui, p, &arch, r);
+        stage_rows(ui, p, arch, r);
     } else {
-        // No recognised stage roles: report the plain class mix, which is all that is true.
         ui.add_space(theme::space::MD);
         sub_head(ui, "CLASSES", Some(("share of recording".into(), theme::text_faint())));
         ui.add_space(theme::space::XS);
@@ -826,36 +980,36 @@ fn sequence_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
     }
 
     ui.add_space(theme::space::MD);
-    result_actions(ui, view, p, roles);
+    result_actions(ui, view, p, ctx, roles);
 }
 
 /// The **detection** presentation: one class's probability against a threshold the user sets,
 /// and the events that threshold implies.
-fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, span: Span) {
-    // The class being detected is the one argmax keeps declining to choose.
-    let positive = p.track_class
-        .or_else(|| p.raw.only_class().and_then(|c| p.raw.runner_up(c)))
-        .unwrap_or(p.raw.labels.len().saturating_sub(1));
+fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
+                  ctx: &InferContext, span: Span) {
+    let positive = p.positive_class();
     let label = p.raw.labels.get(positive).map(String::as_str).unwrap_or("positive");
-    let curve = p.raw.class_curve(positive);
+    let owned_curve;
+    let curve: &[(f64, f64, f32)] = match p.display_curve() {
+        Some((_, pts)) => pts,
+        None => {
+            owned_curve = p.raw.class_curve(positive);
+            &owned_curve
+        }
+    };
     if curve.is_empty() { return; }
 
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("THRESHOLD").size(sz(theme::text::MICRO))
-                     .color(theme::text_faint()));
-        let mut thr = p.threshold;
-        let r = ui.add(egui::Slider::new(&mut thr, 0.01..=0.99)
-                           .show_value(false).clamping(egui::SliderClamping::Always));
-        if r.changed() { view.threshold_request = Some(thr); }
-        ui.label(egui::RichText::new(format!("{thr:.2}")).num().size(sz(theme::text::TICK)).strong());
-    });
+    let mut thr = p.threshold as f64;
+    if theme::tick_slider(ui, "Threshold", &mut thr, 0.01..=0.99, 0.005, "") {
+        view.threshold_request = Some(thr as f32);
+    }
     ui.add_space(theme::space::SM);
 
-    if let Some(t) = draw_detection(ui, &curve, positive, p.threshold, span) {
+    if let Some(t) = draw_detection(ui, curve, positive, label, p.threshold, span) {
         view.seek_request = Some(t);
     }
 
-    let events = detect_events(&curve, p.threshold);
+    let events = detect_events(curve, p.threshold);
     ui.add_space(theme::space::MD);
     sub_head(ui, "EVENTS", Some((
         format!("{} at p ≥ {:.2}", if events.len() == 1 { "1 event".to_string() }
@@ -869,7 +1023,7 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
     } else {
         for (i, ev) in events.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.add_sized([sz(18.0), sz(12.0)], egui::Label::new(
+                ui.add_sized([sz(22.0), 0.0], egui::Label::new(
                     egui::RichText::new(format!("{}", i + 1)).size(sz(theme::text::MICRO))
                         .color(theme::text_faint())));
                 if ui.add(egui::Label::new(egui::RichText::new(fmt_clock(ev.start_s))
@@ -902,7 +1056,28 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
     ui.label(egui::RichText::new(format!("Detecting: {label}"))
                  .size(sz(theme::text::TICK)).color(theme::text_faint()));
     ui.add_space(theme::space::XS);
-    result_actions(ui, view, p, None);
+    result_actions(ui, view, p, ctx, None);
+}
+
+/// Measure a dynamic left label gutter wide enough for the longest class / overview name.
+fn measure_label_gutter(ui: &egui::Ui, labels: &[String], overview: Option<&crate::data::PlotCache>) -> f32 {
+    let font = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
+    let mut widest = sz(24.0);
+    ui.fonts(|f| {
+        for l in labels {
+            let w = f.layout_no_wrap(l.clone(), font.clone(), theme::text_muted()).size().x;
+            widest = widest.max(w);
+        }
+        if let Some(o) = overview {
+            for ch in 0..o.n_channels.min(2) {
+                if let Some(name) = o.channel_names.get(ch) {
+                    let w = f.layout_no_wrap(name.clone(), font.clone(), theme::text_faint()).size().x;
+                    widest = widest.max(w);
+                }
+            }
+        }
+    });
+    (widest + 20.0).clamp(sz(44.0), sz(104.0))
 }
 
 /// The hypnogram: **one stepped trajectory**, lanes in clinical order, REM emphasised.
@@ -921,7 +1096,8 @@ fn detection_body(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions, s
 fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
                   epochs: &[crate::infer::sleep::Epoch],
                   roles: Option<&crate::infer::sleep::StageRoles>,
-                  overview: Option<&crate::data::PlotCache>, span: Span) -> Option<f64> {
+                  overview: Option<&crate::data::PlotCache>, span: Span,
+                  pad_l: f32) -> Option<f64> {
     let labels = &p.raw.labels;
     // Clinical order when the labels are stages; manifest order otherwise.
     let order: Vec<usize> = roles.map(|r| r.order.clone())
@@ -939,9 +1115,7 @@ fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
         .unwrap_or_default();
 
     let w = ui.available_width();
-    // The left pad is a *label* gutter and the axis strip holds tick text, so both track the
-    // type scale; the lanes themselves are sized by the data and do not.
-    let (pad_l, pad_r) = (sz(44.0), 6.0_f32);
+    let pad_r = 6.0_f32;
     let rec_h  = if rec_chs.is_empty() { 0.0 } else { 26.0 };
     let gap    = if rec_chs.is_empty() { 0.0 } else { 8.0 };
     let row_h  = if span >= Span::Table { 22.0 } else { 18.0 };
@@ -981,7 +1155,7 @@ fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
             let name = o.channel_names.get(ch).map(String::as_str).unwrap_or("?");
             pt.text(egui::pos2(rect.left() + pad_l - 6.0, yc), egui::Align2::RIGHT_CENTER,
                     name, font.clone(), theme::text_faint());
-            draw_overview_channel(pt, o, ch, plot_l, plot_w, yc, per * 0.40);
+            draw_overview_channel(pt, o, ch, t0, t1, plot_l, plot_w, yc, per * 0.40);
         }
     }
 
@@ -1060,33 +1234,38 @@ fn draw_hypnogram(ui: &mut egui::Ui, p: &DocPredictions,
 /// The scalar band answered *how sure*; stacked, the ribbon answers *between what*, which is
 /// the more useful question and the one the full `probs` row was already carrying.
 fn draw_ribbon(ui: &mut egui::Ui, p: &DocPredictions, epochs: &[crate::infer::sleep::Epoch],
-               roles: Option<&crate::infer::sleep::StageRoles>) {
+               roles: Option<&crate::infer::sleep::StageRoles>, pad_l: f32) {
     let n = p.raw.labels.len();
     if n == 0 || epochs.is_empty() { return; }
     // Deepest at the bottom, matching the lanes above.
     let order: Vec<usize> = roles.map(|r| r.order.clone())
                                  .unwrap_or_else(|| (0..n).collect());
 
+    let t0 = epochs.first().map_or(0.0, |e| e.start_s);
+    let t1 = epochs.last().map_or(t0 + 1.0, |e| e.end_s);
+    let sp = (t1 - t0).max(1e-9);
+
     let w = ui.available_width();
-    // Same gutter as the hypnogram above it — they must stay column-aligned.
-    let (pad_l, pad_r, h) = (sz(44.0), 6.0_f32, 34.0_f32);
+    let (pad_r, h) = (6.0_f32, 34.0_f32);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
     let plot_l = rect.left() + pad_l;
     let plot_w = (rect.right() - pad_r - plot_l).max(1.0);
     let pt = ui.painter();
 
     let cols = plot_w.floor().max(1.0) as usize;
+    let mut acc = vec![0.0f32; n];
     for c in 0..cols {
-        let i0 = c * epochs.len() / cols;
-        let i1 = ((c + 1) * epochs.len() / cols).clamp(i0 + 1, epochs.len());
-        let mut acc = vec![0.0f32; n];
+        let ct0 = t0 + (c as f64 / cols as f64) * sp;
+        let ct1 = t0 + ((c + 1) as f64 / cols as f64) * sp;
+        let i0 = epochs.partition_point(|e| e.end_s <= ct0).min(epochs.len() - 1);
+        let i1 = epochs.partition_point(|e| e.start_s < ct1).clamp(i0 + 1, epochs.len());
+        acc.fill(0.0);
         for e in &epochs[i0..i1] {
             for (a, v) in acc.iter_mut().zip(&e.probs) { *a += *v; }
         }
         let k = (i1 - i0).max(1) as f32;
         let x = plot_l + c as f32;
         let mut y = rect.bottom();
-        // Painted bottom-up in reverse display order, so the deepest stage sits lowest.
         for &cls in order.iter().rev() {
             let band = (acc[cls] / k).clamp(0.0, 1.0) * h;
             if band > 0.05 {
@@ -1107,7 +1286,7 @@ fn draw_ribbon(ui: &mut egui::Ui, p: &DocPredictions, epochs: &[crate::infer::sl
 
 /// The detector's curve: one class's probability with the user's threshold across it.
 fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
-                  thr: f32, span: Span) -> Option<f64> {
+                  class_label: &str, thr: f32, span: Span) -> Option<f64> {
     let t0 = curve.first().map_or(0.0, |c| c.0);
     let t1 = curve.last().map_or(t0 + 1.0, |c| c.1);
     let sp = (t1 - t0).max(1e-9);
@@ -1134,8 +1313,7 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
                 format!("{v:.1}"), font.clone(), theme::text_faint());
     }
 
-    // Per-pixel-column maximum, not mean: a detector's peak is the whole point, and averaging
-    // a narrow event across a column of a long recording would flatten it out of existence.
+    // Per-pixel-column maximum, not mean: a detector's peak is the whole point.
     let cols = plot_w.floor().max(1.0) as usize;
     let mut vals = vec![0.0f32; cols];
     for &(s, e, v) in curve {
@@ -1148,7 +1326,6 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
         let x = plot_l + c as f32;
         pt.rect_filled(egui::Rect::from_min_max(egui::pos2(x, y_at(v)), egui::pos2(x + 1.0, bot)),
                        0.0, alpha(col, 45));
-        // Above the threshold the fill goes solid — the events, visible without reading the list.
         if v >= thr {
             pt.rect_filled(egui::Rect::from_min_max(egui::pos2(x, y_at(v)),
                                                     egui::pos2(x + 1.0, y_at(thr))), 0.0,
@@ -1161,6 +1338,26 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
     pt.line_segment([egui::pos2(plot_l, y_at(thr)), egui::pos2(plot_r, y_at(thr))],
                     egui::Stroke::new(theme::TRACE_W, theme::warn()));
 
+    // Hover crosshair + tooltip, matching draw_hypnogram.
+    let mut clicked = None;
+    if let Some(pos) = resp.hover_pos() {
+        if pos.x >= plot_l && pos.x <= plot_r {
+            let t = t0 + (pos.x - plot_l) as f64 / plot_w as f64 * sp;
+            let ci = ((pos.x - plot_l).floor() as usize).min(cols.saturating_sub(1));
+            let v = vals.get(ci).copied().unwrap_or(0.0);
+            let cx = pos.x.round();
+            pt.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, bot)],
+                            egui::Stroke::new(theme::BORDER_W, alpha(theme::accent(), 160)));
+            let dot_col = if v >= thr { theme::warn() } else { col };
+            pt.circle_filled(egui::pos2(cx, y_at(v)), 3.5, dot_col);
+            pt.circle_stroke(egui::pos2(cx, y_at(v)), 3.5,
+                             egui::Stroke::new(theme::TRACE_W, theme::surface()));
+            resp.clone().on_hover_text(format!(
+                "{}  ·  P({class_label}) = {v:.2}", fmt_clock(t)));
+            if resp.clicked() { clicked = Some(t); }
+        }
+    }
+
     pt.line_segment([egui::pos2(plot_l, bot + 1.5), egui::pos2(plot_r, bot + 1.5)],
                     egui::Stroke::new(theme::BORDER_W, theme::border()));
     for (t, lbl) in time_ticks(t0, t1) {
@@ -1168,22 +1365,19 @@ fn draw_detection(ui: &mut egui::Ui, curve: &[(f64, f64, f32)], class: usize,
                 &lbl, font.clone(), theme::text_faint());
     }
 
-    (resp.clicked() && resp.hover_pos().is_some_and(|q| q.x >= plot_l && q.x <= plot_r))
-        .then(|| t0 + (resp.hover_pos().unwrap().x - plot_l) as f64 / plot_w as f64 * sp)
+    clicked
 }
 
-/// The night's headline numbers.  Wake is not among them: it is the thing the others are
-/// defined against.
-fn arch_tiles(ui: &mut egui::Ui, a: &crate::infer::sleep::Architecture, span: Span) {
-    let mut tiles: Vec<(String, &str)> = vec![
+/// The night's headline numbers.  All 6 tiles are always shown (wrapping naturally in Rail).
+fn arch_tiles(ui: &mut egui::Ui, a: &crate::infer::sleep::Architecture, _span: Span) {
+    let tiles: Vec<(String, &str)> = vec![
         (fmt_hms(a.tst_s),                                "Total sleep"),
         (format!("{:.0} %", a.efficiency * 100.0),        "Efficiency"),
         (fmt_mins(a.onset_latency_s),                     "Sleep onset"),
+        (a.rem_latency_s.map_or_else(|| "—".into(), fmt_mins), "REM latency"),
+        (fmt_mins(a.waso_s),                              "WASO"),
+        (a.awakenings.to_string(),                        "Awakenings"),
     ];
-    tiles.push((a.rem_latency_s.map_or_else(|| "—".into(), fmt_mins), "REM latency"));
-    tiles.push((fmt_mins(a.waso_s),                       "WASO"));
-    tiles.push((a.awakenings.to_string(),                 "Awakenings"));
-    if span == Span::Rail { tiles.truncate(4); }          // the four nobody can do without
     stat_tiles(ui, &tiles);
 }
 
@@ -1213,16 +1407,16 @@ fn stage_row(ui: &mut egui::Ui, label: &str, color: egui::Color32,
              secs: f64, frac: Option<f32>) {
     ui.horizontal(|ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH_ROW, SWATCH_ROW), egui::Sense::hover());
-        ui.painter().rect_filled(sw, 2.0, color);
-        ui.add_sized([sz(40.0), sz(12.0)], egui::Label::new(
+        ui.painter().rect_filled(sw, theme::RADIUS_SM, color);
+        ui.add_sized([sz(40.0), 0.0], egui::Label::new(
             egui::RichText::new(label).size(sz(theme::text::TICK))).truncate());
-        ui.add_sized([sz(46.0), sz(12.0)], egui::Label::new(
+        ui.add_sized([sz(48.0), 0.0], egui::Label::new(
             egui::RichText::new(fmt_mins(secs)).num().size(sz(theme::text::TICK))
                 .color(theme::text_muted())));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             match frac {
                 Some(f) => {
-                    ui.add_sized([sz(40.0), sz(12.0)], egui::Label::new(
+                    ui.add_sized([sz(44.0), 0.0], egui::Label::new(
                         egui::RichText::new(format!("{:.1} %", f * 100.0)).num()
                             .size(sz(theme::text::TICK)).color(theme::text_muted())));
                     let tw = ui.available_width().max(8.0);
@@ -1243,55 +1437,245 @@ fn stage_row(ui: &mut egui::Ui, label: &str, color: egui::Color32,
 
 /// What you can do with a result, rather than only look at it.
 fn result_actions(ui: &mut egui::Ui, view: &mut InferView, p: &DocPredictions,
+                  ctx: &InferContext,
                   roles: Option<&crate::infer::sleep::StageRoles>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::SM);
-        if ui.button("Export epochs…")
-             .on_hover_text("Write one row per epoch: start, end, class, probabilities")
-             .clicked()
-        {
-            export_epochs(view, p);
-        }
+        ui.menu_button(format!("{}  Export  {}", icon::DOWNLOAD_SIMPLE, icon::CARET_DOWN), |ui| {
+            let sidecar_enabled = ctx.sidecar_path.is_some() && ctx.annotations_ready;
+            let sidecar_hover = match &ctx.sidecar_path {
+                Some(path) => {
+                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("_events.tsv");
+                    format!("Add bouts to annotations and save {fname} beside the recording (auto-loads on reopen)")
+                }
+                None => "Requires a recording opened from disk".into(),
+            };
+            let disabled_hover = if ctx.sidecar_path.is_none() {
+                "Unavailable for unsaved or live recordings"
+            } else {
+                "Waiting for existing recording annotations to finish loading"
+            };
+            if ui.add_enabled(sidecar_enabled, egui::Button::new("Save beside file (_events.tsv)"))
+                 .on_hover_text(sidecar_hover)
+                 .on_disabled_hover_text(disabled_hover)
+                 .clicked()
+            {
+                if ctx.sidecar_path.as_ref().is_some_and(|path| path.exists()) {
+                    view.confirm_sidecar_overwrite = true;
+                } else {
+                    view.save_sidecar_request = true;
+                }
+                ui.close_menu();
+            }
+            if ui.button("BIDS _events.tsv…")
+                 .on_hover_text("Write model bouts as a BIDS-compatible TSV with confidence and source_model columns")
+                 .clicked()
+            {
+                export_bids_tsv(view, p, ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            if p.is_detection() {
+                if ui.button("Events CSV…")
+                     .on_hover_text("Write detected above-threshold events as CSV")
+                     .clicked()
+                {
+                    export_events(view, p, &ctx.file_stem);
+                    ui.close_menu();
+                }
+            } else if ui.button("Epochs CSV…")
+                 .on_hover_text("Write one row per epoch: start, end, class, probabilities")
+                 .clicked()
+            {
+                export_epochs(view, p, &ctx.file_stem);
+                ui.close_menu();
+            }
+        });
         if ui.button("Add as annotations")
-             .on_hover_text("Turn each bout into an editable, undoable annotation")
+             .on_hover_text("Turn each bout / detected event into an editable, undoable annotation")
              .clicked()
         {
             view.annotate_request = true;
         }
-        // A shortcut to the first thing anyone looks for in a night.
+        // A shortcut to the first REM epoch at the displayed grain.
         if let Some(rem) = roles.and_then(|r| r.rem) {
-            if let Some(first) = p.spans.iter().find(|(s, _)| s.class == rem) {
+            if let Some(first) = p.epochs().iter().find(|e| e.class == rem) {
                 if ui.button("Jump to first REM").clicked() {
-                    view.seek_request = Some(first.0.start_s);
+                    view.seek_request = Some(first.start_s);
                 }
             }
         }
+        let lane_lbl = if p.lane_visible { "Hide lane" } else { "Show lane" };
+        if ui.button(lane_lbl)
+             .on_hover_text("Toggle the prediction lane under the EEG plot")
+             .clicked()
+        {
+            view.toggle_lane_request = true;
+        }
+        if ui.button("Clear")
+             .on_hover_text("Remove these predictions from the recording")
+             .clicked()
+        {
+            view.clear_request = true;
+        }
     });
+
+    if view.confirm_sidecar_overwrite {
+        if let Some(path) = &ctx.sidecar_path {
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("_events.tsv");
+            ui.add_space(theme::space::XS);
+            theme::card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::XS);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{fname} already exists — overwrite with merged recording + model annotations?"
+                        )).size(sz(theme::text::TICK)).color(theme::warn())
+                    ).wrap());
+                    if ui.button(egui::RichText::new("Overwrite").color(theme::warn())).clicked() {
+                        view.confirm_sidecar_overwrite = false;
+                        view.save_sidecar_request = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        view.confirm_sidecar_overwrite = false;
+                    }
+                });
+            });
+        } else {
+            view.confirm_sidecar_overwrite = false;
+        }
+    }
+}
+
+/// Write UTF-8 text atomically via a sibling temporary file + rename.
+pub(crate) fn write_atomic_text(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("events.tsv");
+    let tmp = path.with_file_name(format!(".{fname}.phasic-tmp"));
+    if let Err(e) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Write model bouts as a standalone BIDS-compatible `_events.tsv` with provenance columns.
+fn export_bids_tsv(view: &mut InferView, p: &DocPredictions, ctx: &InferContext) {
+    let scored = p.annotation_bouts_scored();
+    if scored.is_empty() {
+        view.notice = Some("No bouts or detected events to export.".into());
+        return;
+    }
+    let default_name = ctx.sidecar_path.as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}_events.tsv", ctx.file_stem));
+    let Some(mut path) = rfd::FileDialog::new()
+        .set_title("Export BIDS events TSV")
+        .add_filter("BIDS Events TSV", &["tsv"])
+        .set_file_name(&default_name)
+        .save_file() else { return };
+    if path.extension().is_none() {
+        path.set_extension("tsv");
+    }
+
+    let rows: Vec<(crate::io::Annotation, Option<f32>, Option<&str>)> = scored.into_iter()
+        .map(|(a, conf)| (a, Some(conf), Some(p.model.as_str())))
+        .collect();
+    let tsv = crate::io::bids::format_events_tsv_with_provenance(&rows);
+    if let Err(e) = write_atomic_text(&path, &tsv) {
+        view.error = Some(format!("could not write {}: {e}", path.display()));
+    } else {
+        view.notice = Some(format!(
+            "Exported {} event{} to {}",
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" },
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("TSV"),
+        ));
+    }
+}
+
+/// RFC-4180 CSV field escaping (quotes fields containing comma, quote, or newline).
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
 }
 
 /// Write one row per epoch: start, end, class, and every class probability.
-///
-/// Exports what is **on screen** — the aggregated epochs at the chosen grain, not the raw
-/// windows — so a figure and its CSV can never describe different things.  `raw` was already
-/// documented as "kept for export"; this is the export.
-fn export_epochs(view: &mut InferView, p: &DocPredictions) {
-    let Some(path) = rfd::FileDialog::new()
+fn export_epochs(view: &mut InferView, p: &DocPredictions, stem: &str) {
+    let default_name = format!("{stem}_epochs.csv");
+    let Some(mut path) = rfd::FileDialog::new()
         .set_title("Export predicted epochs")
         .add_filter("CSV", &["csv"])
-        .set_file_name("epochs.csv")
+        .set_file_name(&default_name)
         .save_file() else { return };
+    if path.extension().is_none() {
+        path.set_extension("csv");
+    }
 
     let mut out = String::from("start_s,end_s,class");
-    for l in &p.raw.labels { out.push_str(&format!(",p_{l}")); }
+    for l in &p.raw.labels {
+        out.push(',');
+        out.push_str(&csv_escape(&format!("p_{l}")));
+    }
     out.push('\n');
     for e in p.epochs() {
-        out.push_str(&format!("{:.3},{:.3},{}", e.start_s, e.end_s,
-                              p.raw.labels.get(e.class).map(String::as_str).unwrap_or("?")));
+        let lbl = p.raw.labels.get(e.class).map(String::as_str).unwrap_or("?");
+        out.push_str(&format!("{:.3},{:.3},{}", e.start_s, e.end_s, csv_escape(lbl)));
         for v in &e.probs { out.push_str(&format!(",{v:.6}")); }
         out.push('\n');
     }
     if let Err(e) = std::fs::write(&path, out) {
         view.error = Some(format!("could not write {}: {e}", path.display()));
+    } else {
+        view.notice = Some(format!("Exported {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("CSV")));
+    }
+}
+
+/// Write detected above-threshold events as CSV (`start_s,end_s,duration_s,class,peak_p,threshold`).
+fn export_events(view: &mut InferView, p: &DocPredictions, stem: &str) {
+    let default_name = format!("{stem}_events.csv");
+    let Some(mut path) = rfd::FileDialog::new()
+        .set_title("Export detected events")
+        .add_filter("CSV", &["csv"])
+        .set_file_name(&default_name)
+        .save_file() else { return };
+    if path.extension().is_none() {
+        path.set_extension("csv");
+    }
+
+    let pos = p.positive_class();
+    let label = p.raw.labels.get(pos).map(String::as_str).unwrap_or("positive");
+    let owned_curve;
+    let curve: &[(f64, f64, f32)] = match p.display_curve() {
+        Some((_, pts)) => pts,
+        None => { owned_curve = p.raw.class_curve(pos); &owned_curve }
+    };
+    let events = detect_events(curve, p.threshold);
+
+    let mut out = String::from("start_s,end_s,duration_s,class,peak_p,threshold\n");
+    for ev in &events {
+        out.push_str(&format!(
+            "{:.3},{:.3},{:.3},{},{:.6},{:.3}\n",
+            ev.start_s, ev.end_s, (ev.end_s - ev.start_s).max(0.0),
+            csv_escape(label), ev.peak, p.threshold,
+        ));
+    }
+    if let Err(e) = std::fs::write(&path, out) {
+        view.error = Some(format!("could not write {}: {e}", path.display()));
+    } else {
+        view.notice = Some(format!("Exported {} event(s)", events.len()));
     }
 }
 
@@ -1330,6 +1714,9 @@ fn detect_events(curve: &[(f64, f64, f32)], thr: f32) -> Vec<Event> {
 fn run_blocker(manifest: &Option<ModelManifest>, ctx: &InferContext,
                contract: Option<&ContractState>) -> Option<String> {
     if manifest.is_none() { return Some("No model loaded.".into()); }
+    if ctx.loading        { return Some("Recording is still loading…".into()); }
+    if ctx.cleaning_busy  { return Some("Wait for ASR / ZapLine cleaning to finish before scoring.".into()); }
+    if ctx.dtype_f16      { return Some("This manifest requests F16 input, which is not yet supported by the ONNX runner (only F32).".into()); }
     if !ctx.can_run       { return Some("This document has no file to score.".into()); }
     match contract {
         Some(ContractState::Failed(e)) => Some(format!("Contract cannot be met — {e}")),
@@ -1435,10 +1822,11 @@ fn phase_times(ui: &mut egui::Ui, secs: &[Option<f32>; 4]) {
 }
 
 /// What the run is doing right now, and how fast.
-fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferContext) {
+fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferContext, multi_stage: bool) {
     ui.horizontal(|ui| {
+        let unit = if multi_stage { "step" } else { "window" };
         let left = match (phase, view.progress()) {
-            (Phase::Score, Some((d, t))) => format!("window {d} of {t}"),
+            (Phase::Score, Some((d, t))) => format!("{unit} {d} of {t}"),
             (Phase::Bake, _)      => ctx.duration_s.map_or_else(
                 || "reading the recording".into(), |d| format!("reading {}", fmt_hms(d))),
             (Phase::Tensorize, _) => ctx.tensor_shape.map_or_else(
@@ -1446,10 +1834,17 @@ fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferConte
             (Phase::Load, _)      => "loading the model".into(),
             _ => "scoring".into(),
         };
-        ui.label(egui::RichText::new(left).size(sz(theme::text::TICK)));
+        let left_lbl = ui.label(egui::RichText::new(left).size(sz(theme::text::TICK)));
+        if let Some(job) = view.job.as_ref() {
+            left_lbl.on_hover_text(pretty_path(&job.running_model));
+        }
         if let Some(s) = view.run_stats() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut txt = format!("{:.0} win/s", s.windows_per_s);
+                let mut txt = if multi_stage {
+                    format!("{:.0} step/s", s.windows_per_s)
+                } else {
+                    format!("{:.0} win/s", s.windows_per_s)
+                };
                 if let Some(eta) = s.eta_s { txt = format!("{txt} · ETA {}", fmt_eta(eta)); }
                 ui.label(egui::RichText::new(txt).num().size(sz(theme::text::MICRO))
                              .color(theme::text_faint()));
@@ -1458,16 +1853,19 @@ fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferConte
     });
 }
 
-/// The run's own numbers, which RESULT used to carry as KPI tiles.  They are facts about the
-/// program, so they belong here — and moving them frees that space for facts about the night.
+/// The run's own numbers, using scoring-phase seconds for throughput when available.
 fn run_summary(ui: &mut egui::Ui, p: &DocPredictions) {
     ui.horizontal(|ui| {
-        let secs = p.elapsed.as_secs_f32();
+        let total_secs = p.elapsed.as_secs_f32();
+        let score_secs = p.phase_secs
+            .and_then(|s| s[3])
+            .filter(|&s| s > 0.0)
+            .unwrap_or(total_secs);
         ui.label(egui::RichText::new(format!("{} windows in {}", p.windows, fmt_dur(p.elapsed)))
                      .num().size(sz(theme::text::TICK)).color(theme::success()));
-        if secs > 0.0 {
+        if score_secs > 0.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{:.0} win/s", p.windows as f32 / secs))
+                ui.label(egui::RichText::new(format!("{:.0} win/s", p.windows as f32 / score_secs))
                              .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
             });
         }
@@ -1475,29 +1873,20 @@ fn run_summary(ui: &mut egui::Ui, p: &DocPredictions) {
 }
 
 /// What a run is about to cost, stated before committing to it.
-///
-/// The tensor is `[windows, rows, len]` f32 built in one piece — for a night of PSG that is
-/// ~150 MiB, and it used to be allocated with no warning at all.  Every term comes from the
-/// compiled plan, so the forecast is free.
-fn forecast_box(ui: &mut egui::Ui, windows: usize, rows: usize, len: usize, bytes: usize) {
-    egui::Frame::none()
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
-        .rounding(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
-        .show(ui, |ui| {
-            kv_row(ui, "Windows", &windows.to_string(), None, theme::text_faint());
-            kv_row(ui, "Tensor", &format!("{rows} × {len} × f32"), None, theme::text_faint());
-            let big = bytes >= 512 << 20;
-            ui.horizontal(|ui| {
-                ui.add_sized([sz(56.0), sz(12.0)], egui::Label::new(
-                    egui::RichText::new("Memory").size(sz(theme::text::TICK))
-                        .color(theme::text_faint())));
-                ui.label(egui::RichText::new(format!("≈ {}", fmt_bytes(bytes)))
-                             .num().size(sz(theme::text::TICK))
-                             .color(if big { theme::warn() } else { theme::text_primary() }));
-            });
+fn forecast_box(ui: &mut egui::Ui, windows: usize, rows: usize, len: usize, bytes: usize, dtype: &str) {
+    theme::card(ui, |ui| {
+        kv_row(ui, "Windows", &windows.to_string(), None, theme::text_faint());
+        kv_row(ui, "Tensor", &format!("{rows} × {len} × {dtype}"), None, theme::text_faint());
+        let big = bytes >= 512 << 20;
+        ui.horizontal(|ui| {
+            ui.add_sized([sz(56.0), 0.0], egui::Label::new(
+                egui::RichText::new("Memory").size(sz(theme::text::TICK))
+                    .color(theme::text_faint())));
+            ui.label(egui::RichText::new(format!("≈ {}", fmt_bytes(bytes)))
+                         .num().size(sz(theme::text::TICK))
+                         .color(if big { theme::warn() } else { theme::text_primary() }));
         });
+    });
 }
 
 /// `151 MiB` — a byte count at the scale a person reads.
@@ -1540,42 +1929,34 @@ fn cadence_strip(ui: &mut egui::Ui, m: &ModelManifest) {
     let grain  = m.output.span_s.unwrap_or(window);
     let emits  = if grain > 0.0 { (window / grain).round().max(1.0) as usize } else { 1 };
 
-    egui::Frame::none()
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
-        .rounding(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("reads {}", fmt_secs(window)))
-                             .size(sz(theme::text::SMALL)).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let what = if emits == 1 { "1 class".to_string() }
-                               else { format!("{emits} × {}", fmt_secs(grain)) };
-                    ui.label(egui::RichText::new(format!("emits {what}"))
-                                 .size(sz(theme::text::SMALL)).color(theme::text_muted()));
-                });
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("reads {}", fmt_secs(window)))
+                         .size(sz(theme::text::SMALL)).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let what = if emits == 1 { "1 class".to_string() }
+                           else { format!("{emits} × {}", fmt_secs(grain)) };
+                ui.label(egui::RichText::new(format!("emits {what}"))
+                             .size(sz(theme::text::SMALL)).color(theme::text_muted()));
             });
-            ui.add_space(theme::space::XS);
-
-            let w = ui.available_width().max(24.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
-            let p = ui.painter();
-            // The context window.
-            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(w, 10.0));
-            p.rect_filled(bar, 2.0, theme::accent_weak());
-            p.rect_stroke(bar, 2.0, egui::Stroke::new(theme::BORDER_W, theme::accent()));
-            // One tick per emitted prediction, capped so a fine grain stays legible rather
-            // than collapsing into a solid block that says nothing.
-            let ticks = emits.min(w as usize / 2).max(1);
-            let step  = w / ticks as f32;
-            for i in 0..ticks {
-                let x = rect.left() + i as f32 * step;
-                p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top() + 12.0),
-                                                        egui::vec2((step - 1.0).max(1.0), 6.0)),
-                              0.5, theme::categorical(0).gamma_multiply(0.62));
-            }
         });
+        ui.add_space(theme::space::XS);
+
+        let w = ui.available_width().max(24.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 18.0), egui::Sense::hover());
+        let p = ui.painter();
+        let bar = egui::Rect::from_min_size(rect.min, egui::vec2(w, 10.0));
+        p.rect_filled(bar, theme::RADIUS_SM, theme::accent_weak());
+        p.rect_stroke(bar, theme::RADIUS_SM, egui::Stroke::new(theme::BORDER_W, theme::accent()));
+        let ticks = emits.min(w as usize / 2).max(1);
+        let step  = w / ticks as f32;
+        for i in 0..ticks {
+            let x = rect.left() + i as f32 * step;
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, rect.top() + 12.0),
+                                                    egui::vec2((step - 1.0).max(1.0), 6.0)),
+                          0.5, theme::categorical(0).gamma_multiply(0.62));
+        }
+    });
 
     // 5 s is not the epoch anyone will compare this against.
     if grain > 0.0 && grain < 30.0 && crate::infer::sleep::stage_roles(&m.output.labels).is_some() {
@@ -1616,6 +1997,23 @@ fn contract_body(ui: &mut egui::Ui, m: &ModelManifest,
         ui.label(egui::RichText::new(format!("{} s patches", pt.len_s))
                      .size(sz(theme::text::TICK)).color(theme::text_faint()));
     }
+    if ctx.crop_count > 0 {
+        ui.add_space(theme::space::XS);
+        callout(ui, theme::text_muted(), icon::INFO, &format!(
+            "{} crop region(s) defined — inference scores the full recording.",
+            ctx.crop_count));
+    }
+    if ctx.hidden_channels > 0 {
+        ui.add_space(theme::space::XS);
+        callout(ui, theme::warn(), icon::INFO, &format!(
+            "{} channel(s) are hidden and excluded from the model input.",
+            ctx.hidden_channels));
+    }
+    if ctx.asr_failed {
+        ui.add_space(theme::space::XS);
+        callout(ui, theme::warn(), icon::WARNING,
+                "ASR cleaning is enabled but did not complete — uncleaned signal will be scored.");
+    }
 }
 
 /// Rate, scaling and length — including the normalization the old module never mentioned.
@@ -1649,7 +2047,7 @@ fn contract_signal(ui: &mut egui::Ui, m: &ModelManifest,
         _ => None,
     });
     match norm {
-        Some((mode, note)) => kv_row(ui, "Scaling", &format!("{mode:?} / window"), Some(note),
+        Some((mode, note)) => kv_row(ui, "Scaling", &format!("{mode:?} / channel"), Some(note),
                                      theme::warn()),
         None => kv_row(ui, "Scaling", "none", Some("baked into graph"), theme::text_faint()),
     }
@@ -1659,6 +2057,9 @@ fn contract_signal(ui: &mut egui::Ui, m: &ModelManifest,
         kv_row(ui, "Length", &fmt_hms(dur),
                Some(&format!("{windows} window{}", if windows == 1 { "" } else { "s" })),
                theme::text_faint());
+    }
+    if ctx.baked_applied.is_some() {
+        kv_row(ui, "Source", "baked tab", Some("prior steps carried over"), theme::text_faint());
     }
 }
 
@@ -1769,7 +2170,7 @@ fn sub_head(ui: &mut egui::Ui, title: &str, right: Option<(String, egui::Color32
 /// `Key   value   note` — the signal rows.
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, note: Option<&str>, note_col: egui::Color32) {
     ui.horizontal(|ui| {
-        ui.add_sized([sz(56.0), sz(12.0)], egui::Label::new(
+        ui.add_sized([sz(56.0), 0.0], egui::Label::new(
             egui::RichText::new(key).size(sz(theme::text::TICK)).color(theme::text_faint())));
         ui.label(egui::RichText::new(val).num().size(sz(theme::text::TICK)));
         if let Some(n) = note {
@@ -1782,17 +2183,16 @@ fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, note: Option<&str>, note_col:
 
 /// A bordered notice with a leading glyph, tinted by severity.
 fn callout(ui: &mut egui::Ui, color: egui::Color32, glyph: &str, text: &str) {
-    egui::Frame::none()
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
-        .rounding(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.label(egui::RichText::new(glyph).size(sz(theme::text::SMALL)).color(color));
-                ui.label(egui::RichText::new(text).size(sz(theme::text::TICK)).color(color));
-            });
+    let max_w = ui.available_width();
+    theme::card(ui, |ui| {
+        ui.set_max_width((max_w - theme::space::PAD_X * 2.0).max(40.0));
+        ui.horizontal_top(|ui| {
+            ui.label(egui::RichText::new(glyph).size(sz(theme::text::SMALL)).color(color));
+            ui.add(egui::Label::new(
+                egui::RichText::new(text).size(sz(theme::text::TICK)).color(color)
+            ).wrap());
         });
+    });
 }
 
 /// `300 s` / `5 min` — seconds, in the unit that reads.
@@ -1812,6 +2212,46 @@ fn fmt_hms(secs: f64) -> String {
 /// The MODEL module with nothing loaded: one list of every model on this computer, then
 /// the ways to get more.
 ///
+type DiscoveredEntry = (std::path::PathBuf, ModelSource, Vec<std::path::PathBuf>);
+
+struct ModelListCache {
+    refreshed_at: std::time::Instant,
+    installed_n:  usize,
+    entries:      Vec<DiscoveredEntry>,
+}
+
+static MODEL_LIST_CACHE: std::sync::Mutex<Option<ModelListCache>> = std::sync::Mutex::new(None);
+
+/// Force the next `model_empty` render to re-scan disk for installed / zoo manifests.
+pub(crate) fn invalidate_model_list() {
+    if let Ok(mut c) = MODEL_LIST_CACHE.lock() { *c = None; }
+}
+
+fn cached_model_list() -> (usize, Vec<DiscoveredEntry>) {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Ok(guard) = MODEL_LIST_CACHE.lock() {
+        if let Some(c) = guard.as_ref() {
+            if c.refreshed_at.elapsed() < TTL {
+                return (c.installed_n, c.entries.clone());
+            }
+        }
+    }
+    let installed = crate::paths::installed_manifests();
+    let installed_n = installed.len();
+    let entries = model_entries(&recents(), &installed, &crate::paths::zoo_manifests(),
+                                &crate::paths::models_dir(),
+                                crate::paths::user_models_dir().as_deref());
+    let entries = collapse_copies(&entries, |p| manifest_brief(p).map(|b| b.name));
+    if let Ok(mut guard) = MODEL_LIST_CACHE.lock() {
+        *guard = Some(ModelListCache {
+            refreshed_at: std::time::Instant::now(),
+            installed_n,
+            entries: entries.clone(),
+        });
+    }
+    (installed_n, entries)
+}
+
 /// One list, not one per provenance.  Separate RECENT / IN THIS PROJECT / INSTALLED sections
 /// made a model jump between headings once it was used, and showed two identical "sleepfm"
 /// rows with nothing to tell them apart.  Where a model came from is a tag on its row;
@@ -1821,13 +2261,7 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
     ui.label(egui::RichText::new("No model loaded").size(sz(theme::text::SUBHEAD))
                  .color(theme::text_faint()));
 
-    let installed = crate::paths::installed_manifests();
-    let entries = model_entries(&recents(), &installed, &crate::paths::zoo_manifests(),
-                                &crate::paths::models_dir(),
-                                crate::paths::user_models_dir().as_deref());
-    // The same model in two places (a developer export and an installed copy) is one row:
-    // the user picks a *model*, and which copy runs is decided by a fixed rule, not by them.
-    let entries = collapse_copies(&entries, |p| manifest_brief(p).map(|b| b.name));
+    let (installed_n, entries) = cached_model_list();
     if !entries.is_empty() {
         ui.add_space(theme::space::SM);
         ui.label(egui::RichText::new(format!("MODELS · {}", entries.len()))
@@ -1840,19 +2274,19 @@ fn model_empty(ui: &mut egui::Ui, view: &mut InferView) {
     }
 
     // The count answers "do I already have it?" before the window is even opened.
-    let get = if installed.is_empty() { format!("{}  Get models…", icon::DOWNLOAD_SIMPLE) }
-              else { format!("{}  Get models…  ({} installed)", icon::DOWNLOAD_SIMPLE, installed.len()) };
-    if ui.add_sized([ui.available_width(), 0.0], egui::Button::new(get))
+    let get = if installed_n == 0 { format!("{}  Get models…", icon::DOWNLOAD_SIMPLE) }
+              else { format!("{}  Get models…  ({} installed)", icon::DOWNLOAD_SIMPLE, installed_n) };
+    if ui.add_sized([ui.available_width(), theme::CONTROL_H], egui::Button::new(get))
          .on_hover_text("Download a model from its authors and convert it on this computer")
          .clicked()
     {
-        super::model_library::open();
+        super::model_library::open(ui.ctx());
         // The window is drawn by `App` after the panes; without this it would only appear
         // on the next input event.
         ui.ctx().request_repaint();
     }
 
-    if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Load from file…"))
+    if ui.add_sized([ui.available_width(), theme::CONTROL_H], egui::Button::new("Load from file…"))
          .on_hover_text("Choose a model manifest (.json); it names the graphs beside it")
          .clicked()
     {
@@ -1950,7 +2384,9 @@ fn collapse_copies(
 
 /// `~/…` for a path under the home directory — the readable form of a location.
 fn pretty_path(p: &std::path::Path) -> String {
-    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    match home {
         Some(h) if p.starts_with(&h) => format!("~/{}", p.strip_prefix(&h).unwrap_or(p).display()),
         _ => p.display().to_string(),
     }
@@ -1960,25 +2396,33 @@ fn pretty_path(p: &std::path::Path) -> String {
 #[derive(Clone)]
 struct ManifestBrief { name: String, restrictive: bool, licence: Option<String> }
 
-/// One cached read: the manifest path, the modification time it was read at, the result.
-type BriefEntry = (std::path::PathBuf, Option<std::time::SystemTime>, Option<ManifestBrief>);
+/// One cached read: the manifest path, `(mtime, file_len)`, and the parsed summary.
+type BriefEntry = (std::path::PathBuf, (Option<std::time::SystemTime>, u64), Option<ManifestBrief>);
 
-/// Per-path cache of [`ManifestBrief`], keyed on modification time so a reinstall shows up.
+const BRIEFS_MAX: usize = 64;
+
+/// Per-path cache of [`ManifestBrief`], keyed on `(mtime, len)` so a reinstall shows up.
 static BRIEFS: std::sync::Mutex<Vec<BriefEntry>> = std::sync::Mutex::new(Vec::new());
 
 /// The manifest's own name and licence; `None` if it cannot be read (the row then falls back
 /// to the directory name, and loading it reports the actual error).
 fn manifest_brief(path: &std::path::Path) -> Option<ManifestBrief> {
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let stamp = std::fs::metadata(path)
+        .map(|m| (m.modified().ok(), m.len()))
+        .unwrap_or((None, 0));
     let mut cache = BRIEFS.lock().ok()?;
     if let Some((_, t, b)) = cache.iter().find(|(p, _, _)| p == path) {
-        if *t == mtime { return b.clone(); }
+        if *t == stamp { return b.clone(); }
     }
     let brief = std::fs::read_to_string(path).ok()
         .and_then(|s| serde_json::from_str::<ModelManifest>(&s).ok())
         .map(|m| ManifestBrief { restrictive: m.licence_is_restrictive(), licence: m.license.clone(), name: m.name });
     cache.retain(|(p, _, _)| p != path);
-    cache.push((path.to_path_buf(), mtime, brief.clone()));
+    cache.push((path.to_path_buf(), stamp, brief.clone()));
+    if cache.len() > BRIEFS_MAX {
+        let excess = cache.len() - BRIEFS_MAX;
+        cache.drain(0..excess);
+    }
     brief
 }
 
@@ -1988,18 +2432,7 @@ fn model_row(ui: &mut egui::Ui, view: &mut InferView, path: &std::path::Path, so
              others: &[std::path::PathBuf]) {
     let brief = manifest_brief(path);
     let name  = brief.as_ref().map(|b| b.name.clone()).unwrap_or_else(|| recent_label(path));
-
-    let mut job = egui::text::LayoutJob::default();
-    let fmt = |size: f32, color: egui::Color32| egui::TextFormat {
-        font_id: egui::FontId::proportional(sz(size)), color, ..Default::default()
-    };
-    job.append(&name, 0.0, fmt(theme::text::BODY, theme::text_primary()));
-    if let Some(tag) = source.tag() {
-        job.append(tag, 8.0, fmt(theme::text::SMALL, theme::text_faint()));
-    }
-    if brief.as_ref().is_some_and(|b| b.restrictive) {
-        job.append("NC", 6.0, fmt(theme::text::MICRO, theme::warn()));
-    }
+    let restrictive = brief.as_ref().is_some_and(|b| b.restrictive);
 
     let mut hover = format!("{}\n{}", source.origin(), pretty_path(path.parent().unwrap_or(path)));
     if let Some(l) = brief.as_ref().and_then(|b| b.licence.as_deref()) {
@@ -2009,9 +2442,41 @@ fn model_row(ui: &mut egui::Ui, view: &mut InferView, path: &std::path::Path, so
         hover.push_str("\n\nAnother copy of this model is not used:");
         for o in others { hover.push_str(&format!("\n{}", pretty_path(o.parent().unwrap_or(o)))); }
     }
-    let r = ui.add_sized([ui.available_width(), 0.0],
-                         egui::Button::new(job).wrap_mode(egui::TextWrapMode::Truncate));
-    if r.on_hover_text(hover).clicked() {
+
+    let row_h = theme::CONTROL_H + 4.0;
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let fill = if hovered { theme::control_hover() } else { theme::control() };
+    let border = if hovered { theme::accent() } else { theme::border() };
+    ui.painter().rect(rect, theme::RADIUS, fill, egui::Stroke::new(theme::BORDER_W, border));
+
+    let inner = rect.shrink2(egui::vec2(theme::space::PAD_X, 0.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.allocate_ui_with_layout(
+            inner.size(),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = theme::space::GAP;
+                if restrictive {
+                    theme::chip_badge(ui, "NC", theme::warn());
+                }
+                if let Some(tag) = source.tag() {
+                    theme::chip_badge(ui, tag, theme::text_muted());
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(&name).size(sz(theme::text::BODY)).color(theme::text_primary())
+                    ).truncate().selectable(false));
+                });
+            },
+        );
+    });
+
+    // Hit-test AFTER painting children so clicks anywhere on the row — including text and badges — fire.
+    let resp = ui.interact(rect, ui.id().with("model_row_hit").with(path), egui::Sense::click());
+    if resp.on_hover_text(hover).clicked() {
         load_manifest(view, path.to_path_buf());
     }
 }
@@ -2022,71 +2487,85 @@ fn model_row(ui: &mut egui::Ui, view: &mut InferView, path: &std::path::Path, so
 /// Everything here is about the *model*.  The manifest version, the stage count and the file
 /// paths are diagnostics about our own format: they move to the name's tooltip, and reappear
 /// unconditionally in the error state, which is the only place they are load-bearing.
-fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, span: Span) {
+fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _span: Span) {
     let m = &loaded.manifest;
+    let busy = view.job.is_some();
 
-    let name_block = |ui: &mut egui::Ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = theme::space::XS;
-            let file = |p: &std::path::Path| p.file_name().and_then(|s| s.to_str())
-                                              .unwrap_or("?").to_string();
-            let mut diag = format!("manifest v{} · {} stage(s)\n{}",
-                                   m.version, m.stages().len(), loaded.path.to_string_lossy());
-            if let Some(g) = &loaded.graph { diag.push_str(&format!("\ngraph: {}", file(g))); }
-            ui.label(egui::RichText::new(&m.name).size(sz(theme::text::SUBHEAD)).strong())
-              .on_hover_text(diag);
-            ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
-                         .color(theme::text_muted()));
-            // Where this copy lives, always visible: the same model can exist in more than one
-            // place, and "which one is running?" should never need a tooltip to answer.
-            let dir = loaded.path.parent().unwrap_or(&loaded.path);
-            let src = ModelSource::of(&loaded.path, &crate::paths::models_dir(),
-                                      crate::paths::user_models_dir().as_deref());
-            ui.label(egui::RichText::new(format!("{}  {} · {}", icon::FOLDER_SIMPLE, src.origin(), pretty_path(dir)))
-                         .size(sz(theme::text::SMALL)).color(theme::text_faint()))
-              .on_hover_text(dir.to_string_lossy());
-        });
-    };
+    let file = |p: &std::path::Path| p.file_name().and_then(|s| s.to_str())
+                                      .unwrap_or("?").to_string();
+    let mut diag = format!("manifest v{} · {} stage(s)\n{}",
+                           m.version, m.stages().len(), loaded.path.to_string_lossy());
+    if let Some(g) = &loaded.graph { diag.push_str(&format!("\ngraph: {}", file(g))); }
 
-    // Name (+ task) left, the change button pinned right; trust rows join them on the same
-    // row once there is width for a second column.
-    ui.horizontal_top(|ui| {
-        name_block(ui);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            if ui.button("Change…")
-                 .on_hover_text("Choose a different model manifest").clicked()
+    // Top row: trailing actions right-aligned, bold truncated model name left.
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::CONTROL_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = theme::space::SM;
+            if ui.add_enabled(!busy, egui::Button::new("Change…").min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                 .on_hover_text("Choose a model manifest (.json) from disk")
+                 .on_disabled_hover_text("Wait for or cancel the current run first")
+                 .clicked()
             {
                 pick_model(view);
             }
-            if span.two_col() {
-                ui.add_space(theme::space::LG);
-                // `top_down(Align::Max)` right-aligns each row against the pane edge without
-                // any row itself having to know which side it is on.
-                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                    ui.spacing_mut().item_spacing.y = theme::space::XS;
-                    trust_rows(ui, m);
-                });
+            if ui.add_enabled(!busy, egui::Button::new("Switch").min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                 .on_hover_text("Return to the list of discovered models")
+                 .on_disabled_hover_text("Wait for or cancel the current run first")
+                 .clicked()
+            {
+                view.model = None;
+                view.contract = None;
+                view.contract_sig = None;
+                view.error = None;
+                view.confirm_sidecar_overwrite = false;
             }
-        });
+            if ui.add(egui::Button::new(format!("{}  Get models…", icon::DOWNLOAD_SIMPLE))
+                      .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                 .on_hover_text("Download, convert, or import models")
+                 .clicked()
+            {
+                super::model_library::open(ui.ctx());
+                ui.ctx().request_repaint();
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(
+                    egui::RichText::new(&m.name).size(sz(theme::text::SUBHEAD)).strong()
+                ).truncate())
+                .on_hover_text(diag);
+            });
+        },
+    );
+
+    ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
+                 .color(theme::text_muted()));
+
+    // Where this copy lives, always visible and truncated cleanly so it never collides.
+    let dir = loaded.path.parent().unwrap_or(&loaded.path);
+    let src = ModelSource::of(&loaded.path, &crate::paths::models_dir(),
+                              crate::paths::user_models_dir().as_deref());
+    ui.add(egui::Label::new(
+        egui::RichText::new(format!("{}  {} · {}", icon::FOLDER_SIMPLE, src.origin(), pretty_path(dir)))
+            .size(sz(theme::text::SMALL)).color(theme::text_faint())
+    ).truncate())
+    .on_hover_text(dir.to_string_lossy());
+
+    // Provenance strip: reference parity, licence, and source repo, bounded to pane width.
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = theme::space::XS;
+        trust_rows(ui, m);
     });
 
     // Class swatches — the colour key for the whole pane.  Introducing them here means that
     // by the time a hypnogram or a distribution bar appears, its colours are already learnt.
     if !m.output.labels.is_empty() {
-        ui.add_space(theme::space::SM);
+        ui.add_space(theme::space::XS);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::SM);
             for (i, label) in m.output.labels.iter().enumerate() {
                 class_chip(ui, label, theme::categorical(i));
             }
-        });
-    }
-
-    if !span.two_col() {
-        ui.add_space(theme::space::SM);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = theme::space::XS;
-            trust_rows(ui, m);
         });
     }
 }
@@ -2120,10 +2599,12 @@ fn trust_rows(ui: &mut egui::Ui, m: &ModelManifest) {
     // available rect runs to the bottom of the pane, so `Center` drops the row hundreds of
     // pixels down and lets it eat the height everything below it needed.
     let row = |ui: &mut egui::Ui, glyph: &str, text: String, col: egui::Color32, hover: &str| {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = theme::space::SM;
             ui.label(egui::RichText::new(glyph).size(sz(theme::text::SMALL)).color(col));
-            ui.label(egui::RichText::new(text).size(sz(theme::text::TICK)).color(col));
+            ui.add(egui::Label::new(
+                egui::RichText::new(text).size(sz(theme::text::TICK)).color(col)
+            ).wrap());
         }).response.on_hover_text(hover);
     };
 
@@ -2196,19 +2677,40 @@ fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatu
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, sz(21.0)), egui::Sense::hover());
     let font_g = egui::FontId::proportional(sz(theme::text::BODY));
     let font_t = egui::FontId::proportional(sz(theme::text::SMALL));
-    let gw = ui.fonts(|f| f.layout_no_wrap(glyph.to_owned(), font_g.clone(), theme::accent()).size().x);
+    let font_v = egui::FontId::proportional(sz(theme::text::MICRO));
+    let (gw, vw) = ui.fonts(|f| (
+        f.layout_no_wrap(glyph.to_owned(), font_g.clone(), theme::accent()).size().x,
+        if verdict.is_empty() { 0.0 }
+        else { f.layout_no_wrap(verdict.to_owned(), font_v.clone(), status.color()).size().x + 8.0 },
+    ));
 
     let cy = rect.center().y;
     let p = ui.painter();
     let mut x = rect.left();
     p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, glyph, font_g, theme::accent());
     x += gw + 6.0;
-    p.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, title, font_t, theme::text_muted());
+
+    // Elide title cleanly when narrow so it never collides with verdict + LED.
+    let max_title_w = (rect.right() - 18.0 - vw - x).max(12.0);
+    let title_job = {
+        let mut job = egui::text::LayoutJob::single_section(
+            title.to_owned(),
+            egui::TextFormat::simple(font_t, theme::text_muted()),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: max_title_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        ui.fonts(|f| f.layout_job(job))
+    };
+    p.galley(egui::pos2(x, cy - title_job.size().y * 0.5), title_job, theme::text_muted());
 
     // Verdict, just inside the LED and tinted to match it.
     if !verdict.is_empty() {
         p.text(egui::pos2(rect.right() - 14.0, cy), egui::Align2::RIGHT_CENTER, verdict,
-               egui::FontId::proportional(sz(theme::text::MICRO)), status.color());
+               font_v, status.color());
     }
 
     // Status LED, right-aligned.
@@ -2234,29 +2736,55 @@ fn alpha(c: egui::Color32, a: u8) -> egui::Color32 {
 }
 
 
-/// Draw one overview channel as a per-column min/max envelope, scaled to fit `half_h` about
-/// `yc` from its robust range.  Maps the decimated points across the plot by index (the
-/// overview spans the same recording the predictions do).
+/// Draw one overview channel as a per-column min/max envelope, time-aligned to `[t0, t1]`
+/// and DC-demeaned so raw recordings with large baseline offsets stay centred in the lane.
+#[allow(clippy::too_many_arguments)]
 fn draw_overview_channel(p: &egui::Painter, o: &crate::data::PlotCache, ch: usize,
+                         t0: f64, t1: f64,
                          x0: f32, w: f32, yc: f32, half_h: f32) {
     let trace = match o.trace(ch) { Some(t) if !t.is_empty() => t, _ => return };
     let np = trace.len();
+    let ts = &o.timestamps;
+    let mut sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for &v in trace {
+        if v.is_finite() { sum += v as f64; cnt += 1; }
+    }
+    let mean = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
     let range = o.ch_range.get(ch).copied().filter(|r| *r > 0.0).unwrap_or_else(|| {
-        let (mn, mx) = trace.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
-        ((mx - mn).max(1e-6)) as f64
+        let (mn, mx) = trace.iter().filter(|v| v.is_finite())
+            .fold((f64::MAX, f64::MIN), |(a, b), &v| (a.min(v as f64 - mean), b.max(v as f64 - mean)));
+        (mx - mn).max(1e-6)
     });
     let scale = half_h as f64 / (range * 0.5).max(1e-9);
     let cols = w.floor().max(1.0) as usize;
+    let sp = (t1 - t0).max(1e-9);
     let col = alpha(theme::text_faint(), 120);
+    let use_ts = ts.len() == np;
     for c in 0..cols {
-        let a = c * np / cols;
-        let b = ((c + 1) * np / cols).clamp(a + 1, np);
-        let (mut mn, mut mx) = (f32::MAX, f32::MIN);
-        for &v in &trace[a..b] { mn = mn.min(v); mx = mx.max(v); }
+        let (a, b) = if use_ts {
+            let ct0 = t0 + (c as f64 / cols as f64) * sp;
+            let ct1 = t0 + ((c + 1) as f64 / cols as f64) * sp;
+            let a = ts.partition_point(|&t| t < ct0).min(np - 1);
+            let b = ts.partition_point(|&t| t < ct1).clamp(a + 1, np);
+            (a, b)
+        } else {
+            let a = c * np / cols;
+            let b = ((c + 1) * np / cols).clamp(a + 1, np);
+            (a, b)
+        };
+        let (mut mn, mut mx) = (f64::MAX, f64::MIN);
+        for &v in &trace[a..b] {
+            if v.is_finite() {
+                let dv = v as f64 - mean;
+                mn = mn.min(dv);
+                mx = mx.max(dv);
+            }
+        }
         if mn > mx { continue; }
         let x = x0 + c as f32;
-        let y_lo = (yc - (mn as f64 * scale) as f32).clamp(yc - half_h, yc + half_h);
-        let y_hi = (yc - (mx as f64 * scale) as f32).clamp(yc - half_h, yc + half_h);
+        let y_lo = (yc - (mn * scale) as f32).clamp(yc - half_h, yc + half_h);
+        let y_hi = (yc - (mx * scale) as f32).clamp(yc - half_h, yc + half_h);
         p.line_segment([egui::pos2(x, y_lo), egui::pos2(x, y_hi)], egui::Stroke::new(theme::BORDER_W, col));
     }
 }
@@ -2300,11 +2828,11 @@ fn fmt_clock(secs: f64) -> String {
 fn dist_bar(ui: &mut egui::Ui, label: &str, color: egui::Color32, frac: f32) {
     ui.horizontal(|ui| {
         let (sw, _) = ui.allocate_exact_size(egui::vec2(SWATCH_ROW, SWATCH_ROW), egui::Sense::hover());
-        ui.painter().rect_filled(sw, 2.0, color);
-        ui.add_sized([sz(44.0), sz(12.0)],
+        ui.painter().rect_filled(sw, theme::RADIUS_SM, color);
+        ui.add_sized([sz(44.0), 0.0],
                      egui::Label::new(egui::RichText::new(label).size(sz(theme::text::TICK))).truncate());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_sized([sz(36.0), sz(12.0)], egui::Label::new(
+            ui.add_sized([sz(40.0), 0.0], egui::Label::new(
                 egui::RichText::new(format!("{:.0}%", frac * 100.0)).num()
                     .size(sz(theme::text::TICK)).color(theme::text_muted())));
             let tw = ui.available_width().max(8.0);
@@ -2343,23 +2871,18 @@ fn stat_tiles(ui: &mut egui::Ui, tiles: &[(String, &str)]) {
 
 /// The adaptations callout — what the contract had to bend, each on a warn-dotted row.
 fn adapt_callout(ui: &mut egui::Ui, adaptations: &[String]) {
-    egui::Frame::none()
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
-        .rounding(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(theme::space::PAD_X, theme::space::PAD_Y))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new("ADAPTATIONS APPLIED").size(sz(theme::text::MICRO))
-                         .color(theme::text_faint()));
-            ui.add_space(theme::space::XS);
-            for a in adaptations {
-                ui.horizontal(|ui| {
-                    let (d, _) = ui.allocate_exact_size(egui::vec2(sz(7.0), sz(12.0)), egui::Sense::hover());
-                    ui.painter().circle_filled(d.center(), 3.0, theme::warn());
-                    ui.label(egui::RichText::new(a).size(sz(theme::text::TICK)));
-                });
-            }
-        });
+    theme::card(ui, |ui| {
+        ui.label(egui::RichText::new("ADAPTATIONS APPLIED").size(sz(theme::text::MICRO))
+                     .color(theme::text_faint()));
+        ui.add_space(theme::space::XS);
+        for a in adaptations {
+            ui.horizontal(|ui| {
+                let (d, _) = ui.allocate_exact_size(egui::vec2(sz(7.0), sz(12.0)), egui::Sense::hover());
+                ui.painter().circle_filled(d.center(), 3.0, theme::warn());
+                ui.label(egui::RichText::new(a).size(sz(theme::text::TICK)));
+            });
+        }
+    });
 }
 
 /// `MM:SS` for an ETA in seconds — minutes may exceed 60 for a very long run.
@@ -2385,44 +2908,80 @@ fn fmt_dur(d: std::time::Duration) -> String {
 /// The **whole run** happens here, including the model: an ONNX session is perfectly happy
 /// on a worker thread, and keeping it here is what stops a slow model from freezing the UI.
 pub(crate) fn spawn_run(
-    plan:     super::document::ExportPlan,
-    model:    LoadedModel,
-    progress: std::sync::Arc<Progress>,
-    ctx:      egui::Context,
+    plan:          super::document::ExportPlan,
+    model:         LoadedModel,
+    edit_sig:      u64,
+    baked_applied: Option<crate::infer::tensorize::Applied>,
+    progress:      std::sync::Arc<Progress>,
+    ctx:           egui::Context,
 ) -> std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let out = run_blocking(plan, model, &progress, &ctx);
+        let out = run_blocking(plan, model, edit_sig, baked_applied, &progress, &ctx);
         let _ = tx.send(out);
-        // The result is only visible once a frame renders, and the UI thread may well be
-        // idle waiting for input by now.  Without this the finished predictions would sit
-        // in the channel until the user happened to move the mouse.
         ctx.request_repaint();
     });
     rx
 }
 
+/// Pre-bake check that every `.onnx` graph referenced by `model` resolves safely and exists.
+fn verify_graph_files(model: &LoadedModel) -> Result<(), String> {
+    use crate::infer::manifest::StageKind;
+    let dir = model.path.parent().unwrap_or(std::path::Path::new("."));
+    let check = |file: &str| -> Result<(), String> {
+        if file.is_empty() {
+            match model.graph.as_ref() {
+                Some(p) if p.is_file() => Ok(()),
+                Some(p) => Err(format!("ONNX graph file not found: {}", p.display())),
+                None => Err("this manifest declares no graph file, and no .onnx was chosen".into()),
+            }
+        } else {
+            let p = crate::infer::runner::resolve_graph_path(dir, file)
+                .map_err(|e| format!("{e:#}"))?;
+            if !p.is_file() {
+                return Err(format!("ONNX graph file not found: {}", p.display()));
+            }
+            Ok(())
+        }
+    };
+    for s in model.manifest.stages() {
+        match &s.kind {
+            StageKind::Windows { graph } | StageKind::Sequence { graph } => check(&graph.file)?,
+            StageKind::PerGroup { graph, single_channel } => {
+                check(&graph.file)?;
+                if let Some(sc) = single_channel { check(&sc.file)?; }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bake → tensorize → load → run → decode, off the render thread.  Errors come back as
 /// text because that is all the pane can do with them.
 fn run_blocking(
-    plan:     super::document::ExportPlan,
-    model:    LoadedModel,
-    progress: &Progress,
-    ctx:      &egui::Context,
+    plan:          super::document::ExportPlan,
+    model:         LoadedModel,
+    edit_sig:      u64,
+    baked_applied: Option<crate::infer::tensorize::Applied>,
+    progress:      &Progress,
+    ctx:           &egui::Context,
 ) -> Result<Option<Box<DocPredictions>>, String> {
     use std::sync::atomic::Ordering::Relaxed;
     use crate::infer::tensorize::{Applied, Recording};
 
-    // One clock for the whole run; every phase change and tick stamps its elapsed so the UI
-    // can derive throughput and ETA without a second timer.
+    // Fail fast if a graph file is missing before spending seconds baking a whole night.
+    verify_graph_files(&model)?;
+
     let started = std::time::Instant::now();
     let ms      = || started.elapsed().as_millis() as u64;
     let stamp   = |p: &Progress| p.elapsed_ms.store(ms(), Relaxed);
 
+    let resampled_now = plan.actually_resampled();
     let super::document::ExportPlan {
         source, asr_clean, interp, montage, is_csd, proj, filters, filter_scope,
-        resample_hz, normalize, preprocess, kind_overrides,
+        preprocess, kind_overrides,
     } = plan;
+    let offset_s = source.export_offset_s();
 
     progress.set_phase(Phase::Bake, ms());
     ctx.request_repaint();
@@ -2447,31 +3006,52 @@ fn run_blocking(
         },
     ).map_err(|e| format!("bake failed: {e}"))?;
 
-    use crate::io::ChannelRefs;
-    let refs = data.channel_refs();
-    // `Applied` is what `bake` already did — without it the tensorizer would redo it.
-    let rec = Recording::new(&refs, data.sfreq,
-                             Applied { resampled: resample_hz.is_some(), normalize });
-
-    // Baking is a single blocking call, so this is the first place a cancel raised during it
-    // can be seen.  Nothing has been allocated for the model yet — a cheap place to stop.
     if progress.cancelled() { return Ok(None); }
+
+    // Merge pre-existing `baked_applied` provenance with what `bake` just applied,
+    // matching `Document::dry_channels()` identically.
+    let prev = baked_applied.unwrap_or_default();
+    let resampled = resampled_now || prev.resampled;
+    let resample_method = if resampled_now {
+        Some(crate::dsp::ResampleMethod::default())
+    } else {
+        prev.resample_method
+    };
+    let (normalize, normalize_scope, normalize_clamp) = if preprocess.normalize.is_on() {
+        (preprocess.normalize, preprocess.normalize_scope, preprocess.normalize_clamp)
+    } else {
+        (prev.normalize, prev.normalize_scope, prev.normalize_clamp)
+    };
 
     progress.set_phase(Phase::Tensorize, ms());
     ctx.request_repaint();
     let manifest = &model.manifest;
-    let compiled = manifest.compile(&rec).map_err(|e| e.to_string())?;
-    let adaptations: Vec<String> = compiled.adaptations.iter().map(|a| a.to_string()).collect();
-    let input = compiled.run(&rec);
+    let (input, adaptations) = {
+        use crate::io::ChannelRefs;
+        let refs = data.channel_refs();
+        let rec = Recording::new(&refs, data.sfreq, Applied {
+            resampled, resample_method, normalize, normalize_scope, normalize_clamp,
+        });
+        let compiled = manifest.compile(&rec).map_err(|e| e.to_string())?;
+        let adaptations: Vec<String> = compiled.adaptations.iter().map(|a| a.to_string()).collect();
+        let input = compiled.run(&rec);
+        (input, adaptations)
+    };
+    // Release raw signal buffers before allocating ONNX sessions to reduce peak RAM.
+    drop(data);
+    drop(asr_clean);
+    drop(source);
 
     if progress.cancelled() { return Ok(None); }
 
     progress.set_phase(Phase::Load, ms());
     ctx.request_repaint();
-    let mut pipeline = load_pipeline(&model)?;
+    let Some(mut pipeline) = load_pipeline(&model, progress)? else {
+        return Ok(None);
+    };
+    if progress.cancelled() { return Ok(None); }
 
     progress.set_phase(Phase::Score, ms());
-    // Origin for throughput: scoring time only, so the loading tail doesn't understate it.
     progress.score_started_ms.store(ms(), Relaxed);
     ctx.request_repaint();
     let mut tick = |done, total| {
@@ -2484,31 +3064,54 @@ fn run_blocking(
     };
     let scored = pipeline.run(&input, crate::infer::runner::DEFAULT_BATCH, &mut tick)
         .map_err(|e| format!("{e:#}"))?;
-    let Some(preds) = scored else { return Ok(None) };       // cancelled between batches
+    let Some(mut preds) = scored else { return Ok(None) };
 
+    // Shift timestamps onto the source's recording clock (non-zero for aged live rings).
+    if offset_s != 0.0 {
+        for item in &mut preds.items {
+            item.start_s += offset_s;
+            item.end_s   += offset_s;
+        }
+    }
+
+    let presentation = manifest.presentation(Some(&preds));
     progress.set_phase(Phase::Done, ms());
     Ok(Some(Box::new(DocPredictions::new(
-        manifest.name.clone(), preds, adaptations, started.elapsed(), input.n,
-        Some(progress.phase_secs())))))
+        manifest.name.clone(), model.path.clone(), presentation, edit_sig,
+        preds, adaptations, started.elapsed(), input.n,
+        Some(progress.phase_secs()),
+    ))))
 }
 
-/// Open every graph the manifest needs.  Three sources, because a pipeline's graphs can
-/// come from two places: files named by a v2 manifest relative to itself, or the single
-/// `.onnx` a v1 manifest could not name.
-fn load_pipeline(model: &LoadedModel) -> Result<crate::infer::runner::Pipeline, String> {
+/// Open every graph the manifest needs, checking cancellation between graph loads.
+fn load_pipeline(
+    model:    &LoadedModel,
+    progress: &Progress,
+) -> Result<Option<crate::infer::runner::Pipeline>, String> {
     use crate::infer::onnx::OnnxModel;
-    use crate::infer::runner::Pipeline;
+    use crate::infer::runner::{resolve_graph_path, Pipeline};
 
     let dir = model.path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-    Pipeline::load_with(&model.manifest, |file| {
+    let mut cancelled = false;
+    let res = Pipeline::load_with(&model.manifest, |file| {
+        if progress.cancelled() {
+            cancelled = true;
+            anyhow::bail!("cancelled");
+        }
         match (file.is_empty(), model.graph.as_ref()) {
-            // A v1 manifest names no graph; the user picked one alongside it.
             (true, Some(p)) => OnnxModel::from_path(p),
             (true, None)    => anyhow::bail!(
                 "this manifest declares no graph file, and no .onnx was chosen"),
-            _ => OnnxModel::from_path(&dir.join(file)),
+            _ => {
+                let p = resolve_graph_path(&dir, file)?;
+                OnnxModel::from_path(&p)
+            }
         }
-    }).map_err(|e| format!("{e:#}"))
+    });
+    if cancelled {
+        return Ok(None);
+    }
+    res.map(Some).map_err(|e| format!("{e:#}"))
 }
 
 /// Prompt for a manifest, parsing it immediately so a bad file is reported at pick time
@@ -2576,6 +3179,7 @@ fn load_manifest(view: &mut InferView, manifest_path: std::path::PathBuf) {
     push_recent(&manifest_path);
     view.model = Some(LoadedModel { manifest: m, path: manifest_path, graph });
     view.error = None;
+    view.confirm_sidecar_overwrite = false;
     // The contract's verdict is a function of (model, recording); a new model invalidates it.
     view.contract = None;
     view.contract_sig = None;
@@ -2663,7 +3267,7 @@ mod tests {
             (broken2, S::File,      vec![]),
         ]);
     }
-    use super::{fmt_clock, fmt_dur, fmt_eta, time_ticks, Phase};
+    use super::{fmt_clock, fmt_dur, fmt_eta, time_ticks, DocPredictions, Phase, Prediction, Predictions, Presentation};
     use std::time::Duration;
 
     /// The time axis picks a step giving a handful of ticks and labels them by scale.
@@ -2719,5 +3323,55 @@ mod tests {
         assert!(Phase::Score.as_u8() < Phase::Done.as_u8());
         assert_eq!(Phase::WORKING.len(), 4);
         assert!(!Phase::WORKING.contains(&Phase::Done));
+    }
+
+    #[test]
+    fn merged_bouts_compute_duration_weighted_confidence() {
+        let preds = Predictions {
+            labels: vec!["W".into(), "N2".into()],
+            items: vec![
+                Prediction { window: 0, start_s: 0.0,  end_s: 10.0, class: 1, score: 0.6, probs: vec![0.4, 0.6] },
+                Prediction { window: 1, start_s: 10.0, end_s: 40.0, class: 1, score: 0.9, probs: vec![0.1, 0.9] },
+                Prediction { window: 2, start_s: 40.0, end_s: 50.0, class: 0, score: 0.8, probs: vec![0.8, 0.2] },
+            ],
+        };
+        let dp = DocPredictions::new(
+            "TestModel".into(), std::path::PathBuf::from("test.json"),
+            Presentation::StateSequence, 0, preds, Vec::new(),
+            Duration::from_secs(1), 3, None,
+        );
+        let scored = dp.annotation_bouts_scored();
+        assert_eq!(scored.len(), 2);
+        assert_eq!(scored[0].0.text, "N2");
+        assert!((scored[0].0.onset_s - 0.0).abs() < 1e-6);
+        assert!((scored[0].0.duration_s - 40.0).abs() < 1e-6);
+        // (0.6*10 + 0.9*30) / 40 = 33/40 = 0.825
+        assert!((scored[0].1 - 0.825).abs() < 1e-5, "got {}", scored[0].1);
+        assert_eq!(scored[1].0.text, "W");
+        assert!((scored[1].1 - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn detection_bouts_scored_uses_clean_label_and_peak_confidence() {
+        let preds = Predictions {
+            labels: vec!["background".into(), "seizure".into()],
+            items: vec![
+                Prediction { window: 0, start_s: 0.0, end_s: 2.0, class: 0, score: 0.9, probs: vec![0.9, 0.1] },
+                Prediction { window: 1, start_s: 2.0, end_s: 4.0, class: 1, score: 0.7, probs: vec![0.3, 0.7] },
+                Prediction { window: 2, start_s: 4.0, end_s: 6.0, class: 1, score: 0.92, probs: vec![0.08, 0.92] },
+                Prediction { window: 3, start_s: 6.0, end_s: 8.0, class: 0, score: 0.8, probs: vec![0.8, 0.2] },
+            ],
+        };
+        let dp = DocPredictions::new(
+            "SeizureNet".into(), std::path::PathBuf::from("seiz.json"),
+            Presentation::Detection, 0, preds, Vec::new(),
+            Duration::from_secs(1), 4, None,
+        );
+        let scored = dp.annotation_bouts_scored();
+        assert_eq!(scored.len(), 1);
+        assert_eq!(scored[0].0.text, "seizure");
+        assert!((scored[0].0.onset_s - 2.0).abs() < 1e-6);
+        assert!((scored[0].0.duration_s - 4.0).abs() < 1e-6);
+        assert!((scored[0].1 - 0.92).abs() < 1e-5);
     }
 }

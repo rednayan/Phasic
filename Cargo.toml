@@ -29,12 +29,10 @@ dev-profiler = ["phasic-core/dev-profiler"]
 
 # Real-time LSL (Lab Streaming Layer) ingest (BCI Phase 0).  Pulls `labstream` — a
 # pure-Rust LSL stack, so this needs no C++ toolchain, no CMake, and no
-# shared library at run time; it builds like any other cargo dependency.  Still off by
-# default: it opens UDP multicast + TCP sockets, which a plain file-viewer build has no
-# business doing.  The live ring buffer / source / spooler and their tests compile
-# without the feature — only the transport in `io/lsl.rs` is gated — so `cargo test`
-# covers the pure layers either way.  Run live streaming with:
-#   cargo run --features lsl
+# shared library at run time; it builds like any other cargo dependency.  Included in
+# `default` features (`default = ["lsl"]`); build with `--no-default-features` for a pure
+# offline file viewer with no network sockets.  The live ring buffer / source / spooler and
+# their tests compile without the feature — only the transport in `io/lsl.rs` is gated.
 lsl = ["dep:labstream"]
 
 # Live audio playback (multi-modal): monitor an incoming "Audio" LSL stream through the

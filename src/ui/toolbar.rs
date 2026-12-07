@@ -307,36 +307,54 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         #[cfg(feature = "onnx")]
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.menu_button(icon::CARET_DOWN, |ui| {
-                                if ui.button(format!("{}  Load model…", icon::FOLDER_OPEN))
-                                     .on_hover_text("Choose a model, then open the inference panel")
-                                     .clicked()
-                                {
-                                    cmd.infer_load_model = true;
-                                    ui.close_menu();
-                                }
-                                let rerun = ui.add_enabled(s.infer_ready,
-                                        egui::Button::new(format!("{}  Re-run last", icon::PLAY)))
-                                    .on_hover_text("Re-run the loaded model on this recording")
-                                    .on_disabled_hover_text("Load a model first");
-                                if rerun.clicked() {
-                                    cmd.infer_rerun = true;
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button(format!("{}  Open panel", icon::BRAIN))
-                                     .on_hover_text("Open the inference panel")
-                                     .clicked()
-                                {
-                                    cmd.open_infer = true;
-                                    ui.close_menu();
-                                }
+                            let r = theme::RADIUS;
+                            let right_round = egui::Rounding { nw: 0.0, sw: 0.0, ne: r, se: r };
+                            let left_round  = egui::Rounding { nw: r,   sw: r,   ne: 0.0, se: 0.0 };
+                            ui.scope(|ui| {
+                                let w = &mut ui.style_mut().visuals.widgets;
+                                w.inactive.rounding = right_round;
+                                w.hovered.rounding  = right_round;
+                                w.active.rounding   = right_round;
+                                w.open.rounding     = right_round;
+                                ui.menu_button(icon::CARET_DOWN, |ui| {
+                                    if ui.button(format!("{}  Load model…", icon::FOLDER_OPEN))
+                                         .on_hover_text("Choose a model, then open the inference panel")
+                                         .clicked()
+                                    {
+                                        cmd.infer_load_model = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(format!("{}  Get models…", icon::DOWNLOAD_SIMPLE))
+                                         .on_hover_text("Download and convert models on this computer")
+                                         .clicked()
+                                    {
+                                        cmd.infer_get_models = true;
+                                        ui.close_menu();
+                                    }
+                                    let rerun = ui.add_enabled(s.infer_ready,
+                                            egui::Button::new(format!("{}  Re-run last", icon::PLAY)))
+                                        .on_hover_text("Re-run the loaded model on this recording")
+                                        .on_disabled_hover_text("Load a compatible model first (wait if running)");
+                                    if rerun.clicked() {
+                                        cmd.infer_rerun = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button(format!("{}  Open panel", icon::CPU))
+                                         .on_hover_text("Open the inference panel")
+                                         .clicked()
+                                    {
+                                        cmd.open_infer = true;
+                                        ui.close_menu();
+                                    }
+                                });
                             });
                             if ui
-                                .button(format!("{}  Run model", icon::BRAIN))
+                                .add(egui::Button::new(format!("{}  Run model", icon::CPU)).rounding(left_round))
                                 .on_hover_text("Score this recording with a model and draw its predictions")
                                 .clicked()
                             {
+                                ui.memory_mut(|m| m.close_popup());
                                 cmd.open_infer = true;
                             }
                         });

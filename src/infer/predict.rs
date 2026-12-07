@@ -58,15 +58,20 @@ impl Predictions {
     pub fn merge_runs(&self) -> Vec<Prediction> {
         let mut out: Vec<Prediction> = Vec::new();
         let mut run = 0usize;   // how many members the current span has
+        let mut sum = 0.0_f64;
         for p in &self.items {
             match out.last_mut() {
-                Some(prev) if prev.class == p.class => {
+                Some(prev) if prev.class == p.class && p.start_s <= prev.end_s + 1e-6 => {
                     prev.end_s = prev.end_s.max(p.end_s);
                     run += 1;
-                    // Running mean, so a long bout doesn't need a second pass.
-                    prev.score += (p.score - prev.score) / run as f32;
+                    sum += p.score as f64;
+                    prev.score = (sum / run as f64) as f32;
                 }
-                _ => { out.push(p.clone()); run = 1; }
+                _ => {
+                    out.push(p.clone());
+                    run = 1;
+                    sum = p.score as f64;
+                }
             }
         }
         out
@@ -123,9 +128,17 @@ impl Predictions {
         let n = self.items.first()?.probs.len();
         (0..n).filter(|&c| c != skip)
             .map(|c| {
-                let sum: f64 = self.items.iter()
-                    .map(|p| p.probs.get(c).copied().unwrap_or(0.0) as f64).sum();
-                (c, sum / self.items.len() as f64)
+                let mut sum = 0.0_f64;
+                let mut cnt = 0usize;
+                for p in &self.items {
+                    if let Some(&v) = p.probs.get(c) {
+                        if v.is_finite() {
+                            sum += v as f64;
+                            cnt += 1;
+                        }
+                    }
+                }
+                (c, if cnt > 0 { sum / cnt as f64 } else { 0.0 })
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(c, _)| c)
@@ -146,20 +159,33 @@ impl Predictions {
 /// `e^100` is not representable).  An empty row yields an empty row.
 pub fn softmax(row: &[f32]) -> Vec<f32> {
     if row.is_empty() { return Vec::new(); }
-    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        // All -inf (or a NaN got in): fall back to uniform rather than emitting NaNs.
+    if row.iter().any(|v| v.is_nan()) {
         return vec![1.0 / row.len() as f32; row.len()];
     }
-    let mut e: Vec<f32> = row.iter().map(|&v| (v - max).exp()).collect();
-    let sum: f32 = e.iter().sum();
-    if sum > 0.0 { for v in e.iter_mut() { *v /= sum; } }
-    e
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if max == f32::INFINITY {
+        let pos_inf = row.iter().filter(|&&v| v == f32::INFINITY).count();
+        let w = 1.0 / pos_inf as f32;
+        return row.iter().map(|&v| if v == f32::INFINITY { w } else { 0.0 }).collect();
+    }
+    if !max.is_finite() {
+        // All -inf: fall back to uniform rather than emitting NaNs.
+        return vec![1.0 / row.len() as f32; row.len()];
+    }
+    let e: Vec<f64> = row.iter().map(|&v| ((v - max) as f64).exp()).collect();
+    let sum: f64 = e.iter().sum();
+    if sum > 0.0 && sum.is_finite() {
+        e.into_iter().map(|v| (v / sum) as f32).collect()
+    } else {
+        vec![1.0 / row.len() as f32; row.len()]
+    }
 }
 
-/// Index of the largest value, ties going to the lowest index.  `None` for an empty row.
+/// Index of the largest non-NaN value, ties going to the lowest index.  `None` for an empty
+/// or all-NaN row.
 pub fn argmax(row: &[f32]) -> Option<usize> {
     row.iter().enumerate()
+        .filter(|(_, v)| !v.is_nan())
         .fold(None, |best: Option<(usize, f32)>, (i, &v)| match best {
             Some((_, b)) if b >= v => best,
             _ => Some((i, v)),
@@ -217,12 +243,16 @@ pub fn decode(
         OutputKind::Logits | OutputKind::Probs => {}
         kind => return Err(DecodeError::NotClassification { kind }),
     }
-    // Trailing axis wins when it is present and plausible; the manifest is the fallback.
+    // Trailing axis wins when shape has ≥ 2 axes (handles 1-window `[1, C]` cleanly);
+    // otherwise fall back to manifest `dim` or `labels`.
     let classes = out_shape.last().copied()
-        .filter(|&c| c > 0 && c != values.len())
+        .filter(|&c| c > 0 && (out_shape.len() >= 2 || c != values.len()))
         .or(if spec.dim > 0 { Some(spec.dim) } else { None })
         .or(if !spec.labels.is_empty() { Some(spec.labels.len()) } else { None })
         .ok_or(DecodeError::UnknownClassCount)?;
+    if spec.dim > 0 && classes != spec.dim {
+        return Err(DecodeError::Ragged { len: values.len(), classes: spec.dim });
+    }
     if classes == 0 || !values.len().is_multiple_of(classes) {
         return Err(DecodeError::Ragged { len: values.len(), classes });
     }
@@ -230,47 +260,50 @@ pub fn decode(
 
     // Where each output row sits on the recording's clock.  Two shapes, and picking the
     // wrong one does not fail loudly — it silently rescales the whole track.
-    let span = match spec.span_s {
+    let span: Option<(f64, usize)> = match spec.span_s {
         // v1: one row per window, so a row's span is its window's.
-        None => { if rows != input.n {
-                      return Err(DecodeError::WindowMismatch { rows, windows: input.n }); }
-                  None }
-        // Sub-window rows: the model reads windows but predicts on a finer grid.  Only
-        // meaningful when windows tile the recording — with a hop shorter than the window
-        // the rows of adjacent windows would overlap and there is no single timeline to
-        // lay them on, so that is a mismatch rather than a guess.
-        Some(s) if s > 0.0 => {
+        None => {
+            if rows != input.n {
+                return Err(DecodeError::WindowMismatch { rows, windows: input.n });
+            }
+            None
+        }
+        Some(s) if s.is_finite() && s > 0.0 => {
             let per = tokens_per_window(input, s)
                 .ok_or(DecodeError::WindowMismatch { rows, windows: input.n })?;
             if rows != input.n * per {
                 return Err(DecodeError::WindowMismatch { rows, windows: input.n * per });
             }
-            Some(s)
+            Some((s, per))
         }
         Some(_) => return Err(DecodeError::WindowMismatch { rows, windows: input.n }),
     };
 
+    let t0 = input.window_span_s(0).0;
     let items = (0..rows).map(|w| {
         let raw = &values[w * classes..(w + 1) * classes];
         let probs = match spec.kind {
             OutputKind::Logits => softmax(raw),
-            // Already normalised in the common case; only rescale if the head didn't.
+            // Already normalised in the common case; sanitize NaN/Inf/negative values and
+            // rescale if the head did not sum to 1.
             _ => {
-                let sum: f32 = raw.iter().sum();
-                if (sum - 1.0).abs() < 1e-3 || sum <= 0.0 { raw.to_vec() }
-                else { raw.iter().map(|v| v / sum).collect() }
+                let clean: Vec<f32> = raw.iter()
+                    .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
+                    .collect();
+                let sum: f64 = clean.iter().map(|&v| v as f64).sum();
+                if sum <= 0.0 {
+                    vec![1.0 / classes as f32; classes]
+                } else if (sum - 1.0).abs() < 1e-3 && raw.iter().all(|&v| v.is_finite() && v >= 0.0) {
+                    raw.to_vec()
+                } else {
+                    clean.into_iter().map(|v| (v as f64 / sum) as f32).collect()
+                }
             }
         };
         let class = argmax(&probs).unwrap_or(0);
         let (window, start_s, end_s) = match span {
             None => { let (a, b) = input.window_span_s(w); (w, a, b) }
-            // Rows tile the recording from its first window's start; `w` is a token index,
-            // so the window it belongs to is `w / per`.
-            Some(s) => {
-                let t0 = input.window_span_s(0).0;
-                let per = tokens_per_window(input, s).unwrap_or(1);
-                (w / per.max(1), t0 + w as f64 * s, t0 + (w + 1) as f64 * s)
-            }
+            Some((s, per)) => (w / per.max(1), t0 + w as f64 * s, t0 + (w + 1) as f64 * s),
         };
         Prediction { window, start_s, end_s, class,
                      score: probs.get(class).copied().unwrap_or(0.0), probs }
@@ -281,21 +314,15 @@ pub fn decode(
 
 /// How many `span_s`-long output rows one window covers, or `None` when the geometry does
 /// not admit a whole number of them.
-///
-/// Requires the windows to **tile** — overlapping windows (`hop < window`) would give a
-/// token two different times depending on which window produced it, and a non-integer
-/// division would leave a fractional row at every window boundary.  Both are rejected
-/// rather than rounded, because either produces a track that looks fine and is wrong.
 fn tokens_per_window(input: &ModelInput, span_s: f64) -> Option<usize> {
     let (start, end) = input.window_span_s(0);
     let window_s = end - start;
-    if window_s <= 0.0 || span_s <= 0.0 {
+    if window_s <= 0.0 || !span_s.is_finite() || span_s <= 0.0 {
         return None;
     }
-    // Windows tile when consecutive starts are exactly one window apart.
-    if input.starts.len() > 1 {
-        let hop = input.starts[1].checked_sub(input.starts[0])? as f64 / input.sfreq as f64;
-        if (hop - window_s).abs() > 1e-9 {
+    // Windows tile when every consecutive pair of starts is exactly `window_len` samples apart.
+    for pair in input.starts.windows(2) {
+        if pair[1].checked_sub(pair[0]) != Some(input.window_len) {
             return None;
         }
     }
@@ -322,6 +349,7 @@ mod tests {
             row_source:   vec![Some("A".into())],
             groups:       vec![("g".to_string(), 0..1)],
             starts:       (0..n).map(|i| i * hop).collect(),
+            window_len:   len,
             sfreq,
             adaptations:  Vec::new(),
         }
@@ -626,5 +654,35 @@ mod tests {
         assert_eq!(curve[2].0, 2.0, "spans keep their wall-clock start");
         // A class index past the row width reads zero rather than panicking.
         assert!(p.class_curve(9).iter().all(|&(_, _, v)| v == 0.0));
+    }
+
+    #[test]
+    fn softmax_and_argmax_handle_nan_and_inf() {
+        assert_eq!(softmax(&[1.0, f32::NAN, 2.0]), vec![1.0 / 3.0; 3]);
+        assert_eq!(softmax(&[1.0, f32::INFINITY, f32::INFINITY]), vec![0.0, 0.5, 0.5]);
+        assert_eq!(argmax(&[f32::NAN, 0.2, 0.8]), Some(2));
+        assert_eq!(argmax(&[f32::NAN, f32::NAN]), None);
+    }
+
+    #[test]
+    fn merge_runs_splits_across_temporal_gaps() {
+        let p = Predictions {
+            labels: vec!["a".into()],
+            items: vec![
+                Prediction { window: 0, start_s: 0.0, end_s: 5.0, class: 0, score: 0.8, probs: vec![0.8] },
+                Prediction { window: 1, start_s: 10.0, end_s: 15.0, class: 0, score: 0.6, probs: vec![0.6] },
+            ],
+        };
+        assert_eq!(p.merge_runs().len(), 2, "must not merge across a 5s gap");
+    }
+
+    #[test]
+    fn decode_handles_single_window_and_sanitizes_probs() {
+        let inp = input(1, 1.0, 2, 2);
+        let sp  = spec(OutputKind::Probs, &["a", "b"]);
+        let p = decode(&inp, &sp, &[1, 2], &[f32::NAN, 0.5]).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.items[0].class, 1);
+        assert!((p.items[0].probs[1] - 1.0).abs() < 1e-6);
     }
 }

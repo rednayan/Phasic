@@ -149,9 +149,10 @@ pub fn percentile(sorted: &[f32], q: f64) -> f32 {
         0 => 0.0,
         1 => sorted[0],
         n => {
+            let q = if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.0 };
             let pos = q * (n - 1) as f64;
             let lo = pos.floor() as usize;
-            let hi = pos.ceil() as usize;
+            let hi = (pos.ceil() as usize).min(n - 1);
             sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64) as f32
         }
     }

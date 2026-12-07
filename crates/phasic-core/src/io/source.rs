@@ -530,6 +530,14 @@ pub trait FiniteSource: SignalSource {
 
     /// Size of the backing file in bytes (0 for an in-RAM source).
     fn file_size(&self) -> u64;
+
+    /// Recording timestamp (s) of sample 0 returned by [`export`](Self::export).
+    /// Zero for files; non-zero for a live ring buffer whose oldest samples have aged out.
+    fn export_offset_s(&self) -> f64 { 0.0 }
+
+    /// Number of samples [`export`](Self::export) would return right now.
+    /// Equal to [`SignalSource::n_samples`] for files; bounded by ring capacity for live sources.
+    fn export_n_samples(&self) -> usize { self.n_samples() }
 }
 
 /// Per-channel signal data for export, in the source's native physical unit.

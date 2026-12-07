@@ -111,6 +111,7 @@ pub struct InstallRecipe {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecipeError {
     BadId(String),
+    BadRepo(String),
     BadCommit(String),
     NoFiles,
     BadHash   { path: String },
@@ -126,6 +127,7 @@ impl std::fmt::Display for RecipeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadId(id)               => write!(f, "invalid recipe id {id:?}"),
+            Self::BadRepo(r)              => write!(f, "invalid upstream repo {r:?} (expected owner/name)"),
             Self::BadCommit(c)            => write!(f, "commit {c:?} is not a full 40-character hash"),
             Self::NoFiles                 => write!(f, "recipe pins no files"),
             Self::BadHash { path }        => write!(f, "{path}: sha256 is not 64 lowercase hex digits"),
@@ -143,14 +145,42 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_windows_reserved(comp: &str) -> bool {
+    let stem = comp.split('.').next().unwrap_or(comp);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+fn is_valid_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else { return false };
+    if name.contains('/') { return false; }
+    let ok = |s: &str| {
+        !s.is_empty() && s != "." && s != ".."
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    ok(owner) && ok(name)
+}
+
 /// A path that stays inside the tree it is joined onto: relative, `/`-separated, no empty,
-/// `.` or `..` components.  This is what stands between a recipe and a write to `/etc`.
+/// `.` or `..` components, no control characters, no trailing dots/spaces, and no Windows
+/// reserved device names.  This is what stands between a recipe and a write to `/etc`.
 pub fn is_safe_relative(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.contains(':')
-        && path.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !c.ends_with(['.', ' '])
+                && !is_windows_reserved(c)
+        })
 }
 
 impl InstallRecipe {
@@ -158,18 +188,26 @@ impl InstallRecipe {
         if !is_safe_relative(self.id) || self.id.contains('/') {
             return Err(RecipeError::BadId(self.id.into()));
         }
+        if !is_valid_repo(self.upstream.repo) {
+            return Err(RecipeError::BadRepo(self.upstream.repo.into()));
+        }
         if !is_hex(self.upstream.commit, 40) {
             return Err(RecipeError::BadCommit(self.upstream.commit.into()));
         }
         if self.files.is_empty() { return Err(RecipeError::NoFiles); }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: Vec<String> = Vec::with_capacity(self.files.len());
         for f in self.files {
             if !is_safe_relative(f.path) { return Err(RecipeError::BadPath { path: f.path.into() }); }
             if !is_hex(f.sha256, 64)     { return Err(RecipeError::BadHash { path: f.path.into() }); }
-            if !seen.insert(f.path)      { return Err(RecipeError::DuplicatePath { path: f.path.into() }); }
+            let low = f.path.to_ascii_lowercase();
+            if seen.iter().any(|p| *p == low || p.starts_with(&format!("{low}/")) || low.starts_with(&format!("{p}/"))) {
+                return Err(RecipeError::DuplicatePath { path: f.path.into() });
+            }
+            seen.push(low);
         }
         if !self.licence.commercial_ok
-            && (self.attribution.trim().is_empty() || self.licence.url.trim().is_empty())
+            && (self.attribution.trim().is_empty()
+                || !self.licence.url.trim().starts_with("https://"))
         {
             return Err(RecipeError::MissingTerms);
         }
@@ -211,6 +249,9 @@ pub const UV_ARCHIVES: &[(&str, &str)] = &[
 
 /// This build's target triple, as uv names its archives — `None` where no archive is pinned.
 pub fn uv_triple() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_env = "musl")) {
+        return None;
+    }
     let t = match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64",  "linux") => "x86_64-unknown-linux-gnu",
         ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
@@ -219,6 +260,26 @@ pub fn uv_triple() -> Option<&'static str> {
         _ => return None,
     };
     Some(t)
+}
+
+/// Platforms where the pinned PyTorch / ONNX Runtime converter lockfile cannot succeed.
+pub fn check_convert_platform() -> Result<(), &'static str> {
+    if cfg!(all(target_os = "linux", target_env = "musl")) {
+        return Err("in-app conversion requires glibc Linux (PyTorch/ONNX Runtime wheels are unavailable for musl); use Import converted folder…");
+    }
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        return Err("in-app SleepFM conversion requires Apple Silicon on macOS (the pinned PyTorch 2.5.1 lockfile has no Intel x86_64 wheel); use Import converted folder…");
+    }
+    Ok(())
+}
+
+/// Optional platform advisory shown in the "Get models" modal.
+pub fn platform_convert_note() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("Note: Linux ARM64 compiles h5py from source and requires gcc + libhdf5-dev.")
+    } else {
+        None
+    }
 }
 
 /// Download URL and pinned sha256 of the uv archive for `triple`.
@@ -371,9 +432,28 @@ mod tests {
     #[test]
     fn safe_relative_paths() {
         for ok in ["LICENSE", "a/b/c.py", "x.y/z"] { assert!(is_safe_relative(ok), "{ok}"); }
-        for bad in ["", "/a", "a/../b", "./a", "a//b", "a\\b", "C:/x", "a/"] {
+        for bad in ["", "/a", "a/../b", "./a", "a//b", "a\\b", "C:/x", "a/",
+                    "a\0b", "a\nb", "CON", "dir/nul.txt", "trail.", "trail "] {
             assert!(!is_safe_relative(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn validates_repo_case_duplicates_prefix_overlap_and_https_licence() {
+        const CASE_DUP: &[PinnedFile] = &[
+            PinnedFile { path: "A/b.py", sha256: SLEEPFM.files[0].sha256 },
+            PinnedFile { path: "a/B.py", sha256: SLEEPFM.files[0].sha256 },
+        ];
+        const PREFIX: &[PinnedFile] = &[
+            PinnedFile { path: "a",     sha256: SLEEPFM.files[0].sha256 },
+            PinnedFile { path: "a/b.py", sha256: SLEEPFM.files[0].sha256 },
+        ];
+        let bad_repo = InstallRecipe { upstream: Upstream { repo: "bad repo/x", ..SLEEPFM.upstream }, ..SLEEPFM };
+        assert!(matches!(bad_repo.validate(), Err(RecipeError::BadRepo(_))));
+        assert!(matches!(InstallRecipe { files: CASE_DUP, ..SLEEPFM }.validate(), Err(RecipeError::DuplicatePath { .. })));
+        assert!(matches!(InstallRecipe { files: PREFIX, ..SLEEPFM }.validate(), Err(RecipeError::DuplicatePath { .. })));
+        let http_lic = InstallRecipe { licence: Licence { url: "http://example.invalid/l", ..SLEEPFM.licence }, ..SLEEPFM };
+        assert_eq!(http_lic.validate(), Err(RecipeError::MissingTerms));
     }
 
     #[test]

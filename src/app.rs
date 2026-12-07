@@ -557,6 +557,11 @@ impl eframe::App for App {
         storage.set_string(MODEL_RECENT_KEY, infer_view::recents_blob());
     }
 
+    fn on_exit(&mut self) {
+        #[cfg(feature = "onnx")]
+        model_install::shutdown_active_job();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_theme(ctx);
         self.poll_background(ctx);
@@ -995,8 +1000,63 @@ impl App {
                 }
             }
         }
-        // Every visible view has now seen any pending seek, so retire it — otherwise it would
-        // re-centre each frame and the user could never pan away from it.
+        // Poll all open inference panes (including unfocused/background tabs) so finished
+        // runs land on their document even when the user switched away.
+        #[cfg(feature = "onnx")]
+        {
+            for tile in tree.tiles.tiles_mut() {
+                if let Tile::Pane(Pane::Infer(view)) = tile {
+                    if let Some(finished) = view.poll(ctx) {
+                        if let Some(doc) = documents.iter_mut().find(|d| d.id == view.doc) {
+                            doc.predictions = Some(*finished);
+                            view.notice = None;
+                        }
+                    }
+                }
+            }
+        }
+        // Deliver any pending `seek_request` to ALL plot panes targeting that document
+        // (including unfocused tabs) and any linked siblings, then retire the request.
+        let mut linked_seeks: Vec<(u64, f64)> = Vec::new();
+        for tile in tree.tiles.tiles_mut() {
+            if let Tile::Pane(Pane::Plot(view)) = tile {
+                if let Some(doc) = documents.iter().find(|d| d.id == view.doc) {
+                    if let Some(t) = doc.seek_request {
+                        let dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                        let half = view.view_width * 0.5;
+                        view.view_x0 = (t - half).clamp(0.0, (dur - view.view_width).max(0.0));
+                        view.follow = false;
+                        if view.linked {
+                            if let Some(grp) = view.link_group {
+                                let origin = doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+                                linked_seeks.push((grp, t + origin));
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        if !linked_seeks.is_empty() {
+            for tile in tree.tiles.tiles_mut() {
+                if let Tile::Pane(Pane::Plot(view)) = tile {
+                    if view.linked {
+                        if let Some(grp) = view.link_group {
+                            if let Some(&(_, session_t)) = linked_seeks.iter().find(|&&(g, _)| g == grp) {
+                                if let Some(doc) = documents.iter().find(|d| d.id == view.doc) {
+                                    let origin = doc.source.as_ref().map_or(0.0, |s| s.time_origin_s());
+                                    let dur = doc.source.as_ref().map_or(0.0, |s| s.duration_s());
+                                    let local_t = session_t - origin;
+                                    view.view_x0 = (local_t - view.view_width * 0.5)
+                                        .clamp(0.0, (dur - view.view_width).max(0.0));
+                                    view.follow = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for doc in documents.iter_mut() { doc.seek_request = None; }
         self.sync_linked_viewports();
     }
@@ -1152,7 +1212,9 @@ impl App {
             let scoreable = self.documents.iter().find(|d| d.id == id)
                 .is_some_and(|d| d.source.is_some() && !d.is_live());
             scoreable && self.tree.tiles.iter().any(|(_, t)|
-                matches!(t, Tile::Pane(Pane::Infer(v)) if v.doc == id && v.model.is_some()))
+                matches!(t, Tile::Pane(Pane::Infer(v))
+                    if v.doc == id && v.model.is_some() && v.job.is_none()
+                        && matches!(v.contract, Some(infer_view::ContractState::Fits(_)))))
         });
         let can_replay = self.focused_doc()
             .is_some_and(|d| d.source.is_some() && !d.is_live());
@@ -1288,6 +1350,11 @@ impl App {
         }
         // Toolbar quick actions: open/focus the pane, then hand it a pending action to run on
         // its next frame — where it has the egui context and the document it needs.
+        #[cfg(feature = "onnx")]
+        if cmd.infer_get_models {
+            model_library::open(ctx);
+            ctx.request_repaint();
+        }
         #[cfg(feature = "onnx")]
         if cmd.infer_load_model {
             if let Some(id) = self.focused_doc_id() {
@@ -3050,6 +3117,10 @@ impl App {
             return;
         }
         // When a modal dialog is open, let it own keyboard input (Escape etc.).
+        #[cfg(feature = "onnx")]
+        if model_library::is_open() {
+            return;
+        }
         if self.export_dialog.is_some()
             || self.show_lsl
             || self.batch.is_some()

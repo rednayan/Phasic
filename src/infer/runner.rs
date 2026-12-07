@@ -27,14 +27,30 @@
 
 use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
 use super::manifest::{BindDtype, GraphRef, InputBinding, InputRole, ModelManifest, StageKind};
 use super::onnx::{Binding, OnnxModel};
 use super::predict::{decode, Predictions};
-use super::{ModelInput, Tensor, TensorData};
+use super::{Dtype, ModelInput, Tensor, TensorData};
+
+/// Resolve a manifest-declared relative graph path inside `dir`, rejecting path traversal
+/// (`..`, absolute paths, Windows separators, NULs) and symlinks escaping `dir`.
+pub fn resolve_graph_path(dir: &Path, file: &str) -> Result<PathBuf> {
+    if !super::tensorize::is_safe_relative_path(file) {
+        bail!("unsafe graph path \"{file}\" (must be a relative path inside the model directory)");
+    }
+    let joined = dir.join(file);
+    if let (Ok(canon_dir), Ok(canon_file)) = (dir.canonicalize(), joined.canonicalize()) {
+        if !canon_file.starts_with(&canon_dir) {
+            bail!("graph path \"{file}\" resolves outside the model directory");
+        }
+        return Ok(canon_file);
+    }
+    Ok(joined)
+}
 
 /// How many windows to feed a batched stage per call.
 ///
@@ -51,7 +67,7 @@ enum Flow {
     /// One row per prediction: flat values plus the shape trailing the row axis.
     Rows { tail: Vec<usize>, values: Vec<f32> },
     /// Per-group token sequences, in manifest order: `[seq_len, dim]` each.
-    Groups { names: Vec<String>, dim: usize, seq_len: usize, values: Vec<Vec<f32>> },
+    Groups { names: Vec<String>, dim: usize, seq_len: usize, tokens_per_window: usize, values: Vec<Vec<f32>> },
 }
 
 /// A graph plus the bindings it was loaded with.
@@ -78,7 +94,8 @@ impl Pipeline {
     /// directory holding the manifest, so a pipeline's files travel together.
     pub fn load(manifest: &ModelManifest, dir: &Path) -> Result<Self> {
         Self::load_with(manifest, |file| {
-            OnnxModel::from_path(&dir.join(file))
+            let path = resolve_graph_path(dir, file)?;
+            OnnxModel::from_path(&path)
         })
     }
 
@@ -89,6 +106,9 @@ impl Pipeline {
         manifest: &ModelManifest,
         mut open: impl FnMut(&str) -> Result<OnnxModel>,
     ) -> Result<Self> {
+        if manifest.input.dtype == Dtype::F16 {
+            bail!("manifest requests F16 input, which this runner does not support yet (only F32 is supported)");
+        }
         let mut load = |g: &GraphRef| -> Result<Loaded> {
             let model = open(&g.file)
                 .with_context(|| if g.file.is_empty() { "loading the model".to_string() }
@@ -101,6 +121,15 @@ impl Pipeline {
                 if only.name.is_empty() {
                     only.name = model.input_names().into_iter().next()
                         .context("the model declares no inputs")?;
+                }
+            }
+            if !graph.output.is_empty() {
+                let avail = model.output_names();
+                if !avail.iter().any(|o| o == &graph.output) {
+                    bail!(
+                        "graph \"{}\" has no output named \"{}\" (available: {})",
+                        graph.file, graph.output, avail.join(", ")
+                    );
                 }
             }
             Ok(Loaded { model, graph })
@@ -189,6 +218,9 @@ fn run_stage(
 ) -> Result<Option<Flow>> {
     match stage {
         LoadedStage::Windows(l) => {
+            if !matches!(flow, Flow::Signal) {
+                bail!("a Windows stage must consume raw signal input, not a previous stage's output");
+            }
             let batched = run_batched(input, batch, done, total, progress, |start, take| {
                 let bindings = bind_windows(&l.graph, input, start, take)?;
                 let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
@@ -200,15 +232,14 @@ fn run_stage(
         }
 
         LoadedStage::PerGroup { many, single } => {
+            if !matches!(flow, Flow::Signal) {
+                bail!("a PerGroup stage must consume raw signal input, not a previous stage's output");
+            }
             let mut names = Vec::new();
             let mut values = Vec::new();
-            let (mut dim, mut seq_len) = (0usize, 0usize);
+            let (mut dim, mut seq_len, mut tokens_per_window) = (0usize, 0usize, 0usize);
 
             for (name, rows) in &input.groups {
-                // A one-channel group takes the separate export when there is one: a model
-                // whose channel pooling short-circuits at a single channel traces to a
-                // different graph, so reusing the multi-channel one would quietly compute
-                // something else.  Without that export, the main graph is all there is.
                 let l = match single.as_mut() {
                     Some(s) if rows.len() == 1 => s,
                     _ => &mut *many,
@@ -228,20 +259,26 @@ fn run_stage(
                     other  => bail!("group \"{name}\": expected a [windows, tokens, dim] \
                                      output, got a row shape of {other:?}"),
                 };
+                if t == 0 || d == 0 {
+                    bail!("group \"{name}\" produced an empty embedding shape [{t}, {d}]");
+                }
                 let len = input.n * t;
-                if seq_len != 0 && (len != seq_len || d != dim) {
+                if seq_len != 0 && (len != seq_len || d != dim || t != tokens_per_window) {
                     bail!("group \"{name}\" produced {len}×{d} embeddings but an earlier \
                            group produced {seq_len}×{dim} — the groups must agree");
                 }
-                (dim, seq_len) = (d, len);
+                (dim, seq_len, tokens_per_window) = (d, len, t);
                 names.push(name.clone());
                 values.push(vals);
             }
-            Ok(Some(Flow::Groups { names, dim, seq_len, values }))
+            if names.is_empty() {
+                bail!("PerGroup stage had no channel groups to encode");
+            }
+            Ok(Some(Flow::Groups { names, dim, seq_len, tokens_per_window, values }))
         }
 
         LoadedStage::Sequence(l) => {
-            let Flow::Groups { names, dim, seq_len, values } = flow else {
+            let Flow::Groups { names, dim, seq_len, tokens_per_window, values } = flow else {
                 bail!("a sequence stage needs per-group embeddings from the stage before it");
             };
             // `[1, groups, seq_len, dim]`, groups in manifest order — one call over the
@@ -253,16 +290,19 @@ fn run_stage(
             }
             let shape = vec![1, g, seq_len, dim];
             let mask_shape = vec![1, g, seq_len];
-            let bindings = bind_sequence(&l.graph, shape, data, mask_shape)?;
+            let bindings = bind_sequence(&l.graph, shape, data, mask_shape, input, tokens_per_window)?;
             let refs: Vec<(&str, Binding<'_>)> = bindings.iter()
                 .map(|(n, b)| (n.as_str(), borrow(b))).collect();
             let (oshape, values) = l.model.run_bound(&refs, out_name(&l.graph))
                 .context("running the sequence head")?;
 
+            if oshape.len() < 2 || oshape[0] != 1 {
+                bail!("sequence stage returned unexpected shape {oshape:?} (expected [1, seq, ...])");
+            }
             *done = (*done + input.n).min(total);
-            // The head has already run over the whole recording; a cancel arriving now can
-            // only discard finished work, so the result is kept and the caller decides.
-            let _ = progress(*done, total);
+            if progress(*done, total).is_break() {
+                return Ok(None);
+            }
             // Leading axis is the batch of 1; rows are the token axis.
             let tail: Vec<usize> = oshape.iter().skip(2).copied().collect();
             Ok(Some(Flow::Rows { tail, values }))
@@ -281,7 +321,7 @@ fn run_batched(
     mut call: impl FnMut(usize, usize) -> Result<(Vec<usize>, Vec<f32>)>,
 ) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
     let mut values: Vec<f32> = Vec::new();
-    let mut tail: Vec<usize> = Vec::new();
+    let mut tail: Option<Vec<usize>> = None;
     let mut at = 0usize;
 
     while at < input.n {
@@ -289,20 +329,24 @@ fn run_batched(
         let (oshape, vals) = call(at, take)
             .with_context(|| format!("running windows {at}..{}", at + take))?;
 
+        if oshape.first().copied() != Some(take) {
+            bail!("model returned output shape {oshape:?} for a batch of {take} window(s)");
+        }
         // Drop the leading (window) axis: what remains describes one row.
         let this: Vec<usize> = oshape.iter().skip(1).copied().collect();
-        if tail.is_empty() { tail = this; }
-        else if tail != this {
-            bail!("the model changed its output shape between batches: {tail:?} vs {this:?}");
+        match &tail {
+            None => tail = Some(this),
+            Some(prev) if prev != &this => {
+                bail!("the model changed its output shape between batches: {prev:?} vs {this:?}");
+            }
+            Some(_) => {}
         }
         values.extend(vals);
         at += take;
         *done = (*done + take).min(total);
-        // Checked *after* the batch lands, so a cancelled run has still done honest work up
-        // to here — it simply throws it away rather than reporting a partial track.
         if progress(*done, total).is_break() { return Ok(None); }
     }
-    Ok(Some((tail, values)))
+    Ok(Some((tail.unwrap_or_default(), values)))
 }
 
 /// Bind a whole-tensor stage: each binding takes either the full concatenated block or one
@@ -340,13 +384,33 @@ fn bind_group(
         .collect())
 }
 
-/// Bind the sequence head: the stacked embeddings, plus an all-real mask.
+/// Bind the sequence head: the stacked embeddings, plus a real per-(group, token) mask
+/// that marks both empty zero-padded groups and `pad_last` trailing tokens as padding.
 fn bind_sequence(
-    graph:      &GraphRef,
-    shape:      Vec<usize>,
-    data:       Vec<f32>,
-    mask_shape: Vec<usize>,
+    graph:             &GraphRef,
+    shape:             Vec<usize>,
+    data:              Vec<f32>,
+    mask_shape:        Vec<usize>,
+    input:             &ModelInput,
+    tokens_per_window: usize,
 ) -> Result<Vec<(String, OwnedBinding)>> {
+    let g_count = mask_shape.get(1).copied().unwrap_or(0);
+    let seq_len = mask_shape.get(2).copied().unwrap_or(0);
+    let group_real: Vec<bool> = (0..g_count).map(|gi| {
+        input.groups.get(gi).is_some_and(|(_, rows)| {
+            rows.clone().any(|r| input.channel_mask.get(r).copied().unwrap_or(false))
+        })
+    }).collect();
+    let token_real: Vec<bool> = (0..seq_len).map(|tok| {
+        if tokens_per_window == 0 || input.window_len == 0 {
+            return true;
+        }
+        let w = tok / tokens_per_window;
+        let k = tok % tokens_per_window;
+        let valid = input.valid_len.get(w).copied().unwrap_or(input.window_len);
+        valid > 0 && k * input.window_len < valid * tokens_per_window
+    }).collect();
+
     let mut out = Vec::with_capacity(graph.inputs.len());
     let mut data = Some(data);
     for b in &graph.inputs {
@@ -355,14 +419,21 @@ fn bind_sequence(
                 shape: shape.clone(),
                 data:  data.take().context("a sequence stage binds exactly one data input")?,
             },
-            // Every embedding here is real: a recording that reached this stage satisfied
-            // every group, and groups are sized from what they matched, so nothing is
-            // padding.  `padding_is_true` still decides which constant says so.
-            InputRole::Mask { padding_is_true } =>
-                mask_binding(b.dtype, mask_shape.clone(),
-                             mask_shape.iter().product(), |_| !padding_is_true),
+            InputRole::Mask { padding_is_true } => {
+                let n = mask_shape.iter().product();
+                mask_binding(b.dtype, mask_shape.clone(), n, |idx| {
+                    let gi = if seq_len > 0 { idx / seq_len } else { 0 };
+                    let ti = if seq_len > 0 { idx % seq_len } else { 0 };
+                    let is_real = group_real.get(gi).copied().unwrap_or(false)
+                        && token_real.get(ti).copied().unwrap_or(false);
+                    is_real != padding_is_true
+                })
+            }
         };
         out.push((b.name.clone(), bound));
+    }
+    if data.is_some() {
+        bail!("sequence stage declares no Data input binding");
     }
     Ok(out)
 }
@@ -444,22 +515,19 @@ fn slice_rows(input: &ModelInput, rows: &Range<usize>, start: usize, take: usize
         out_shape[1] = rows.len();
     }
 
-    let gather = |get: &dyn Fn(usize) -> f32| -> Vec<f32> {
+    fn gather_slice<T: Copy>(src: &[T], start: usize, take: usize, c: usize, inner: usize, rows: &Range<usize>) -> Vec<T> {
         let mut v = Vec::with_capacity(take * rows.len() * inner);
         for w in start..start + take {
             for r in rows.clone() {
                 let base = (w * c + r) * inner;
-                v.extend((0..inner).map(|k| get(base + k)));
+                v.extend_from_slice(&src[base..base + inner]);
             }
         }
         v
-    };
+    }
     let data = match &input.tensor.data {
-        TensorData::F32(src) => TensorData::F32(gather(&|i| src[i])),
-        // Re-cast rather than reinterpret: the bits round-trip exactly because they came
-        // from an f16 to begin with.
-        TensorData::F16(src) => TensorData::F16(
-            gather(&|i| super::f16_to_f32(src[i])).into_iter().map(super::f16_bits).collect()),
+        TensorData::F32(src) => TensorData::F32(gather_slice(src, start, take, c, inner, rows)),
+        TensorData::F16(src) => TensorData::F16(gather_slice(src, start, take, c, inner, rows)),
     };
     Tensor { shape: out_shape, data }
 }
@@ -495,7 +563,7 @@ mod tests {
             n: 4, valid_len: vec![3; 4], channel_mask: vec![true; 2],
             row_source: vec![Some("a".into()), Some("b".into())],
             groups: vec![("g".into(), 0..2)], starts: vec![0, 3, 6, 9],
-            sfreq: 1.0, adaptations: Vec::new(),
+            window_len: 3, sfreq: 1.0, adaptations: Vec::new(),
         };
         let s = slice_rows(&input, &(0..2), 1, 2);
         assert_eq!(s.shape, vec![2, 2, 3]);
@@ -685,16 +753,167 @@ mod tests {
                    vec!["W", "N", "R"]);
     }
 
-    /// A manifest naming an output the graph does not have fails with a clear message
-    /// rather than silently reading a different tensor.
+    /// A manifest naming an output the graph does not have fails fast at load time
+    /// with a clear message rather than silently reading a different tensor.
     #[test]
     fn unknown_output_name_errors() {
         if skip_without_runtime("unknown_output_name_errors") { return; }
         let mut m = class_manifest(4.0, false);
         m.output.output_name = "not_a_real_output".into();
-        let (_d, input) = staged_input(&m, false);
-        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
-        let err = p.run(&input, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(())).unwrap_err();
+        let bytes = mean_classifier_bytes(3, 4);
+        let err = Pipeline::load_with(&m, |_| OnnxModel::from_bytes(&bytes)).err()
+            .expect("unknown output name must fail fast at load");
         assert!(format!("{err:#}").contains("not_a_real_output"), "{err:#}");
+    }
+
+    #[test]
+    fn resolve_graph_path_rejects_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir();
+        assert!(resolve_graph_path(&dir, "../escape.onnx").is_err());
+        assert!(resolve_graph_path(&dir, "/etc/passwd").is_err());
+        assert!(resolve_graph_path(&dir, "sub\\bad.onnx").is_err());
+        assert!(resolve_graph_path(&dir, "").is_err());
+        assert!(resolve_graph_path(&dir, "encoder.onnx").is_ok());
+    }
+
+    #[test]
+    fn f16_manifest_fails_fast_at_pipeline_load() {
+        let mut m = class_manifest(4.0, false);
+        m.input.dtype = Dtype::F16;
+        let err = Pipeline::load_with(&m, |_| unreachable!("must fail before opening graphs"))
+            .err()
+            .expect("F16 manifest must fail fast");
+        assert!(format!("{err:#}").contains("F16"), "{err:#}");
+    }
+
+    #[test]
+    fn bind_sequence_marks_padded_groups_and_pad_last_tails() {
+        let input = ModelInput {
+            tensor:       Tensor { shape: vec![2, 2, 4], data: TensorData::F32(vec![0.0; 16]) },
+            n:            2,
+            valid_len:    vec![4, 2],                 // second window is half-padded
+            channel_mask: vec![true, false],          // group 0 real, group 1 all-padded
+            row_source:   vec![Some("C3".into()), None],
+            groups:       vec![("g0".into(), 0..1), ("g1".into(), 1..2)],
+            starts:       vec![0, 4],
+            window_len:   4,
+            sfreq:        1.0,
+            adaptations:  Vec::new(),
+        };
+        let graph = GraphRef {
+            file: "seq.onnx".into(),
+            output: "logits".into(),
+            inputs: vec![
+                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                InputBinding {
+                    name: "mask".into(),
+                    role: InputRole::Mask { padding_is_true: true },
+                    dtype: BindDtype::F32,
+                    group: None,
+                },
+            ],
+        };
+        // 2 windows × 2 tokens/window = 4 tokens; token 3 lies wholly in the padded tail of window 1.
+        let bound = bind_sequence(&graph, vec![1, 2, 4, 2], vec![0.0; 16], vec![1, 2, 4], &input, 2)
+            .expect("bind_sequence");
+        let OwnedBinding::F32 { data: mask, .. } = &bound[1].1 else { panic!("expected f32 mask") };
+        // Group 0 (real): tokens 0,1,2 real (0.0), token 3 padded (1.0).
+        // Group 1 (all-padded): all 4 tokens padded (1.0).
+        assert_eq!(mask, &[0.0, 0.0, 0.0, 1.0,  1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn v2_per_group_with_single_channel_and_sequence_scores_end_to_end() {
+        if skip_without_runtime("v2_per_group_with_single_channel_and_sequence_scores_end_to_end") { return; }
+        use crate::infer::graphs::{group_encoder_bytes, sequence_head_bytes};
+        use crate::infer::manifest::StageSpec;
+
+        // 2 groups: "multi" (2 channels → uses `graph` with bool mask), "solo" (1 channel → uses `single_channel`).
+        let m = ModelManifest {
+            version: MANIFEST_VERSION,
+            name:    "v2-synth".into(),
+            input:   InputSpec {
+                sfreq_hz: 3.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
+                patch: None, normalize: Normalize::Off, clamp: None,
+                dtype: Dtype::F32, input_name: String::new(), ..InputSpec::default()
+            },
+            groups: vec![
+                GroupSpec {
+                    name: "multi".into(), count: None,
+                    select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] },
+                    on_missing: OnMissing::Error, input_name: String::new(),
+                },
+                GroupSpec {
+                    name: "solo".into(), count: None,
+                    select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Ecg] },
+                    on_missing: OnMissing::Error, input_name: String::new(),
+                },
+            ],
+            stages: vec![
+                StageSpec {
+                    id: "encode".into(),
+                    kind: StageKind::PerGroup {
+                        graph: GraphRef {
+                            file: "enc.onnx".into(),
+                            output: "embedding".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                                InputBinding { name: "mask".into(), role: InputRole::Mask { padding_is_true: true }, dtype: BindDtype::Bool, group: None },
+                            ],
+                        },
+                        single_channel: Some(GraphRef {
+                            file: "enc_1ch.onnx".into(),
+                            output: "embedding".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                            ],
+                        }),
+                    },
+                },
+                StageSpec {
+                    id: "stage".into(),
+                    kind: StageKind::Sequence {
+                        graph: GraphRef {
+                            file: "seq.onnx".into(),
+                            output: "logits".into(),
+                            inputs: vec![
+                                InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                                InputBinding { name: "mask".into(), role: InputRole::Mask { padding_is_true: true }, dtype: BindDtype::F32, group: None },
+                            ],
+                        },
+                    },
+                },
+            ],
+            output: OutputSpec {
+                kind: OutputKind::Logits, dim: 3,
+                labels: vec!["W".into(), "N".into(), "R".into()],
+                output_name: "logits".into(), span_s: Some(1.0), presentation: None,
+            },
+            license: None, source: None, verified: None,
+        };
+
+        // 2 windows × 3 samples/window: window 0 peaks at sample 0 ("W"), window 1 peaks at sample 2 ("R").
+        let s0 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
+        let s1 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
+        let s2 = vec![10.0f32, 0.0, 0.0,  0.0, 0.0, 10.0];
+        let refs = [
+            ChannelRef { name: "C3",  kind: ChannelKind::Eeg, samples: &s0 },
+            ChannelRef { name: "C4",  kind: ChannelKind::Eeg, samples: &s1 },
+            ChannelRef { name: "ECG", kind: ChannelKind::Ecg, samples: &s2 },
+        ];
+        let input = tensorize(&Recording::new(&refs, 3.0, Applied::default()), &m).expect("tensorize");
+        let mut p = pipeline(&m, &[
+            ("enc.onnx",     group_encoder_bytes(3, true)),
+            ("enc_1ch.onnx", group_encoder_bytes(3, false)),
+            ("seq.onnx",     sequence_head_bytes(3)),
+        ]);
+        let preds = p.run(&input, 1, &mut |_, _| ControlFlow::Continue(()))
+            .expect("v2 pipeline runs")
+            .expect("not cancelled");
+        assert_eq!(preds.len(), 2);
+        assert_eq!(preds.items[0].label(&preds.labels), "W");
+        assert_eq!(preds.items[1].label(&preds.labels), "R");
+        assert_eq!((preds.items[0].start_s, preds.items[0].end_s), (0.0, 1.0));
+        assert_eq!((preds.items[1].start_s, preds.items[1].end_s), (1.0, 2.0));
     }
 }
