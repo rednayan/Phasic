@@ -9,7 +9,7 @@ description: The variables Phasic reads, and what each overrides.
 |---|---|
 | `PHASIC_HOME` | Sets the application root — where `models/`, `runtime/` and `assets/` are found. Must be an existing directory. Overrides all other resolution |
 | `PHASIC_USER_DIR` | Sets the per-user data directory, where **Get models** installs models (`models/`) and keeps its conversion tools (`tools/`). Defaults to the platform data directory (`~/.local/share/phasic` on Linux) |
-| `ORT_DYLIB_PATH` | Points at a specific ONNX Runtime library, bypassing the search. Used only if the file exists |
+| `ORT_DYLIB_PATH` | Points at a specific ONNX Runtime library, bypassing the search. Fails loudly if the specified file does not exist |
 | `ORT_VERSION` | Read by `runtime/fetch.sh` to pin which ONNX Runtime version is downloaded. Not read by the application |
 
 Phasic resolves everything else relative to its own binary, so a packaged build needs no

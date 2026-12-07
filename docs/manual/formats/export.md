@@ -111,16 +111,19 @@ retyped stays that type when the file is reopened.
 
 ## Prediction export
 
-The inference pane exports its results as CSV. This is a table of predictions, not signal
-data:
+The inference pane's **Export** menu writes predictions without altering the raw recording:
 
-```
-start_s,end_s,class,p_<label>,…
-```
-
-One row per epoch at the grain shown on screen, with times to three decimal places and
-per-class probabilities to six. This is the only CSV Phasic writes, and it cannot be read
-back in.
+- **Save beside file (`_events.tsv`)** — merges existing recording/manual annotations with
+  deduplicated model bouts and atomically writes a BIDS-compliant `<prefix>_events.tsv`
+  sidecar (`onset`, `duration`, `trial_type`, `confidence`, `source_model`) beside the
+  recording so Phasic auto-loads them on reopen. Prompts before overwriting an existing
+  sidecar.
+- **BIDS `_events.tsv`…** — writes model bouts with `confidence` and `source_model`
+  provenance columns to a chosen `.tsv` file.
+- **Epochs CSV…** (`start_s,end_s,class,p_<label>,…`) and **Events CSV…**
+  (`start_s,end_s,duration_s,class,peak_p,threshold`) — RFC-4180 CSV tables at the displayed
+  grain or threshold. Both CSV formats can be re-imported into any recording as annotations
+  via the **Annotations** panel (`⋯ ▸ Import`).
 
 ## Plot figure export (PNG & SVG)
 

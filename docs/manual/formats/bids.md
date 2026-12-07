@@ -7,7 +7,7 @@ description: Browsing a BIDS-EEG dataset and the sidecar metadata Phasic reads f
 
 ```
 Reads:      dataset structure + sidecar metadata; recordings in EDF, BDF, and BrainVision (.vhdr)
-Writes:     BIDS Derivatives 1.8+ batch outputs (.bdf/.vhdr/.xdf + companion sidecars + provenance), plus BIDS _events.tsv export from Annotations
+Writes:     BIDS Derivatives 1.8+ batch outputs (.bdf/.vhdr/.xdf + companion sidecars + provenance), plus BIDS _events.tsv export from Annotations and the Inference pane (with confidence and source_model provenance columns)
 Requires:   (no feature flag)
 Applies to: all channel kinds
 ```
@@ -55,7 +55,7 @@ file overrides a more distant one field by field.
 | Sidecar | Used for |
 |---|---|
 | `channels.tsv` | Channel display names, types, units, and **`status = bad`** (auto-seeds baseline bad channels) |
-| `events.tsv` | Annotations (also exportable from the Annotations panel) |
+| `events.tsv` | Annotations (also exportable from the Annotations panel, or saved beside the recording with `confidence` and `source_model` provenance from the Inference pane) |
 | `electrodes.tsv` | Measured 3D electrode positions for topomap, bad-channel interpolation, and CSD (4×4 linear least-squares sphere fit) |
 | `participants.tsv` | Subject metadata (shown in subject hover tooltips and matched by `Filter subjects…`) |
 | `dataset_description.json` | Dataset name and BIDS version |
@@ -74,11 +74,15 @@ channel, **the sidecar wins and the embedded annotations are never read**.
 
 This is usually what you want, since the sidecar is the curated version. It does mean that
 annotations visible in another tool may be absent in Phasic, and the file itself is not at
-fault.
+fault. When saving from the Inference pane via **Export ▸ Save beside file (`_events.tsv`)**,
+Phasic waits for existing embedded/manual annotations to load and merges them into the written
+sidecar (with `n/a` for `confidence` and `source_model`) so pre-existing markers are never lost.
 
 In `events.tsv`, `onset` is required and must be numeric; a row without it is skipped. A
 missing duration is treated as zero. The event's text is taken from `trial_type`, then
-`value`, falling back to the literal `event`.
+`value`, falling back to the literal `event`. Exports from the Inference pane also include
+`confidence` and `source_model` provenance columns, and the Annotations importer additionally
+accepts RFC-4180 CSVs (`start_s`, `end_s`, `duration_s`, `class`) written by the Inference pane.
 
 ## Malformed sidecars never block a recording
 

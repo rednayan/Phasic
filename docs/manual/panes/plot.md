@@ -27,7 +27,7 @@ Beyond the traces themselves:
 - **Crop regions**
 - **The ASR calibration band** (labelled **`ASR REF`** for manual reference windows)
 - **Live BCI overlay bands** (`CAPTURING · <class>`, `CAL · <class>`, `DECODE · <class> <pct>%`) while the live Riemannian Decoder is active
-- **Model predictions** as bars, with a probability lane for detector models
+- **Model predictions** as class bars or a thresholded probability lane highlighting above-threshold peaks (toggled from the Inference pane's **Hide lane / Show lane** button)
 - **A ghost trace** showing the signal before processing
 - **A scale bar** captioned in the group's own unit (including `µV/m²` / `mV/m²` under CSD)
 - **Per-group scale captions** for mixed-modality recordings, beside their own rows

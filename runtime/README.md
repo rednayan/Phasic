@@ -7,15 +7,15 @@ executable** — no system install, no `pip`, no environment variable.
 
 ## Do you need to do anything?
 
-**Windows / macOS — no.** `ort` downloads a prebuilt ONNX Runtime during `cargo build` and
-copies it next to the binary, which is the first place the app looks. This directory is
-irrelevant there. (First build with the feature needs network.)
+**Windows / macOS — no.** `ort` links a prebuilt ONNX Runtime at build time during
+`cargo build` (first build with `--features onnx` needs network), so no external shared
+library lookup is performed at run time. This directory is irrelevant there.
 
 **Linux — yes, once:**
 
 ```sh
-./runtime/fetch.sh                    # matching ONNX Runtime for this OS/arch
-ORT_VERSION=1.24.0 ./runtime/fetch.sh # pin a specific version
+./runtime/fetch.sh                    # matching ONNX Runtime for this OS/arch (SHA-256 verified)
+ORT_VERSION=1.24.3 ./runtime/fetch.sh # pin a specific version
 ```
 
 Linux is the exception because `ort`'s prebuilt binary targets **glibc ≥ 2.38**; on an

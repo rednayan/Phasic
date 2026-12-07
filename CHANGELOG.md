@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Model-annotation BIDS `_events.tsv` export & CSV re-import (`--features onnx`):** Replaced the single CSV button in the Inference pane `RESULT` bar with an **Export** menu offering one-click **Save beside file (`_events.tsv`)** (merges existing embedded/manual recording annotations with deduplicated model bouts in one undoable edit and atomically writes `<prefix>_events.tsv` with `onset`, `duration`, `trial_type`, `confidence`, and `source_model` provenance columns for auto-load on reopen without modifying the raw file, with inline two-step overwrite confirmation), standalone **BIDS `_events.tsv`…**, and **Epochs CSV… / Events CSV…** (RFC-4180). Upgraded `parse_events_file` to support RFC-4180 quoted CSV fields and re-import Model-pane CSVs (`start_s`, `end_s`, `duration_s`, `class`), and added `sibling_events_path` stripping `_eeg`/`_ieeg`/`_meg` suffixes.
+- **Detection triage & plot lane polish (`--features onnx`):** Added `theme::tick_slider` threshold control, hover crosshair readout, clean categorical detection bout labels + peak confidence, duration-weighted bout confidence in sequence mode, single-undo deduplicated **Add as annotations**, **Hide lane / Show lane** & **Clear** controls, thresholded `PredCurve` plot lane with peak highlighting and per-pixel-column max aggregation, and synthetic v2 ONNX runner integration tests.
+- **CI & release guards:** Added `--features audio,onnx` compilation checks and `--features onnx` library/conformance test runs to `.github/workflows/ci.yml`; expanded `scripts/check_release.sh` to guard against symlinks, bundled model manifests, weights, Python scripts, and EDF files.
+
+### Changed
+
+- **Inference pane & `Get models` installer UX (`--features onnx`):** Unified `icon::CPU` across toolbar, tab, and `MODEL` header; flattened `Run model ▾` split button and added **Get models…** to both the toolbar dropdown and loaded model card; moved target-file header into `theme::pane_bar_wrapped`; upgraded model rows and **Get models** modal to `theme::card` / `theme::chip_badge` / `ui.primary_button` with inline `Remove`/overwrite confirmations, two-step `Escape` dismissal, and shortcut guard; added edit-chain & model staleness gating, crop/hidden-channel/ASR advisories, background tab polling with progress title (`Model · N%`), and cross-pane seek delivery across all plot tiles and linked siblings.
+- **Contract compilation, normalization & channel matching:** Extended `Applied` metadata (`resample_method`, `normalize_scope`, `normalize_clamp`) and populated `Document::baked_applied` on `Bake to tab`; added EDF+ modality prefix stripping (`EEG FP1-F7` → `FP1-F7`), legacy 10–20 aliases (`T3–T6 ↔ T7–P8`), two-pass exact-over-token reservation, parallel `rayon` tensorization with `Polyphase`-only `f64` DC-demean/restore, and `Sleep stage 1..4` / 6-stage R&K role support.
+- **Installer security, runtime loading & scripts:** Hardened `runtime/fetch.sh` (HTTPS-only, pinned `linux-x64-1.24.3` SHA-256, strict arch/musl checks), model path discovery (`paths::climb` bounds, `resolve` validation), and `model_install` (HTTPS-only, download size caps, stall/total deadlines, streaming tar + SHA-256 verification, symlink/ancestor recursion rejection, background `tools_size`/`free_tools`/`import_folder`, direct POSIX process-group kill & Windows `taskkill`, `App::on_exit` shutdown hook, and `PYTHONUTF8=1`). Made invalid explicit `ORT_DYLIB_PATH` fail loudly and replaced `std::env::set_var` with `ort::init_from(path)?.commit()`. Synced `examples/sleepfm_run.rs` and `scripts/validate_*.py` with `--features onnx` and `bake_with_options`.
+
+### Fixed
+
+- **Inference plotting, UI layout & numerical safety (`--features onnx`):** Fixed curve-only detection plot lanes collapsing to zero height when argmax bars were empty; fixed horizontal overflow on long licence/error strings in `infer_view` callouts and trust rows; fixed `model_row` label click swallowing; enforced fail-fast rejection of `Dtype::F16`, unknown explicit graph outputs, and path traversal in `resolve_graph_path`; added `NaN`/`Inf`-safe `softmax`/`argmax`/`aggregate`, checked windowing arithmetic, non-finite resample identity guard, byte-safe UTF-8 `"eeg "` strip, real `bind_sequence` masks for padded groups/`pad_last` tails, and `InferJob` cancellation on pane drop / between graphs.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
@@ -92,7 +108,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rednayan/Phasic/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rednayan/Phasic/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/rednayan/Phasic/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/rednayan/Phasic/compare/v0.1.0...v0.1.1

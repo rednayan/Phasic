@@ -31,7 +31,7 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Annotations** (`[ / ]`, `M`) | Show the expert Annotations drawer | Annotations have finished parsing |
 | **Annotate mode** (`A`) | Click or drag on the plot to create, move, or resize markers | Annotations ready |
 | **Crop mode** (`C`) | Drag on the plot to select a region to keep | A file is open |
-| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last* and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
+| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Re-run last*, *Get models…* and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
 | **+ View** | Open an analysis pane | A file is open |
 | **Undo** / **Redo** (`Ctrl/⌘+Z`, `Ctrl/⌘+Shift+Z`) | Step through the edit history | There is something to undo or redo |
 | **Export** (`Ctrl/⌘+S`) | Open the Export recording confirmation dialog and save with edits applied | A file is open |

@@ -17,8 +17,8 @@ Whether you have to do anything depends on the platform.
 ## Linux — once
 
 ```sh
-./runtime/fetch.sh                       # matching runtime for this OS and architecture
-ORT_VERSION=1.24.0 ./runtime/fetch.sh    # or pin a specific version
+./runtime/fetch.sh                       # matching runtime for this OS and architecture (SHA-256 verified)
+ORT_VERSION=1.24.3 ./runtime/fetch.sh    # or pin a specific version
 ```
 
 Linux needs this step because the `ort` crate's prebuilt binary targets **glibc 2.38 or
@@ -31,8 +31,9 @@ manual on Linux and nowhere else.
 
 ## Windows and macOS — nothing
 
-The runtime is downloaded during `cargo build` and copied next to the executable, which is
-the first place Phasic looks. The first build with the `onnx` feature needs network access.
+The runtime is downloaded and linked at build time by `ort` during `cargo build`, so no
+external shared library lookup happens at run time. The first build with the `onnx` feature
+needs network access.
 
 ## Without the runtime
 
@@ -53,11 +54,9 @@ Install it once with `./runtime/fetch.sh`, or point ORT_DYLIB_PATH at a copy.
 
 In order:
 
-1. `ORT_DYLIB_PATH`, if set and the file exists — an explicit override for a custom install
-2. Beside the executable: `<exe>/`, `<exe>/runtime/`, `<exe>/lib/`, `<exe>/../lib/` — the
-   layouts a packaged application uses
-3. The `runtime/` directory under the application root, so a source checkout works after
-   `fetch.sh`
+1. `ORT_DYLIB_PATH`, if set — an explicit override for a custom install (fails loudly if the path does not exist)
+2. Beside the executable: `<exe>/`, `<exe>/runtime/`, `<exe>/lib/`, `<exe>/../`, `<exe>/../lib/`, `<exe>/../Frameworks/` — the layouts a packaged application uses
+3. The `runtime/` directory under the application root, so a source checkout works after `fetch.sh`
 
 Because the search is relative to the binary, the same build works on any machine with
 nothing for the user to install.

@@ -183,6 +183,9 @@ Export to **XDF**, which preserves each stream's own rate.
 
 If the recording is part of a BIDS dataset, **`events.tsv` replaces the file's own embedded
 annotations entirely**. Annotations visible in another tool may legitimately be absent here.
+(When saving model results from the Inference pane via **Export ▸ Save beside file
+(`_events.tsv`)**, Phasic merges pre-existing embedded annotations before creating or
+overwriting the sidecar so they are not dropped.)
 
 If annotations are missing from a file that is *not* part of a BIDS dataset, check that the
 recording carries them at all — some tools write events to a separate sidecar rather than
