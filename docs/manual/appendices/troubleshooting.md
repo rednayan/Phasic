@@ -94,18 +94,28 @@ decomposition.
 ## A model refuses to run
 
 The **Contract** module states what is missing, by name. This is deliberate: a model whose
-requirements cannot be met is refused rather than fed zero-padded channels, which would
-produce confident predictions from mostly-silence.
+requirements cannot be met is refused rather than silently fed zero-padded channels, which
+would produce confident predictions from mostly-silence.
 
-If the contract fails on channel names, check whether the model selects by name — matching is
-normalised, so `EEG C3-M2` satisfies `C3`, but an entirely different naming scheme will not.
+Common fixes right inside `CONTRACT`:
 
-A **live** recording has no fixed channel set to compile against, so inference is unavailable
-until the session is stopped.
+- **Different channel names, types, units, or polarity:** choose a **Dataset Profile** preset
+  or click **Fix channels…** to rename, retype, scale, derive virtual bipolar pairs, or drop
+  channels ephemerally (and save as a user profile or folder-local `phasic-profile.json`).
+- **Missing positioned EEG electrodes:** if the recording has at least 4 positioned
+  same-reference EEG donors, click **Spline interpolate** (or **Override 25% cap &
+  interpolate** if more than 25% are missing) to synthesize missing electrodes via Perrin
+  spherical splines.
+- **Provenance conflict:** Phasic refuses contradictory chains (double resampling to a
+  different sample rate, conflicting normalization, or feeding CSD/incompatible bipolar data
+  to a model that requires monopolar/CAR/bipolar). Revert the conflicting edit or run on the
+  raw file and let the model's ephemeral prep handle it.
+- **Live stream:** a live recording has no fixed finite span to compile against, so inference
+  is unavailable until the session is stopped.
 
-## Get models fails
+## Model Library (`Models` tab) install fails
 
-The window names the step that failed:
+The **Models** tab names the step that failed:
 
 - **Getting conversion tools** — no usable `uv`. On Windows install it from
   <https://docs.astral.sh/uv/>; elsewhere check the network, since Phasic downloads it.

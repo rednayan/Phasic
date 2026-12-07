@@ -107,11 +107,16 @@ must be baked into the graph**:
 - `normalize` (`Off` / `ZScore` / `Robust`) + `clamp` (`Some(σ)` or **`null` = no clamp**).
   Applied **after** resampling, **globally per channel over the whole recording** — see the
   normalization rule in §4.
-- `dtype` — `F32` / `F16`.
+- `dtype` — `F32` / `F16` (`F16` is currently rejected at load time).
 - `input_name` — ONNX input name; empty = the graph's first input.
+- `reference` — expected EEG spatial reference (`Any` default, `Monopolar`, `Average`, `Bipolar`); `Average` auto-derives CAR and `Bipolar` auto-derives `A − B` from monopolar/CAR EEG.
+- `prep` — optional declarative signal preparation (`bandpass_hz`, `filter_order`, `notch` `AutoMains`/`Fixed`, `notch_q`, `unit`, `filter_scope`, `window_norm`: `ZScore` / `Robust` / `QuantileAbs` / `MinMax`), executed ephemerally while honouring `SignalProvenance`.
+- `qc_guidance` — optional advisory flags (`warn_if_asr_applied`, `warn_if_ica_applied`, `repair_bad_channels`, `max_interpolated_frac`).
 
 ### `groups` (tensor row order)
-One modality slot each. A channel is claimed by the **first** matching group.
+One modality slot each. A channel is claimed by the **first** matching group. Top-level
+`min_groups` (default `1`) sets the minimum number of non-empty groups when dynamic groups
+are optional.
 - `count` — fixed row count, or **`null` = dynamic** (take every matching channel, pad nothing
   — the honest description of a set-based encoder).
 - `select` — how channels are picked:
@@ -122,10 +127,13 @@ One modality slot each. A channel is claimed by the **first** matching group.
   - `NamesThenKinds` — named first (positional), rest filled by kind.
   - `AnyOf { names, kinds }` — `names` is an **alias set** (membership test), not a layout;
     remaining rows filled by kind.
-- `on_missing` — `Pad` (zero-fill + mask flags it), `Interpolate` (spline; not implemented —
-  fails loudly), `Error` (refuse).
+- `on_missing` — `Pad` (zero-fill + mask flags it), `Interpolate` (Perrin spherical-spline
+  synthesis from `≥ 4` positioned same-reference EEG donors, default 25% safety cap), `Error`
+  (refuse by default, with inline UI opt-in spline toggle).
 - `input_name` — if set on **every** group, the graph takes **one tensor per group**
   (multimodal); all-or-nothing.
+- `optional` — when `true` on a dynamic group (`count: null`), matching zero channels omits
+  the group, skips its encoder, and masks its embedding slot in `Sequence` stages.
 
 ### `stages` (pipeline)
 Empty = **v1**: one graph over the whole tensor. Otherwise a list of graphs, each consuming the
@@ -152,15 +160,11 @@ with `padding_is_true` + dtype `F32`/`Bool`), and its `output`.
 
 ## 4. Generalizable rules (patterns for every model)
 
-1. **Non-global / non-standard normalization → bake it into the graph**, set
-   `normalize: "Off"`. The app normalizes *globally per channel over the whole recording,
-   before windowing*. Any model that normalizes **per window**, or with a scheme not in the
-   `Normalize` enum, must do it as the graph's first op instead.
+1. **Standard per-window normalization, bandpass, notch, and voltage scaling → declare in `input.prep`** (e.g. `window_norm: QuantileAbs { q: 0.95, eps: 1e-8 }`, `bandpass_hz`, `notch`, `unit`). Only genuinely custom or non-standard schemes need to be baked into the ONNX graph with `normalize: "Off"`.
 2. **Binary / sigmoid heads → export as 2-column logits** (e.g. `[0, z]`), so the app's
    softmax-decode + `labels` work unchanged. A single-logit output does not decode as
    classification.
-3. **Fixed-montage models → declare the montage** (see §5) or, interim, require the user to
-   apply the montage preset first. Channel *selection* can't *derive* bipolar pairs.
+3. **Fixed-montage models → declare `input.reference`** (`"Bipolar"`, `"Average"`, or `"Monopolar"`). The compiler matches native bipolar directly and auto-derives bipolar `A − B` pairs or CAR from monopolar/CAR recordings (with optional Perrin spherical-spline synthesis of missing electrodes before subtraction).
 4. **Self-verify at export; parity-check on a real recording.** No exceptions.
 5. **License provenance in `_license`.**
 
@@ -169,13 +173,14 @@ with `padding_is_true` + dtype `F32`/`Bool`), and its `output`.
 ## 5. Extension points (when the contract isn't enough)
 
 Add the capability **once, in the correct pure layer, with tests** — then every future model
-reuses it. Candidates seen so far:
+reuses it. Already shipped in Inference v2: `input.reference` (auto-bipolar/CAR), Perrin
+spherical-spline `on_missing: Interpolate`, `groups[].optional` + `min_groups`, `input.prep`
+(bandpass, notch, unit conversion, per-window `window_norm`), `input.qc_guidance`, and
+streaming `PreparedSignal` / `Pipeline::run_streaming`. Remaining candidates for future models:
 
-- **A new `Normalize` variant** (pure `dsp/`) — if baking-into-the-graph isn't viable for a
-  common scheme.
-- **A `montage` requirement on the manifest** — an optional `MontageSpec` the compile step
-  applies before selection, for the many electrode-layout-specific BCI/clinical models. This is
-  the highest-value near-term extension; it generalizes far beyond any one model.
+- **Geometry / vocab / event-locked inputs** (`InputRole::{Coords, VocabIds, ChannelKind}` and
+  `Triggered` epoch segmentation) for next-gen coordinate-aware or ERP/MI foundation models.
+- **`Dtype::F16` + hardware execution providers** (CUDA / CoreML / DirectML with CPU fallback).
 - **A `Sigmoid`/binary `OutputKind`** — alternative to the 2-logit export wrapper.
 
 Never special-case a model in the runtime. If it doesn't fit, extend the contract.

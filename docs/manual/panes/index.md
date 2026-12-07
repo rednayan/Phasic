@@ -1,13 +1,14 @@
 ---
 title: Panes
-description: The nine pane types, how they are opened and arranged, and what each one needs before it can show anything.
+description: The ten pane types, how they are opened and arranged, and what each one needs before it can show anything.
 ---
 
 # Panes
 
 The central area is a tiling workspace. Each tile is a **pane**, and every pane except
-**Recipe** targets one open recording (**Recipe** also works standalone with zero files open
-and can retarget via its `Target` picker).
+**Recipe** and **Model Library** (`Models`) targets one open recording (**Recipe** and
+**Model Library** also work standalone with zero files open, and **Recipe** can retarget via
+its `Target` picker).
 
 Several panes can target the same recording — two plot views of one file scroll
 independently — and panes for different recordings can sit side by side.
@@ -23,11 +24,12 @@ independently — and panes for different recordings can sit side by side.
 | [BCI](bci.md) | Causal phase tracking (ecHT) & Riemannian BCI decoding | **yes** |
 | [Recipe](recipe.md) | Ordered multi-step processing pipeline workbench (Recipe v4) | no |
 | [Inference](inference.md) | Model predictions — only in a build with the `onnx` feature | no |
+| [Model Library](../models/zoo.md#obtaining-models) | Master–Detail model catalog, compatibility filter, and installer — only with `onnx` | no |
 
 Analysis pane tabs show a Phosphor icon plus the pane name (`Topomap`, `Spectrum`,
-`Spectrogram`, `ERP`, `ICA`, `BCI`, `Recipe`, `Model`), appending `· <stem>` when more than
-one recording is open. A plot tab shows the filename, with a leading `* ` when the document
-has unsaved edits.
+`Spectrogram`, `ERP`, `ICA`, `BCI`, `Recipe`, `Model`, `Models`), appending `· <stem>` when
+more than one recording is open (`Models` shows `Models · N%` while an install runs). A plot
+tab shows the filename, with a leading `* ` when the document has unsaved edits.
 
 ## Opening and placement
 

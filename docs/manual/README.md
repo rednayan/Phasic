@@ -15,13 +15,13 @@ not hold its own copy.
 | [About](about.md) | What Phasic is, what it is not, project status |
 | [Installation](installation/) | Platforms, building, feature flags, the ONNX runtime, sample data |
 | [Interface](interface/) | [Layout](interface/index.md), [Toolbar](interface/toolbar.md), [Inspector](interface/side-panel.md), [Tools panel](interface/tools-panel.md), [Shortcuts](interface/shortcuts.md), [Theming](interface/theming.md) |
-| [Panes](panes/) | [Plot](panes/plot.md), [Topomap](panes/topomap.md), [Spectrum](panes/spectrum.md), [Spectrogram](panes/spectrogram.md), [ERP](panes/erp.md), [ICA](panes/ica.md), [Recipe](panes/recipe.md), [Inference](panes/inference.md) |
+| [Panes](panes/) | [Plot](panes/plot.md), [Topomap](panes/topomap.md), [Spectrum](panes/spectrum.md), [Spectrogram](panes/spectrogram.md), [ERP](panes/erp.md), [ICA](panes/ica.md), [BCI](panes/bci.md), [Recipe](panes/recipe.md), [Inference](panes/inference.md), [Model Library](models/zoo.md#obtaining-models) |
 | [Data & formats](formats/) | [BDF/EDF](formats/bdf-edf.md), [XDF](formats/xdf.md), [BIDS](formats/bids.md), [Export](formats/export.md) |
 | [Editing](editing/) | Non-destructive edits, annotations, channel map, crop, undo |
 | [Processing](processing/) | [Filters](processing/filters.md), [Montages](processing/montages.md), [Bad channels](processing/bad-channels.md), [ASR](processing/asr.md), [ICA](processing/ica.md), [Resampling](processing/resampling.md) |
-| [Models & inference](models/) | [Concepts](models/index.md), [The zoo](models/zoo.md), [Manifest](models/manifest.md), [Adding a model](models/adding-a-model.md) |
+| [Models & inference](models/) | [Concepts](models/index.md) (Dataset Profiles, Smart Fit, Signal QC), [The zoo & Model Library](models/zoo.md), [Manifest](models/manifest.md), [Adding a model](models/adding-a-model.md) |
 | [Live & streaming](live/) | LSL ingest, sessions, audio monitoring, XDF recording |
-| [Batch & recipes](batch/) | Recipe definition, batch runner, BIDS traversal |
+| [Batch & recipes](batch/) | Recipe definition, BIDS batch runner, Batch Cohort Inference (BIDS & plain folders) |
 | [Correctness](correctness/) | How results are verified: conformance oracles, parity fixtures, round-trips |
 | [Appendices](appendices/) | [Troubleshooting](appendices/troubleshooting.md), [Environment variables](appendices/environment.md), [Glossary](appendices/glossary.md) |
 

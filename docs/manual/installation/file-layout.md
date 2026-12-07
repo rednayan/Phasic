@@ -35,9 +35,28 @@ Stored paths — recent files, the last model used — are written relative to t
 the application being installed elsewhere. A stale absolute path that once pointed into a
 `models/` directory is re-anchored against the current root.
 
+## Per-user data directory
+
+User-installed models, saved dataset profiles, and isolated model-conversion tools live in
+the per-user data directory (`~/.local/share/phasic` on Linux,
+`~/Library/Application Support/Phasic` on macOS, `%APPDATA%\Phasic\data` on Windows, or
+`PHASIC_USER_DIR` when set):
+
+```
+<user data dir>/
+  models/        models installed via the Model Library (`Models` tab)
+  profiles/      saved DatasetProfile JSON files
+  tools/         isolated uv / Python conversion environment (deletable via Free conversion tools)
+```
+
+Dataset profiles can also live beside a recording or dataset folder as
+**`phasic-profile.json`**, where the Inference pane and Batch Cohort Inference discover them
+automatically.
+
 ## Overriding
 
 | Variable | Effect |
 |---|---|
 | `PHASIC_HOME` | Sets the application root explicitly |
+| `PHASIC_USER_DIR` | Sets the per-user data directory (`models/`, `profiles/`, `tools/`) |
 | `ORT_DYLIB_PATH` | Points at a specific ONNX Runtime library, bypassing the search |

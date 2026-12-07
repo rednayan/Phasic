@@ -7,7 +7,7 @@ description: Browsing a BIDS-EEG dataset and the sidecar metadata Phasic reads f
 
 ```
 Reads:      dataset structure + sidecar metadata; recordings in EDF, BDF, and BrainVision (.vhdr)
-Writes:     BIDS Derivatives 1.8+ batch outputs (.bdf/.vhdr/.xdf + companion sidecars + provenance), plus BIDS _events.tsv export from Annotations and the Inference pane (with confidence and source_model provenance columns)
+Writes:     BIDS Derivatives 1.8+ batch outputs (.bdf/.vhdr/.xdf + companion sidecars + provenance), BIDS _events.tsv + companion _events.json provenance sidecars from Annotations and the Inference pane, and BIDS derivative cohort inference outputs (`onnx`)
 Requires:   (no feature flag)
 Applies to: all channel kinds
 ```
@@ -40,7 +40,9 @@ listed as separate recordings.
 A recording outside those bounds is invisible to the browser rather than reported as an
 error.
 
-BIDS-EEG permits XDF recordings. Phasic does not enumerate them.
+BIDS-EEG permits XDF recordings. The BIDS inspector browser does not enumerate them (though
+[Batch cohort inference](../batch/#batch-cohort-inference) with `--features onnx` does scan
+`.xdf` files).
 
 ## Sidecar metadata
 
@@ -56,13 +58,14 @@ file overrides a more distant one field by field.
 |---|---|
 | `channels.tsv` | Channel display names, types, units, and **`status = bad`** (auto-seeds baseline bad channels) |
 | `events.tsv` | Annotations (also exportable from the Annotations panel, or saved beside the recording with `confidence` and `source_model` provenance from the Inference pane) |
+| `events.json` | Written automatically beside `_events.tsv` by the Inference pane and Batch Cohort Inference (`onnx`) with BIDS column descriptors (`onset`, `duration`, `trial_type`, `confidence`, `source_model`) and a nested `"PhasicProvenance"` object |
 | `electrodes.tsv` | Measured 3D electrode positions for topomap, bad-channel interpolation, and CSD (4×4 linear least-squares sphere fit) |
 | `participants.tsv` | Subject metadata (shown in subject hover tooltips and matched by `Filter subjects…`) |
 | `dataset_description.json` | Dataset name and BIDS version |
-| `_eeg.json` | Sampling frequency, power line frequency (auto-syncs mains Hz & batch `AutoFromBids`), reference, task name, and **Manufacturer** (`"n/a"` filtered out) |
+| `_eeg.json` | Sampling frequency, power line frequency (auto-syncs mains Hz & batch `AutoFromBids`), reference (`EEGReference`, classified for inference provenance), **`SoftwareFilters`** (high-pass, low-pass, and notch merged across the inheritance chain into `SignalProvenance`), task name, and **Manufacturer** (`"n/a"` filtered out) |
 | `coordsystem.json` | Informational only |
 
-Those five fields are read from `_eeg.json` and loaded sidecars are listed under **BIDS
+Those six fields are read from `_eeg.json` and loaded sidecars are listed under **BIDS
 sidecars** in **File info**; anything else is ignored. Coordinate system declarations are
 read but **not applied** — scalp positions are fitted onto the scalp sphere regardless of
 declared units.

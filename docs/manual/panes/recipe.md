@@ -7,7 +7,7 @@ description: Ordered multi-instance processing pipeline workbench (Recipe v4) fo
 
 ```
 Tab:        Recipe (or Recipe · <stem> when multiple recordings are open)
-Opened by:  + View ▸ Recipe, standalone Recipe toolbar button (with a BIDS dataset open), or Edit… in the Batch modal
+Opened by:  + View ▸ Recipe, standalone Recipe toolbar button (with a BIDS dataset open), Edit… in the Batch modal, or Open as Recipe / Preview in the Inference pane (`onnx`)
 Requires:   (no feature flag, works with zero files open)
 Applies to: all channel kinds (per-step modality scoping supported)
 ```

@@ -115,15 +115,22 @@ The inference pane's **Export** menu writes predictions without altering the raw
 
 - **Save beside file (`_events.tsv`)** — merges existing recording/manual annotations with
   deduplicated model bouts and atomically writes a BIDS-compliant `<prefix>_events.tsv`
-  sidecar (`onset`, `duration`, `trial_type`, `confidence`, `source_model`) beside the
-  recording so Phasic auto-loads them on reopen. Prompts before overwriting an existing
+  sidecar (`onset`, `duration`, `trial_type`, `confidence`, `source_model`) plus a companion
+  **`<prefix>_events.json`** BIDS sidecar (column descriptors + `"PhasicProvenance"`) beside
+  the recording so Phasic auto-loads them on reopen. Prompts before overwriting an existing
   sidecar.
 - **BIDS `_events.tsv`…** — writes model bouts with `confidence` and `source_model`
-  provenance columns to a chosen `.tsv` file.
+  provenance columns to a chosen `.tsv` file, alongside its companion **`_events.json`**
+  provenance sidecar.
 - **Epochs CSV…** (`start_s,end_s,class,p_<label>,…`) and **Events CSV…**
   (`start_s,end_s,duration_s,class,peak_p,threshold`) — RFC-4180 CSV tables at the displayed
   grain or threshold. Both CSV formats can be re-imported into any recording as annotations
   via the **Annotations** panel (`⋯ ▸ Import`).
+
+For multi-file cohorts, [Batch cohort inference](../batch/#batch-cohort-inference) writes the
+same `<prefix>_events.tsv` + `<prefix>_events.json` pairs into BIDS `derivatives/<pipeline>/`,
+a user-picked output directory, or beside source files, together with a cohort
+`batch_inference_qc.tsv`.
 
 ## Plot figure export (PNG & SVG)
 

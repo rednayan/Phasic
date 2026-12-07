@@ -94,3 +94,53 @@ sets), or flag-only detection without removal.
 **Applying a recipe interactively is a single undoable edit.** Deferred background stages
 (bad-channel detection, ZapLine-plus, ASR, Auto-ICA) merge into that same undo step when they
 complete.
+
+---
+
+## Batch cohort inference
+
+```
+Opened by:  Batch folder / BIDS… in the Inference pane bar, or toolbar Run model ▾ ▸ Batch folder / BIDS…
+Requires:   `onnx` feature (off by default) + the ONNX runtime
+Applies to: BIDS datasets and plain folders (.edf, .bdf, .vhdr, .xdf)
+```
+
+Score a whole **BIDS dataset** (detected when `dataset_description.json` sits in the selected
+root) or a **plain folder** (recursively scanning `.edf`, `.bdf`, `.vhdr`, and `.xdf` up to
+depth 6, skipping hidden directories and symlinks) with any installed ONNX model.
+
+### Zero-decode Preflight Readiness Matrix
+
+As soon as you choose a folder and model, Phasic scans headers **without decoding samples**
+and classifies every file into a filterable matrix (`All` / `Ready` / `Adapted` / `Blocked`):
+
+- **Ready** — exact contract fit with no adaptations required.
+- **Adapted** — fits via Smart Fit (auto-bipolar, CAR, resampling, optional groups, spline
+  synthesis, or an active `DatasetProfile`). For `.xdf` files (whose header skips sample
+  payloads), channel contracts are checked up front while duration and undeclared sample
+  rates are flagged to be verified on read.
+- **Blocked** — cannot satisfy the contract (missing required channels, unsupported format,
+  or conflicting provenance), with the exact reason shown inline.
+
+Choose a **`DatasetProfile`** across the cohort (**`Auto (folder phasic-profile.json)`** by
+default, `None`, built-in presets, saved user profiles, or a custom JSON), toggle spline
+interpolation / cap override, set the detection threshold (for `Detection` models), and
+select which runnable files to score.
+
+### Output layouts, provenance & failure policy
+
+| Input type | Default output layout |
+|---|---|
+| **BIDS root** | `<root>/derivatives/<pipeline>/sub-*/[ses-*/]eeg/<prefix>_events.{tsv,json}` + derivative `dataset_description.json` + `<root>/derivatives/<pipeline>/batch_inference_qc.tsv` |
+| **Plain folder** | User-picked **output directory** mirroring relative subfolders (`<out>/<rel_dir>/<stem>_events.{tsv,json}` + `<out>/batch_inference_qc.tsv`, non-destructive to raw files). An optional **Write beside source files** toggle writes `<prefix>_events.{tsv,json}` beside each recording instead (merging and deduplicating existing annotations so pre-existing markers are never lost) |
+
+The ONNX `Pipeline` is loaded **once** and reused across all recordings with **streaming
+window batches** (`PreparedSignal` + `Pipeline::run_streaming`). Every scored recording writes
+both `<prefix>_events.tsv` and a valid BIDS companion **`<prefix>_events.json`** containing
+standard column descriptors plus `"PhasicProvenance"` (model, profile, `SignalProvenance`,
+adaptations, windows, elapsed time, and `TrustSummary`).
+
+Blocked and failed files are **skipped rather than aborting the cohort**, recorded with their
+status and error reason in **`batch_inference_qc.tsv`**, and can be re-run individually via
+**Retry failed (N)** (which updates the retried rows in place while preserving previously
+scored rows in `batch_inference_qc.tsv`).

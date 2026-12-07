@@ -51,7 +51,10 @@ the equivalent states in analysis panes can.
 
 ## Empty states
 
-With nothing open, the inspector is hidden entirely and the pane area shows a placeholder.
+With nothing open, the inspector is hidden entirely and the pane area shows a welcome screen
+with quick-start actions to open a recording, open a BIDS dataset, connect to a live LSL
+stream, or — in builds with the [`onnx` feature](../installation/feature-flags.md) — open the
+**Model Library** (**Manage / Get Models…**).
 
 ## How errors are reported
 
@@ -63,9 +66,9 @@ When a recording **fails to load**, the failure is shown in two places:
    rather than a message: it says which recording failed, not why
 
 Two panes behave differently, both deliberately. A **plot pane** draws the error inside its
-own chrome rather than as a bare note — the same message, better placed. A **Recipe** pane
-shows its pipeline as usual, because the recipe is not tied to any one recording and stays
-usable beside a file that failed.
+own chrome rather than as a bare note — the same message, better placed. **Recipe** and
+**Models** (the Model Library) are document-independent and stay usable beside a file that
+failed.
 
 The toolbar goes quiet for a failed document: export, undo, **+ View** and the annotation
 controls all disappear, without saying why. If a recording is open and those controls are
@@ -76,10 +79,10 @@ missing, look at the pane for the message.
 **Notices** appear briefly at the bottom of the window, then fade.
 
 **Drag-and-drop** dims the window and shows what it will accept: a BIDS dataset folder, or
-`.bdf` / `.edf` / `.xdf` files. Anything else is ignored.
+`.bdf` / `.edf` / `.vhdr` / `.xdf` files. Anything else is ignored.
 
-**Dialogs** open as floating windows for export failures, batch runs, LSL connection and XDF
-stream selection.
+**Dialogs** open as floating windows for export confirmation, recipe batch runs, batch cohort
+inference (`onnx`), LSL connection, and XDF stream selection.
 
 ## Pages
 

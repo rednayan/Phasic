@@ -42,6 +42,11 @@ which order. Compiled against a recording before inference runs. See
 spatial filter (`µV/m²`) that suppresses volume conduction and sharpens focal
 cortical sources. See [Montages](../processing/montages.md#current-source-density-csd-surface-laplacian).
 
+**DatasetProfile** — a declarative, model-agnostic JSON description of a headset or dataset's
+channel quirks and metadata (renames, kinds, scaling, virtual bipolar pairs, drops, spatial
+reference, cap template, mains Hz). Saved per user (`<user_dir>/profiles/`) or beside a
+folder as `phasic-profile.json`. See [Models](../models/#three-layer-separation).
+
 **Document** — one open recording, comprising a read-only source plus your
 [edits](../editing/). Several panes can view the same document.
 
@@ -116,12 +121,21 @@ See [BCI pane](../panes/bci.md).
 **Modality** — the kind of signal a channel carries: EEG, ECG, respiration, SpO2,
 acceleration, audio. Phasic privileges none of them.
 
+**Model Library (`Models` tab)** — Phasic's document-independent Master–Detail workspace tab
+for searching, filtering (scope, task, modality, licence, live recording compatibility),
+installing, and managing ONNX models. See [Obtaining models](../models/zoo.md#obtaining-models).
+
 **Montage** — a recombination of recorded channels: average reference, custom reference,
 bipolar derivations, or Current Source Density (CSD).
 
 **ONNX** — the model format Phasic runs. A model is an ONNX graph plus a manifest.
 
 **Pane** — one tile of the workspace, targeting one document. See [Panes](../panes/).
+
+**Preflight Readiness Matrix** — the zero-decode cohort table in
+[Batch cohort inference](../batch/#batch-cohort-inference) that inspects file headers across
+a BIDS dataset or plain folder and classifies every recording as `Ready`, `Adapted`, or
+`Blocked` before scoring starts.
 
 **PSD** — Power Spectral Density. How power is distributed across frequency. See
 [Spectrum](../panes/spectrum.md).
@@ -143,7 +157,17 @@ electrophysiological, and what the spatial analyses require.
 **Session** — several live streams captured together on one clock into one XDF file.
 
 **Sidecar** — a BIDS metadata file beside a recording: `channels.tsv`, `events.tsv`,
-`_eeg.json` and others.
+`events.json`, `_eeg.json` and others.
+
+**SignalProvenance** — metadata tracking what has already been applied to a recording
+(BIDS `SoftwareFilters` & `EEGReference`, `_channels.tsv` bad channels, `Edits`,
+`DatasetProfile`, and `Bake to tab` steps) so ephemeral model preparation never silently
+double-filters, double-resamples, or double-normalizes.
+
+**Smart Fit** — automatic, transparent contract adaptation during inference: deriving bipolar
+`A − B` pairs or CAR when declared (`input.reference`), omitting empty `optional` dynamic
+groups, and Perrin spherical-spline synthesis of missing positioned EEG electrodes within a
+default 25% safety cap. See [Inference pane](../panes/inference.md#smart-fit-spline-synthesis).
 
 **Spec** — a serialisable description of an edit — a filter, a montage, a crop — stored
 instead of a modified copy of your data.
@@ -151,6 +175,11 @@ instead of a modified copy of your data.
 **Superlet** — Adaptive Fractional Superlet. A time–frequency estimator combining a bank of
 DC-corrected Morlet wavelets via their geometric mean for simultaneous time and frequency
 super-resolution. See [Spectrogram pane](../panes/spectrogram.md).
+
+**TrustSummary** — post-run quality summary computed for every inference run: `BAD_*`
+artifact overlap %, mean winning-class confidence, mean normalized Shannon entropy,
+collapsed-class checks, and actionable warnings (embedded in `RESULT`, companion
+`*_events.json`, and `batch_inference_qc.tsv`).
 
 **TSM** — Tangent Space Mapping. Projects SPD covariance matrices onto the Euclidean tangent
 space at their Karcher mean so linear classifiers (such as Ledoit–Wolf shrinkage LDA) can be
