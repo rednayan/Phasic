@@ -148,6 +148,9 @@ impl Pipeline {
         manifest: &ModelManifest,
         mut open: impl FnMut(&str) -> Result<OnnxModel>,
     ) -> Result<Self> {
+        if manifest.is_python() {
+            bail!("manifest uses the local Python backend, not ONNX");
+        }
         if manifest.input.dtype == Dtype::F16 {
             bail!("manifest requests F16 input, which this runner does not support yet (only F32 is supported)");
         }
@@ -689,6 +692,7 @@ mod tests {
         ModelManifest {
             version: MANIFEST_VERSION,
             name:    "mean-classifier".into(),
+            backend: Default::default(),
             input:   InputSpec { sfreq_hz: sfreq, window_s: 1.0, hop_s: 1.0, pad_last: false,
                                  patch: None, normalize: Normalize::Off, clamp: Some(16.0),
                                  dtype: Dtype::F32, input_name: String::new(),
@@ -913,6 +917,7 @@ mod tests {
         let m = ModelManifest {
             version: MANIFEST_VERSION,
             name:    "v2-synth".into(),
+            backend: Default::default(),
             input:   InputSpec {
                 sfreq_hz: 3.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
                 patch: None, normalize: Normalize::Off, clamp: None,
@@ -1009,6 +1014,7 @@ mod tests {
         let m = ModelManifest {
             version: MANIFEST_VERSION,
             name:    "v2-opt-synth".into(),
+            backend: Default::default(),
             input:   InputSpec {
                 sfreq_hz: 3.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
                 patch: None, normalize: Normalize::Off, clamp: None,
@@ -1230,6 +1236,7 @@ mod tests {
         let m = ModelManifest {
             version: MANIFEST_VERSION,
             name:    "stream-parity".into(),
+            backend: Default::default(),
             input:   InputSpec {
                 sfreq_hz:  10.0,
                 window_s:  1.0,

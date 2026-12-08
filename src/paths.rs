@@ -169,6 +169,15 @@ pub fn catalog_url_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// User-saved Python scripts — `<user_dir>/scripts`.
+pub fn user_scripts_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("scripts")) }
+
+/// Persisted Python environment selection for the script runner — `<user_dir>/python-env.json`.
+pub fn python_env_config_path() -> Option<PathBuf> { user_dir().map(|d| d.join("python-env.json")) }
+
+/// Persisted trust store mapping canonical script paths to SHA-256 digests — `<user_dir>/script-trust.json`.
+pub fn script_trust_path() -> Option<PathBuf> { user_dir().map(|d| d.join("script-trust.json")) }
+
 /// `*.json` profile files inside `dir`, sorted, skipping hidden / temporary / backup files.
 /// An absent or unreadable `dir` yields an empty list rather than an error.
 pub fn profiles_in(dir: &Path) -> Vec<PathBuf> {

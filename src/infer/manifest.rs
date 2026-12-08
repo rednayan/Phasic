@@ -30,12 +30,31 @@ use crate::dsp::{FilterScope, Normalize, ResampleMethod};
 /// still means exactly what it meant: one graph, one call, one prediction per window.
 pub const MANIFEST_VERSION: u32 = 2;
 
+/// Execution backend for a [`ModelManifest`]. Defaults to native [`ModelBackend::Onnx`].
+#[derive(Clone, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum ModelBackend {
+    #[default]
+    Onnx,
+    /// Out-of-process local Python model (`manifest.json` + `predict.py` + local weights).
+    Python {
+        /// Relative path inside the model directory (e.g. `"predict.py"`).
+        script: String,
+        /// Optional preferred Python executable; when omitted uses Phasic's configured
+        /// Python environment (`uv run` or user venv).
+        #[serde(default)]
+        python: Option<String>,
+    },
+}
+
 /// Everything needed to turn a recording into this model's input tensor.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelManifest {
     pub version: u32,
     /// Human name, for the UI and error messages.
     pub name:    String,
+    /// Execution backend (`Onnx` by default; `Python` for local out-of-process models).
+    #[serde(default)]
+    pub backend: ModelBackend,
     pub input:   InputSpec,
     /// Channel groups, in tensor row order.  A channel is claimed by the **first** group
     /// that matches it, so ordering also resolves overlap (e.g. a specific EEG group
@@ -442,6 +461,7 @@ impl Default for ModelManifest {
         Self {
             version: MANIFEST_VERSION,
             name:    String::new(),
+            backend: ModelBackend::Onnx,
             input:   InputSpec::default(),
             groups:  Vec::new(),
             min_groups: None,
@@ -449,6 +469,18 @@ impl Default for ModelManifest {
             output:  OutputSpec::default(),
             license: None, source: None, verified: None,
         }
+    }
+}
+
+impl ModelManifest {
+    /// True when this manifest runs an out-of-process local Python model script.
+    pub fn is_python(&self) -> bool {
+        matches!(self.backend, ModelBackend::Python { .. })
+    }
+
+    /// Short UI badge label for the model's execution backend.
+    pub fn backend_label(&self) -> &'static str {
+        if self.is_python() { "Python" } else { "ONNX" }
     }
 }
 
@@ -615,6 +647,7 @@ mod tests {
         ModelManifest {
             version: MANIFEST_VERSION,
             name:    "kitchen-sink".into(),
+            backend: ModelBackend::Onnx,
             input:   InputSpec {
                 sfreq_hz: 200.0, window_s: 30.0, hop_s: 15.0, pad_last: true,
                 patch: Some(PatchSecs { len_s: 5.0, hop_s: 5.0 }),
@@ -703,6 +736,15 @@ mod tests {
             let back: ModelManifest = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
             assert_eq!(m, back, "{n:?}/{d:?}/{k:?}");
         }
+        // Python backend round-trips cleanly.
+        let mut py = every_variant();
+        py.backend = ModelBackend::Python { script: "predict.py".into(), python: None };
+        let py_json = serde_json::to_string(&py).unwrap();
+        assert!(py_json.contains("\"Python\""));
+        let py_back: ModelManifest = serde_json::from_str(&py_json).unwrap();
+        assert_eq!(py, py_back);
+        assert!(py_back.is_python());
+        assert_eq!(py_back.backend_label(), "Python");
     }
 
     /// A hand-written manifest — the wire format a user actually authors — parses to the

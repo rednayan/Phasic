@@ -791,6 +791,7 @@ impl super::App {
         let panes: Vec<egui_tiles::TileId> = self.tree.tiles.iter()
             .filter_map(|(tid, tile)| match tile {
                 egui_tiles::Tile::Pane(super::Pane::Recipe(_)) => None,
+                egui_tiles::Tile::Pane(super::Pane::Script(_)) => None,
                 #[cfg(feature = "onnx")]
                 egui_tiles::Tile::Pane(super::Pane::ModelLibrary(_)) => None,
                 egui_tiles::Tile::Pane(v) if v.doc() == Some(id) => Some(*tid),
@@ -805,6 +806,11 @@ impl super::App {
         for (_, tile) in self.tree.tiles.iter_mut() {
             match tile {
                 egui_tiles::Tile::Pane(super::Pane::Recipe(v)) => {
+                    if v.doc == Some(id) {
+                        v.doc = fallback_doc;
+                    }
+                }
+                egui_tiles::Tile::Pane(super::Pane::Script(v)) => {
                     if v.doc == Some(id) {
                         v.doc = fallback_doc;
                     }

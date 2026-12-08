@@ -898,27 +898,7 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> String {
 /// Stop the converter and everything it started.  On Unix it leads its own process group
 /// (see `convert`), so signalling the group reaches uv's Python child too.
 fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-        const SIGKILL: i32 = 9;
-        let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
-            // SAFETY: `child` leads its own process group (`process_group(0)`), and `pid` is
-            // strictly positive, so `-(pid as i32) < 0` targets only that process group.
-            unsafe { kill(-(pid as i32), SIGKILL); }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::script::runner::kill_process_tree(child);
 }
 
 /// One JSON-lines progress record from the converter → (fraction, message).
@@ -936,7 +916,13 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 fn validate_manifest_graph_paths(m: &crate::infer::ModelManifest) -> Result<(), String> {
-    use crate::infer::manifest::StageKind;
+    use crate::infer::manifest::{ModelBackend, StageKind};
+    if let ModelBackend::Python { script, .. } = &m.backend {
+        if !catalog::is_safe_relative(script) {
+            return Err(format!("unsafe Python script path in manifest: {script:?}"));
+        }
+        return Ok(());
+    }
     for stage in m.stages() {
         let check = |file: &str| {
             if !file.is_empty() && !catalog::is_safe_relative(file) {
@@ -1005,6 +991,9 @@ fn finish_direct(recipe: &catalog::DirectRecipe, staging: &Path, consented_at: O
     let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
     let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
         .map_err(|e| format!("the downloaded manifest is not a valid model ({e})"))?;
+    if parsed.is_python() {
+        return Err("remote direct catalogs may not install executable Python model backends".into());
+    }
     validate_manifest_graph_paths(&parsed)?;
     validate_manifest_graphs_present(&parsed, staging)?;
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
@@ -1196,6 +1185,11 @@ fn import_folder_into(src: &Path, dir: &Path, allow_overwrite: bool) -> Result<P
     let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
         .map_err(|e| format!("manifest.json is not a valid model ({e})"))?;
     validate_manifest_graph_paths(&parsed)?;
+    if let crate::infer::manifest::ModelBackend::Python { script, .. } = &parsed.backend {
+        if !src.join(script).is_file() {
+            return Err(format!("manifest references missing Python script: {script}"));
+        }
+    }
     let name = src.file_name().and_then(|n| n.to_str()).ok_or("the folder has no name")?;
     if !catalog::is_safe_relative(name) || name.contains('/') || name.starts_with('.') || name.ends_with(".old") {
         return Err(format!("invalid model folder name: {name:?}"));
@@ -2097,5 +2091,79 @@ mod tests {
         let ids: Vec<&str> = cached.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "beta"]);
         assert_eq!(cached.models[0].display_name, "Alpha Primary");
+    }
+
+    #[test]
+    fn direct_install_rejects_python_backend_manifest() {
+        let py_manifest = r#"{"version":2,"name":"RemotePy","backend":{"Python":{"script":"predict.py"}},
+            "input":{"sfreq_hz":100,"window_s":1,"hop_s":1,"pad_last":false,"patch":null,
+            "resample":"Linear","normalize":"Off","clamp":null,"dtype":"F32","input_name":""},
+            "groups":[{"name":"eeg","count":1,"select":{"Kinds":{"kinds":["Eeg"]}},"on_missing":"Error","input_name":""}],
+            "stages":[],
+            "output":{"kind":"Logits","dim":2,"labels":["a","b"],"output_name":"y"}}"#;
+        let onnx = b"dummy-onnx";
+        let lic = b"MIT";
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, py_manifest.as_bytes().to_vec()),
+            ("/m.onnx".into(), 200, onnx.to_vec()),
+            ("/LICENSE".into(), 200, lic.to_vec()),
+        ]);
+        let recipe = direct_recipe_for("remote_py_blocked", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: py_manifest.len() as u64,
+                sha256: catalog::sha256_hex(py_manifest.as_bytes()),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/m.onnx"),
+                mirrors: vec![],
+                bytes: onnx.len() as u64,
+                sha256: catalog::sha256_hex(onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(lic),
+            },
+        ]);
+        let dir = std::env::temp_dir().join(format!("phasic-direct-nopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = DirectEnv { models_dir: dir.join("models"), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let err = install_direct(&recipe, &env, &p, &|| {}).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Install, .. }), "unexpected: {err:?}");
+        assert!(!dir.join("models/remote_py_blocked").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_folder_validates_local_python_model() {
+        let py_manifest = r#"{"version":2,"name":"LocalPy","backend":{"Python":{"script":"predict.py"}},
+            "input":{"sfreq_hz":100,"window_s":1,"hop_s":1,"pad_last":false,"patch":null,
+            "resample":"Linear","normalize":"Off","clamp":null,"dtype":"F32","input_name":""},
+            "groups":[{"name":"eeg","count":1,"select":{"Kinds":{"kinds":["Eeg"]}},"on_missing":"Error","input_name":""}],
+            "stages":[],
+            "output":{"kind":"Logits","dim":2,"labels":["a","b"],"output_name":"y"}}"#;
+        let base = std::env::temp_dir().join(format!("phasic-import-py-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src/my_py_model");
+        let dest = base.join("models");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("manifest.json"), py_manifest).unwrap();
+
+        // Missing predict.py must fail.
+        assert!(import_folder_into(&src, &dest, false).is_err());
+
+        // Present predict.py succeeds.
+        std::fs::write(src.join("predict.py"), "print('ok')\n").unwrap();
+        let installed = import_folder_into(&src, &dest, false).expect("local Python model import");
+        assert!(installed.is_file());
+        assert!(dest.join("my_py_model/predict.py").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

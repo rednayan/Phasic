@@ -217,6 +217,27 @@ impl App {
             || Pane::ModelLibrary(Box::new(super::model_library::ModelLibraryView::new(doc_id))),
         );
     }
+    /// Open (or focus) the document-independent Python Script workspace tab.
+    pub(crate) fn add_script_pane(&mut self, doc_id: Option<DocId>) {
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::Script(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::Script(v))) = self.tree.tiles.get_mut(tid) {
+                if doc_id.is_some() {
+                    v.doc = doc_id;
+                }
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        self.open_or_focus_pane(
+            |p| matches!(p, Pane::Script(_)),
+            || Pane::Script(Box::new(super::script_view::ScriptView::new(doc_id))),
+        );
+    }
+
     /// Insert `pane` into the tree (as a new tab of the root container, creating
     /// the root if needed) and focus it.
     pub(super) fn insert_pane(&mut self, pane: Pane) {

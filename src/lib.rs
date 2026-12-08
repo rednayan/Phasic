@@ -23,6 +23,7 @@ pub mod profile;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
 pub mod recipe;
+pub mod script;
 pub mod topo;
 pub mod ui;
 

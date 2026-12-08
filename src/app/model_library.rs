@@ -119,9 +119,10 @@ pub(crate) struct LibraryEntry {
     pub labels:           Vec<String>,
     pub channels_summary: String,
     pub stage_count:      Option<usize>,
-    pub notes:            Option<String>,
-    pub disk_bytes:       Option<u64>,
-    pub parity_err:       Option<f64>,
+    pub notes:             Option<String>,
+    pub disk_bytes:        Option<u64>,
+    pub parity_err:        Option<f64>,
+    pub is_python_backend: bool,
 }
 
 /// Live compatibility verdict of one [`LibraryEntry`] against an open recording.
@@ -349,6 +350,7 @@ fn entry_from_recipe(r: &'static InstallRecipe) -> LibraryEntry {
         notes:            (!r.notes.is_empty()).then(|| r.notes.to_string()),
         disk_bytes,
         parity_err,
+        is_python_backend: false,
     }
 }
 
@@ -398,6 +400,7 @@ fn entry_from_direct(r: &catalog::DirectRecipe) -> LibraryEntry {
         notes:            (!r.notes.is_empty()).then(|| r.notes.clone()),
         disk_bytes,
         parity_err,
+        is_python_backend: false,
     }
 }
 
@@ -434,11 +437,13 @@ fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> 
             let window_s = Some(m.input.window_s);
             let span_s   = m.output.span_s;
             let labels   = m.output.labels.clone();
+            let is_python_backend = m.is_python();
             LibraryEntry {
                 id, dir_name, name, summary, category, modalities, status,
                 manifest: Some(m), license_name, license_url: None, commercial_ok,
                 attribution: None, source_url, source_label, sfreq_hz, window_s, span_s,
                 labels, channels_summary, stage_count, notes: None, disk_bytes, parity_err,
+                is_python_backend,
             }
         }
         None => LibraryEntry {
@@ -465,6 +470,7 @@ fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> 
             notes:            None,
             disk_bytes,
             parity_err:       None,
+            is_python_backend: false,
         },
     }
 }
@@ -1466,6 +1472,12 @@ fn render_list(
                             if !e.commercial_ok {
                                 theme::chip_badge(ui, "NC", theme::warn());
                             }
+                            if e.is_python_backend {
+                                theme::chip_badge(ui, "Python", theme::warn())
+                                    .on_hover_text("Runs out-of-process via local Python (requires explicit trust before first run)");
+                            } else if e.status.is_ready() {
+                                theme::chip_badge(ui, "ONNX", theme::text_muted());
+                            }
                         });
                     });
 
@@ -1522,6 +1534,12 @@ fn render_detail(
                 }
                 if let Some(kind) = entry.status.install_kind() {
                     theme::chip_badge(ui, kind.label(), theme::text_muted());
+                }
+                if entry.is_python_backend {
+                    theme::chip_badge(ui, "Python", theme::warn())
+                        .on_hover_text("Out-of-process local Python model backend — requires explicit trust consent before first run");
+                } else if entry.status.is_ready() {
+                    theme::chip_badge(ui, "ONNX", theme::text_muted());
                 }
             });
 
@@ -2012,7 +2030,7 @@ mod tests {
             source_label: None, sfreq_hz: Some(200.0), window_s: Some(10.0), span_s: None,
             labels: vec!["normal".into(), "seizure".into()],
             channels_summary: "eeg".into(), stage_count: Some(1), notes: None,
-            disk_bytes: None, parity_err: None,
+            disk_bytes: None, parity_err: None, is_python_backend: false,
         }
     }
 

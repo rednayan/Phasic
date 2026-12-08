@@ -2127,6 +2127,16 @@ impl PreparedSignal {
     /// Number of rows on the channel axis (including zero-padded rows).
     pub fn n_rows(&self) -> usize { self.channels.len() }
 
+    /// Borrow one prepared continuous row (`None` for a zero-padded row).
+    pub fn row_slice(&self, row: usize) -> Option<&[f32]> {
+        self.channels.get(row).and_then(|c| c.as_deref())
+    }
+
+    /// Borrow all prepared continuous rows (`None` for zero-padded rows).
+    pub fn row_slices(&self) -> Vec<Option<&[f32]>> {
+        self.channels.iter().map(|c| c.as_deref()).collect()
+    }
+
     /// Slice `take` windows starting at `start`, narrowed to `rows` on the channel axis,
     /// applying any declared `window_norm` per `(window, row)` identically to [`TensorPlan::run`].
     pub fn slice_batch(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
@@ -2408,6 +2418,7 @@ mod tests {
         ModelManifest {
             version: MANIFEST_VERSION,
             name:    "test".into(),
+            backend: Default::default(),
             input:   InputSpec { sfreq_hz: sfreq, window_s, hop_s, pad_last: false,
                                  patch: None, normalize: Normalize::Off, clamp: Some(16.0),
                                  dtype: Dtype::F32, input_name: String::new(),

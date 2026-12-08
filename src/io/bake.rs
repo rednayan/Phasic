@@ -296,6 +296,7 @@ mod tests {
 
         let m = ModelManifest {
             version: MANIFEST_VERSION, name: "smoke".into(),
+            backend: Default::default(),
             input:  InputSpec { sfreq_hz: data.sfreq, window_s: 0.5, hop_s: 0.5,
                                 pad_last: false, patch: None, normalize: Normalize::Off,
                                 clamp: Some(16.0), dtype: crate::infer::Dtype::F32,

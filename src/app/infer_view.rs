@@ -371,7 +371,7 @@ pub(crate) struct Progress {
     /// [`crate::infer::runner::Pipeline::run`]); the bake and tensorize phases are single
     /// blocking calls with no cancellation point, so a cancel raised during one takes effect
     /// when it ends.  The pane says so rather than pretending the button is instant.
-    pub cancel: std::sync::atomic::AtomicBool,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Progress {
@@ -382,7 +382,7 @@ impl Default for Progress {
             phase: AtomicU8::new(0), elapsed_ms: AtomicU64::new(0),
             score_started_ms: AtomicU64::new(u64::MAX),
             phase_at_ms: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
-            cancel: AtomicBool::new(false),
+            cancel: std::sync::Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -625,6 +625,8 @@ pub(crate) struct InferView {
     pub open_batch_infer_request: bool,
     /// Set once when a finished inference run lands, so the pane scrolls to the RESULT card.
     pub scroll_to_result: bool,
+    /// Pending explicit trust confirmation for a local `ModelBackend::Python` script.
+    pub pending_python_trust: Option<(std::path::PathBuf, String)>,
 }
 
 /// Whether spherical-spline synthesis can rescue a failed contract.
@@ -673,7 +675,8 @@ impl InferView {
                qc_sig: None, qc_report: None, qc_rx: None,
                effective_channels: Vec::new(),
                compare_open: false, compare_label_filter: None,
-               open_batch_infer_request: false, scroll_to_result: false }
+               open_batch_infer_request: false, scroll_to_result: false,
+               pending_python_trust: None }
     }
 
     pub(crate) fn compile_options(&self) -> crate::infer::CompileOptions {
@@ -1235,6 +1238,50 @@ pub(crate) fn render_infer(
                     ui.add_space(theme::space::XS);
                     callout(ui, theme::error(), icon::WARNING, why);
                 }
+            }
+
+            if run_requested {
+                if let Some(loaded) = &view.model {
+                    if loaded.manifest.is_python() {
+                        let dir = loaded.path.parent().unwrap_or(std::path::Path::new("."));
+                        match crate::infer::python_runner::script_trust_info(&loaded.manifest, dir) {
+                            Ok((_, _, true)) => {
+                                view.pending_python_trust = None;
+                            }
+                            Ok((script_path, sha, false)) => {
+                                view.pending_python_trust = Some((script_path, sha));
+                                run_requested = false;
+                            }
+                            Err(e) => {
+                                view.error = Some(e);
+                                run_requested = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((script_path, sha)) = view.pending_python_trust.clone() {
+                ui.add_space(theme::space::XS);
+                theme::card(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("{}  Trust local Python model script?", icon::WARNING))
+                        .size(theme::text::SMALL).strong().color(theme::warn()));
+                    ui.label(egui::RichText::new(format!(
+                        "{}\nSHA-256: {}…",
+                        script_path.display(),
+                        sha.get(..16).unwrap_or(&sha)
+                    )).size(theme::text::MICRO).color(theme::text_muted()));
+                    ui.horizontal(|ui| {
+                        if ui.primary_button("Trust & Run").clicked() {
+                            let _ = crate::script::trust::record_trusted(&script_path, &sha);
+                            view.pending_python_trust = None;
+                            run_requested = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            view.pending_python_trust = None;
+                        }
+                    });
+                });
             }
         });
 
@@ -3669,6 +3716,7 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                 view.contract = None;
                 view.contract_sig = None;
                 view.error = None;
+                view.pending_python_trust = None;
                 view.confirm_sidecar_overwrite = false;
                 view.allow_interp = false;
                 view.override_interp_cap = false;
@@ -3689,6 +3737,10 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                     egui::RichText::new(&m.name).size(sz(theme::text::SUBHEAD)).strong()
                 ).truncate())
                 .on_hover_text(diag);
+                if m.is_python() {
+                    theme::chip_badge(ui, "Python", theme::warn())
+                        .on_hover_text("Out-of-process local Python model backend");
+                }
             });
         },
     );
@@ -4265,26 +4317,45 @@ fn run_blocking(
 
     if progress.cancelled() { return Ok(None); }
 
-    progress.set_phase(Phase::Load, ms());
-    ctx.request_repaint();
-    let Some(mut pipeline) = load_pipeline(&model, progress)? else {
-        return Ok(None);
-    };
-    if progress.cancelled() { return Ok(None); }
-
-    progress.set_phase(Phase::Score, ms());
-    progress.score_started_ms.store(ms(), Relaxed);
-    ctx.request_repaint();
-    let mut tick = |done, total| {
-        progress.done.store(done, Relaxed);
-        progress.total.store(total, Relaxed);
-        stamp(progress);
+    let scored = if manifest.is_python() {
+        progress.set_phase(Phase::Score, ms());
+        progress.score_started_ms.store(ms(), Relaxed);
         ctx.request_repaint();
-        if progress.cancelled() { std::ops::ControlFlow::Break(()) }
-        else                    { std::ops::ControlFlow::Continue(()) }
+        let mut tick = |done, total| {
+            progress.done.store(done, Relaxed);
+            progress.total.store(total, Relaxed);
+            stamp(progress);
+            ctx.request_repaint();
+            if progress.cancelled() { std::ops::ControlFlow::Break(()) }
+            else                    { std::ops::ControlFlow::Continue(()) }
+        };
+        let model_dir = model.path.parent().unwrap_or(std::path::Path::new("."));
+        crate::infer::python_runner::run_python_model(
+            manifest, model_dir, &prep, None, None, &progress.cancel, &mut tick,
+        )
+        .map_err(|e| format!("{e:#}"))?
+    } else {
+        progress.set_phase(Phase::Load, ms());
+        ctx.request_repaint();
+        let Some(mut pipeline) = load_pipeline(&model, progress)? else {
+            return Ok(None);
+        };
+        if progress.cancelled() { return Ok(None); }
+
+        progress.set_phase(Phase::Score, ms());
+        progress.score_started_ms.store(ms(), Relaxed);
+        ctx.request_repaint();
+        let mut tick = |done, total| {
+            progress.done.store(done, Relaxed);
+            progress.total.store(total, Relaxed);
+            stamp(progress);
+            ctx.request_repaint();
+            if progress.cancelled() { std::ops::ControlFlow::Break(()) }
+            else                    { std::ops::ControlFlow::Continue(()) }
+        };
+        pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
+            .map_err(|e| format!("{e:#}"))?
     };
-    let scored = pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
-        .map_err(|e| format!("{e:#}"))?;
     let Some(mut preds) = scored else { return Ok(None) };
 
     // Shift timestamps onto the source's recording clock (non-zero for aged live rings).
@@ -4380,7 +4451,7 @@ pub(crate) fn load_manifest(view: &mut InferView, manifest_path: std::path::Path
     };
 
     // Does every stage name a file?  If not, this is the v1 shape and we need the graph.
-    let needs_graph = m.stages().iter().any(|s| match &s.kind {
+    let needs_graph = !m.is_python() && m.stages().iter().any(|s| match &s.kind {
         crate::infer::manifest::StageKind::Windows { graph }
         | crate::infer::manifest::StageKind::Sequence { graph } => graph.file.is_empty(),
         crate::infer::manifest::StageKind::PerGroup { graph, .. } => graph.file.is_empty(),

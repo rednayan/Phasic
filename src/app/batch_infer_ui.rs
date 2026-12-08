@@ -152,7 +152,7 @@ impl BatchInferDialog {
     }
 
     fn needs_graph_override(&self) -> bool {
-        self.manifest.as_ref().is_some_and(|m| m.stages().iter().any(|s| match &s.kind {
+        self.manifest.as_ref().is_some_and(|m| !m.is_python() && m.stages().iter().any(|s| match &s.kind {
             crate::infer::manifest::StageKind::Windows { graph }
             | crate::infer::manifest::StageKind::Sequence { graph }
             | crate::infer::manifest::StageKind::PerGroup { graph, .. } => graph.file.is_empty(),
@@ -855,14 +855,34 @@ impl App {
                         .collect();
                     let missing_graph = dlg.needs_graph_override() && dlg.graph_override.is_none();
                     let missing_out   = dlg.effective_layout().is_none();
+                    let python_untrusted: Option<(PathBuf, String)> = dlg.manifest.as_ref()
+                        .filter(|m| m.is_python())
+                        .and_then(|m| {
+                            let dir = dlg.model_path.as_ref()
+                                .and_then(|p| p.parent())
+                                .unwrap_or(std::path::Path::new("."));
+                            match crate::infer::python_runner::script_trust_info(m, dir) {
+                                Ok((p, sha, false)) => Some((p, sha)),
+                                _ => None,
+                            }
+                        });
                     let can_run = dlg.preflight_job.is_none()
                         && dlg.manifest.is_some()
                         && !selected_indices.is_empty()
                         && !missing_graph
-                        && !missing_out;
+                        && !missing_out
+                        && python_untrusted.is_none();
 
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = theme::space::SM;
+                        if let Some((ref py_path, ref sha)) = python_untrusted {
+                            if ui.button(egui::RichText::new(format!("{}  Trust Python script", icon::WARNING)).color(theme::warn()))
+                                .on_hover_text(format!("{}\nSHA-256: {}…", py_path.display(), sha.get(..16).unwrap_or(sha)))
+                                .clicked()
+                            {
+                                let _ = crate::script::trust::record_trusted(py_path, sha);
+                            }
+                        }
                         let run_lbl = format!("{}  Run batch ({})", icon::PLAY, selected_indices.len());
                         let run_clicked = if can_run {
                             ui.primary_button(&run_lbl).clicked()

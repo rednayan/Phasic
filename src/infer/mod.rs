@@ -38,6 +38,9 @@ pub mod catalog;
 /// flatlines, rail clipping, NaN/Inf bursts, 50/60 Hz mains peaks, and Nyquist loss.
 pub mod qc;
 
+/// Out-of-process local Python model backend (`ModelBackend::Python`).
+pub mod python_runner;
+
 /// Hand-built ONNX graphs for the runtime tests — pure bytes, no fixture files, no
 /// network.  Test-gated: nothing here is a model to score a recording with.
 #[cfg(test)]

@@ -758,11 +758,12 @@ pub(crate) fn run_batch_infer_with_loader(
     }
 
     // Check if any selected row actually needs ONNX scoring before loading sessions.
-    let needs_pipeline = selected.iter().any(|&idx| {
-        rows.get(idx).is_some_and(|r| {
-            r.status != PreflightStatus::Blocked && (opts.overwrite || !r.output_tsv.is_file())
-        })
-    });
+    let needs_pipeline = !opts.manifest.is_python()
+        && selected.iter().any(|&idx| {
+            rows.get(idx).is_some_and(|r| {
+                r.status != PreflightStatus::Blocked && (opts.overwrite || !r.output_tsv.is_file())
+            })
+        });
 
     let mut pipeline = if needs_pipeline {
         match Pipeline::load_with(&opts.manifest, &mut open_graph) {
@@ -873,8 +874,7 @@ pub(crate) fn run_batch_infer_with_loader(
         }
 
         let profile = resolve_profile_for(&row.entry.path, &opts.profile_choice, &mut folder_cache);
-        let pipe = pipeline.as_mut().expect("pipeline loaded for runnable file");
-        let rec = score_single_row(row, profile.as_ref(), opts, pipe, cancel, tx);
+        let rec = score_single_row(row, profile.as_ref(), opts, pipeline.as_mut(), cancel, tx);
         let was_cancelled = rec.status == FileRunStatus::Cancelled;
         if let Some(s) = tx { let _ = s.send(BatchInferMsg::FileDone(rec.clone())); }
         merged.insert(idx, rec);
@@ -909,7 +909,7 @@ fn score_single_row(
     row:      &PreflightRow,
     profile:  Option<&DatasetProfile>,
     opts:     &BatchInferOptions,
-    pipeline: &mut Pipeline,
+    pipeline: Option<&mut Pipeline>,
     cancel:   &AtomicBool,
     tx:       Option<&Sender<BatchInferMsg>>,
 ) -> FileRunRecord {
@@ -962,7 +962,7 @@ fn score_single_inner(
     row:      &PreflightRow,
     profile:  Option<&DatasetProfile>,
     opts:     &BatchInferOptions,
-    pipeline: &mut Pipeline,
+    pipeline: Option<&mut Pipeline>,
     cancel:   &AtomicBool,
     tx:       Option<&Sender<BatchInferMsg>>,
     started:  Instant,
@@ -1124,8 +1124,40 @@ fn score_single_inner(
             std::ops::ControlFlow::Continue(())
         }
     };
-    let scored = pipeline.run_streaming(&prep, batch, &mut tick)
-        .map_err(|e| format!("{e:#}"))?;
+    let scored = if opts.manifest.is_python() {
+        let model_dir = opts.manifest_path.parent().unwrap_or(Path::new("."));
+        let py_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let py_c = Arc::clone(&py_cancel);
+            let done_ref = &done;
+            s.spawn(move || {
+                while !done_ref.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        py_c.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let res = crate::infer::python_runner::run_python_model(
+                &opts.manifest,
+                model_dir,
+                &prep,
+                Some(&row.entry.rel_path.to_string_lossy()),
+                None,
+                &py_cancel,
+                &mut tick,
+            );
+            done.store(true, Ordering::Relaxed);
+            res
+        })
+        .map_err(|e| format!("{e:#}"))?
+    } else {
+        let pipe = pipeline.ok_or_else(|| "ONNX pipeline not loaded".to_string())?;
+        pipe.run_streaming(&prep, batch, &mut tick)
+            .map_err(|e| format!("{e:#}"))?
+    };
     let Some(preds) = scored else {
         return Ok(None);
     };
@@ -1255,6 +1287,7 @@ mod tests {
         ModelManifest {
             version: MANIFEST_VERSION,
             name:    "Cohort Test Net".into(),
+            backend: Default::default(),
             input:   InputSpec {
                 sfreq_hz:  100.0,
                 window_s:  1.0,
@@ -1540,6 +1573,86 @@ mod tests {
         let qc_txt = std::fs::read_to_string(&qc_path).unwrap();
         assert!(qc_txt.contains("sub-01_task-rest_eeg.bdf\tscored"));
         assert!(qc_txt.contains("sub-02_task-rest_eeg.bdf\tscored"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_infer_scores_local_python_model_and_writes_events_and_qc() {
+        let tmp = unique_tmp("python_batch");
+        let rec_path = tmp.join("sub_py.bdf");
+        write_test_bdf(&rec_path, &["C3", "C4"], 100.0, 2);
+
+        let model_dir = tmp.join("py_model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("predict.py"),
+            r#"import array, json, os, sys
+req = json.load(sys.stdin)
+n = len(req["model"]["starts"])
+out = array.array("f")
+for i in range(n):
+    out.extend([0.1, 3.5] if i % 2 == 1 else [3.5, 0.1])
+if sys.byteorder != "little":
+    out.byteswap()
+with open(os.path.join(req["out_dir"], "scores.f32"), "wb") as f:
+    out.tofile(f)
+resp = {
+    "protocol": "phasic-script/v1",
+    "ok": True,
+    "predictions": {
+        "name": req["model"]["name"],
+        "labels": req["model"]["labels"],
+        "kind": "Logits",
+        "values_file": "scores.f32",
+        "shape": [n, 2],
+    },
+}
+with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") as f:
+    json.dump(resp, f)
+"#,
+        )
+        .unwrap();
+
+        let mut manifest = test_manifest();
+        manifest.name = "Py Cohort Net".into();
+        manifest.backend = crate::infer::manifest::ModelBackend::Python {
+            script: "predict.py".into(),
+            python: Some(if cfg!(windows) { "python" } else { "python3" }.into()),
+        };
+
+        let out_dir = tmp.join("out");
+        let layout = BatchOutputLayout::OutputDir { dir: out_dir.clone() };
+        let scan = scan_cohort(&tmp, Some(&out_dir));
+        assert_eq!(scan.entries.len(), 1);
+        let rows = preflight_cohort(
+            &scan, &manifest, &layout, &ProfileChoice::None, CompileOptions::default(), 50.0,
+        );
+        assert_eq!(rows[0].status, PreflightStatus::Ready);
+
+        let opts = BatchInferOptions {
+            manifest,
+            manifest_path: model_dir.join("manifest.json"),
+            graph_override: None,
+            layout,
+            profile_choice: ProfileChoice::None,
+            compile_opts: CompileOptions::default(),
+            app_mains_hz: 50.0,
+            threshold: 0.5,
+            overwrite: true,
+            batch_size: 2,
+        };
+        let cancel = AtomicBool::new(false);
+        let (qc_path, records, err) = run_batch_infer_with_loader(
+            &tmp, &rows, &[0], &[], &opts, &cancel, None,
+            |_| unreachable!("Python backend must not open ONNX graphs"),
+        );
+        assert!(err.is_none(), "unexpected batch error: {err:?}");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, FileRunStatus::Scored);
+        assert!(out_dir.join("sub_py_events.tsv").is_file());
+        assert!(out_dir.join("sub_py_events.json").is_file());
+        assert!(qc_path.is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

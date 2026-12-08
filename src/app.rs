@@ -17,6 +17,7 @@ mod loader;
 mod panes;
 mod recipe_view;
 mod replay;
+mod script_view;
 mod spectrogram_view;
 #[cfg(feature = "onnx")]
 mod batch_infer;
@@ -569,6 +570,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         #[cfg(feature = "onnx")]
         model_install::shutdown_active_job();
+        crate::script::shutdown_active_scripts();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -623,6 +625,13 @@ impl App {
         self.poll_lsl_describe(ctx);
         self.poll_lsl_connect(ctx);
         self.poll_lsl_doctor(ctx);
+        for tile in self.tree.tiles.tiles_mut() {
+            if let Tile::Pane(Pane::Script(v)) = tile {
+                if v.poll_job() {
+                    ctx.request_repaint();
+                }
+            }
+        }
         // Each open pane declares its background data need (`Pane::data_need`), so
         // this scheduler stays agnostic of pane-internal fields.  Fold the needs into
         // per-doc want-maps: sets for the pane-agnostic caches, last-writer-wins maps
@@ -1350,6 +1359,9 @@ impl App {
         }
         if cmd.open_recipe {
             self.add_recipe_pane(self.focused_doc_id());
+        }
+        if cmd.open_script {
+            self.add_script_pane(self.focused_doc_id());
         }
         #[cfg(feature = "onnx")]
         if cmd.open_infer {
@@ -2193,6 +2205,7 @@ impl App {
         let mut open_infer_recipe_req: Option<(DocId, crate::recipe::Recipe)> = None;
         #[cfg(feature = "onnx")]
         let mut open_batch_infer_req: Option<Option<std::path::PathBuf>> = None;
+        let mut script_action_req: Option<script_view::ScriptAction> = None;
         let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
         let session_multi: std::collections::HashSet<SessionId> = self.live_sessions.iter()
@@ -2261,6 +2274,7 @@ impl App {
                     open_infer_recipe: &mut open_infer_recipe_req,
                     #[cfg(feature = "onnx")]
                     open_batch_infer: &mut open_batch_infer_req,
+                    script_action: &mut script_action_req,
                     new_focus: None,
                 };
                 tree.ui(&mut behavior, ui);
@@ -2314,6 +2328,68 @@ impl App {
         if let Some(model_path) = open_batch_infer_req {
             self.open_batch_infer_dialog(model_path, None);
             ctx.request_repaint();
+        }
+        if let Some(action) = script_action_req {
+            match action {
+                script_view::ScriptAction::MergeAnnotations { doc_id, anns, label } => {
+                    if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                        let n = anns.len();
+                        doc.commit(|e| e.merge_annotations(&anns));
+                        self.set_notice(format!("Applied {n} annotation(s) from \"{label}\" (Ctrl+Z to undo)"));
+                        ctx.request_repaint();
+                    }
+                }
+                script_view::ScriptAction::OpenDerivedTab { source_doc: _, title, data } => {
+                    let meta: Vec<crate::signal::ChannelMeta> = data
+                        .channels
+                        .iter()
+                        .map(|c| {
+                            let mut m = crate::signal::ChannelMeta::resolve(
+                                &c.name, "", &format!("{:?}", c.kind), &c.unit,
+                            );
+                            m.kind = c.kind;
+                            m
+                        })
+                        .collect();
+                    let baked = crate::io::mem::BakedSource::new(data, Vec::new(), meta);
+                    let id = self.next_doc_id;
+                    self.next_doc_id += 1;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let _ = tx.send(Ok(LoadMsg::LoadedWithMarkers(Box::new(baked), Vec::new())));
+                    let new_doc = Document::loading(id, Some(title.clone()), None, rx);
+                    self.documents.push(new_doc);
+                    self.add_pane(id);
+                    self.set_notice(format!("Opened derived tab \"{title}\""));
+                    ctx.request_repaint();
+                }
+                #[cfg(feature = "onnx")]
+                script_view::ScriptAction::ApplyPredictions { doc_id, name, script_path, preds, elapsed } => {
+                    if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                        let n_items = preds.len();
+                        let presentation = if preds.labels.len() == 2 {
+                            crate::infer::manifest::Presentation::Detection
+                        } else {
+                            crate::infer::manifest::Presentation::StateSequence
+                        };
+                        let edit_sig = doc.infer_edit_sig();
+                        doc.predictions = Some(DocPredictions::new(
+                            name.clone(),
+                            script_path,
+                            presentation,
+                            edit_sig,
+                            preds,
+                            Vec::new(),
+                            elapsed,
+                            n_items,
+                            None,
+                            crate::infer::SignalProvenance::default(),
+                            None,
+                        ));
+                        self.set_notice(format!("Applied {n_items} prediction(s) from \"{name}\""));
+                        ctx.request_repaint();
+                    }
+                }
+            }
         }
         if let Some((rect, stem)) = export_png_req {
             self.plot_screenshot = Some((rect, stem, false));

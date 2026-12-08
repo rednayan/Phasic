@@ -136,6 +136,12 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     {
                         cmd.open_recipe = true;
                     }
+                    if ui.button(format!("{}  Script", icon::CODE))
+                        .on_hover_text("Open the Python Script workbench (run out-of-process Python scripts over recordings)")
+                        .clicked()
+                    {
+                        cmd.open_script = true;
+                    }
                 }
 
                 // View group: inspect the focused file.
@@ -288,6 +294,14 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 .clicked()
                             {
                                 cmd.open_recipe = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(format!("{}  Script", icon::CODE))
+                                .on_hover_text("Run an out-of-process Python script over this recording")
+                                .clicked()
+                            {
+                                cmd.open_script = true;
                                 ui.close_menu();
                             }
                         })

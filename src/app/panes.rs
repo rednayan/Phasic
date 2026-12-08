@@ -191,6 +191,8 @@ pub(crate) enum Pane {
     /// Document-independent Model Library workspace tab (browse, search, install, inspect).
     #[cfg(feature = "onnx")]
     ModelLibrary(Box<super::model_library::ModelLibraryView>),
+    /// Document-independent Python Script workspace tab (always compiled).
+    Script(Box<super::script_view::ScriptView>),
 }
 
 impl Pane {
@@ -209,19 +211,20 @@ impl Pane {
             Pane::Infer(v)       => Some(v.doc),
             #[cfg(feature = "onnx")]
             Pane::ModelLibrary(v) => v.doc,
+            Pane::Script(v)      => v.doc,
         }
     }
     /// Whether this pane should show the document's load error in place of its own content.
     ///
     /// Three exceptions, all deliberate. **Plot** renders the error itself, inside its own chrome
-    /// (`ui::plot::PlotContent::Error`). **Recipe** and **ModelLibrary** are document-independent —
-    /// they work even with zero files open or beside a recording that failed.
+    /// (`ui::plot::PlotContent::Error`). **Recipe**, **ModelLibrary**, and **Script** are
+    /// document-independent — they work even with zero files open or beside a recording that failed.
     pub(crate) fn shows_load_error(&self) -> bool {
         #[cfg(feature = "onnx")]
         if matches!(self, Pane::ModelLibrary(_)) {
             return false;
         }
-        !matches!(self, Pane::Plot(_) | Pane::Recipe(_))
+        !matches!(self, Pane::Plot(_) | Pane::Recipe(_) | Pane::Script(_))
     }
 
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -374,6 +377,8 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set when an Inference pane clicks "Batch folder / BIDS…" (carrying the loaded model path, if any).
     #[cfg(feature = "onnx")]
     pub open_batch_infer:   &'a mut Option<Option<std::path::PathBuf>>,
+    /// Set when a `Pane::Script` tab requests applying annotations, derived channels, or predictions.
+    pub script_action:      &'a mut Option<super::script_view::ScriptAction>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
 }
@@ -522,6 +527,17 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 }
                 super::model_library::render(ui, view, self.documents, self.use_model_manifest)
             }
+            // Document-independent Python Script workspace tab.
+            Pane::Script(view) => {
+                if let Some(id) = view.doc {
+                    if !self.documents.iter().any(|d| d.id == id) {
+                        view.doc = self.documents.first().map(|d| d.id);
+                    }
+                } else if let Some(first) = self.documents.first() {
+                    view.doc = Some(first.id);
+                }
+                super::script_view::render(ui, view, self.documents, self.script_action)
+            }
         };
         if interacted {
             self.new_focus = Some(tile_id);
@@ -574,6 +590,15 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     format!("{} Models · {pct}%", icon::STACK).into()
                 } else {
                     format!("{} Models", icon::STACK).into()
+                }
+            }
+            Pane::Script(v) => {
+                if let Some(pct) = v.active_pct() {
+                    format!("{} Script · {pct}%", icon::CODE).into()
+                } else if v.is_dirty() {
+                    format!("{} * Script", icon::CODE).into()
+                } else {
+                    format!("{} Script", icon::CODE).into()
                 }
             }
         }
@@ -4206,7 +4231,26 @@ fn render_infer_pane(
     if matches!(view.pending, Some(super::infer_view::PendingInfer::Run)) {
         view.pending = None;
         view.error = None;
-        start_infer(view, doc, mains_hz, &egui_ctx);
+        let trust_ok = match &view.model {
+            Some(loaded) if loaded.manifest.is_python() => {
+                let dir = loaded.path.parent().unwrap_or(std::path::Path::new("."));
+                match crate::infer::python_runner::script_trust_info(&loaded.manifest, dir) {
+                    Ok((_, _, true)) => true,
+                    Ok((path, sha, false)) => {
+                        view.pending_python_trust = Some((path, sha));
+                        false
+                    }
+                    Err(e) => {
+                        view.error = Some(e);
+                        false
+                    }
+                }
+            }
+            _ => true,
+        };
+        if trust_ok {
+            start_infer(view, doc, mains_hz, &egui_ctx);
+        }
     }
 
     let resp = ui.interact(ui.max_rect(), ui.id().with("infer"), egui::Sense::click());
@@ -6360,6 +6404,11 @@ mod tests {
             ("Ica", Pane::Ica(IcaView::new(d)), true),
             ("Bci", Pane::Bci(BciView::new(d)), true),
         ];
+        cases.push((
+            "Script",
+            Pane::Script(Box::new(crate::app::script_view::ScriptView::new(Some(d)))),
+            false,
+        ));
         #[cfg(feature = "onnx")]
         cases.push(("Infer", Pane::Infer(InferView::new(d)), true));
         #[cfg(feature = "onnx")]
