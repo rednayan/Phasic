@@ -29,6 +29,17 @@ impl App {
         self.insert_pane(Pane::Plot(PlotView::new(doc_id)));
     }
 
+    /// Insert a new plot pane for `doc_id` in a side pane beside `Pane::Script` so both
+    /// the script and the waveform remain visible simultaneously:
+    /// - If a Plot pane already exists outside `Script`'s `Tabs` container, dock beside
+    ///   it as a sibling tab (keeping a clean 2-column `[Plots | Script]` split).
+    /// - Otherwise (standalone `Script` mode, or if `Plot` and `Script` share one `Tabs`),
+    ///   split 50/50 horizontally with the new Plot on the left and `Script` on the right.
+    pub(crate) fn add_pane_beside_script(&mut self, doc_id: DocId) {
+        let pane_id = dock_plot_beside_script(&mut self.tree, Pane::Plot(PlotView::new(doc_id)));
+        self.focused = Some(pane_id);
+    }
+
     /// Focus the existing pane matching `is_match` for this doc, or dock
     /// `make_pane` cleanly in the right-hand Analysis dock:
     /// - First analysis pane splits 50/50 horizontally beside the Plot pane(s)
@@ -270,6 +281,166 @@ impl App {
         self.tree.tiles.remove(tid);
         if self.tree.root == Some(tid) {
             self.tree.root = None;
+        }
+    }
+}
+
+fn dock_plot_beside_script(tree: &mut egui_tiles::Tree<Pane>, pane: Pane) -> egui_tiles::TileId {
+    let pane_id = tree.tiles.insert_pane(pane);
+
+    let script_tabs = tree
+        .tiles
+        .iter()
+        .find_map(|(&tid, t)| matches!(t, Tile::Pane(Pane::Script(_))).then_some(tid))
+        .and_then(|sid| {
+            let pid = tree.tiles.parent_of(sid)?;
+            matches!(
+                tree.tiles.get(pid),
+                Some(Tile::Container(egui_tiles::Container::Tabs(_)))
+            )
+            .then_some(pid)
+        });
+
+    let existing_plot = tree.tiles.iter().find_map(|(&id, t)| match t {
+        Tile::Pane(Pane::Plot(_)) if id != pane_id => {
+            let parent = tree.tiles.parent_of(id);
+            if script_tabs.is_some() && parent == script_tabs {
+                None
+            } else {
+                Some(id)
+            }
+        }
+        _ => None,
+    });
+
+    let mut docked = false;
+    if let Some(anchor_id) = existing_plot {
+        if let Some(parent_id) = tree.tiles.parent_of(anchor_id) {
+            let parent_is_tabs = matches!(
+                tree.tiles.get(parent_id),
+                Some(Tile::Container(egui_tiles::Container::Tabs(_)))
+            );
+            let parent_is_linear = matches!(
+                tree.tiles.get(parent_id),
+                Some(Tile::Container(egui_tiles::Container::Linear(_)))
+            );
+            if parent_is_tabs {
+                if let Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) =
+                    tree.tiles.get_mut(parent_id)
+                {
+                    tabs.children.push(pane_id);
+                    tabs.set_active(pane_id);
+                    docked = true;
+                }
+            } else if parent_is_linear {
+                let tab_id = tree.tiles.insert_tab_tile(vec![anchor_id, pane_id]);
+                if let Some(Tile::Container(egui_tiles::Container::Linear(lin))) =
+                    tree.tiles.get_mut(parent_id)
+                {
+                    if let Some(slot) = lin.children.iter_mut().find(|id| **id == anchor_id) {
+                        *slot = tab_id;
+                        docked = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !docked {
+        let plot_tabs = tree.tiles.insert_tab_tile(vec![pane_id]);
+        match tree.root {
+            Some(root) => {
+                let new_root = tree.tiles.insert_horizontal_tile(vec![plot_tabs, root]);
+                tree.root = Some(new_root);
+            }
+            None => {
+                tree.root = Some(plot_tabs);
+            }
+        }
+    }
+
+    tree.make_active(|t, _| t == pane_id);
+    pane_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_tree() -> egui_tiles::Tree<Pane> {
+        egui_tiles::Tree::empty("test_spawn_tree")
+    }
+
+    #[test]
+    fn derived_plot_splits_horizontally_beside_standalone_script() {
+        let mut tree = empty_tree();
+        let script_id = tree.tiles.insert_pane(Pane::Script(Box::new(
+            super::super::script_view::ScriptView::new(None),
+        )));
+        let script_tabs = tree.tiles.insert_tab_tile(vec![script_id]);
+        tree.root = Some(script_tabs);
+
+        let plot_id = dock_plot_beside_script(&mut tree, Pane::Plot(PlotView::new(1)));
+        let root_id = tree.root.expect("root exists");
+        match tree.tiles.get(root_id) {
+            Some(Tile::Container(egui_tiles::Container::Linear(lin))) => {
+                assert_eq!(lin.dir, egui_tiles::LinearDir::Horizontal);
+                assert_eq!(lin.children.len(), 2);
+                assert_eq!(lin.children[1], script_tabs);
+                match tree.tiles.get(lin.children[0]) {
+                    Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                        assert_eq!(tabs.children, vec![plot_id]);
+                        assert_eq!(tabs.active, Some(plot_id));
+                    }
+                    _ => panic!("expected Plot Tabs on left"),
+                }
+            }
+            _ => panic!("expected Horizontal root"),
+        }
+        // Script remains active in its own right-hand Tabs container.
+        match tree.tiles.get(script_tabs) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.active, Some(script_id));
+            }
+            _ => panic!("expected Script Tabs on right"),
+        }
+    }
+
+    #[test]
+    fn derived_plot_docks_into_existing_plot_tabs_beside_script() {
+        let mut tree = empty_tree();
+        let plot1 = tree.tiles.insert_pane(Pane::Plot(PlotView::new(1)));
+        let plot_tabs = tree.tiles.insert_tab_tile(vec![plot1]);
+        let script_id = tree.tiles.insert_pane(Pane::Script(Box::new(
+            super::super::script_view::ScriptView::new(Some(1)),
+        )));
+        let script_tabs = tree.tiles.insert_tab_tile(vec![script_id]);
+        let root = tree.tiles.insert_horizontal_tile(vec![plot_tabs, script_tabs]);
+        tree.root = Some(root);
+
+        let plot2 = dock_plot_beside_script(&mut tree, Pane::Plot(PlotView::new(2)));
+
+        // Still a 2-column Horizontal split (no 3rd skinny column).
+        match tree.tiles.get(root) {
+            Some(Tile::Container(egui_tiles::Container::Linear(lin))) => {
+                assert_eq!(lin.children, vec![plot_tabs, script_tabs]);
+            }
+            _ => panic!("expected 2-column Horizontal root"),
+        }
+        // Both plots live in the left Tabs container with the new derived plot active.
+        match tree.tiles.get(plot_tabs) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.children, vec![plot1, plot2]);
+                assert_eq!(tabs.active, Some(plot2));
+            }
+            _ => panic!("expected Plot Tabs"),
+        }
+        // Script stays active in the right Tabs container.
+        match tree.tiles.get(script_tabs) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.active, Some(script_id));
+            }
+            _ => panic!("expected Script Tabs"),
         }
     }
 }

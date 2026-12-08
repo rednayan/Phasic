@@ -43,6 +43,10 @@ pub enum ModelBackend {
         /// Python environment (`uv run` or user venv).
         #[serde(default)]
         python: Option<String>,
+        /// When `true`, batch cohort runs spawn a single warm `--serve` worker (`phasic.serve`)
+        /// so PyTorch/weights load once per cohort instead of once per file.
+        #[serde(default)]
+        persistent: bool,
     },
 }
 
@@ -478,6 +482,11 @@ impl ModelManifest {
         matches!(self.backend, ModelBackend::Python { .. })
     }
 
+    /// True when this manifest declares a warm persistent `--serve` Python worker.
+    pub fn is_persistent_python(&self) -> bool {
+        matches!(self.backend, ModelBackend::Python { persistent: true, .. })
+    }
+
     /// Short UI badge label for the model's execution backend.
     pub fn backend_label(&self) -> &'static str {
         if self.is_python() { "Python" } else { "ONNX" }
@@ -738,7 +747,7 @@ mod tests {
         }
         // Python backend round-trips cleanly.
         let mut py = every_variant();
-        py.backend = ModelBackend::Python { script: "predict.py".into(), python: None };
+        py.backend = ModelBackend::Python { script: "predict.py".into(), python: None, persistent: true };
         let py_json = serde_json::to_string(&py).unwrap();
         assert!(py_json.contains("\"Python\""));
         let py_back: ModelManifest = serde_json::from_str(&py_json).unwrap();

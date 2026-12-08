@@ -786,6 +786,7 @@ pub(crate) fn run_batch_infer_with_loader(
     };
 
     let mut folder_cache: HashMap<PathBuf, Option<DatasetProfile>> = HashMap::new();
+    let mut py_session: Option<crate::infer::python_runner::PythonBatchSession> = None;
     let total = selected.len();
 
     for (pos, &idx) in selected.iter().enumerate() {
@@ -874,7 +875,7 @@ pub(crate) fn run_batch_infer_with_loader(
         }
 
         let profile = resolve_profile_for(&row.entry.path, &opts.profile_choice, &mut folder_cache);
-        let rec = score_single_row(row, profile.as_ref(), opts, pipeline.as_mut(), cancel, tx);
+        let rec = score_single_row(row, profile.as_ref(), opts, pipeline.as_mut(), &mut py_session, cancel, tx);
         let was_cancelled = rec.status == FileRunStatus::Cancelled;
         if let Some(s) = tx { let _ = s.send(BatchInferMsg::FileDone(rec.clone())); }
         merged.insert(idx, rec);
@@ -905,19 +906,21 @@ fn write_qc_report(path: &Path, records: &[FileRunRecord]) -> Result<(), String>
         .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_single_row(
-    row:      &PreflightRow,
-    profile:  Option<&DatasetProfile>,
-    opts:     &BatchInferOptions,
-    pipeline: Option<&mut Pipeline>,
-    cancel:   &AtomicBool,
-    tx:       Option<&Sender<BatchInferMsg>>,
+    row:        &PreflightRow,
+    profile:    Option<&DatasetProfile>,
+    opts:       &BatchInferOptions,
+    pipeline:   Option<&mut Pipeline>,
+    py_session: &mut Option<crate::infer::python_runner::PythonBatchSession>,
+    cancel:     &AtomicBool,
+    tx:         Option<&Sender<BatchInferMsg>>,
 ) -> FileRunRecord {
     let started = Instant::now();
     let rel_s = row.entry.rel_path.to_string_lossy().into_owned();
     let profile_name = profile.filter(|p| p.is_active()).map(|p| p.name.clone());
 
-    match score_single_inner(row, profile, opts, pipeline, cancel, tx, started) {
+    match score_single_inner(row, profile, opts, pipeline, py_session, cancel, tx, started) {
         Ok(Some(rec)) => rec,
         Ok(None) => FileRunRecord {
             index: row.index,
@@ -958,14 +961,16 @@ fn score_single_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_single_inner(
-    row:      &PreflightRow,
-    profile:  Option<&DatasetProfile>,
-    opts:     &BatchInferOptions,
-    pipeline: Option<&mut Pipeline>,
-    cancel:   &AtomicBool,
-    tx:       Option<&Sender<BatchInferMsg>>,
-    started:  Instant,
+    row:        &PreflightRow,
+    profile:    Option<&DatasetProfile>,
+    opts:       &BatchInferOptions,
+    pipeline:   Option<&mut Pipeline>,
+    py_session: &mut Option<crate::infer::python_runner::PythonBatchSession>,
+    cancel:     &AtomicBool,
+    tx:         Option<&Sender<BatchInferMsg>>,
+    started:    Instant,
 ) -> Result<Option<FileRunRecord>, String> {
     let sc = load_sidecars_for(&row.entry);
     let (source, xdf_markers): (Arc<dyn FiniteSource>, Option<Vec<Annotation>>) =
@@ -1128,7 +1133,8 @@ fn score_single_inner(
         let model_dir = opts.manifest_path.parent().unwrap_or(Path::new("."));
         let py_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
         let done = AtomicBool::new(false);
-        std::thread::scope(|s| {
+        let rel_str = row.entry.rel_path.to_string_lossy();
+        let res = std::thread::scope(|s| {
             let py_c = Arc::clone(&py_cancel);
             let done_ref = &done;
             s.spawn(move || {
@@ -1140,19 +1146,38 @@ fn score_single_inner(
                     std::thread::sleep(Duration::from_millis(50));
                 }
             });
-            let res = crate::infer::python_runner::run_python_model(
-                &opts.manifest,
-                model_dir,
-                &prep,
-                Some(&row.entry.rel_path.to_string_lossy()),
-                None,
-                &py_cancel,
-                &mut tick,
-            );
+            let out = if opts.manifest.is_persistent_python() {
+                if py_session.as_ref().is_none_or(|w| !w.is_alive()) {
+                    *py_session = Some(
+                        crate::infer::python_runner::PythonBatchSession::start(
+                            &opts.manifest,
+                            model_dir,
+                            None,
+                        )?
+                    );
+                }
+                let sess = py_session.as_mut().expect("warm Python session started");
+                let r = sess.score(&opts.manifest, model_dir, &prep, Some(&rel_str), &py_cancel, &mut tick);
+                if r.is_err() || !sess.is_alive() {
+                    *py_session = None;
+                }
+                r
+            } else {
+                crate::infer::python_runner::run_python_model(
+                    &opts.manifest,
+                    model_dir,
+                    &prep,
+                    Some(&rel_str),
+                    None,
+                    None,
+                    &py_cancel,
+                    &mut tick,
+                )
+            };
             done.store(true, Ordering::Relaxed);
-            res
-        })
-        .map_err(|e| format!("{e:#}"))?
+            out
+        });
+        res.map_err(|e| format!("{e:#}"))?
     } else {
         let pipe = pipeline.ok_or_else(|| "ONNX pipeline not loaded".to_string())?;
         pipe.run_streaming(&prep, batch, &mut tick)
@@ -1619,6 +1644,7 @@ with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") 
         manifest.backend = crate::infer::manifest::ModelBackend::Python {
             script: "predict.py".into(),
             python: Some(if cfg!(windows) { "python" } else { "python3" }.into()),
+            persistent: false,
         };
 
         let out_dir = tmp.join("out");
@@ -1653,6 +1679,103 @@ with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") 
         assert!(out_dir.join("sub_py_events.tsv").is_file());
         assert!(out_dir.join("sub_py_events.json").is_file());
         assert!(qc_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_infer_persistent_python_worker_reuses_single_process() {
+        let tmp = unique_tmp("python_batch_persistent");
+        let rec1 = tmp.join("sub_01.bdf");
+        let rec2 = tmp.join("sub_02.bdf");
+        write_test_bdf(&rec1, &["C3", "C4"], 100.0, 2);
+        write_test_bdf(&rec2, &["C3", "C4"], 100.0, 2);
+
+        let pid_log = tmp.join("worker_pids.txt");
+        let model_dir = tmp.join("py_warm_model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let pid_log_json = serde_json::to_string(&pid_log.to_string_lossy().into_owned()).unwrap();
+        std::fs::write(
+            model_dir.join("predict.py"),
+            format!(
+                r#"import os
+import phasic
+
+PID_LOG = {pid_log_json}
+
+def predict_one(rec):
+    with open(PID_LOG, "a", encoding="utf-8") as f:
+        f.write(f"{{os.getpid()}}\n")
+    n = len(rec.model["starts"])
+    scores = [[0.1, 3.5] if i % 2 == 1 else [3.5, 0.1] for i in range(n)]
+    rec.set_predictions(
+        rec.model["labels"],
+        values=scores,
+        name=rec.model["name"],
+        kind="Logits",
+    )
+
+if __name__ == "__main__":
+    phasic.serve(predict_one)
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut manifest = test_manifest();
+        manifest.name = "Py Warm Cohort Net".into();
+        manifest.backend = crate::infer::manifest::ModelBackend::Python {
+            script: "predict.py".into(),
+            python: Some(if cfg!(windows) { "python" } else { "python3" }.into()),
+            persistent: true,
+        };
+
+        let out_dir = tmp.join("out");
+        let layout = BatchOutputLayout::OutputDir { dir: out_dir.clone() };
+        let scan = scan_cohort(&tmp, Some(&out_dir));
+        assert_eq!(scan.entries.len(), 2);
+        let rows = preflight_cohort(
+            &scan, &manifest, &layout, &ProfileChoice::None, CompileOptions::default(), 50.0,
+        );
+        assert_eq!(rows[0].status, PreflightStatus::Ready);
+        assert_eq!(rows[1].status, PreflightStatus::Ready);
+
+        let opts = BatchInferOptions {
+            manifest,
+            manifest_path: model_dir.join("manifest.json"),
+            graph_override: None,
+            layout,
+            profile_choice: ProfileChoice::None,
+            compile_opts: CompileOptions::default(),
+            app_mains_hz: 50.0,
+            threshold: 0.5,
+            overwrite: true,
+            batch_size: 2,
+        };
+        let cancel = AtomicBool::new(false);
+        let (qc_path, records, err) = run_batch_infer_with_loader(
+            &tmp, &rows, &[0, 1], &[], &opts, &cancel, None,
+            |_| unreachable!("Python backend must not open ONNX graphs"),
+        );
+        assert!(err.is_none(), "unexpected batch error: {err:?}");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].status, FileRunStatus::Scored);
+        assert_eq!(records[1].status, FileRunStatus::Scored);
+        assert!(out_dir.join("sub_01_events.tsv").is_file());
+        assert!(out_dir.join("sub_01_events.json").is_file());
+        assert!(out_dir.join("sub_02_events.tsv").is_file());
+        assert!(out_dir.join("sub_02_events.json").is_file());
+        assert!(qc_path.is_file());
+
+        let pid_lines: Vec<String> = std::fs::read_to_string(&pid_log)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(pid_lines.len(), 2, "expected 2 invocations, got {pid_lines:?}");
+        let unique: std::collections::HashSet<&str> = pid_lines.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 1, "expected persistent worker to reuse 1 PID, got {pid_lines:?}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -128,16 +128,17 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     }
                 }
 
-                if !s.has_file && s.has_dataset {
+                if !s.has_file {
                     theme::bar_divider(ui);
-                    if ui.button(format!("{}  Recipe", icon::FLASK))
-                        .on_hover_text("Open the Recipe Pipeline Workbench (build or load a recipe before batch-running BIDS)")
-                        .clicked()
+                    if s.has_dataset
+                        && ui.button(format!("{}  Recipe", icon::FLASK))
+                            .on_hover_text("Open the Recipe Pipeline Workbench (build or load a recipe before batch-running BIDS)")
+                            .clicked()
                     {
                         cmd.open_recipe = true;
                     }
                     if ui.button(format!("{}  Script", icon::CODE))
-                        .on_hover_text("Open the Python Script workbench (run out-of-process Python scripts over recordings)")
+                        .on_hover_text("Open the Python Script workbench (run out-of-process Python scripts, or load & preprocess signals via Python)")
                         .clicked()
                     {
                         cmd.open_script = true;

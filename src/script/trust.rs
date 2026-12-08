@@ -205,6 +205,64 @@ pub fn record_trusted(script_path: &Path, sha256: &str) -> std::io::Result<()> {
     record_trusted_in(&store, script_path, sha256)
 }
 
+fn write_map(store_path: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(map)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        + "\n";
+    let mut part = store_path.as_os_str().to_os_string();
+    part.push(format!(".part-{}", std::process::id()));
+    let part = std::path::PathBuf::from(part);
+    std::fs::write(&part, text)?;
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(store_path);
+    std::fs::rename(&part, store_path)?;
+    Ok(())
+}
+
+pub fn list_trusted_in(store_path: &Path) -> Vec<(String, String)> {
+    load_map(store_path).into_iter().collect()
+}
+
+pub fn list_trusted() -> Vec<(String, String)> {
+    let Some(store) = crate::paths::script_trust_path() else {
+        return Vec::new();
+    };
+    list_trusted_in(&store)
+}
+
+pub fn revoke_trusted_in(store_path: &Path, key: &str) -> std::io::Result<()> {
+    let mut map = load_map(store_path);
+    if map.remove(key).is_some() {
+        write_map(store_path, &map)?;
+    }
+    Ok(())
+}
+
+pub fn revoke_trusted(key: &str) -> std::io::Result<()> {
+    let Some(store) = crate::paths::script_trust_path() else {
+        return Ok(());
+    };
+    revoke_trusted_in(&store, key)
+}
+
+pub fn clear_trusted_in(store_path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(store_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn clear_trusted() -> std::io::Result<()> {
+    let Some(store) = crate::paths::script_trust_path() else {
+        return Ok(());
+    };
+    clear_trusted_in(&store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,7 +296,16 @@ mod tests {
         assert!(!is_trusted_in(&store, &script, &h1));
         record_trusted_in(&store, &script, &h1).unwrap();
         assert!(is_trusted_in(&store, &script, &h1));
+        let listed = list_trusted_in(&store);
+        assert_eq!(listed.len(), 1);
+        revoke_trusted_in(&store, &listed[0].0).unwrap();
+        assert!(!is_trusted_in(&store, &script, &h1));
 
+        record_trusted_in(&store, &script, &h1).unwrap();
+        clear_trusted_in(&store).unwrap();
+        assert!(list_trusted_in(&store).is_empty());
+
+        record_trusted_in(&store, &script, &h1).unwrap();
         std::fs::write(&script, "print('v2')\n").unwrap();
         let h2 = sha256_file_hex(&script).unwrap();
         assert_ne!(h1, h2);

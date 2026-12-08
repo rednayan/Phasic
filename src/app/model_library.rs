@@ -123,6 +123,7 @@ pub(crate) struct LibraryEntry {
     pub disk_bytes:        Option<u64>,
     pub parity_err:        Option<f64>,
     pub is_python_backend: bool,
+    pub update_available:  bool,
 }
 
 /// Live compatibility verdict of one [`LibraryEntry`] against an open recording.
@@ -351,11 +352,15 @@ fn entry_from_recipe(r: &'static InstallRecipe) -> LibraryEntry {
         disk_bytes,
         parity_err,
         is_python_backend: false,
+        update_available: false,
     }
 }
 
 fn entry_from_direct(r: &catalog::DirectRecipe) -> LibraryEntry {
     let installed_path = install::installed_manifest_path(&r.id);
+    let update_available = installed_path
+        .as_ref()
+        .is_some_and(|p| install::direct_update_available(r, p));
     let parsed = installed_path.as_ref().and_then(|p| {
         std::fs::read_to_string(p).ok()
             .and_then(|s| serde_json::from_str::<ModelManifest>(&s).ok())
@@ -401,6 +406,7 @@ fn entry_from_direct(r: &catalog::DirectRecipe) -> LibraryEntry {
         disk_bytes,
         parity_err,
         is_python_backend: false,
+        update_available,
     }
 }
 
@@ -444,6 +450,7 @@ fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> 
                 attribution: None, source_url, source_label, sfreq_hz, window_s, span_s,
                 labels, channels_summary, stage_count, notes: None, disk_bytes, parity_err,
                 is_python_backend,
+                update_available: false,
             }
         }
         None => LibraryEntry {
@@ -471,6 +478,7 @@ fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> 
             disk_bytes,
             parity_err:       None,
             is_python_backend: false,
+            update_available: false,
         },
     }
 }
@@ -660,6 +668,83 @@ fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context) -> Receiver<BgRes
         ctx.request_repaint();
     });
     rx
+}
+
+fn spawn_test_catalog_url(url: String, ctx: &egui::Context) -> Receiver<BgResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let res = match install::fetch_catalog_index(&url, true) {
+            Ok(idx) => BgResult {
+                ok: true,
+                message: format!("Catalog OK ({url}): {} model(s).", idx.models.len()),
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: false,
+                new_catalog: None,
+            },
+            Err(e) => BgResult {
+                ok: false,
+                message: format!("Catalog check failed ({url}): {e}"),
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: false,
+                new_catalog: None,
+            },
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn spawn_verify_direct(
+    recipe:        catalog::DirectRecipe,
+    manifest_path: PathBuf,
+    ctx:           &egui::Context,
+) -> Receiver<BgResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let res = match install::verify_installed_direct(&recipe, &manifest_path) {
+            Ok(n) => BgResult {
+                ok: true,
+                message: format!("{}: integrity OK ({n} files verified).", recipe.display_name),
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: false,
+                new_catalog: None,
+            },
+            Err(e) => BgResult {
+                ok: false,
+                message: format!("{}: integrity check failed — {e}", recipe.display_name),
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: false,
+                new_catalog: None,
+            },
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn format_age_since(unix_s: u64) -> String {
+    if unix_s == 0 {
+        return "Never".into();
+    }
+    let now = install::now_unix();
+    let dt = now.saturating_sub(unix_s);
+    if dt < 60 {
+        "just now".into()
+    } else if dt < 3600 {
+        format!("{}m ago", dt / 60)
+    } else if dt < 86_400 {
+        format!("{}h ago", dt / 3600)
+    } else {
+        format!("{}d ago", dt / 86_400)
+    }
 }
 
 fn spawn_tools_size(ctx: &egui::Context) -> Receiver<u64> {
@@ -1084,10 +1169,14 @@ pub(crate) fn render(
                     }
                     ui.separator();
                     let n_cached = s.cached_catalog.models.len();
+                    let age = format_age_since(s.cached_catalog.fetched_unix_s);
                     let status_line = if n_cached == 0 {
-                        "No cached remote models (offline-first)".to_string()
+                        format!("No cached remote models · Last checked: {age}")
                     } else {
-                        format!("{n_cached} cached model{}", if n_cached == 1 { "" } else { "s" })
+                        format!(
+                            "{n_cached} cached model{} · Last checked: {age}",
+                            if n_cached == 1 { "" } else { "s" }
+                        )
                     };
                     ui.label(egui::RichText::new(status_line)
                         .size(theme::text::SMALL).color(theme::text_faint()));
@@ -1110,13 +1199,28 @@ pub(crate) fn render(
                     .size(theme::text::SMALL).strong().color(theme::text_primary()));
                 let primary = crate::paths::catalog_url_override()
                     .unwrap_or_else(|| catalog::DEFAULT_CATALOG_URL.to_string());
-                ui.label(egui::RichText::new(primary)
-                    .size(theme::text::SMALL).color(theme::text_muted()));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&primary)
+                        .size(theme::text::SMALL).color(theme::text_muted()));
+                    if ui.add_enabled(!any_busy, egui::Button::new("Test").frame(false))
+                        .on_hover_text("Test fetching this catalog URL")
+                        .clicked()
+                    {
+                        s.bg_action = Some(("Testing catalog URL…".into(), spawn_test_catalog_url(primary.clone(), &ctx)));
+                    }
+                });
                 let mut remove_idx = None;
+                let mut test_url = None;
                 for (i, u) in s.custom_urls.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(u)
                             .size(theme::text::SMALL).color(theme::text_primary()));
+                        if ui.add_enabled(!any_busy, egui::Button::new("Test").frame(false))
+                            .on_hover_text("Test fetching this custom catalog URL")
+                            .clicked()
+                        {
+                            test_url = Some(u.clone());
+                        }
                         if ui.add(egui::Button::new(icon::X).frame(false))
                             .on_hover_text("Remove custom catalog URL")
                             .clicked()
@@ -1124,6 +1228,9 @@ pub(crate) fn render(
                             remove_idx = Some(i);
                         }
                     });
+                }
+                if let Some(u) = test_url {
+                    s.bg_action = Some(("Testing catalog URL…".into(), spawn_test_catalog_url(u, &ctx)));
                 }
                 if let Some(i) = remove_idx {
                     s.custom_urls.remove(i);
@@ -1472,6 +1579,9 @@ fn render_list(
                             if !e.commercial_ok {
                                 theme::chip_badge(ui, "NC", theme::warn());
                             }
+                            if e.update_available {
+                                theme::chip_badge(ui, "Update", theme::accent());
+                            }
                             if e.is_python_backend {
                                 theme::chip_badge(ui, "Python", theme::warn())
                                     .on_hover_text("Runs out-of-process via local Python (requires explicit trust before first run)");
@@ -1534,6 +1644,10 @@ fn render_detail(
                 }
                 if let Some(kind) = entry.status.install_kind() {
                     theme::chip_badge(ui, kind.label(), theme::text_muted());
+                }
+                if entry.update_available {
+                    theme::chip_badge(ui, "UPDATE AVAILABLE", theme::accent())
+                        .on_hover_text("A newer version or updated weights are available in the catalog");
                 }
                 if entry.is_python_backend {
                     theme::chip_badge(ui, "Python", theme::warn())
@@ -1631,11 +1745,15 @@ fn render_detail(
                     if let Some(target) = &install_target {
                         let another_running = running.is_some();
                         if entry.status.is_ready() {
-                            if ui.add_enabled(!another_running,
-                                    egui::Button::new("Reinstall…")
+                            let btn_lbl = if entry.update_available { "Update…" } else { "Reinstall…" };
+                            let resp = if entry.update_available && !another_running {
+                                ui.primary_button(btn_lbl)
+                            } else {
+                                ui.add_enabled(!another_running,
+                                    egui::Button::new(btn_lbl)
                                         .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                .clicked()
-                            {
+                            };
+                            if resp.clicked() {
                                 view.consent = Some((target.id().to_string(), false));
                             }
                         } else {
@@ -1665,6 +1783,21 @@ fn render_detail(
                             {
                                 s.note = Some(save_single_converter(ui.ctx(), r, &dir));
                             }
+                        }
+                    }
+
+                    if let EntryStatus::InstalledDirect { recipe: dr, manifest_path } = &entry.status {
+                        let busy_now = running.is_some() || s.bg_action.is_some();
+                        if ui.add_enabled(!busy_now,
+                                egui::Button::new(format!("{}  Verify integrity", icon::SHIELD_CHECK))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                            .on_hover_text("Re-hash installed weights against the catalog's SHA-256 checksums")
+                            .clicked()
+                        {
+                            s.bg_action = Some((
+                                format!("Verifying {}…", entry.name),
+                                spawn_verify_direct((**dr).clone(), manifest_path.clone(), ui.ctx()),
+                            ));
                         }
                     }
 
@@ -2031,6 +2164,7 @@ mod tests {
             labels: vec!["normal".into(), "seizure".into()],
             channels_summary: "eeg".into(), stage_count: Some(1), notes: None,
             disk_bytes: None, parity_err: None, is_python_backend: false,
+            update_available: false,
         }
     }
 

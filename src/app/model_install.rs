@@ -243,8 +243,36 @@ pub(crate) fn spawn_direct(recipe: catalog::DirectRecipe, env: DirectEnv, ctx: e
     }
 }
 
-/// Install a `DirectOnnx` bundle directly from pinned HTTPS URLs with exact byte-size and
-/// SHA-256 verification. Never invokes `uv` or Python; atomically swaps on success.
+/// Portable, zero-unsafe estimate of free disk bytes on the filesystem containing `dir`.
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let target = dir.ancestors().find(|p| p.exists())?;
+        let out = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let avail_kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        avail_kib.checked_mul(1024)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Install a `DirectOnnx` bundle directly from pinned HTTPS URLs with resumable `.part`
+/// downloads, exact byte-size and SHA-256 verification. Never invokes `uv` or Python;
+/// atomically swaps on success.
 pub(crate) fn install_direct(
     recipe:   &catalog::DirectRecipe,
     env:      &DirectEnv,
@@ -261,11 +289,22 @@ pub(crate) fn install_direct(
         .map_err(|e| fail(Step::Prepare, format!("invalid catalog entry: {e}")))?;
     std::fs::create_dir_all(&env.models_dir)
         .map_err(|e| fail(Step::Prepare, format!("cannot create {}: {e}", env.models_dir.display())))?;
-    let staging = env.models_dir.join(format!(".staging-{}-{}", recipe.id, std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)
+    let needed_bytes = recipe.total_bytes().saturating_add(recipe.total_bytes() / 10);
+    if let Some(avail) = available_disk_bytes(&env.models_dir) {
+        if avail < needed_bytes {
+            return Err(fail(
+                Step::Prepare,
+                format!(
+                    "not enough free disk space ({:.1} MB free, need ~{:.1} MB)",
+                    avail as f64 / 1e6,
+                    needed_bytes as f64 / 1e6,
+                ),
+            ));
+        }
+    }
+    let resume_dir = env.models_dir.join(format!(".resume-{}", recipe.id));
+    std::fs::create_dir_all(&resume_dir)
         .map_err(|e| fail(Step::Prepare, format!("cannot create staging directory: {e}")))?;
-    let mut staging_guard = DirGuard(Some(staging.clone()));
     progress.set(Step::Prepare, 1.0, "ready");
     tick();
 
@@ -274,8 +313,11 @@ pub(crate) fn install_direct(
     let mut done_bytes: u64 = 0;
     let total_files = recipe.files.len();
     for (idx, file) in recipe.files.iter().enumerate() {
-        check()?;
-        let out = staging.join(&file.path);
+        if let Err(e) = check() {
+            let _ = std::fs::remove_dir_all(&resume_dir);
+            return Err(e);
+        }
+        let out = resume_dir.join(&file.path);
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| fail(Step::Download, format!("cannot create {}: {e}", parent.display())))?;
@@ -283,6 +325,16 @@ pub(crate) fn install_direct(
         let range_start = done_bytes as f32 / total_bytes as f32;
         let range_end = done_bytes.saturating_add(file.bytes) as f32 / total_bytes as f32;
         let label = format!("{} ({}/{total_files})", file.path, idx + 1);
+
+        // Reuse an already-downloaded file of exact expected length from an earlier interrupted run
+        // (still SHA-256 verified in Step::Verify below).
+        if std::fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() == file.bytes) {
+            done_bytes = done_bytes.saturating_add(file.bytes);
+            progress.set(Step::Download, range_end, format!("{label} · cached"));
+            tick();
+            continue;
+        }
+
         progress.set(Step::Download, range_start, label.clone());
         tick();
 
@@ -290,20 +342,27 @@ pub(crate) fn install_direct(
         let mut downloaded = false;
         for url in std::iter::once(file.url.as_str()).chain(file.mirrors.iter().map(String::as_str)) {
             match download_ranged(
-                url, &out, file.bytes, env.https_only,
+                url, &out, file.bytes, env.https_only, true,
                 Step::Download, (range_start, range_end), &label,
                 progress, tick, &check,
             ) {
                 Ok(()) => { downloaded = true; break; }
-                Err(InstallError::Cancelled) => return Err(InstallError::Cancelled),
+                Err(InstallError::Cancelled) => {
+                    let _ = std::fs::remove_dir_all(&resume_dir);
+                    return Err(InstallError::Cancelled);
+                }
                 Err(e) => { last_err = Some(e); }
             }
         }
         if !downloaded {
+            // Keep `resume_dir` on transient download failure so Try again… can resume via HTTP Range.
             return Err(last_err.unwrap_or_else(|| fail(Step::Download, format!("no download URL for {}", file.path))));
         }
         done_bytes = done_bytes.saturating_add(file.bytes);
     }
+
+    // From Verify onward, any failure or cancel cleans `resume_dir` so corrupt bytes are never reused.
+    let mut staging_guard = DirGuard(Some(resume_dir.clone()));
 
     // ── verify ──
     check()?;
@@ -311,7 +370,7 @@ pub(crate) fn install_direct(
     tick();
     for (idx, file) in recipe.files.iter().enumerate() {
         check()?;
-        let out = staging.join(&file.path);
+        let out = resume_dir.join(&file.path);
         let got_len = std::fs::metadata(&out)
             .map_err(|e| fail(Step::Verify, format!("cannot read {}: {e}", file.path)))?
             .len();
@@ -341,9 +400,9 @@ pub(crate) fn install_direct(
     check()?;
     progress.set(Step::Install, 0.0, "writing the model");
     tick();
-    finish_direct(recipe, &staging, env.consented_at).map_err(|e| fail(Step::Install, e))?;
+    finish_direct(recipe, &resume_dir, env.consented_at).map_err(|e| fail(Step::Install, e))?;
     let dest = env.models_dir.join(&recipe.id);
-    replace_dir(&staging, &dest)
+    replace_dir(&resume_dir, &dest)
         .map_err(|e| fail(Step::Install, format!("cannot install into {}: {e}", dest.display())))?;
     staging_guard.0 = None;
     progress.set(Step::Install, 1.0, "installed");
@@ -495,7 +554,7 @@ fn download(
     tick:       &dyn Fn(),
     check:      &dyn Fn() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
-    download_ranged(url, dest, max_bytes, https_only, step, (0.0, 1.0), "", progress, tick, check)
+    download_ranged(url, dest, max_bytes, https_only, false, step, (0.0, 1.0), "", progress, tick, check)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,6 +563,7 @@ fn download_ranged(
     dest:       &Path,
     max_bytes:  u64,
     https_only: bool,
+    resume:     bool,
     step:       Step,
     range:      (f32, f32),
     label:      &str,
@@ -514,27 +574,82 @@ fn download_ranged(
     if https_only && !url.starts_with("https://") {
         return Err(fail(step, format!("refusing non-HTTPS download URL: {url}")));
     }
-    let resp = agent(https_only).get(url).call().map_err(|e| fail(step, match e {
-        ureq::Error::Status(code, _) => format!("the server answered {code} for {url}"),
-        ureq::Error::Transport(t)    => format!("could not reach the server ({t}). Check the internet connection"),
-    }))?;
-    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let part = if resume {
+        append_os(dest, ".part")
+    } else {
+        append_os(dest, &format!(".part-{}", std::process::id()))
+    };
+
+    let mut existing: u64 = if resume {
+        std::fs::metadata(&part)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0 && m.len() < max_bytes)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let ag = agent(https_only);
+    let resp = loop {
+        let mut req = ag.get(url);
+        if existing > 0 {
+            req = req.set("Range", &format!("bytes={existing}-"));
+        }
+        match req.call() {
+            Ok(r) => break r,
+            Err(ureq::Error::Status(416, _)) if existing > 0 => {
+                let _ = std::fs::remove_file(&part);
+                existing = 0;
+                continue;
+            }
+            Err(e) => {
+                return Err(fail(step, match e {
+                    ureq::Error::Status(code, _) => format!("the server answered {code} for {url}"),
+                    ureq::Error::Transport(t)    => format!("could not reach the server ({t}). Check the internet connection"),
+                }));
+            }
+        }
+    };
+
+    let resumed_ok = existing > 0
+        && resp.status() == 206
+        && resp
+            .header("Content-Range")
+            .is_some_and(|cr| cr.starts_with(&format!("bytes {existing}-")));
+
+    let base_offset = if resumed_ok { existing } else { 0 };
+    let content_len: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let total: Option<u64> = content_len.map(|c| base_offset.saturating_add(c));
     if let Some(t) = total {
         if t > max_bytes {
+            let _ = std::fs::remove_file(&part);
             return Err(fail(step, format!("download exceeds size limit ({t} > {max_bytes} bytes)")));
         }
     }
-    let part = append_os(dest, &format!(".part-{}", std::process::id()));
-    let mut part_guard = FileGuard(Some(part.clone()));
-    let mut file = std::fs::File::create(&part).map_err(|e| fail(step, e.to_string()))?;
+
+    let mut part_guard = if resume { FileGuard(None) } else { FileGuard(Some(part.clone())) };
+    let mut file = if resumed_ok {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .map_err(|e| fail(step, e.to_string()))?
+    } else {
+        std::fs::File::create(&part).map_err(|e| fail(step, e.to_string()))?
+    };
+
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 1 << 16];
-    let mut got: u64 = 0;
+    let mut got: u64 = base_offset;
+    let mut session_got: u64 = 0;
     let started = Instant::now();
     let mut last_data = Instant::now();
     let mut last_tick = Instant::now();
     loop {
-        check()?;
+        if let Err(e) = check() {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
         if started.elapsed() > Duration::from_secs(DOWNLOAD_MAX_TOTAL_SECS) {
             return Err(fail(step, "the download exceeded the maximum allowed duration"));
         }
@@ -551,16 +666,33 @@ fn download_ranged(
         if n == 0 { break; }
         last_data = Instant::now();
         got = got.saturating_add(n as u64);
+        session_got = session_got.saturating_add(n as u64);
         if got > max_bytes {
+            let _ = std::fs::remove_file(&part);
             return Err(fail(step, format!("download exceeded size limit ({max_bytes} bytes)")));
         }
         file.write_all(&buf[..n]).map_err(|e| fail(step, format!("cannot write the download ({e})")))?;
         if last_tick.elapsed().as_millis() > 100 {
             let mb = got as f64 / 1e6;
-            let (local_frac, size_text) = match total {
-                Some(t) if t > 0 => (got as f32 / t as f32, format!("{mb:.0} of {:.0} MB", t as f64 / 1e6)),
-                _                => (0.5, format!("{mb:.0} MB")),
+            let (local_frac, mut size_text) = match total {
+                Some(t) if t > 0 => (got as f32 / t as f32, format!("{mb:.1} / {:.1} MB", t as f64 / 1e6)),
+                _                => (0.5, format!("{mb:.1} MB")),
             };
+            let elapsed_s = started.elapsed().as_secs_f64();
+            if elapsed_s >= 0.5 {
+                let rate = session_got as f64 / elapsed_s;
+                if rate > 50_000.0 {
+                    size_text.push_str(&format!(" · {:.1} MB/s", rate / 1e6));
+                    if let Some(t) = total.filter(|&t| t > got) {
+                        let eta = ((t - got) as f64 / rate).round() as u64;
+                        if eta >= 60 {
+                            size_text.push_str(&format!(" · ~{}m {}s left", eta / 60, eta % 60));
+                        } else {
+                            size_text.push_str(&format!(" · ~{eta}s left"));
+                        }
+                    }
+                }
+            }
             let within = range.0 + (range.1 - range.0) * local_frac.clamp(0.0, 1.0);
             let text = if label.is_empty() { size_text } else { format!("{label} · {size_text}") };
             progress.set(step, within, text);
@@ -1272,6 +1404,92 @@ pub(crate) fn manual_command(recipe: &InstallRecipe, script: &Path, models: &Pat
             url = shell_quote(&url), name = shell_quote(name), commit = shell_quote(recipe.upstream.commit),
             script = shell_quote(&script.display().to_string()),
             out = shell_quote(&models.join(recipe.id).display().to_string()))
+}
+
+/// Provenance metadata stamped into `_installed_by` by `finish_direct`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InstalledMeta {
+    pub version:      String,
+    pub files_sha256: std::collections::BTreeMap<String, String>,
+}
+
+/// Read `_installed_by.{version, files_sha256}` from an installed `manifest.json`.
+pub(crate) fn read_installed_meta(manifest_path: &Path) -> Option<InstalledMeta> {
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let inst = v.get("_installed_by")?.as_object()?;
+    let version = inst
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut files_sha256 = std::collections::BTreeMap::new();
+    if let Some(map) = inst.get("files_sha256").and_then(|x| x.as_object()) {
+        for (k, val) in map {
+            if let Some(s) = val.as_str() {
+                files_sha256.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Some(InstalledMeta { version, files_sha256 })
+}
+
+/// True when `recipe` has a newer version or different pinned file hashes than the
+/// installed `manifest.json` on disk.
+pub(crate) fn direct_update_available(recipe: &catalog::DirectRecipe, manifest_path: &Path) -> bool {
+    let Some(meta) = read_installed_meta(manifest_path) else {
+        return false;
+    };
+    if !recipe.version.is_empty() && !meta.version.is_empty() && meta.version != recipe.version {
+        return true;
+    }
+    if meta.files_sha256.is_empty() {
+        return false;
+    }
+    recipe.files.iter().any(|f| {
+        meta.files_sha256.get(&f.path).map(String::as_str) != Some(f.sha256.as_str())
+    })
+}
+
+/// Re-verify an installed `DirectOnnx` bundle on disk against `recipe`'s pinned sizes and
+/// SHA-256 digests (excluding `manifest.json`, which is stamped with provenance and instead
+/// checked for valid `ModelManifest` parsing). Returns the number of verified files.
+pub(crate) fn verify_installed_direct(
+    recipe:        &catalog::DirectRecipe,
+    manifest_path: &Path,
+) -> Result<usize, String> {
+    let dir = manifest_path.parent().ok_or("manifest has no parent directory")?;
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("cannot read manifest.json: {e}"))?;
+    let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
+        .map_err(|e| format!("manifest.json is invalid: {e}"))?;
+    validate_manifest_graph_paths(&parsed)?;
+    validate_manifest_graphs_present(&parsed, dir)?;
+
+    let mut verified = 1usize; // manifest.json parsed + graphs present
+    for f in &recipe.files {
+        if f.path.eq_ignore_ascii_case("manifest.json") {
+            continue;
+        }
+        let p = dir.join(&f.path);
+        let meta = std::fs::metadata(&p)
+            .map_err(|e| format!("missing or unreadable {}: {e}", f.path))?;
+        if meta.len() != f.bytes {
+            return Err(format!(
+                "{} size mismatch (on disk {} bytes, expected {})",
+                f.path,
+                meta.len(),
+                f.bytes
+            ));
+        }
+        let sha = sha256_file_hex(&p)
+            .map_err(|e| format!("cannot hash {}: {e}", f.path))?;
+        if sha != f.sha256 {
+            return Err(format!("{} SHA-256 mismatch (file was modified or corrupted)", f.path));
+        }
+        verified += 1;
+    }
+    Ok(verified)
 }
 
 // ── remote catalog cache & fetch ──────────────────────────────────────────────────────────
@@ -2165,5 +2383,256 @@ mod tests {
         assert!(installed.is_file());
         assert!(dest.join("my_py_model/predict.py").is_file());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn direct_install_resumes_partial_download_with_http_206() {
+        let manifest = MANIFEST.as_bytes().to_vec();
+        let onnx: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let lic = b"MIT License".to_vec();
+        let split_at = 4096usize;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let m_srv = manifest.clone();
+        let o_srv = onnx.clone();
+        let l_srv = lic.clone();
+        let onnx_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let onnx_hits_srv = Arc::clone(&onnx_hits);
+        let saw_range = Arc::new(AtomicBool::new(false));
+        let saw_range_srv = Arc::clone(&saw_range);
+
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            for stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut range_start: Option<usize> = None;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    let low = h.to_ascii_lowercase();
+                    if let Some(rest) = low.strip_prefix("range: bytes=") {
+                        if let Some(s) = rest.trim().strip_suffix('-') {
+                            range_start = s.parse::<usize>().ok();
+                        }
+                    }
+                }
+                let mut stream = stream;
+                match path.as_str() {
+                    "/manifest.json" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            m_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&m_srv);
+                    }
+                    "/LICENSE" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            l_srv.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&l_srv);
+                    }
+                    "/m.onnx" => {
+                        let hit = onnx_hits_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if hit == 0 {
+                            // Claim full Content-Length, send only `split_at` bytes, then drop TCP.
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                o_srv.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&o_srv[..split_at]);
+                            let _ = stream.flush();
+                        } else if let Some(start) = range_start {
+                            saw_range_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let slice = &o_srv[start..];
+                            let end = o_srv.len() - 1;
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                o_srv.len(),
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                o_srv.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&o_srv);
+                        }
+                    }
+                    _ => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let recipe = direct_recipe_for("direct_resume_ok", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(&manifest),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/m.onnx"),
+                mirrors: vec![],
+                bytes: onnx.len() as u64,
+                sha256: catalog::sha256_hex(&onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(&lic),
+            },
+        ]);
+
+        let dir = std::env::temp_dir().join(format!("phasic-direct-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models_dir = dir.join("models");
+        let env = DirectEnv { models_dir: models_dir.clone(), consented_at: None, https_only: false };
+
+        // First attempt drops mid-stream and must preserve the `.resume-<id>` staging dir.
+        let p1 = InstallProgress::new_direct();
+        let err = install_direct(&recipe, &env, &p1, &|| {}).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Download, .. }), "unexpected: {err:?}");
+        let resume_dir = models_dir.join(".resume-direct_resume_ok");
+        assert!(resume_dir.is_dir(), "expected partial resume dir to be preserved");
+        let part_len = std::fs::metadata(resume_dir.join("m.onnx.part")).unwrap().len();
+        assert_eq!(part_len, split_at as u64);
+
+        // Second attempt must send HTTP Range, finish via 206, verify SHA-256, and clean `.resume-*`.
+        let p2 = InstallProgress::new_direct();
+        let installed = install_direct(&recipe, &env, &p2, &|| {}).expect("resumed install should succeed");
+        assert!(saw_range.load(std::sync::atomic::Ordering::Relaxed), "expected HTTP Range request on resume");
+        assert!(installed.is_file());
+        assert_eq!(std::fs::read(models_dir.join("direct_resume_ok/m.onnx")).unwrap(), onnx);
+        assert!(!resume_dir.exists(), "resume staging dir should be removed after swap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_update_available_and_verify_integrity_detect_changes_and_tampering() {
+        let onnx = b"onnx-payload-v1".to_vec();
+        let lic = b"MIT".to_vec();
+        let manifest = MANIFEST.as_bytes().to_vec();
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, manifest.clone()),
+            ("/m.onnx".into(), 200, onnx.clone()),
+            ("/LICENSE".into(), 200, lic.clone()),
+        ]);
+        let recipe_v1 = direct_recipe_for("direct_verify_test", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(&manifest),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/m.onnx"),
+                mirrors: vec![],
+                bytes: onnx.len() as u64,
+                sha256: catalog::sha256_hex(&onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(&lic),
+            },
+        ]);
+
+        let dir = std::env::temp_dir().join(format!("phasic-direct-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models_dir = dir.join("models");
+        let env = DirectEnv { models_dir: models_dir.clone(), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let manifest_path = install_direct(&recipe_v1, &env, &p, &|| {}).expect("install v1");
+        let model_dir = manifest_path.parent().unwrap();
+
+        // Matching catalog entry: no update available, integrity check passes.
+        assert!(!direct_update_available(&recipe_v1, &manifest_path));
+        verify_installed_direct(&recipe_v1, &manifest_path).expect("clean bundle should verify");
+
+        // Changed version or changed file digest: update available.
+        let mut recipe_v2 = recipe_v1.clone();
+        recipe_v2.version = "2.0.0".into();
+        assert!(direct_update_available(&recipe_v2, &manifest_path));
+
+        let mut recipe_new_hash = recipe_v1.clone();
+        recipe_new_hash.files[1].sha256 = "e".repeat(64);
+        assert!(direct_update_available(&recipe_new_hash, &manifest_path));
+
+        // Mutating a byte in m.onnx must fail integrity verification.
+        std::fs::write(model_dir.join("m.onnx"), b"onnx-payload-XX").unwrap();
+        assert!(verify_installed_direct(&recipe_v1, &manifest_path).is_err());
+
+        // Removing LICENSE must fail integrity verification.
+        std::fs::write(model_dir.join("m.onnx"), &onnx).unwrap();
+        std::fs::remove_file(model_dir.join("LICENSE")).unwrap();
+        assert!(verify_installed_direct(&recipe_v1, &manifest_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_hf_model_dry_run_parses_as_rust_catalog_index() {
+        let dir = std::env::temp_dir().join(format!("phasic-pub-dryrun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bundle = dir.join("my_model");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("manifest.json"), MANIFEST).unwrap();
+        std::fs::write(bundle.join("m.onnx"), b"fake-onnx-bytes").unwrap();
+        std::fs::write(bundle.join("LICENSE"), b"MIT License\n").unwrap();
+
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/publish_hf_model.py");
+        let out = std::process::Command::new(py)
+            .arg("-B")
+            .arg(&script)
+            .arg(&bundle)
+            .args([
+                "--org", "testorg",
+                "--id", "my_model",
+                "--license-name", "MIT",
+                "--category", "Sleep",
+                "--dry-run",
+            ])
+            .output()
+            .expect("run publish_hf_model.py --dry-run");
+        assert!(
+            out.status.success(),
+            "publish_hf_model.py failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 catalog json");
+        let index = catalog::CatalogIndex::from_json_str(&stdout, true)
+            .expect("Rust CatalogIndex must parse publish_hf_model.py --dry-run output");
+        assert_eq!(index.models.len(), 1);
+        assert_eq!(index.models[0].id, "my_model");
+        assert_eq!(index.models[0].files.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1893,6 +1893,7 @@ impl App {
             let mut want_open = false;
             let mut want_dataset = false;
             let mut want_lsl = false;
+            let mut want_script = false;
             #[cfg(feature = "onnx")]
             let mut want_models = false;
             let mut want_recent: Option<usize> = None;
@@ -1911,7 +1912,7 @@ impl App {
                 } else {
                     34.0 + recent_snapshot.len() as f32 * 30.0
                 };
-                let n_cards = if cfg!(feature = "onnx") { 4.0 } else { 3.0 };
+                let n_cards = if cfg!(feature = "onnx") { 5.0 } else { 4.0 };
                 let block_h = 68.0 + n_cards * 64.0 + (n_cards - 1.0) * 10.0 + recent_h;
                 let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
                 let left_x = avail.center().x - card_w * 0.5;
@@ -2080,6 +2081,17 @@ impl App {
                             want_models = true;
                         }
                     }
+                    ui.add_space(10.0);
+                    if action_card(
+                        ui,
+                        "welcome_script",
+                        icon::CODE,
+                        "Open Python Script…",
+                        "Load, preprocess, annotate, or score signals with an out-of-process Python script",
+                        false,
+                    ) {
+                        want_script = true;
+                    }
 
                     // ── Recent files (shown when history exists) ──────────────
                     if !recent_snapshot.is_empty() {
@@ -2169,6 +2181,9 @@ impl App {
             #[cfg(feature = "onnx")]
             if want_models {
                 self.add_model_library_pane(None, ctx);
+            }
+            if want_script {
+                self.add_script_pane(None);
             }
             if let Some(idx) = want_recent {
                 if let Some(path) = self.recent.get(idx).cloned() {
@@ -2331,15 +2346,30 @@ impl App {
         }
         if let Some(action) = script_action_req {
             match action {
-                script_view::ScriptAction::MergeAnnotations { doc_id, anns, label } => {
+                script_view::ScriptAction::MergeAnnotations { doc_id, anns, replace, label } => {
                     if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
                         let n = anns.len();
-                        doc.commit(|e| e.merge_annotations(&anns));
-                        self.set_notice(format!("Applied {n} annotation(s) from \"{label}\" (Ctrl+Z to undo)"));
+                        doc.commit(|e| {
+                            if replace {
+                                e.replace_annotations(&anns);
+                            } else {
+                                e.merge_annotations(&anns);
+                            }
+                        });
+                        let verb = if replace { "Replaced with" } else { "Applied" };
+                        self.set_notice(format!("{verb} {n} annotation(s) from \"{label}\" (Ctrl+Z to undo)"));
                         ctx.request_repaint();
                     }
                 }
-                script_view::ScriptAction::OpenDerivedTab { source_doc: _, title, data } => {
+                script_view::ScriptAction::OpenDerivedTab {
+                    title,
+                    data,
+                    anns,
+                    #[cfg(feature = "onnx")]
+                    preds,
+                    #[cfg(feature = "onnx")]
+                    run_model,
+                } => {
                     let meta: Vec<crate::signal::ChannelMeta> = data
                         .channels
                         .iter()
@@ -2351,14 +2381,54 @@ impl App {
                             m
                         })
                         .collect();
-                    let baked = crate::io::mem::BakedSource::new(data, Vec::new(), meta);
+                    let baked = crate::io::mem::BakedSource::new(data, anns.clone(), meta);
                     let id = self.next_doc_id;
                     self.next_doc_id += 1;
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let _ = tx.send(Ok(LoadMsg::LoadedWithMarkers(Box::new(baked), Vec::new())));
-                    let new_doc = Document::loading(id, Some(title.clone()), None, rx);
+                    let _ = tx.send(Ok(LoadMsg::LoadedWithMarkers(Box::new(baked), anns)));
+                    let mut new_doc = Document::loading(id, Some(title.clone()), None, rx);
+                    new_doc.poll_loader(ctx);
+                    #[cfg(feature = "onnx")]
+                    if let Some((pred_name, script_path, pred_data, elapsed)) = preds {
+                        let n_items = pred_data.len();
+                        let presentation = if pred_data.labels.len() == 2 {
+                            crate::infer::manifest::Presentation::Detection
+                        } else {
+                            crate::infer::manifest::Presentation::StateSequence
+                        };
+                        new_doc.predictions = Some(DocPredictions::new(
+                            pred_name,
+                            script_path,
+                            presentation,
+                            new_doc.infer_edit_sig(),
+                            pred_data,
+                            Vec::new(),
+                            elapsed,
+                            n_items,
+                            None,
+                            crate::infer::SignalProvenance::default(),
+                            None,
+                        ));
+                    }
                     self.documents.push(new_doc);
-                    self.add_pane(id);
+                    self.add_pane_beside_script(id);
+                    #[cfg(feature = "onnx")]
+                    if let Some(spec) = run_model {
+                        if let Some(manifest_path) = resolve_model_spec(&spec) {
+                            infer_view::push_recent(&manifest_path);
+                            self.add_infer_pane(id);
+                            if let Some(v) = self.infer_view_mut(id) {
+                                infer_view::load_manifest(v, manifest_path);
+                                v.pending = Some(PendingInfer::Run);
+                            }
+                            self.set_notice(format!("Opened derived tab \"{title}\" and queued model \"{spec}\""));
+                        } else {
+                            self.set_notice(format!("Opened derived tab \"{title}\" (model \"{spec}\" not found)"));
+                        }
+                    } else {
+                        self.set_notice(format!("Opened derived tab \"{title}\""));
+                    }
+                    #[cfg(not(feature = "onnx"))]
                     self.set_notice(format!("Opened derived tab \"{title}\""));
                     ctx.request_repaint();
                 }
@@ -2387,6 +2457,64 @@ impl App {
                         ));
                         self.set_notice(format!("Applied {n_items} prediction(s) from \"{name}\""));
                         ctx.request_repaint();
+                    }
+                }
+                script_view::ScriptAction::FlagBadChannels { doc_id, names } => {
+                    if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                        let src_names: Vec<String> = doc
+                            .source
+                            .as_ref()
+                            .map(|s| s.channel_names().to_vec())
+                            .unwrap_or_default();
+                        let mut matched: Vec<usize> = Vec::new();
+                        for want in &names {
+                            let w = want.trim();
+                            if w.is_empty() {
+                                continue;
+                            }
+                            if let Some(idx) = src_names.iter().position(|n| n.eq_ignore_ascii_case(w)) {
+                                if !matched.contains(&idx) {
+                                    matched.push(idx);
+                                }
+                            }
+                        }
+                        if matched.is_empty() {
+                            self.set_notice("No matching channels found to flag as bad.".to_string());
+                        } else {
+                            let count = matched.len();
+                            doc.commit(|e| {
+                                let spec = e.interp.get_or_insert_with(|| crate::interp::InterpSpec { bad: Vec::new() });
+                                for idx in &matched {
+                                    if !spec.bad.contains(idx) {
+                                        spec.bad.push(*idx);
+                                    }
+                                }
+                                spec.bad.sort_unstable();
+                            });
+                            self.set_notice(format!("Flagged {count} bad channel(s) (Ctrl+Z to undo)"));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                script_view::ScriptAction::SeekTo { doc_id, time_s } => {
+                    if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                        doc.seek_request = Some(time_s.max(0.0));
+                        ctx.request_repaint();
+                    }
+                }
+                #[cfg(feature = "onnx")]
+                script_view::ScriptAction::RunModel { doc_id, model_spec } => {
+                    if let Some(manifest_path) = resolve_model_spec(&model_spec) {
+                        infer_view::push_recent(&manifest_path);
+                        self.add_infer_pane(doc_id);
+                        if let Some(v) = self.infer_view_mut(doc_id) {
+                            infer_view::load_manifest(v, manifest_path);
+                            v.pending = Some(PendingInfer::Run);
+                        }
+                        self.set_notice(format!("Running model \"{model_spec}\"…"));
+                        ctx.request_repaint();
+                    } else {
+                        self.set_notice(format!("Model \"{model_spec}\" not found in local library."));
                     }
                 }
             }
@@ -3566,4 +3694,33 @@ fn draw_drop_hint(ctx: &egui::Context) {
         egui::FontId::proportional(24.0),
         egui::Color32::WHITE,
     );
+}
+
+#[cfg(feature = "onnx")]
+fn resolve_model_spec(spec: &str) -> Option<std::path::PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = std::path::PathBuf::from(trimmed);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let direct_manifest = direct.join("manifest.json");
+    if direct_manifest.is_file() {
+        return Some(direct_manifest);
+    }
+    if !trimmed.contains('/') && !trimmed.contains('\\') && trimmed != "." && trimmed != ".." {
+        if let Some(dir) = crate::paths::user_models_dir() {
+            let cand = dir.join(trimmed).join("manifest.json");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        let cand = crate::paths::models_dir().join(trimmed).join("manifest.json");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }

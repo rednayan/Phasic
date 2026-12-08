@@ -350,6 +350,7 @@ def main() -> int:
         existing_cat = json.loads(args.catalog_out.read_text(encoding="utf-8"))
     elif args.push_catalog and not args.dry_run:
         from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, RepositoryNotFoundError
 
         try:
             cached_path = hf_hub_download(
@@ -359,8 +360,21 @@ def main() -> int:
                 token=os.environ["HF_TOKEN"],
             )
             existing_cat = json.loads(Path(cached_path).read_text(encoding="utf-8"))
-        except Exception:
+        except (EntryNotFoundError, RepositoryNotFoundError):
             existing_cat = None
+        except HfHubHTTPError as exc:
+            if getattr(getattr(exc, "response", None), "status_code", None) == 404:
+                existing_cat = None
+            else:
+                sys.exit(
+                    f"ERROR: failed to fetch existing catalog.json from {catalog_repo} ({exc}). "
+                    f"Aborting to avoid overwriting an existing remote catalog."
+                )
+        except Exception as exc:
+            sys.exit(
+                f"ERROR: failed to fetch/parse existing catalog.json from {catalog_repo} ({exc}). "
+                f"Aborting to avoid overwriting an existing remote catalog."
+            )
     catalog_doc = merge_catalog(existing_cat, entry)
     catalog_json = json.dumps(catalog_doc, indent=2) + "\n"
 

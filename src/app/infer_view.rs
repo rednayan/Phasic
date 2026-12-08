@@ -372,6 +372,8 @@ pub(crate) struct Progress {
     /// blocking calls with no cancellation point, so a cancel raised during one takes effect
     /// when it ends.  The pane says so rather than pretending the button is instant.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Live stdout/stderr log lines streamed from a `ModelBackend::Python` run.
+    pub py_logs: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Default for Progress {
@@ -383,6 +385,7 @@ impl Default for Progress {
             score_started_ms: AtomicU64::new(u64::MAX),
             phase_at_ms: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            py_logs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -627,6 +630,12 @@ pub(crate) struct InferView {
     pub scroll_to_result: bool,
     /// Pending explicit trust confirmation for a local `ModelBackend::Python` script.
     pub pending_python_trust: Option<(std::path::PathBuf, String)>,
+    /// Optional per-pane Python environment override for `ModelBackend::Python` models.
+    pub python_env_override: Option<crate::script::PythonEnv>,
+    /// Captured stdout/stderr logs from the last `ModelBackend::Python` run.
+    pub last_python_logs: Vec<String>,
+    /// Whether the collapsible Python log console is expanded.
+    pub python_logs_open: bool,
 }
 
 /// Whether spherical-spline synthesis can rescue a failed contract.
@@ -676,7 +685,8 @@ impl InferView {
                effective_channels: Vec::new(),
                compare_open: false, compare_label_filter: None,
                open_batch_infer_request: false, scroll_to_result: false,
-               pending_python_trust: None }
+               pending_python_trust: None, python_env_override: None,
+               last_python_logs: Vec::new(), python_logs_open: false }
     }
 
     pub(crate) fn compile_options(&self) -> crate::infer::CompileOptions {
@@ -743,12 +753,27 @@ impl InferView {
 
             Some(job) => match job.rx.try_recv() {
                 Ok(Ok(Some(preds))) => {
+                    if let Ok(l) = job.progress.py_logs.lock() {
+                        self.last_python_logs = l.clone();
+                    }
                     self.scroll_to_result = true;
                     ctx.request_repaint();
                     finished = Some(preds);
                 }
-                Ok(Ok(None))        => {}                    // cancelled — nothing to report
-                Ok(Err(e))    => self.error = Some(e),
+                Ok(Ok(None)) => {
+                    if let Ok(l) = job.progress.py_logs.lock() {
+                        self.last_python_logs = l.clone();
+                    }
+                }
+                Ok(Err(e)) => {
+                    if let Ok(l) = job.progress.py_logs.lock() {
+                        self.last_python_logs = l.clone();
+                        if !self.last_python_logs.is_empty() {
+                            self.python_logs_open = true;
+                        }
+                    }
+                    self.error = Some(e);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(job),
                 // The worker died without sending — a panic, most likely.  Say so rather
                 // than leaving a progress bar that will never move again.
@@ -1288,6 +1313,43 @@ pub(crate) fn render_infer(
         if let Some(e) = &view.error {
             ui.add_space(theme::space::XS);
             callout(ui, theme::error(), icon::WARNING, e);
+        }
+
+        if view.model.as_ref().is_some_and(|m| m.manifest.is_python()) {
+            let live_logs: Vec<String> = view
+                .job
+                .as_ref()
+                .and_then(|j| j.progress.py_logs.lock().ok().map(|g| g.clone()))
+                .unwrap_or_else(|| view.last_python_logs.clone());
+            if !live_logs.is_empty() {
+                ui.add_space(theme::space::XS);
+                theme::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let arrow = if view.python_logs_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+                        if ui.add(egui::Button::new(format!("{arrow}  Python logs ({})", live_logs.len())).frame(false)).clicked() {
+                            view.python_logs_open = !view.python_logs_open;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("Copy").frame(false)).clicked() {
+                                ui.ctx().output_mut(|o| o.copied_text = live_logs.join("\n"));
+                            }
+                        });
+                    });
+                    if view.python_logs_open {
+                        egui::ScrollArea::vertical()
+                            .id_salt(ui.id().with("infer_py_logs"))
+                            .max_height(160.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &live_logs {
+                                    ui.label(egui::RichText::new(line)
+                                        .monospace().size(theme::text::MICRO).color(theme::text_muted()));
+                                }
+                            });
+                    }
+                });
+            }
         }
 
         // ── RESULT ────────────────────────────────────────────────────────────────
@@ -3747,6 +3809,55 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
 
     ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
                  .color(theme::text_muted()));
+    if m.is_python() {
+        ui.add_space(theme::space::XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Python env:")
+                .size(theme::text::MICRO).color(theme::text_faint()));
+            let cur_lbl = view
+                .python_env_override
+                .as_ref()
+                .map(|e| e.short_label())
+                .unwrap_or_else(|| "Default".into());
+            egui::ComboBox::from_id_salt(ui.id().with("infer_py_env"))
+                .selected_text(egui::RichText::new(cur_lbl).size(theme::text::MICRO))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(view.python_env_override.is_none(), "Default (configured)").clicked() {
+                        view.python_env_override = None;
+                    }
+                    if ui.selectable_label(
+                        view.python_env_override == Some(crate::script::PythonEnv::UvRun),
+                        "uv run (PEP 723)",
+                    ).clicked() {
+                        view.python_env_override = Some(crate::script::PythonEnv::UvRun);
+                    }
+                    let saved = crate::script::env::load_env_config().saved_executables;
+                    for p in saved {
+                        let env = crate::script::PythonEnv::Executable(p.clone());
+                        if ui.selectable_label(view.python_env_override.as_ref() == Some(&env), p.display().to_string()).clicked() {
+                            view.python_env_override = Some(env);
+                        }
+                    }
+                });
+            if ui.add_enabled(!busy, egui::Button::new("Browse…").frame(false))
+                .on_hover_text("Choose a specific Python executable for this model")
+                .clicked()
+            {
+                if let Some(py) = rfd::FileDialog::new()
+                    .set_title("Choose Python executable")
+                    .pick_file()
+                {
+                    let mut cfg = crate::script::env::load_env_config();
+                    if !cfg.saved_executables.contains(&py) {
+                        cfg.saved_executables.push(py.clone());
+                        let _ = crate::script::env::save_env_config(&cfg);
+                    }
+                    view.python_env_override = Some(crate::script::PythonEnv::Executable(py));
+                }
+            }
+        });
+    }
 
     // Where this copy lives, always visible and truncated cleanly so it never collides.
     let dir = loaded.path.parent().unwrap_or(&loaded.path);
@@ -4116,20 +4227,22 @@ fn fmt_dur(d: std::time::Duration) -> String {
 /// on a worker thread, and keeping it here is what stops a slow model from freezing the UI.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_run(
-    plan:          super::document::ExportPlan,
-    model:         LoadedModel,
-    profile:       Option<crate::profile::DatasetProfile>,
-    compile_opts:  crate::infer::CompileOptions,
-    mains_hz:      f64,
-    edit_sig:      u64,
-    baked_applied: Option<crate::infer::tensorize::Applied>,
-    progress:      std::sync::Arc<Progress>,
-    ctx:           egui::Context,
+    plan:                super::document::ExportPlan,
+    model:               LoadedModel,
+    profile:             Option<crate::profile::DatasetProfile>,
+    compile_opts:        crate::infer::CompileOptions,
+    mains_hz:            f64,
+    edit_sig:            u64,
+    baked_applied:       Option<crate::infer::tensorize::Applied>,
+    python_env_override: Option<crate::script::PythonEnv>,
+    progress:            std::sync::Arc<Progress>,
+    ctx:                 egui::Context,
 ) -> std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let out = run_blocking(
-            plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied, &progress, &ctx,
+            plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
+            python_env_override, &progress, &ctx,
         );
         let _ = tx.send(out);
         ctx.request_repaint();
@@ -4137,10 +4250,16 @@ pub(crate) fn spawn_run(
     rx
 }
 
-/// Pre-bake check that every `.onnx` graph referenced by `model` resolves safely and exists.
+/// Pre-bake check that every `.onnx` graph (or local Python script) referenced by `model`
+/// resolves safely and exists.
 fn verify_graph_files(model: &LoadedModel) -> Result<(), String> {
     use crate::infer::manifest::StageKind;
     let dir = model.path.parent().unwrap_or(std::path::Path::new("."));
+    if model.manifest.is_python() {
+        return crate::infer::python_runner::resolve_python_script(&model.manifest, dir)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+    }
     let check = |file: &str| -> Result<(), String> {
         if file.is_empty() {
             match model.graph.as_ref() {
@@ -4173,15 +4292,16 @@ fn verify_graph_files(model: &LoadedModel) -> Result<(), String> {
 /// text because that is all the pane can do with them.
 #[allow(clippy::too_many_arguments)]
 fn run_blocking(
-    plan:          super::document::ExportPlan,
-    model:         LoadedModel,
-    profile:       Option<crate::profile::DatasetProfile>,
-    compile_opts:  crate::infer::CompileOptions,
-    mains_hz:      f64,
-    edit_sig:      u64,
-    baked_applied: Option<crate::infer::tensorize::Applied>,
-    progress:      &Progress,
-    ctx:           &egui::Context,
+    plan:                super::document::ExportPlan,
+    model:               LoadedModel,
+    profile:             Option<crate::profile::DatasetProfile>,
+    compile_opts:        crate::infer::CompileOptions,
+    mains_hz:            f64,
+    edit_sig:            u64,
+    baked_applied:       Option<crate::infer::tensorize::Applied>,
+    python_env_override: Option<crate::script::PythonEnv>,
+    progress:            &Progress,
+    ctx:                 &egui::Context,
 ) -> Result<Option<Box<DocPredictions>>, String> {
     use std::sync::atomic::Ordering::Relaxed;
     use crate::infer::tensorize::Recording;
@@ -4331,7 +4451,8 @@ fn run_blocking(
         };
         let model_dir = model.path.parent().unwrap_or(std::path::Path::new("."));
         crate::infer::python_runner::run_python_model(
-            manifest, model_dir, &prep, None, None, &progress.cancel, &mut tick,
+            manifest, model_dir, &prep, None, python_env_override,
+            Some(&progress.py_logs), &progress.cancel, &mut tick,
         )
         .map_err(|e| format!("{e:#}"))?
     } else {

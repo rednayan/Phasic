@@ -19,12 +19,14 @@ pub enum ScriptMode {
     Model,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelDesc {
     pub name:  String,
     pub kind:  String,
     pub unit:  String,
     pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos:   Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +69,12 @@ pub struct ScriptRequest {
     pub sfreq_hz:      f32,
     pub time_offset_s: f64,
     pub source_file:   Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path:   Option<String>,
+    #[serde(default)]
+    pub bad_channels:  Vec<String>,
+    #[serde(default)]
+    pub reference:     String,
     pub out_dir:       String,
     pub channels:      Vec<ChannelDesc>,
     pub annotations:   Vec<AnnotationItem>,
@@ -99,6 +107,12 @@ pub struct PredictionTrackOut {
     pub values_file: Option<String>,
     #[serde(default)]
     pub shape:       Vec<usize>,
+    #[serde(default)]
+    pub start_s:     Option<f64>,
+    #[serde(default)]
+    pub window_s:    Option<f64>,
+    #[serde(default)]
+    pub hop_s:       Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,20 +145,28 @@ pub struct MetricRow {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptResponse {
-    pub protocol:    String,
-    pub ok:          bool,
+    pub protocol:          String,
+    pub ok:                bool,
     #[serde(default)]
-    pub error:       Option<String>,
+    pub error:             Option<String>,
     #[serde(default)]
-    pub summary:     Option<String>,
+    pub summary:           Option<String>,
     #[serde(default)]
-    pub annotations: Vec<AnnotationItem>,
+    pub annotations:       Vec<AnnotationItem>,
     #[serde(default)]
-    pub predictions: Option<PredictionTrackOut>,
+    pub annotation_mode:   String,
     #[serde(default)]
-    pub derived:     Option<DerivedOut>,
+    pub predictions:       Option<PredictionTrackOut>,
     #[serde(default)]
-    pub metrics:     Vec<MetricRow>,
+    pub derived:           Option<DerivedOut>,
+    #[serde(default)]
+    pub metrics:           Vec<MetricRow>,
+    #[serde(default)]
+    pub flag_bad_channels: Vec<String>,
+    #[serde(default)]
+    pub seek_s:            Option<f64>,
+    #[serde(default)]
+    pub run_model:         Option<String>,
 }
 
 fn is_windows_reserved(comp: &str) -> bool {
@@ -337,12 +359,16 @@ mod tests {
             sfreq_hz: 200.0,
             time_offset_s: 0.0,
             source_file: Some("sub-01_eeg.edf".into()),
+            source_path: Some("/data/sub-01_eeg.edf".into()),
+            bad_channels: vec![],
+            reference: "Unknown".into(),
             out_dir: "/tmp/out".into(),
             channels: vec![ChannelDesc {
                 name: "Fp1".into(),
                 kind: "Eeg".into(),
                 unit: "uV".into(),
                 valid: true,
+                pos: None,
             }],
             annotations: vec![AnnotationItem {
                 onset_s: 1.5,

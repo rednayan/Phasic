@@ -1,4 +1,7 @@
 //! Starter Python script templates for `Pane::Script` (phasic-script/v1).
+//!
+//! Every template uses the auto-injected stdlib `phasic` helper and declarative
+//! `# phasic:param` controls.
 
 pub struct ScriptTemplate {
     pub name:        &'static str,
@@ -10,228 +13,213 @@ pub struct ScriptTemplate {
 pub const TEMPLATES: &[ScriptTemplate] = &[
     ScriptTemplate {
         name:        "Burst detector (annotations + metrics)",
-        description: "Pure stdlib mmap example: detects high-amplitude 1 s windows and emits annotations + RMS metrics.",
+        description: "Pure stdlib example using `import phasic` and sliders: detects high-amplitude windows.",
         filename:    "burst_detector.py",
-        code: r#"# Phasic script (phasic-script/v1) — pure Python stdlib (no pip packages required)
-import json, math, mmap, os, struct, sys
+        code: r#"# phasic:param channel channel 0 label="Channel"
+# phasic:param threshold float 2.5 min=0.5 max=10.0 label="RMS multiplier"
+# phasic:param window_s float 1.0 min=0.1 max=30.0 label="Window (s)"
+# phasic:param tag str "burst" label="Label"
+import math
+import phasic
 
-req = json.load(sys.stdin)
-n_ch, n_samp = req["shape"]
-sfreq = float(req["sfreq_hz"])
-t0 = float(req.get("time_offset_s", 0.0))
+with phasic.open() as rec:
+    if rec.n_channels == 0 or rec.n_samples == 0:
+        rec.set_summary("Open a recording first (or pick the Custom loader template).")
+    else:
+        ch_idx = int(rec.params.get("channel", 0))
+        mult = float(rec.params.get("threshold", 2.5))
+        win_s = max(0.05, float(rec.params.get("window_s", 1.0)))
+        tag = str(rec.params.get("tag", "burst"))
 
-annotations = []
-metrics = []
+        sig = rec.channel(ch_idx)
+        ch_name = rec.channel_names[ch_idx] if ch_idx < len(rec.channel_names) else f"Ch{ch_idx}"
+        rms_all = math.sqrt(sum(v * v for v in sig) / max(1, len(sig)))
+        thresh = max(rms_all * mult, 1e-6)
+        win = max(1, int(round(rec.sfreq * win_s)))
+        n_win = max(1, len(sig) // win)
 
-if n_ch > 0 and n_samp > 0:
-    win = max(1, int(round(sfreq)))
-    with open(req["signal_path"], "rb") as f:
-        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        view = memoryview(mm).cast("f")
-        # Scan channel 0 in 1-second steps
-        ch0 = view[0:n_samp]
-        rms_all = math.sqrt(sum(v * v for v in ch0) / max(1, n_samp))
-        thresh = max(rms_all * 2.5, 1e-6)
-        ch_name = req["channels"][0]["name"] if req["channels"] else "Ch0"
-        metrics.append({"name": "RMS", "value": f"{rms_all:.2f}", "channel": ch_name})
-
-        n_win = max(1, n_samp // win)
+        first_onset = None
+        count = 0
         for w in range(n_win):
-            if w % 20 == 0:
-                print(json.dumps({"type": "progress", "frac": w / n_win, "msg": f"Window {w}/{n_win}"}), flush=True)
-            seg = ch0[w * win : min(n_samp, (w + 1) * win)]
+            if w % 25 == 0:
+                rec.progress(w / n_win, f"Scanning window {w}/{n_win}")
+            seg = sig[w * win : min(len(sig), (w + 1) * win)]
             w_rms = math.sqrt(sum(v * v for v in seg) / max(1, len(seg)))
-            seg_len = len(seg)
-            seg.release()
             if w_rms > thresh:
-                annotations.append({
-                    "onset_s": t0 + (w * win) / sfreq,
-                    "duration_s": seg_len / sfreq,
-                    "text": f"burst ({w_rms:.1f})",
-                })
-        ch0.release()
-        view.release()
-        mm.close()
+                onset = rec.time_offset_s + (w * win) / rec.sfreq
+                if first_onset is None:
+                    first_onset = onset
+                rec.add_annotation(onset, len(seg) / rec.sfreq, f"{tag} ({w_rms:.1f})")
+                count += 1
 
-metrics.append({"name": "Bursts detected", "value": str(len(annotations))})
-
-resp = {
-    "protocol": "phasic-script/v1",
-    "ok": True,
-    "summary": f"Detected {len(annotations)} high-amplitude window(s)",
-    "annotations": annotations,
-    "metrics": metrics,
-}
-out_path = os.path.join(req["out_dir"], "response.json")
-with open(out_path, "w", encoding="utf-8") as f:
-    json.dump(resp, f)
+        rec.add_metric("Baseline RMS", f"{rms_all:.2f}", channel=ch_name)
+        rec.add_metric("Bursts detected", count, channel=ch_name)
+        if first_onset is not None:
+            rec.seek(first_onset)
+        rec.set_summary(f"Detected {count} {tag} window(s) on {ch_name}")
 "#,
     },
     ScriptTemplate {
         name:        "Sliding-window RMS lane (predictions)",
-        description: "Pure stdlib mmap example: emits a 2-class activity score lane over 5-second windows.",
+        description: "Emits a 2-class activity prediction lane via raw f32 scores.f32.",
         filename:    "rms_score_lane.py",
-        code: r#"# Phasic script (phasic-script/v1) — emits a 2-class prediction lane
-import json, math, mmap, os, sys
+        code: r#"# phasic:param channel channel 0 label="Channel"
+# phasic:param window_s float 5.0 min=0.5 max=60.0 label="Window (s)"
+# phasic:param sensitivity float 1.2 min=0.2 max=5.0 label="Sensitivity"
+import math
+import phasic
 
-req = json.load(sys.stdin)
-n_ch, n_samp = req["shape"]
-sfreq = float(req["sfreq_hz"])
-t0 = float(req.get("time_offset_s", 0.0))
+with phasic.open() as rec:
+    if rec.n_channels == 0 or rec.n_samples == 0:
+        rec.set_summary("Open a recording to score.")
+    else:
+        ch_idx = int(rec.params.get("channel", 0))
+        win_s = max(0.25, float(rec.params.get("window_s", 5.0)))
+        sens = float(rec.params.get("sensitivity", 1.2))
 
-items = []
-metrics = []
+        sig = rec.channel(ch_idx)
+        base = math.sqrt(sum(v * v for v in sig) / max(1, len(sig))) or 1.0
+        win = max(1, int(round(rec.sfreq * win_s)))
+        n_win = max(1, len(sig) // win)
 
-if n_ch > 0 and n_samp > 0:
-    win = max(1, int(round(sfreq * 5.0)))
-    with open(req["signal_path"], "rb") as f:
-        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        view = memoryview(mm).cast("f")
-        ch0 = view[0:n_samp]
-        base = math.sqrt(sum(v * v for v in ch0) / max(1, n_samp)) or 1.0
-        n_win = max(1, n_samp // win)
+        rows = []
         for w in range(n_win):
-            s0 = w * win
-            s1 = min(n_samp, s0 + win)
-            seg = ch0[s0:s1]
+            seg = sig[w * win : min(len(sig), (w + 1) * win)]
             rms = math.sqrt(sum(v * v for v in seg) / max(1, len(seg)))
-            seg.release()
-            p_active = 1.0 / (1.0 + math.exp(-(rms / base - 1.2) * 3.0))
-            p_rest = 1.0 - p_active
-            cls = 1 if p_active >= 0.5 else 0
-            items.append({
-                "start_s": t0 + s0 / sfreq,
-                "end_s": t0 + s1 / sfreq,
-                "class": cls,
-                "score": p_active if cls == 1 else p_rest,
-                "probs": [p_rest, p_active],
-            })
-        ch0.release()
-        view.release()
-        mm.close()
-    metrics.append({"name": "Windows scored", "value": str(len(items))})
+            p_active = 1.0 / (1.0 + math.exp(-(rms / base - sens) * 3.0))
+            rows.append([1.0 - p_active, p_active])
 
-resp = {
-    "protocol": "phasic-script/v1",
-    "ok": True,
-    "summary": f"Scored {len(items)} 5 s window(s)",
-    "predictions": {
-        "name": "RMS Activity",
-        "labels": ["Rest", "Active"],
-        "kind": "Probs",
-        "items": items,
-    },
-    "metrics": metrics,
-}
-with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") as f:
-    json.dump(resp, f)
+        rec.set_predictions(
+            ["Rest", "Active"],
+            values=rows,
+            kind="Probs",
+            name="RMS Activity",
+            start_s=rec.time_offset_s,
+            window_s=win / rec.sfreq,
+            hop_s=win / rec.sfreq,
+        )
+        rec.add_metric("Windows scored", len(rows))
+        rec.set_summary(f"Scored {len(rows)} window(s)")
 "#,
     },
     ScriptTemplate {
         name:        "Derived channels (CAR → new tab)",
-        description: "Pure stdlib mmap example: computes common-average-referenced channels and writes out/derived.f32.",
+        description: "Computes common-average-referenced channels and opens them in a new BAKED tab.",
         filename:    "car_derived.py",
-        code: r#"# Phasic script (phasic-script/v1) — writes derived channels to out/derived.f32
-import array, json, mmap, os, sys
+        code: r#"# phasic:param title str "Python CAR" label="New tab title"
+import phasic
 
-req = json.load(sys.stdin)
-n_ch, n_samp = req["shape"]
-sfreq = float(req["sfreq_hz"])
+with phasic.open() as rec:
+    if rec.n_channels == 0 or rec.n_samples == 0:
+        raise RuntimeError("Open a recording with at least one channel")
 
-if n_ch == 0 or n_samp == 0:
-    raise RuntimeError("Recording has no samples")
-
-out_file = os.path.join(req["out_dir"], "derived.f32")
-with open(req["signal_path"], "rb") as f:
-    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-    view = memoryview(mm).cast("f")
-    # Compute mean across channels per sample
-    mean = [0.0] * n_samp
-    inv_c = 1.0 / n_ch
-    for c in range(n_ch):
-        row = view[c * n_samp : (c + 1) * n_samp]
-        for i in range(n_samp):
-            mean[i] += row[i] * inv_c
-        row.release()
-    with open(out_file, "wb") as out_f:
-        for c in range(n_ch):
-            row = view[c * n_samp : (c + 1) * n_samp]
-            buf = array.array("f", (row[i] - mean[i] for i in range(n_samp)))
-            row.release()
-            if sys.byteorder != "little":
-                buf.byteswap()
-            buf.tofile(out_f)
-    view.release()
-    mm.close()
-
-channels = [
-    {"name": f"{c['name']}_car", "kind": c.get("kind", "Eeg"), "unit": c.get("unit", "uV")}
-    for c in req["channels"]
-]
-resp = {
-    "protocol": "phasic-script/v1",
-    "ok": True,
-    "summary": f"Computed CAR across {n_ch} channel(s)",
-    "derived": {
-        "title": "Python CAR",
-        "sfreq_hz": sfreq,
-        "file": "derived.f32",
-        "shape": [n_ch, n_samp],
-        "channels": channels,
-    },
-}
-with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") as f:
-    json.dump(resp, f)
+    rows = [rec.channel(c) for c in range(rec.n_channels)]
+    inv_c = 1.0 / rec.n_channels
+    mean = [sum(rows[c][i] for c in range(rec.n_channels)) * inv_c for i in range(rec.n_samples)]
+    car = [[rows[c][i] - mean[i] for i in range(rec.n_samples)] for c in range(rec.n_channels)]
+    chs = [
+        {"name": f"{c['name']}_car", "kind": c.get("kind", "Eeg"), "unit": c.get("unit", "uV")}
+        for c in rec.channels
+    ]
+    rec.set_derived(car, rec.sfreq, channels=chs, title=str(rec.params.get("title", "Python CAR")))
+    rec.set_summary(f"Computed CAR across {rec.n_channels} channel(s)")
 "#,
     },
     ScriptTemplate {
         name:        "Local Python model backend (predict.py)",
-        description: "PEP 723 skeleton for a custom manifest.json + predict.py PyTorch/NumPy model.",
+        description: "PEP 723 warm-worker skeleton for manifest.json + predict.py (`persistent: true`).",
         filename:    "predict.py",
         code: r#"# /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy"]
 # ///
 """Template for a local Python model backend declared in manifest.json:
-  "backend": { "Python": { "script": "predict.py" } }
+  "backend": { "Python": { "script": "predict.py", "persistent": true } }
 """
-import json, os, sys
 import numpy as np
+import phasic
 
-req = json.load(sys.stdin)
-n_ch, n_samp = req["shape"]
-meta = req.get("model") or {}
-starts = meta.get("starts", [0])
-win_len = int(meta.get("window_len", n_samp))
-dim = int(meta.get("output_dim", 2))
+# Load PyTorch / sklearn weights ONCE here when `persistent: true` is enabled.
+WEIGHT_SCALE = 1.0
 
-sig = np.memmap(req["signal_path"], dtype="<f4", mode="r", shape=(n_ch, n_samp))
-scores = np.zeros((len(starts), dim), dtype="<f4")
 
-for i, s0 in enumerate(starts):
-    if i % 16 == 0:
-        print(json.dumps({"type": "progress", "frac": i / max(1, len(starts)), "msg": f"Window {i}/{len(starts)}"}), flush=True)
-    window = sig[:, s0 : s0 + win_len]
-    # Replace with your PyTorch / sklearn / custom model forward pass:
-    energy = float(np.sqrt(np.mean(window * window))) if window.size else 0.0
-    scores[i, 0] = -energy
-    if dim > 1:
-        scores[i, 1] = energy
+def predict_one(rec: phasic.Recording) -> None:
+    meta = rec.model or {}
+    starts = meta.get("starts", [0])
+    win_len = int(meta.get("window_len", rec.n_samples))
+    dim = int(meta.get("output_dim", 2))
 
-scores.tofile(os.path.join(req["out_dir"], "scores.f32"))
-resp = {
-    "protocol": "phasic-script/v1",
-    "ok": True,
-    "predictions": {
-        "name": meta.get("name", "Custom Python Model"),
-        "labels": meta.get("labels", []),
-        "kind": meta.get("output_kind", "Logits"),
-        "values_file": "scores.f32",
-        "shape": [len(starts), dim],
+    sig = rec.numpy()
+    scores = np.zeros((len(starts), dim), dtype="<f4")
+    for i, s0 in enumerate(starts):
+        if i % 16 == 0:
+            rec.progress(i / max(1, len(starts)), f"Window {i}/{len(starts)}")
+        window = sig[:, s0 : s0 + win_len]
+        energy = float(np.sqrt(np.mean(window * window))) * WEIGHT_SCALE if window.size else 0.0
+        scores[i, 0] = -energy
+        if dim > 1:
+            scores[i, 1] = energy
+
+    rec.set_predictions(
+        meta.get("labels", []),
+        values=scores,
+        kind=meta.get("output_kind", "Logits"),
+        name=meta.get("name", "Custom Python Model"),
+    )
+
+
+if __name__ == "__main__":
+    phasic.serve(predict_one)
+"#,
     },
-}
-with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") as f:
-    json.dump(resp, f)
+    ScriptTemplate {
+        name:        "Custom loader + preprocess + model hand-off",
+        description: "Works with zero files open: loads/generates a signal, annotates it, opens a BAKED tab, and optionally runs a Phasic model.",
+        filename:    "load_and_infer.py",
+        code: r#"# phasic:param duration_s float 10.0 min=1.0 max=120.0 label="Duration (s)"
+# phasic:param sfreq_hz float 100.0 min=20.0 max=500.0 label="Sample rate (Hz)"
+# phasic:param run_model str "" label="Run model ID (optional)"
+"""Standalone loader template — works even when no file is open in Phasic.
+
+Replace the synthetic generator below with `mne.io.read_raw_fif(...)`,
+`scipy.io.loadmat(...)`, `h5py.File(...)`, or `csv` to load any custom format
+directly into a Phasic tab (with annotations + optional automatic model run).
+"""
+import math
+import phasic
+
+with phasic.open() as rec:
+    dur_s = float(rec.params.get("duration_s", 10.0))
+    sfreq = float(rec.params.get("sfreq_hz", 100.0))
+    n = max(1, int(round(dur_s * sfreq)))
+
+    # Example: 2-channel 10 Hz alpha wave with a 2 s burst in the middle
+    ch_fp1 = []
+    ch_o1 = []
+    b0, b1 = int(0.4 * n), int(0.6 * n)
+    for i in range(n):
+        t = i / sfreq
+        gain = 3.0 if b0 <= i < b1 else 1.0
+        ch_fp1.append(15.0 * gain * math.sin(2.0 * math.pi * 10.0 * t))
+        ch_o1.append(20.0 * gain * math.cos(2.0 * math.pi * 10.0 * t))
+
+    rec.set_derived(
+        [ch_fp1, ch_o1],
+        sfreq,
+        channels=[
+            {"name": "Fp1", "kind": "Eeg", "unit": "uV"},
+            {"name": "O1", "kind": "Eeg", "unit": "uV"},
+        ],
+        title="Loaded EEG (Python)",
+    )
+    rec.add_annotation(b0 / sfreq, (b1 - b0) / sfreq, "alpha_burst")
+    rec.add_metric("Samples loaded", n)
+    rec.add_metric("Sample rate", f"{sfreq:.1f} Hz")
+
+    model_id = str(rec.params.get("run_model", "")).strip()
+    if model_id:
+        rec.run_model(model_id)
+    rec.set_summary(f"Loaded 2 EEG channels ({dur_s:.1f} s @ {sfreq:.0f} Hz)")
 "#,
     },
 ];

@@ -4483,7 +4483,8 @@ fn start_infer(view: &mut InferView, doc: &Document, mains_hz: f64, egui_ctx: &e
     let profile = view.active_profile.clone();
     let progress = std::sync::Arc::new(super::infer_view::Progress::default());
     let rx = super::infer_view::spawn_run(
-        plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied, progress.clone(), egui_ctx.clone());
+        plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
+        view.python_env_override.clone(), progress.clone(), egui_ctx.clone());
     view.job = Some(super::infer_view::InferJob { rx, progress, running_model });
 }
 
