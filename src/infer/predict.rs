@@ -812,9 +812,11 @@ pub struct EventsProvenance {
     pub adaptations:       Vec<String>,
     pub windows:           usize,
     pub elapsed_s:         f64,
-    pub epoch_s:           f64,
-    pub threshold:         Option<f32>,
-    pub trust:             TrustSummary,
+    pub epoch_s:            f64,
+    pub threshold:          Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_provider: Option<String>,
+    pub trust:              TrustSummary,
 }
 
 impl EventsProvenance {
@@ -1301,6 +1303,7 @@ mod tests {
             elapsed_s: 0.42,
             epoch_s: 0.0,
             threshold: Some(0.5),
+            execution_provider: Some("CPU".into()),
             trust: TrustSummary::default(),
         };
         let json_str = prov.to_events_json();
@@ -1310,5 +1313,11 @@ mod tests {
         assert_eq!(v["PhasicProvenance"]["model_name"], "BIOT");
         assert_eq!(v["PhasicProvenance"]["profile_name"], "CHB-MIT");
         assert_eq!(v["PhasicProvenance"]["windows"], 10);
+        assert_eq!(v["PhasicProvenance"]["execution_provider"], "CPU");
+
+        let mut prov_none = prov;
+        prov_none.execution_provider = None;
+        let v2: serde_json::Value = serde_json::from_str(&prov_none.to_events_json()).expect("valid json");
+        assert!(v2["PhasicProvenance"].get("execution_provider").is_none());
     }
 }

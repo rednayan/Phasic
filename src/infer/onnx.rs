@@ -112,33 +112,229 @@ pub(crate) fn skip_without_runtime(test: &str) -> bool {
     true
 }
 
+/// User-selectable execution target for ONNX Runtime sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DevicePref {
+    /// Try the platform's GPU/NPU execution provider first (CoreML on macOS, DirectML
+    /// on Windows, CUDA on Linux) and fall back silently to CPU if unavailable.
+    #[default]
+    Auto,
+    /// Force CPU execution even when a GPU execution provider is available.
+    Cpu,
+    /// Prefer GPU/NPU; fall back cleanly to CPU with an actionable warning note if
+    /// GPU provider initialization fails.
+    Gpu,
+}
+
+impl DevicePref {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu  => "CPU",
+            Self::Gpu  => "GPU",
+        }
+    }
+
+    pub const fn all() -> [Self; 3] {
+        [Self::Auto, Self::Cpu, Self::Gpu]
+    }
+}
+
+/// Runtime configuration applied when creating ONNX Runtime sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionConfig {
+    #[serde(default)]
+    pub device:        DevicePref,
+    /// Intra-op CPU thread count (`None` = half the machine's logical cores, min 1).
+    #[serde(default)]
+    pub intra_threads: Option<usize>,
+}
+
+impl SessionConfig {
+    /// Resolve `intra_threads` to a valid count in `1..=default_max_threads()`.
+    pub fn resolved_threads(self) -> usize {
+        let max_cores = default_max_threads();
+        self.intra_threads
+            .filter(|&n| n > 0)
+            .map(|n| n.min(max_cores))
+            .unwrap_or_else(default_intra_threads)
+    }
+}
+
+/// Which execution provider actually registered on an [`OnnxModel`] session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveEp {
+    Cpu,
+    Cuda,
+    CoreMl,
+    DirectMl,
+}
+
+impl ActiveEp {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cpu      => "CPU",
+            Self::Cuda     => "CUDA",
+            Self::CoreMl   => "CoreML",
+            Self::DirectMl => "DirectML",
+        }
+    }
+
+    pub const fn ort_name(self) -> &'static str {
+        match self {
+            Self::Cpu      => "CPUExecutionProvider",
+            Self::Cuda     => "CUDAExecutionProvider",
+            Self::CoreMl   => "CoreMLExecutionProvider",
+            Self::DirectMl => "DmlExecutionProvider",
+        }
+    }
+
+    pub const fn is_gpu(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+}
+
+/// Human-readable name of the native GPU execution provider on this OS.
+pub const fn platform_gpu_label() -> &'static str {
+    #[cfg(target_os = "macos")]   { "CoreML" }
+    #[cfg(target_os = "windows")] { "DirectML" }
+    #[cfg(target_os = "linux")]   { "CUDA" }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))] { "GPU" }
+}
+
+/// Maximum sensible CPU intra-op thread count (logical core count, min 1).
+pub fn default_max_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().max(1))
+}
+
+/// Default intra-op CPU thread count: half the machine, leaving headroom for the UI.
+pub fn default_intra_threads() -> usize {
+    (default_max_threads() / 2).max(1)
+}
+
+fn session_config_path() -> Option<PathBuf> {
+    crate::paths::user_dir().map(|d| d.join("infer-runtime.json"))
+}
+
+/// Load persisted inference runtime settings (`<user_dir>/infer-runtime.json`), falling
+/// back to defaults if absent or unreadable.
+pub fn load_session_config() -> SessionConfig {
+    session_config_path()
+        .map(|p| load_session_config_from(&p))
+        .unwrap_or_default()
+}
+
+pub fn load_session_config_from(path: &std::path::Path) -> SessionConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SessionConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Persist inference runtime settings to `<user_dir>/infer-runtime.json`.
+pub fn save_session_config(cfg: &SessionConfig) -> std::io::Result<()> {
+    let Some(path) = session_config_path() else {
+        return Ok(());
+    };
+    save_session_config_to(&path, cfg)
+}
+
+pub fn save_session_config_to(path: &std::path::Path, cfg: &SessionConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, text + "\n")
+}
+
 /// A loaded ONNX model ready to run.
 pub struct OnnxModel {
-    session: ort::session::Session,
+    session:         ort::session::Session,
+    active_ep:       ActiveEp,
+    fallback_reason: Option<String>,
+    intra_threads:   usize,
 }
 
-/// How many threads a session may use for one operator.
-///
-/// Half the machine, leaving at least one core for the UI.  Inference runs on a worker
-/// thread, so the render loop is never *blocked* by it — but a runtime that saturates
-/// every core still starves the compositor and makes the app feel stuck while a model
-/// runs, which is the impression this exists to avoid.
-///
-/// (An earlier version pinned this to 1, on the theory that ONNX Runtime deadlocks when it
-/// builds a thread pool off the main thread.  It does not: the runtime tests here create
-/// and run sessions on cargo-test's own worker threads.)
-fn intra_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
-}
-
-/// A session builder configured the way this app needs.
-fn session_builder() -> Result<ort::session::builder::SessionBuilder> {
+fn base_builder(threads: usize) -> Result<ort::session::builder::SessionBuilder> {
     ort::session::Session::builder()
         .context("creating ONNX session builder")?
-        .with_intra_threads(intra_threads())
+        .with_intra_threads(threads)
         // The builder's error carries the builder itself back, so it is not an
         // `anyhow`-compatible error; flatten it to its message.
         .map_err(|e| anyhow::anyhow!("configuring ONNX session threading: {e}"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn try_register_ep<E: ort::ep::ExecutionProvider>(
+    ep:           E,
+    kind:         ActiveEp,
+    missing_hint: &str,
+    threads:      usize,
+) -> Result<(ort::session::builder::SessionBuilder, ActiveEp, Option<String>)> {
+    match ep.is_available() {
+        Ok(false) => Ok((base_builder(threads)?, ActiveEp::Cpu, Some(missing_hint.to_string()))),
+        Err(e) => Ok((
+            base_builder(threads)?,
+            ActiveEp::Cpu,
+            Some(format!("{} probe failed ({e}); fell back to CPU.", kind.label())),
+        )),
+        Ok(true) => {
+            let mut builder = base_builder(threads)?;
+            match ep.register(&mut builder) {
+                Ok(()) => Ok((builder, kind, None)),
+                Err(e) => Ok((
+                    base_builder(threads)?,
+                    ActiveEp::Cpu,
+                    Some(format!("{} registration failed ({e}); fell back to CPU.", kind.label())),
+                )),
+            }
+        }
+    }
+}
+
+/// Build an ONNX Runtime session builder for `cfg`, attempting the platform's GPU EP
+/// when requested and falling back cleanly to CPU if unavailable.
+fn build_session_builder(
+    cfg: SessionConfig,
+) -> Result<(ort::session::builder::SessionBuilder, ActiveEp, Option<String>, usize)> {
+    let threads = cfg.resolved_threads();
+    if cfg.device == DevicePref::Cpu {
+        return Ok((base_builder(threads)?, ActiveEp::Cpu, None, threads));
+    }
+
+    #[cfg(target_os = "macos")]
+    let (builder, active_ep, fallback) = try_register_ep(
+        ort::ep::CoreML::default(),
+        ActiveEp::CoreMl,
+        "CoreML execution provider is not available in this ONNX Runtime build; using CPU.",
+        threads,
+    )?;
+
+    #[cfg(target_os = "windows")]
+    let (builder, active_ep, fallback) = try_register_ep(
+        ort::ep::DirectML::default(),
+        ActiveEp::DirectMl,
+        "DirectML execution provider is not available in this ONNX Runtime build; using CPU.",
+        threads,
+    )?;
+
+    #[cfg(target_os = "linux")]
+    let (builder, active_ep, fallback) = try_register_ep(
+        ort::ep::CUDA::default(),
+        ActiveEp::Cuda,
+        "CUDA execution provider not present in loaded ONNX Runtime (run ./runtime/fetch.sh --cuda or set ORT_DYLIB_PATH); using CPU.",
+        threads,
+    )?;
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let (builder, active_ep, fallback) = (
+        base_builder(threads)?,
+        ActiveEp::Cpu,
+        Some("No GPU execution provider is supported on this platform; using CPU.".to_string()),
+    );
+
+    Ok((builder, active_ep, fallback, threads))
 }
 
 /// One value bound to a named graph input.
@@ -159,22 +355,82 @@ pub enum Binding<'a> {
 }
 
 impl OnnxModel {
-    /// Load a model from raw ONNX bytes (an in-memory `.onnx`).
+    /// Load a model from raw ONNX bytes using default [`SessionConfig`] (`Auto` device).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        ensure_runtime()?;
-        let session = session_builder()?
-            .commit_from_memory(bytes)
-            .context("loading ONNX model from memory")?;
-        Ok(Self { session })
+        Self::from_bytes_with(bytes, SessionConfig::default())
     }
 
-    /// Load a model from an `.onnx` file on disk.
-    pub fn from_path(path: &std::path::Path) -> Result<Self> {
+    /// Load a model from raw ONNX bytes with explicit device & threading configuration,
+    /// automatically falling back to CPU if GPU session initialization fails.
+    pub fn from_bytes_with(bytes: &[u8], cfg: SessionConfig) -> Result<Self> {
         ensure_runtime()?;
-        let session = session_builder()?
-            .commit_from_file(path)
-            .with_context(|| format!("loading ONNX model {}", path.display()))?;
-        Ok(Self { session })
+        let (mut builder, active_ep, fallback_reason, intra_threads) = build_session_builder(cfg)?;
+        match builder.commit_from_memory(bytes) {
+            Ok(session) => Ok(Self { session, active_ep, fallback_reason, intra_threads }),
+            Err(gpu_err) if active_ep.is_gpu() => {
+                let reason = format!(
+                    "{} session init failed ({gpu_err}); fell back to CPU.",
+                    active_ep.label()
+                );
+                let session = base_builder(intra_threads)?
+                    .commit_from_memory(bytes)
+                    .context("loading ONNX model from memory (CPU fallback)")?;
+                Ok(Self {
+                    session,
+                    active_ep: ActiveEp::Cpu,
+                    fallback_reason: Some(reason),
+                    intra_threads,
+                })
+            }
+            Err(e) => Err(e).context("loading ONNX model from memory"),
+        }
+    }
+
+    /// Load a model from an `.onnx` file on disk using default [`SessionConfig`] (`Auto`).
+    pub fn from_path(path: &std::path::Path) -> Result<Self> {
+        Self::from_path_with(path, SessionConfig::default())
+    }
+
+    /// Load a model from an `.onnx` file on disk with explicit device & threading
+    /// configuration, automatically falling back to CPU if GPU session initialization fails.
+    pub fn from_path_with(path: &std::path::Path, cfg: SessionConfig) -> Result<Self> {
+        ensure_runtime()?;
+        let (mut builder, active_ep, fallback_reason, intra_threads) = build_session_builder(cfg)?;
+        match builder.commit_from_file(path) {
+            Ok(session) => Ok(Self { session, active_ep, fallback_reason, intra_threads }),
+            Err(gpu_err) if active_ep.is_gpu() => {
+                let reason = format!(
+                    "{} session init failed ({gpu_err}); fell back to CPU.",
+                    active_ep.label()
+                );
+                let session = base_builder(intra_threads)?
+                    .commit_from_file(path)
+                    .with_context(|| format!("loading ONNX model {} (CPU fallback)", path.display()))?;
+                Ok(Self {
+                    session,
+                    active_ep: ActiveEp::Cpu,
+                    fallback_reason: Some(reason),
+                    intra_threads,
+                })
+            }
+            Err(e) => Err(e).with_context(|| format!("loading ONNX model {}", path.display())),
+        }
+    }
+
+    /// Which execution provider actually registered for this session.
+    pub fn active_ep(&self) -> ActiveEp {
+        self.active_ep
+    }
+
+    /// Non-empty when a GPU provider was unavailable or failed init and the session fell
+    /// back to CPU.
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    /// Intra-op CPU thread count configured on this session.
+    pub fn intra_threads(&self) -> usize {
+        self.intra_threads
     }
 
     /// The model's input tensor names, in order.
@@ -218,15 +474,39 @@ impl OnnxModel {
         let mut values: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> =
             Vec::with_capacity(inputs.len());
         for (name, binding) in inputs {
+            let want_f16 = self.session.inputs().iter()
+                .find(|i| i.name() == *name)
+                .and_then(|i| i.dtype().tensor_type())
+                == Some(ort::value::TensorElementType::Float16);
+
             let value: ort::session::SessionInputValue<'_> = match binding {
-                Binding::Tensor(t) => {
-                    let slice: &[f32] = match &t.data {
-                        TensorData::F32(v) => v.as_slice(),
-                        TensorData::F16(_) =>
-                            bail!("input \"{name}\" is F16; this runner needs F32 (cast it first)"),
-                    };
-                    ort::value::TensorRef::from_array_view((dims(&t.shape)?, slice))
-                        .with_context(|| format!("building input tensor \"{name}\""))?.into()
+                Binding::Tensor(t) => match &t.data {
+                    TensorData::F16(bits) => {
+                        if !want_f16 {
+                            bail!("input \"{name}\" is F16, but the ONNX graph expects non-Float16 data");
+                        }
+                        let data: Vec<half::f16> = bits.iter().map(|&b| half::f16::from_bits(b)).collect();
+                        ort::value::Tensor::from_array((dims(&t.shape)?, data))
+                            .with_context(|| format!("building f16 input tensor \"{name}\""))?.into()
+                    }
+                    TensorData::F32(v) if want_f16 => {
+                        let data: Vec<half::f16> = v.iter()
+                            .map(|&x| half::f16::from_bits(super::f16_bits(x)))
+                            .collect();
+                        ort::value::Tensor::from_array((dims(&t.shape)?, data))
+                            .with_context(|| format!("building f16 input tensor \"{name}\""))?.into()
+                    }
+                    TensorData::F32(v) => {
+                        ort::value::TensorRef::from_array_view((dims(&t.shape)?, v.as_slice()))
+                            .with_context(|| format!("building input tensor \"{name}\""))?.into()
+                    }
+                },
+                Binding::F32 { shape, data } if want_f16 => {
+                    let f16_data: Vec<half::f16> = data.iter()
+                        .map(|&x| half::f16::from_bits(super::f16_bits(x)))
+                        .collect();
+                    ort::value::Tensor::from_array((dims(shape)?, f16_data))
+                        .with_context(|| format!("building f16 input tensor \"{name}\""))?.into()
                 }
                 Binding::F32 { shape, data } =>
                     ort::value::TensorRef::from_array_view((dims(shape)?, *data))
@@ -257,6 +537,15 @@ impl OnnxModel {
 
         let picked = outputs.get(&name)
             .with_context(|| format!("model has no output named \"{name}\""))?;
+        if picked.dtype().tensor_type() == Some(ort::value::TensorElementType::Float16) {
+            let (oshape, odata) = picked.try_extract_tensor::<half::f16>()
+                .context("extracting f16 output")?;
+            let out_shape: Vec<usize> = oshape.iter()
+                .map(|&d| usize::try_from(d).with_context(|| format!("negative output dimension {d}")))
+                .collect::<Result<_>>()?;
+            let vals: Vec<f32> = odata.iter().map(|h| super::f16_to_f32(h.to_bits())).collect();
+            return Ok((out_shape, vals));
+        }
         let (oshape, odata) = picked.try_extract_tensor::<f32>().context("extracting f32 output")?;
         let out_shape: Vec<usize> = oshape.iter()
             .map(|&d| usize::try_from(d).with_context(|| format!("negative output dimension {d}")))
@@ -295,5 +584,67 @@ mod tests {
         let (shape, out) = model.run_f32("x", &t).expect("run identity");
         assert_eq!(shape, vec![1, 4]);
         assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn identity_f16_round_trips_and_matches_f32() {
+        if skip_without_runtime("identity_f16_round_trips_and_matches_f32") { return; }
+        let bytes = crate::infer::graphs::identity_f16_bytes(&[1, 4]);
+        let mut model = OnnxModel::from_bytes(&bytes).expect("load F16 ONNX");
+        let vals = [1.5f32, -2.25, 0.125, 42.0];
+        let bits: Vec<u16> = vals.iter().map(|&v| crate::infer::f16_bits(v)).collect();
+        let t = Tensor { shape: vec![1, 4], data: TensorData::F16(bits) };
+        let (shape, out) = model.run_bound(&[("x", Binding::Tensor(&t))], None).expect("run F16 identity");
+        assert_eq!(shape, vec![1, 4]);
+        for (got, want) in out.iter().zip(vals.iter()) {
+            assert!((got - want).abs() <= 1e-2, "got {got} != want {want}");
+        }
+    }
+
+    #[test]
+    fn auto_cpu_and_gpu_fallback_load_and_run_cleanly() {
+        if skip_without_runtime("auto_cpu_and_gpu_fallback_load_and_run_cleanly") { return; }
+        let bytes = identity_bytes(&[1, 4]);
+        let t = Tensor { shape: vec![1, 4], data: TensorData::F32(vec![1.0, -2.0, 3.0, 4.0]) };
+
+        let mut m_cpu = OnnxModel::from_bytes_with(
+            &bytes,
+            SessionConfig { device: DevicePref::Cpu, intra_threads: Some(2) },
+        ).expect("load CPU session");
+        assert_eq!(m_cpu.active_ep(), ActiveEp::Cpu);
+        assert!(m_cpu.fallback_reason().is_none());
+        assert_eq!(m_cpu.intra_threads(), 2.min(default_max_threads()));
+        let (_, out_cpu) = m_cpu.run_f32("x", &t).expect("run CPU");
+        assert_eq!(out_cpu, vec![1.0, -2.0, 3.0, 4.0]);
+
+        for pref in [DevicePref::Auto, DevicePref::Gpu] {
+            let mut m = OnnxModel::from_bytes_with(
+                &bytes,
+                SessionConfig { device: pref, intra_threads: None },
+            ).expect("load Auto/GPU session (must fall back cleanly if GPU EP absent)");
+            if !m.active_ep().is_gpu() {
+                assert_eq!(m.active_ep(), ActiveEp::Cpu);
+                assert!(m.fallback_reason().is_some(), "expected fallback reason when falling back to CPU");
+            }
+            let (_, out) = m.run_f32("x", &t).expect("run Auto/GPU");
+            assert_eq!(out, vec![1.0, -2.0, 3.0, 4.0]);
+        }
+    }
+
+    #[test]
+    fn session_config_threads_clamp_and_round_trip() {
+        let max_t = default_max_threads();
+        assert_eq!(SessionConfig { device: DevicePref::Auto, intra_threads: None }.resolved_threads(), default_intra_threads());
+        assert_eq!(SessionConfig { device: DevicePref::Auto, intra_threads: Some(0) }.resolved_threads(), default_intra_threads());
+        assert_eq!(SessionConfig { device: DevicePref::Auto, intra_threads: Some(9999) }.resolved_threads(), max_t);
+        assert_eq!(SessionConfig { device: DevicePref::Cpu, intra_threads: Some(1) }.resolved_threads(), 1);
+
+        let path = std::env::temp_dir().join(format!("phasic-rt-cfg-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = SessionConfig { device: DevicePref::Gpu, intra_threads: Some(2) };
+        save_session_config_to(&path, &cfg).expect("save runtime cfg");
+        let loaded = load_session_config_from(&path);
+        assert_eq!(loaded, cfg);
+        let _ = std::fs::remove_file(&path);
     }
 }

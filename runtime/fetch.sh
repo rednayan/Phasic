@@ -9,6 +9,27 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VER="${ORT_VERSION:-1.24.3}"
+CUDA_MODE=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cuda)
+      CUDA_MODE=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: ./runtime/fetch.sh [--cuda]"
+      echo "  Default: download official CPU ONNX Runtime shared library."
+      echo "  --cuda : download official Linux x86_64 GPU (CUDA) ONNX Runtime + provider .so files."
+      echo "  Env    : ORT_VERSION, ORT_TARBALL_SHA256, ORT_LIB_SHA256, ORT_ALLOW_UNVERIFIED=1"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (try --help)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then
   echo "Invalid ORT_VERSION: '$VER'" >&2
@@ -35,15 +56,29 @@ fi
 
 # Verified SHA-256 of extracted shared libraries for pinned versions.
 expected_lib_sha="${ORT_LIB_SHA256:-}"
-if [ -z "$expected_lib_sha" ]; then
+if [ "$CUDA_MODE" -eq 0 ] && [ -z "$expected_lib_sha" ]; then
   case "$os:$arch:$VER" in
     Linux:x86_64:1.24.3) expected_lib_sha="12e097b0705253189cd2cde73a091febefb7348edcfe606cd54aec010a4bab2b" ;;
   esac
 fi
 expected_tgz_sha="${ORT_TARBALL_SHA256:-}"
 
+if [ "$CUDA_MODE" -eq 1 ]; then
+  if [ "$os:$arch" != "Linux:x86_64" ]; then
+    echo "--cuda is only supported on Linux x86_64 (macOS uses CoreML and Windows uses DirectML automatically)." >&2
+    exit 1
+  fi
+  pkg="onnxruntime-linux-x64-gpu-${VER}"
+else
+  pkg="onnxruntime-${plat}-${a}-${VER}"
+fi
+
 if [ -z "$expected_lib_sha" ] && [ -z "$expected_tgz_sha" ] && [ "${ORT_ALLOW_UNVERIFIED:-0}" != "1" ]; then
-  echo "No pinned SHA-256 for $os/$arch ONNX Runtime $VER." >&2
+  if [ "$CUDA_MODE" -eq 1 ]; then
+    echo "No pinned SHA-256 for CUDA ONNX Runtime $VER ($pkg.tgz)." >&2
+  else
+    echo "No pinned SHA-256 for $os/$arch ONNX Runtime $VER." >&2
+  fi
   echo "Provide ORT_TARBALL_SHA256 or ORT_LIB_SHA256, or set ORT_ALLOW_UNVERIFIED=1 to opt out." >&2
   exit 1
 fi
@@ -59,7 +94,6 @@ sha256_file() {
   fi
 }
 
-pkg="onnxruntime-${plat}-${a}-${VER}"
 url="https://github.com/microsoft/onnxruntime/releases/download/v${VER}/${pkg}.tgz"
 echo "Fetching $url"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -86,3 +120,12 @@ fi
 
 mv "$tmp/$lib.new" "./$lib"
 echo "Installed ./$lib"
+if [ "$CUDA_MODE" -eq 1 ]; then
+  for prov in libonnxruntime_providers_shared.so libonnxruntime_providers_cuda.so; do
+    if [ -e "$tmp/$pkg/lib/$prov" ]; then
+      cp -L "$tmp/$pkg/lib/$prov" "$tmp/$prov.new"
+      mv "$tmp/$prov.new" "./$prov"
+      echo "Installed ./$prov"
+    fi
+  done
+fi

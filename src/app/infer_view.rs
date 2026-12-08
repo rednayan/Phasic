@@ -65,6 +65,10 @@ pub(crate) struct DocPredictions {
     pub provenance:  crate::infer::SignalProvenance,
     /// Active dataset profile name at run time, if any.
     pub profile_name: Option<String>,
+    /// Active execution provider label (e.g. `"CPU"`, `"CUDA"`, `"CoreML"`, `"DirectML"`, `"Python"`).
+    pub execution_provider: Option<String>,
+    /// Actionable fallback note when the user explicitly requested GPU and fell back to CPU.
+    pub ep_fallback_note: Option<String>,
     /// Cached derived views (rebuilt only when `epoch_s` changes, never per frame).
     cached_epochs:   Vec<crate::infer::sleep::Epoch>,
     cached_spans:    Vec<(Prediction, String)>,
@@ -99,6 +103,8 @@ impl DocPredictions {
             model, model_path, presentation, edit_sig, lane_visible: true,
             track_class, raw, adaptations, elapsed, windows, phase_secs,
             epoch_s, threshold: 0.5, provenance, profile_name,
+            execution_provider: None,
+            ep_fallback_note: None,
             cached_epochs: Vec::new(),
             cached_spans: Vec::new(),
             cached_arch: None,
@@ -134,8 +140,9 @@ impl DocPredictions {
             adaptations:       self.adaptations.clone(),
             windows:           self.windows,
             elapsed_s:         self.elapsed.as_secs_f64(),
-            epoch_s:           self.epoch_s,
-            threshold:         self.is_detection().then_some(self.threshold),
+            epoch_s:            self.epoch_s,
+            threshold:          self.is_detection().then_some(self.threshold),
+            execution_provider: self.execution_provider.clone(),
             trust,
         }
     }
@@ -632,6 +639,8 @@ pub(crate) struct InferView {
     pub pending_python_trust: Option<(std::path::PathBuf, String)>,
     /// Optional per-pane Python environment override for `ModelBackend::Python` models.
     pub python_env_override: Option<crate::script::PythonEnv>,
+    /// ONNX Runtime execution device & CPU thread settings (persisted in `infer-runtime.json`).
+    pub session_config: crate::infer::onnx::SessionConfig,
     /// Captured stdout/stderr logs from the last `ModelBackend::Python` run.
     pub last_python_logs: Vec<String>,
     /// Whether the collapsible Python log console is expanded.
@@ -686,6 +695,7 @@ impl InferView {
                compare_open: false, compare_label_filter: None,
                open_batch_infer_request: false, scroll_to_result: false,
                pending_python_trust: None, python_env_override: None,
+               session_config: crate::infer::onnx::load_session_config(),
                last_python_logs: Vec::new(), python_logs_open: false }
     }
 
@@ -2339,7 +2349,6 @@ fn run_blocker(manifest: &Option<ModelManifest>, ctx: &InferContext,
     if manifest.is_none() { return Some("No model loaded.".into()); }
     if ctx.loading        { return Some("Recording is still loading…".into()); }
     if ctx.cleaning_busy  { return Some("Wait for ASR / ZapLine cleaning to finish before scoring.".into()); }
-    if ctx.dtype_f16      { return Some("This manifest requests F16 input, which is not yet supported by the ONNX runner (only F32).".into()); }
     if !ctx.can_run       { return Some("This document has no file to score.".into()); }
     match contract {
         Some(ContractState::Failed { message, .. }) => Some(format!("Contract cannot be met — {message}")),
@@ -2488,11 +2497,20 @@ fn run_summary(ui: &mut egui::Ui, p: &DocPredictions) {
                      .num().size(sz(theme::text::TICK)).color(theme::success()));
         if score_secs > 0.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{:.0} win/s", p.windows as f32 / score_secs))
+                let speed = format!("{:.0} win/s", p.windows as f32 / score_secs);
+                let txt = match p.execution_provider.as_deref() {
+                    Some(ep) if !ep.is_empty() => format!("{ep} · {speed}"),
+                    _ => speed,
+                };
+                ui.label(egui::RichText::new(txt)
                              .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
             });
         }
     });
+    if let Some(note) = &p.ep_fallback_note {
+        ui.label(egui::RichText::new(format!("{}  {note}", icon::WARNING))
+                     .size(sz(theme::text::MICRO)).color(theme::warn()));
+    }
 }
 
 /// What a run is about to cost, stated before committing to it.
@@ -3857,6 +3875,67 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                 }
             }
         });
+    } else {
+        ui.add_space(theme::space::XS);
+        ui.horizontal_wrapped(|ui| {
+            use crate::infer::onnx::{
+                default_intra_threads, default_max_threads, platform_gpu_label,
+                save_session_config, DevicePref,
+            };
+            let gpu_lbl = platform_gpu_label();
+            let mut changed = false;
+            ui.label(egui::RichText::new("Device:")
+                .size(theme::text::MICRO).color(theme::text_faint()));
+            for pref in DevicePref::all() {
+                let tip = match pref {
+                    DevicePref::Auto => format!("Use {gpu_lbl} when available and fall back silently to CPU"),
+                    DevicePref::Cpu  => "Force CPU execution".to_string(),
+                    DevicePref::Gpu  => format!("Prefer {gpu_lbl} (falls back to CPU with a note if unavailable)"),
+                };
+                let resp = ui.add_enabled_ui(!busy, |ui| {
+                    theme::chip_toggle(ui, pref.label(), view.session_config.device == pref, None)
+                }).inner.on_hover_text(tip);
+                if resp.clicked() {
+                    view.session_config.device = pref;
+                    changed = true;
+                }
+            }
+
+            ui.label(egui::RichText::new("Threads:")
+                .size(theme::text::MICRO).color(theme::text_faint()));
+            let def_t = default_intra_threads();
+            let max_t = default_max_threads();
+            let cur_t_lbl = match view.session_config.intra_threads {
+                None => format!("Auto ({def_t})"),
+                Some(n) => n.clamp(1, max_t).to_string(),
+            };
+            ui.add_enabled_ui(!busy, |ui| {
+                egui::ComboBox::from_id_salt(ui.id().with("infer_threads"))
+                    .selected_text(egui::RichText::new(cur_t_lbl).size(theme::text::MICRO))
+                    .width(82.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(view.session_config.intra_threads.is_none(), format!("Auto ({def_t})")).clicked() {
+                            view.session_config.intra_threads = None;
+                            changed = true;
+                        }
+                        let mut presets: Vec<usize> = [1, 2, 4, 8, 16, max_t]
+                            .into_iter()
+                            .filter(|&n| n >= 1 && n <= max_t)
+                            .collect();
+                        presets.sort_unstable();
+                        presets.dedup();
+                        for n in presets {
+                            if ui.selectable_label(view.session_config.intra_threads == Some(n), format!("{n}")).clicked() {
+                                view.session_config.intra_threads = Some(n);
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            if changed {
+                let _ = save_session_config(&view.session_config);
+            }
+        });
     }
 
     // Where this copy lives, always visible and truncated cleanly so it never collides.
@@ -4235,6 +4314,7 @@ pub(crate) fn spawn_run(
     edit_sig:            u64,
     baked_applied:       Option<crate::infer::tensorize::Applied>,
     python_env_override: Option<crate::script::PythonEnv>,
+    session_config:      crate::infer::onnx::SessionConfig,
     progress:            std::sync::Arc<Progress>,
     ctx:                 egui::Context,
 ) -> std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>> {
@@ -4242,7 +4322,7 @@ pub(crate) fn spawn_run(
     std::thread::spawn(move || {
         let out = run_blocking(
             plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
-            python_env_override, &progress, &ctx,
+            python_env_override, session_config, &progress, &ctx,
         );
         let _ = tx.send(out);
         ctx.request_repaint();
@@ -4300,6 +4380,7 @@ fn run_blocking(
     edit_sig:            u64,
     baked_applied:       Option<crate::infer::tensorize::Applied>,
     python_env_override: Option<crate::script::PythonEnv>,
+    session_config:      crate::infer::onnx::SessionConfig,
     progress:            &Progress,
     ctx:                 &egui::Context,
 ) -> Result<Option<Box<DocPredictions>>, String> {
@@ -4437,7 +4518,7 @@ fn run_blocking(
 
     if progress.cancelled() { return Ok(None); }
 
-    let scored = if manifest.is_python() {
+    let (scored, active_ep_label, ep_fallback_note) = if manifest.is_python() {
         progress.set_phase(Phase::Score, ms());
         progress.score_started_ms.store(ms(), Relaxed);
         ctx.request_repaint();
@@ -4450,18 +4531,24 @@ fn run_blocking(
             else                    { std::ops::ControlFlow::Continue(()) }
         };
         let model_dir = model.path.parent().unwrap_or(std::path::Path::new("."));
-        crate::infer::python_runner::run_python_model(
+        let out = crate::infer::python_runner::run_python_model(
             manifest, model_dir, &prep, None, python_env_override,
             Some(&progress.py_logs), &progress.cancel, &mut tick,
         )
-        .map_err(|e| format!("{e:#}"))?
+        .map_err(|e| format!("{e:#}"))?;
+        (out, Some("Python".to_string()), None)
     } else {
         progress.set_phase(Phase::Load, ms());
         ctx.request_repaint();
-        let Some(mut pipeline) = load_pipeline(&model, progress)? else {
+        let Some(mut pipeline) = load_pipeline(&model, session_config, progress)? else {
             return Ok(None);
         };
         if progress.cancelled() { return Ok(None); }
+
+        let ep_label = Some(pipeline.execution_provider_label());
+        let ep_note = (session_config.device == crate::infer::onnx::DevicePref::Gpu)
+            .then(|| pipeline.fallback_reason().map(str::to_string))
+            .flatten();
 
         progress.set_phase(Phase::Score, ms());
         progress.score_started_ms.store(ms(), Relaxed);
@@ -4474,8 +4561,9 @@ fn run_blocking(
             if progress.cancelled() { std::ops::ControlFlow::Break(()) }
             else                    { std::ops::ControlFlow::Continue(()) }
         };
-        pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
-            .map_err(|e| format!("{e:#}"))?
+        let out = pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
+            .map_err(|e| format!("{e:#}"))?;
+        (out, ep_label, ep_note)
     };
     let Some(mut preds) = scored else { return Ok(None) };
 
@@ -4489,17 +4577,21 @@ fn run_blocking(
 
     let presentation = manifest.presentation(Some(&preds));
     progress.set_phase(Phase::Done, ms());
-    Ok(Some(Box::new(DocPredictions::new(
+    let mut dp = DocPredictions::new(
         manifest.name.clone(), model.path.clone(), presentation, edit_sig,
         preds, adaptations, started.elapsed(), prep.n,
         Some(progress.phase_secs()), prov_snapshot, profile_name,
-    ))))
+    );
+    dp.execution_provider = active_ep_label;
+    dp.ep_fallback_note = ep_fallback_note;
+    Ok(Some(Box::new(dp)))
 }
 
 /// Open every graph the manifest needs, checking cancellation between graph loads.
 fn load_pipeline(
-    model:    &LoadedModel,
-    progress: &Progress,
+    model:          &LoadedModel,
+    session_config: crate::infer::onnx::SessionConfig,
+    progress:       &Progress,
 ) -> Result<Option<crate::infer::runner::Pipeline>, String> {
     use crate::infer::onnx::OnnxModel;
     use crate::infer::runner::{resolve_graph_path, Pipeline};
@@ -4512,12 +4604,12 @@ fn load_pipeline(
             anyhow::bail!("cancelled");
         }
         match (file.is_empty(), model.graph.as_ref()) {
-            (true, Some(p)) => OnnxModel::from_path(p),
+            (true, Some(p)) => OnnxModel::from_path_with(p, session_config),
             (true, None)    => anyhow::bail!(
                 "this manifest declares no graph file, and no .onnx was chosen"),
             _ => {
                 let p = resolve_graph_path(&dir, file)?;
-                OnnxModel::from_path(&p)
+                OnnxModel::from_path_with(&p, session_config)
             }
         }
     });

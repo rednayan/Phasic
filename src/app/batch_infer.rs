@@ -133,10 +133,11 @@ pub(crate) struct FileRunRecord {
     pub mean_confidence:   Option<f32>,
     pub mean_entropy_norm: Option<f32>,
     pub only_class:        Option<String>,
-    pub trust_warnings:    Vec<String>,
-    pub elapsed_s:         f64,
-    pub events_tsv:        Option<String>,
-    pub events_json:       Option<String>,
+    pub trust_warnings:     Vec<String>,
+    pub elapsed_s:          f64,
+    pub execution_provider: Option<String>,
+    pub events_tsv:         Option<String>,
+    pub events_json:        Option<String>,
 }
 
 /// Live progress messages streamed from the batch worker to the UI.
@@ -173,6 +174,7 @@ pub(crate) struct BatchInferOptions {
     pub threshold:      f32,
     pub overwrite:      bool,
     pub batch_size:     usize,
+    pub session_config: crate::infer::onnx::SessionConfig,
 }
 
 /// Scan `root` as either a BIDS dataset root (strictly when `root/dataset_description.json`
@@ -654,7 +656,7 @@ pub(crate) fn format_batch_qc_tsv(records: &[FileRunRecord]) -> String {
     let mut out = String::from(
         "file\tstatus\twindows\tevents_written\tprofile\tadaptations\tbad_overlap_pct\t\
          mean_confidence\tmean_entropy_norm\tonly_class\ttrust_warnings\telapsed_s\t\
-         events_tsv\tevents_json\terror\n"
+         execution_provider\tevents_tsv\tevents_json\terror\n"
     );
     let clean = |s: &str| -> String {
         let t: String = s.chars().map(|c| match c { '\t' | '\r' | '\n' => ' ', _ => c }).collect();
@@ -677,12 +679,13 @@ pub(crate) fn format_batch_qc_tsv(records: &[FileRunRecord]) -> String {
         } else {
             clean(&r.trust_warnings.join("; "))
         };
+        let ep = r.execution_provider.as_deref().map(clean).unwrap_or_else(|| "n/a".into());
         let tsv = r.events_tsv.as_deref().map(clean).unwrap_or_else(|| "n/a".into());
         let json = r.events_json.as_deref().map(clean).unwrap_or_else(|| "n/a".into());
         let err = r.error.as_deref().map(clean).unwrap_or_else(|| "n/a".into());
         let _ = writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{prof}\t{adapt}\t{bad}\t{conf}\t{ent}\t{only}\t{warns}\t{:.3}\t{tsv}\t{json}\t{err}",
+            "{}\t{}\t{}\t{}\t{prof}\t{adapt}\t{bad}\t{conf}\t{ent}\t{only}\t{warns}\t{:.3}\t{ep}\t{tsv}\t{json}\t{err}",
             clean(&r.rel_path),
             r.status.as_tsv(),
             r.windows,
@@ -706,6 +709,7 @@ pub(crate) fn run_batch_infer(
 ) -> (PathBuf, Vec<FileRunRecord>, Option<String>) {
     let manifest_dir = opts.manifest_path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let graph_override = opts.graph_override.clone();
+    let session_cfg = opts.session_config;
     run_batch_infer_with_loader(
         root,
         rows,
@@ -715,11 +719,11 @@ pub(crate) fn run_batch_infer(
         cancel,
         tx,
         |file| match (file.is_empty(), graph_override.as_ref()) {
-            (true, Some(p)) => OnnxModel::from_path(p),
+            (true, Some(p)) => OnnxModel::from_path_with(p, session_cfg),
             (true, None)    => anyhow::bail!("manifest declares no graph file and no .onnx was provided"),
             _ => {
                 let p = resolve_graph_path(&manifest_dir, file)?;
-                OnnxModel::from_path(&p)
+                OnnxModel::from_path_with(&p, session_cfg)
             }
         },
     )
@@ -809,6 +813,7 @@ pub(crate) fn run_batch_infer_with_loader(
                 only_class: None,
                 trust_warnings: Vec::new(),
                 elapsed_s: 0.0,
+                execution_provider: None,
                 events_tsv: None,
                 events_json: None,
             };
@@ -841,6 +846,7 @@ pub(crate) fn run_batch_infer_with_loader(
                 only_class: None,
                 trust_warnings: Vec::new(),
                 elapsed_s: 0.0,
+                execution_provider: None,
                 events_tsv: None,
                 events_json: None,
             };
@@ -865,6 +871,7 @@ pub(crate) fn run_batch_infer_with_loader(
                 only_class: None,
                 trust_warnings: Vec::new(),
                 elapsed_s: 0.0,
+                execution_provider: None,
                 events_tsv: Some(row.output_tsv.to_string_lossy().into_owned()),
                 events_json: row.output_json.is_file()
                     .then(|| row.output_json.to_string_lossy().into_owned()),
@@ -937,6 +944,7 @@ fn score_single_row(
             only_class: None,
             trust_warnings: Vec::new(),
             elapsed_s: started.elapsed().as_secs_f64(),
+            execution_provider: None,
             events_tsv: None,
             events_json: None,
         },
@@ -955,6 +963,7 @@ fn score_single_row(
             only_class: None,
             trust_warnings: Vec::new(),
             elapsed_s: started.elapsed().as_secs_f64(),
+            execution_provider: None,
             events_tsv: None,
             events_json: None,
         },
@@ -1129,7 +1138,7 @@ fn score_single_inner(
             std::ops::ControlFlow::Continue(())
         }
     };
-    let scored = if opts.manifest.is_python() {
+    let (scored, active_ep_label) = if opts.manifest.is_python() {
         let model_dir = opts.manifest_path.parent().unwrap_or(Path::new("."));
         let py_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
         let done = AtomicBool::new(false);
@@ -1177,11 +1186,14 @@ fn score_single_inner(
             done.store(true, Ordering::Relaxed);
             out
         });
-        res.map_err(|e| format!("{e:#}"))?
+        let out = res.map_err(|e| format!("{e:#}"))?;
+        (out, Some("Python".to_string()))
     } else {
         let pipe = pipeline.ok_or_else(|| "ONNX pipeline not loaded".to_string())?;
-        pipe.run_streaming(&prep, batch, &mut tick)
-            .map_err(|e| format!("{e:#}"))?
+        let ep_lbl = Some(pipe.execution_provider_label());
+        let out = pipe.run_streaming(&prep, batch, &mut tick)
+            .map_err(|e| format!("{e:#}"))?;
+        (out, ep_lbl)
     };
     let Some(preds) = scored else {
         return Ok(None);
@@ -1202,6 +1214,7 @@ fn score_single_inner(
         prov_snapshot,
         profile_name.clone(),
     );
+    dp.execution_provider = active_ep_label.clone();
     dp.threshold = opts.threshold.clamp(0.0, 1.0);
     let scored_bouts = dp.annotation_bouts_scored();
     let model_name = dp.model.as_str();
@@ -1267,10 +1280,11 @@ fn score_single_inner(
         mean_confidence:   Some(trust.mean_confidence),
         mean_entropy_norm: Some(trust.mean_entropy_norm),
         only_class:        trust.only_class,
-        trust_warnings:    trust.warnings,
-        elapsed_s:         elapsed.as_secs_f64(),
-        events_tsv:        Some(row.output_tsv.to_string_lossy().into_owned()),
-        events_json:       Some(row.output_json.to_string_lossy().into_owned()),
+        trust_warnings:     trust.warnings,
+        elapsed_s:          elapsed.as_secs_f64(),
+        execution_provider: active_ep_label,
+        events_tsv:         Some(row.output_tsv.to_string_lossy().into_owned()),
+        events_json:        Some(row.output_json.to_string_lossy().into_owned()),
     }))
 }
 
@@ -1471,6 +1485,7 @@ mod tests {
             threshold: 0.5,
             overwrite: true,
             batch_size: 2,
+            session_config: crate::infer::onnx::SessionConfig::default(),
         };
         let cancel = AtomicBool::new(false);
         let (qc_path, records, err) = run_batch_infer_with_loader(
@@ -1514,9 +1529,14 @@ mod tests {
         assert!(v.get("confidence").is_some());
         assert_eq!(v["PhasicProvenance"]["model_name"], "Cohort Test Net");
         assert_eq!(v["PhasicProvenance"]["windows"], 3);
+        assert!(
+            v["PhasicProvenance"]["execution_provider"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected execution_provider in PhasicProvenance: {v}"
+        );
 
         // Validate `batch_inference_qc.tsv`.
         let qc_txt = std::fs::read_to_string(&qc_path).unwrap();
+        assert!(qc_txt.starts_with("file\tstatus\t") && qc_txt.contains("\texecution_provider\t"));
         assert!(qc_txt.contains("a_ready.bdf\tscored\t3"));
         assert!(qc_txt.contains("b_adapted.bdf\tscored\t3"));
         assert!(qc_txt.contains("c_blocked.bdf\tskipped_blocked\t0"));
@@ -1568,6 +1588,7 @@ mod tests {
             threshold: 0.5,
             overwrite: true,
             batch_size: 2,
+            session_config: crate::infer::onnx::SessionConfig::default(),
         };
         let cancel = AtomicBool::new(false);
         let (qc_path, first_records, err) = run_batch_infer_with_loader(
@@ -1667,6 +1688,7 @@ with open(os.path.join(req["out_dir"], "response.json"), "w", encoding="utf-8") 
             threshold: 0.5,
             overwrite: true,
             batch_size: 2,
+            session_config: crate::infer::onnx::SessionConfig::default(),
         };
         let cancel = AtomicBool::new(false);
         let (qc_path, records, err) = run_batch_infer_with_loader(
@@ -1751,6 +1773,7 @@ if __name__ == "__main__":
             threshold: 0.5,
             overwrite: true,
             batch_size: 2,
+            session_config: crate::infer::onnx::SessionConfig::default(),
         };
         let cancel = AtomicBool::new(false);
         let (qc_path, records, err) = run_batch_infer_with_loader(

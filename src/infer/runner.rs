@@ -32,9 +32,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use super::manifest::{BindDtype, GraphRef, InputBinding, InputRole, ModelManifest, StageKind};
-use super::onnx::{Binding, OnnxModel};
+use super::onnx::{ActiveEp, Binding, OnnxModel, SessionConfig};
 use super::predict::{decode_with_geometry, Predictions};
-use super::{Dtype, ModelInput, PreparedSignal, Tensor, TensorData};
+use super::{ModelInput, PreparedSignal, Tensor, TensorData};
 
 /// Abstraction over a whole materialized [`ModelInput`] and a streaming [`PreparedSignal`]
 /// so `Pipeline::run` and `Pipeline::run_streaming` share one execution path.
@@ -135,9 +135,15 @@ impl Pipeline {
     /// Load every graph the manifest names, resolving paths **relative to `dir`** — the
     /// directory holding the manifest, so a pipeline's files travel together.
     pub fn load(manifest: &ModelManifest, dir: &Path) -> Result<Self> {
+        Self::load_with_config(manifest, dir, SessionConfig::default())
+    }
+
+    /// Load every graph the manifest names using explicit ONNX Runtime device & threading
+    /// configuration.
+    pub fn load_with_config(manifest: &ModelManifest, dir: &Path, cfg: SessionConfig) -> Result<Self> {
         Self::load_with(manifest, |file| {
             let path = resolve_graph_path(dir, file)?;
-            OnnxModel::from_path(&path)
+            OnnxModel::from_path_with(&path, cfg)
         })
     }
 
@@ -150,9 +156,6 @@ impl Pipeline {
     ) -> Result<Self> {
         if manifest.is_python() {
             bail!("manifest uses the local Python backend, not ONNX");
-        }
-        if manifest.input.dtype == Dtype::F16 {
-            bail!("manifest requests F16 input, which this runner does not support yet (only F32 is supported)");
         }
         let mut load = |g: &GraphRef| -> Result<Loaded> {
             let model = open(&g.file)
@@ -190,6 +193,40 @@ impl Pipeline {
         })).collect::<Result<Vec<_>>>()?;
 
         Ok(Self { manifest: manifest.clone(), stages })
+    }
+
+    fn models(&self) -> impl Iterator<Item = &OnnxModel> {
+        self.stages.iter().flat_map(|s| match s {
+            LoadedStage::Windows(l) | LoadedStage::Sequence(l) => [Some(&l.model), None],
+            LoadedStage::PerGroup { many, single } => [
+                Some(&many.model),
+                single.as_ref().map(|s| &s.model),
+            ],
+        })
+        .flatten()
+    }
+
+    /// The primary active execution provider across loaded stages (GPU EP if any stage runs
+    /// on GPU, otherwise `ActiveEp::Cpu`).
+    pub fn active_ep(&self) -> ActiveEp {
+        self.models()
+            .find_map(|m| m.active_ep().is_gpu().then_some(m.active_ep()))
+            .unwrap_or(ActiveEp::Cpu)
+    }
+
+    /// Human-readable active execution provider summary for UI and provenance logs.
+    pub fn execution_provider_label(&self) -> String {
+        let ep = self.active_ep();
+        if ep.is_gpu() && self.models().any(|m| !m.active_ep().is_gpu()) {
+            format!("{} (mixed CPU)", ep.label())
+        } else {
+            ep.label().to_string()
+        }
+    }
+
+    /// First GPU fallback reason recorded by any loaded stage, if any.
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.models().find_map(|m| m.fallback_reason())
     }
 
     /// Score `input` through every stage and decode the last one's output.
@@ -862,13 +899,60 @@ mod tests {
     }
 
     #[test]
-    fn f16_manifest_fails_fast_at_pipeline_load() {
+    fn f16_pipeline_matches_f32_within_parity_tolerance() {
+        if skip_without_runtime("f16_pipeline_matches_f32_within_parity_tolerance") { return; }
+        let m_f32 = class_manifest(4.0, false);
+        let mut m_f16 = m_f32.clone();
+        m_f16.input.dtype = crate::infer::Dtype::F16;
+
+        let (_d32, in_f32) = staged_input(&m_f32, false);
+        let (_d16, in_f16) = staged_input(&m_f16, false);
+        assert!(matches!(in_f16.tensor.data, TensorData::F16(_)));
+
+        let mut p_f32 = pipeline(&m_f32, &[("", mean_classifier_bytes(3, 4))]);
+        let mut p_f16 = pipeline(&m_f16, &[("", crate::infer::graphs::mean_classifier_f16_bytes(3, 4))]);
+
+        let preds_f32 = p_f32.run(&in_f32, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(()))
+            .unwrap().expect("f32 run");
+        let preds_f16 = p_f16.run(&in_f16, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(()))
+            .unwrap().expect("f16 run");
+
+        assert_eq!(preds_f32.items.len(), preds_f16.items.len());
+        let mut max_abs = 0.0f32;
+        for (a, b) in preds_f32.items.iter().zip(preds_f16.items.iter()) {
+            assert_eq!(a.class, b.class, "F16 predicted class must match F32");
+            max_abs = max_abs.max((a.score - b.score).abs());
+            for (pa, pb) in a.probs.iter().zip(b.probs.iter()) {
+                max_abs = max_abs.max((pa - pb).abs());
+            }
+        }
+        assert!(max_abs <= 1e-2, "F16 vs F32 max_abs {max_abs} exceeded 1e-2 parity gate");
+    }
+
+    #[test]
+    fn f16_window_norm_normalizes_before_quantizing() {
         let mut m = class_manifest(4.0, false);
-        m.input.dtype = Dtype::F16;
-        let err = Pipeline::load_with(&m, |_| unreachable!("must fail before opening graphs"))
-            .err()
-            .expect("F16 manifest must fail fast");
-        assert!(format!("{err:#}").contains("F16"), "{err:#}");
+        m.input.dtype = crate::infer::Dtype::F16;
+        m.input.prep.get_or_insert_with(Default::default).window_norm =
+            Some(crate::infer::WindowNorm::ZScore { clamp: Some(10.0) });
+
+        // Amplitudes well above binary16 max (65504) would overflow to Inf if cast before norm.
+        let ch0 = vec![100_000.0f32, 100_002.0, 100_004.0, 100_006.0];
+        let ch1 = vec![200_000.0f32, 200_001.0, 200_002.0, 200_003.0];
+        let ch2 = vec![-100_000.0f32, -100_002.0, -100_004.0, -100_006.0];
+        let refs = [
+            ChannelRef::new("A", ChannelKind::Eeg, &ch0),
+            ChannelRef::new("B", ChannelKind::Eeg, &ch1),
+            ChannelRef::new("C", ChannelKind::Eeg, &ch2),
+        ];
+        let rec = Recording::new(&refs, 4.0, Applied::default());
+        let input = tensorize(&rec, &m).expect("F16 + window_norm tensorize");
+        let bits = input.tensor.data.as_f16_bits().expect("F16 output");
+        assert!(!bits.is_empty());
+        for &b in bits {
+            let v = crate::infer::f16_to_f32(b);
+            assert!(v.is_finite(), "expected finite normalized F16 value, got {v}");
+        }
     }
 
     #[test]

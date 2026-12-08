@@ -58,6 +58,7 @@ pub mod runner;
 pub use manifest::{
     ModelManifest, ModelReference, NotchSpec, PrepSpec, QcGuidance, WindowNorm, MANIFEST_VERSION,
 };
+pub use onnx::{ActiveEp, DevicePref, SessionConfig};
 pub use predict::{
     argmax, compare_detection_annotations, compare_sequence_annotations, compute_trust_summary,
     decode, decode_with_geometry, distinct_annotation_labels, is_bad_annotation, softmax,

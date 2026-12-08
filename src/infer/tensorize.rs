@@ -2143,6 +2143,11 @@ impl PreparedSignal {
         let actual_take = take.min(self.n.saturating_sub(start));
         let r_start = rows.start.min(self.channels.len());
         let r_end   = rows.end.min(self.channels.len()).max(r_start);
+        let build_dtype = if self.window_norm.is_some() && self.dtype == Dtype::F16 {
+            Dtype::F32
+        } else {
+            self.dtype
+        };
         let mut tensor = super::window_range_opt(
             &self.channels,
             &self.starts,
@@ -2151,7 +2156,7 @@ impl PreparedSignal {
             actual_take,
             self.window,
             self.patch,
-            self.dtype,
+            build_dtype,
         );
         if let Some(wn) = self.window_norm {
             apply_window_norm(
@@ -2161,6 +2166,11 @@ impl PreparedSignal {
                 &self.valid_len[start..start + actual_take],
                 wn,
             );
+        }
+        if build_dtype != self.dtype && self.dtype == Dtype::F16 {
+            if let TensorData::F32(vals) = tensor.data {
+                tensor.data = TensorData::F16(vals.into_iter().map(super::f16_bits).collect());
+            }
         }
         tensor
     }

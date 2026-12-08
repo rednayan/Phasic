@@ -4471,10 +4471,6 @@ fn start_infer(view: &mut InferView, doc: &Document, mains_hz: f64, egui_ctx: &e
         view.error = Some("no model loaded".into());
         return;
     };
-    if model.manifest.input.dtype == crate::infer::Dtype::F16 {
-        view.error = Some("this manifest requests F16 input, which is not yet supported by the ONNX runner".into());
-        return;
-    }
     let running_model = model.path.clone();
     let compile_opts = view.compile_options();
     let edit_sig = super::infer_view::effective_edit_sig(
@@ -4484,7 +4480,7 @@ fn start_infer(view: &mut InferView, doc: &Document, mains_hz: f64, egui_ctx: &e
     let progress = std::sync::Arc::new(super::infer_view::Progress::default());
     let rx = super::infer_view::spawn_run(
         plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
-        view.python_env_override.clone(), progress.clone(), egui_ctx.clone());
+        view.python_env_override.clone(), view.session_config, progress.clone(), egui_ctx.clone());
     view.job = Some(super::infer_view::InferJob { rx, progress, running_model });
 }
 

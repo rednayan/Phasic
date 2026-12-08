@@ -44,15 +44,7 @@ fn tensor_shape(dims: &[Dim]) -> Vec<u8> {
 }
 
 fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
-    let mut tt = Vec::new();
-    pb_varint(1, 1, &mut tt);                        // Tensor.elem_type = FLOAT(1)
-    pb_bytes(2, &tensor_shape(dims), &mut tt);       // Tensor.shape
-    let mut t = Vec::new();
-    pb_bytes(1, &tt, &mut t);                        // TypeProto.tensor_type
-    let mut v = Vec::new();
-    pb_str(1, name, &mut v);                         // ValueInfoProto.name
-    pb_bytes(2, &t, &mut v);                         // ValueInfoProto.type
-    v
+    value_info_typed(name, 1, dims)
 }
 
 /// An `AttributeProto` holding a list of ints (e.g. `axes = [2]`).
@@ -107,6 +99,13 @@ pub(crate) fn identity_bytes(dims: &[i64]) -> Vec<u8> {
           vec![value_info("x", &dims)], vec![value_info("y", &dims)])
 }
 
+/// `Identity` graph in IEEE-754 `FLOAT16` (ONNX `elem_type = 10`).
+pub(crate) fn identity_f16_bytes(dims: &[i64]) -> Vec<u8> {
+    let dims: Vec<Dim> = dims.iter().map(|&d| Dim::Fixed(d)).collect();
+    model(vec![node1("Identity", "x", "y", &[])],
+          vec![value_info_typed("x", 10, &dims)], vec![value_info_typed("y", 10, &dims)])
+}
+
 /// A `[N,C,T] → ReduceMean(axis=2) → [N,C]` classifier, so a test can predict the
 /// output by hand from signed input.
 pub(crate) fn mean_classifier_bytes(channels: i64, time: i64) -> Vec<u8> {
@@ -115,6 +114,22 @@ pub(crate) fn mean_classifier_bytes(channels: i64, time: i64) -> Vec<u8> {
     model(vec![node1("ReduceMean", "x", "y",
                      &[attr_ints("axes", &[2]), attr_int("keepdims", 0)])],
           vec![value_info("x", &inp)], vec![value_info("y", &out)])
+}
+
+/// `FLOAT16` variant of [`mean_classifier_bytes`] (`Cast` to F32 for `ReduceMean` so CPU EP
+/// executes it identically across opsets, then `Cast` back to `FLOAT16` output).
+pub(crate) fn mean_classifier_f16_bytes(channels: i64, time: i64) -> Vec<u8> {
+    let inp = [Dim::Sym("N"), Dim::Fixed(channels), Dim::Fixed(time)];
+    let out = [Dim::Sym("N"), Dim::Fixed(channels)];
+    model(
+        vec![
+            node1("Cast", "x", "x_f32", &[attr_int("to", 1)]),
+            node1("ReduceMean", "x_f32", "y_f32", &[attr_ints("axes", &[2]), attr_int("keepdims", 0)]),
+            node1("Cast", "y_f32", "y", &[attr_int("to", 10)]),
+        ],
+        vec![value_info_typed("x", 10, &inp)],
+        vec![value_info_typed("y", 10, &out)],
+    )
 }
 
 /// Two `[N,C,T]` inputs, each reduced over time then summed — stands in for a multimodal

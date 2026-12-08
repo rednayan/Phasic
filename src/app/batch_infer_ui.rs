@@ -62,6 +62,7 @@ pub(crate) struct BatchInferDialog {
     pub output_dir:          Option<PathBuf>,
     pub write_beside_source: bool,
     pub overwrite:           bool,
+    pub session_config:      crate::infer::onnx::SessionConfig,
     filter:                  StatusFilter,
     scan:                    Option<CohortScan>,
     rows:                    Vec<PreflightRow>,
@@ -110,6 +111,7 @@ impl BatchInferDialog {
             output_dir: None,
             write_beside_source: false,
             overwrite: false,
+            session_config: crate::infer::onnx::load_session_config(),
             filter: StatusFilter::All,
             scan: None,
             rows: Vec::new(),
@@ -230,6 +232,7 @@ impl BatchInferDialog {
             threshold: self.threshold,
             overwrite: self.overwrite,
             batch_size: default_batch_size(),
+            session_config: self.session_config,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
@@ -607,6 +610,67 @@ impl App {
                                 }
                             });
                             ui.end_row();
+
+                            if dlg.manifest.as_ref().is_some_and(|m| !m.is_python()) {
+                                ui.label(egui::RichText::new("Runtime:").color(theme::text_muted()));
+                                ui.horizontal_wrapped(|ui| {
+                                    use crate::infer::onnx::{
+                                        default_intra_threads, default_max_threads,
+                                        platform_gpu_label, save_session_config, DevicePref,
+                                    };
+                                    let gpu_lbl = platform_gpu_label();
+                                    let mut changed = false;
+                                    for pref in DevicePref::all() {
+                                        let tip = match pref {
+                                            DevicePref::Auto => format!("Use {gpu_lbl} when available and fall back to CPU"),
+                                            DevicePref::Cpu  => "Force CPU execution".to_string(),
+                                            DevicePref::Gpu  => format!("Prefer {gpu_lbl} (falls back to CPU if unavailable)"),
+                                        };
+                                        let resp = ui.add_enabled_ui(!busy, |ui| {
+                                            theme::chip_toggle(ui, pref.label(), dlg.session_config.device == pref, None)
+                                        }).inner.on_hover_text(tip);
+                                        if resp.clicked() {
+                                            dlg.session_config.device = pref;
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.add_space(theme::space::SM);
+                                    ui.label(egui::RichText::new("Threads:").color(theme::text_muted()));
+                                    let def_t = default_intra_threads();
+                                    let max_t = default_max_threads();
+                                    let cur_t_lbl = match dlg.session_config.intra_threads {
+                                        None => format!("Auto ({def_t})"),
+                                        Some(n) => n.clamp(1, max_t).to_string(),
+                                    };
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        egui::ComboBox::from_id_salt("batch_infer_threads")
+                                            .selected_text(cur_t_lbl)
+                                            .width(92.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui.selectable_label(dlg.session_config.intra_threads.is_none(), format!("Auto ({def_t})")).clicked() {
+                                                    dlg.session_config.intra_threads = None;
+                                                    changed = true;
+                                                }
+                                                let mut presets: Vec<usize> = [1, 2, 4, 8, 16, max_t]
+                                                    .into_iter()
+                                                    .filter(|&n| n >= 1 && n <= max_t)
+                                                    .collect();
+                                                presets.sort_unstable();
+                                                presets.dedup();
+                                                for n in presets {
+                                                    if ui.selectable_label(dlg.session_config.intra_threads == Some(n), format!("{n}")).clicked() {
+                                                        dlg.session_config.intra_threads = Some(n);
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if changed {
+                                        let _ = save_session_config(&dlg.session_config);
+                                    }
+                                });
+                                ui.end_row();
+                            }
                         });
                 });
 
