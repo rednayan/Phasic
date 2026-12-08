@@ -155,6 +155,20 @@ pub fn user_profiles_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("profi
 /// Everything here is disposable: "Free conversion tools" deletes it wholesale.
 pub fn tools_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("tools")) }
 
+/// Cached remote model catalog fetched by the Model Library — `<user_dir>/catalog-cache.json`.
+pub fn catalog_cache_path() -> Option<PathBuf> { user_dir().map(|d| d.join("catalog-cache.json")) }
+
+/// User-configured extra remote catalog URLs — `<user_dir>/catalog-sources.json`.
+pub fn catalog_sources_path() -> Option<PathBuf> { user_dir().map(|d| d.join("catalog-sources.json")) }
+
+/// Optional environment override (`PHASIC_CATALOG_URL`) for the default remote `catalog.json` URL.
+pub fn catalog_url_override() -> Option<String> {
+    std::env::var("PHASIC_CATALOG_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// `*.json` profile files inside `dir`, sorted, skipping hidden / temporary / backup files.
 /// An absent or unreadable `dir` yields an empty list rather than an error.
 pub fn profiles_in(dir: &Path) -> Vec<PathBuf> {

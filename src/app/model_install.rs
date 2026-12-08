@@ -25,6 +25,7 @@ const MAX_SOURCE_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PINNED_FILE_BYTES:    u64 = 512 * 1024 * 1024;
 const MAX_UV_ARCHIVE_BYTES:     u64 = 128 * 1024 * 1024;
 const MAX_UV_BINARY_BYTES:      u64 = 128 * 1024 * 1024;
+const MAX_CATALOG_JSON_BYTES:   u64 = 4 * 1024 * 1024;
 const DOWNLOAD_READ_TIMEOUT_SECS:  u64 = 4;
 const DOWNLOAD_STALL_TIMEOUT_SECS: u64 = 60;
 const DOWNLOAD_MAX_TOTAL_SECS:     u64 = 1800;
@@ -40,6 +41,8 @@ pub(crate) enum Step { Prepare, Tools, Download, Verify, Convert, Install }
 impl Step {
     pub(crate) const ALL: [Step; 6] =
         [Step::Prepare, Step::Tools, Step::Download, Step::Verify, Step::Convert, Step::Install];
+    pub(crate) const DIRECT: [Step; 4] =
+        [Step::Prepare, Step::Download, Step::Verify, Step::Install];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -54,9 +57,19 @@ impl Step {
 
     fn from_u8(v: u8) -> Step { Step::ALL.get(v as usize).copied().unwrap_or(Step::Install) }
 
-    /// The share of the whole bar each step owns.  Conversion dominates: it is a first-run
-    /// package download (≈1.2 GB, cached afterwards) plus the export and its parity checks.
-    fn span(self) -> (f32, f32) {
+    /// The share of the whole bar each step owns.  Conversion dominates for local-convert
+    /// recipes; download dominates for direct-ONNX bundles.
+    fn span_for(self, direct: bool) -> (f32, f32) {
+        if direct {
+            return match self {
+                Step::Prepare  => (0.00, 0.03),
+                Step::Tools    => (0.03, 0.03),
+                Step::Download => (0.03, 0.88),
+                Step::Verify   => (0.88, 0.96),
+                Step::Convert  => (0.96, 0.96),
+                Step::Install  => (0.96, 1.00),
+            };
+        }
         match self {
             Step::Prepare  => (0.00, 0.02),
             Step::Tools    => (0.02, 0.08),
@@ -76,9 +89,14 @@ pub(crate) struct InstallProgress {
     frac:   AtomicU32,
     detail: Mutex<String>,
     cancel: AtomicBool,
+    direct: AtomicBool,
 }
 
 impl InstallProgress {
+    pub(crate) fn new_direct() -> Self {
+        Self { direct: AtomicBool::new(true), ..Default::default() }
+    }
+
     pub(crate) fn step(&self) -> Step     { Step::from_u8(self.step.load(Relaxed)) }
     pub(crate) fn fraction(&self) -> f32  { f32::from_bits(self.frac.load(Relaxed)) }
     pub(crate) fn detail(&self) -> String { self.detail.lock().map(|d| d.clone()).unwrap_or_default() }
@@ -87,7 +105,7 @@ impl InstallProgress {
 
     /// Enter `step`, at `within` (0..=1) of its span, with a one-line detail.
     fn set(&self, step: Step, within: f32, detail: impl Into<String>) {
-        let (a, b) = step.span();
+        let (a, b) = step.span_for(self.direct.load(Relaxed));
         self.step.store(step as u8, Relaxed);
         self.frac.store((a + (b - a) * within.clamp(0.0, 1.0)).to_bits(), Relaxed);
         if let Ok(mut d) = self.detail.lock() { *d = detail.into(); }
@@ -157,16 +175,33 @@ impl Env {
     }
 }
 
+/// Everything a direct-ONNX install needs outside the recipe (no Python, no `uv`).
+pub(crate) struct DirectEnv {
+    pub models_dir:   PathBuf,
+    pub consented_at: Option<u64>,
+    pub https_only:   bool,
+}
+
+impl DirectEnv {
+    pub(crate) fn for_user(consented_at: Option<u64>) -> Result<DirectEnv, InstallError> {
+        let Some(models_dir) = crate::paths::user_models_dir()
+        else { return Err(fail(Step::Prepare, "this platform has no per-user data directory")) };
+        Ok(DirectEnv { models_dir, consented_at, https_only: true })
+    }
+}
+
 // ── the job ───────────────────────────────────────────────────────────────────────────────
 
 /// A running install, owned by the UI.
 pub(crate) struct InstallJob {
-    pub recipe:   &'static InstallRecipe,
-    pub progress: Arc<InstallProgress>,
-    pub rx:       std::sync::mpsc::Receiver<Result<PathBuf, InstallError>>,
+    pub id:           String,
+    pub display_name: String,
+    pub install_kind: catalog::InstallKind,
+    pub progress:     Arc<InstallProgress>,
+    pub rx:           std::sync::mpsc::Receiver<Result<PathBuf, InstallError>>,
 }
 
-/// Start installing `recipe` off-thread.  The result is the installed `manifest.json`.
+/// Start installing a built-in local-convert `recipe` off-thread.
 pub(crate) fn spawn(recipe: &'static InstallRecipe, env: Env, ctx: eframe::egui::Context) -> InstallJob {
     let progress = Arc::new(InstallProgress::default());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -177,7 +212,143 @@ pub(crate) fn spawn(recipe: &'static InstallRecipe, env: Env, ctx: eframe::egui:
         let _ = tx.send(out);
         ctx.request_repaint();
     });
-    InstallJob { recipe, progress, rx }
+    InstallJob {
+        id: recipe.id.to_string(),
+        display_name: recipe.display_name.to_string(),
+        install_kind: recipe.install_kind,
+        progress,
+        rx,
+    }
+}
+
+/// Start installing a `DirectOnnx` recipe off-thread (no Python or `uv`).
+pub(crate) fn spawn_direct(recipe: catalog::DirectRecipe, env: DirectEnv, ctx: eframe::egui::Context) -> InstallJob {
+    let progress = Arc::new(InstallProgress::new_direct());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = recipe.id.clone();
+    let display_name = recipe.display_name.clone();
+    let p = progress.clone();
+    std::thread::spawn(move || {
+        let repaint = || ctx.request_repaint();
+        let out = install_direct(&recipe, &env, &p, &repaint);
+        let _ = tx.send(out);
+        ctx.request_repaint();
+    });
+    InstallJob {
+        id,
+        display_name,
+        install_kind: catalog::InstallKind::DirectOnnx,
+        progress,
+        rx,
+    }
+}
+
+/// Install a `DirectOnnx` bundle directly from pinned HTTPS URLs with exact byte-size and
+/// SHA-256 verification. Never invokes `uv` or Python; atomically swaps on success.
+pub(crate) fn install_direct(
+    recipe:   &catalog::DirectRecipe,
+    env:      &DirectEnv,
+    progress: &InstallProgress,
+    tick:     &dyn Fn(),
+) -> Result<PathBuf, InstallError> {
+    let check = || if progress.cancelled() { Err(InstallError::Cancelled) } else { Ok(()) };
+
+    // ── prepare ──
+    check()?;
+    progress.set(Step::Prepare, 0.0, "validating catalog entry");
+    tick();
+    recipe.validate(env.https_only)
+        .map_err(|e| fail(Step::Prepare, format!("invalid catalog entry: {e}")))?;
+    std::fs::create_dir_all(&env.models_dir)
+        .map_err(|e| fail(Step::Prepare, format!("cannot create {}: {e}", env.models_dir.display())))?;
+    let staging = env.models_dir.join(format!(".staging-{}-{}", recipe.id, std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| fail(Step::Prepare, format!("cannot create staging directory: {e}")))?;
+    let mut staging_guard = DirGuard(Some(staging.clone()));
+    progress.set(Step::Prepare, 1.0, "ready");
+    tick();
+
+    // ── download ──
+    let total_bytes = recipe.total_bytes().max(1);
+    let mut done_bytes: u64 = 0;
+    let total_files = recipe.files.len();
+    for (idx, file) in recipe.files.iter().enumerate() {
+        check()?;
+        let out = staging.join(&file.path);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| fail(Step::Download, format!("cannot create {}: {e}", parent.display())))?;
+        }
+        let range_start = done_bytes as f32 / total_bytes as f32;
+        let range_end = done_bytes.saturating_add(file.bytes) as f32 / total_bytes as f32;
+        let label = format!("{} ({}/{total_files})", file.path, idx + 1);
+        progress.set(Step::Download, range_start, label.clone());
+        tick();
+
+        let mut last_err = None;
+        let mut downloaded = false;
+        for url in std::iter::once(file.url.as_str()).chain(file.mirrors.iter().map(String::as_str)) {
+            match download_ranged(
+                url, &out, file.bytes, env.https_only,
+                Step::Download, (range_start, range_end), &label,
+                progress, tick, &check,
+            ) {
+                Ok(()) => { downloaded = true; break; }
+                Err(InstallError::Cancelled) => return Err(InstallError::Cancelled),
+                Err(e) => { last_err = Some(e); }
+            }
+        }
+        if !downloaded {
+            return Err(last_err.unwrap_or_else(|| fail(Step::Download, format!("no download URL for {}", file.path))));
+        }
+        done_bytes = done_bytes.saturating_add(file.bytes);
+    }
+
+    // ── verify ──
+    check()?;
+    progress.set(Step::Verify, 0.0, "verifying SHA-256 checksums");
+    tick();
+    for (idx, file) in recipe.files.iter().enumerate() {
+        check()?;
+        let out = staging.join(&file.path);
+        let got_len = std::fs::metadata(&out)
+            .map_err(|e| fail(Step::Verify, format!("cannot read {}: {e}", file.path)))?
+            .len();
+        if got_len != file.bytes {
+            return Err(fail(
+                Step::Verify,
+                format!("{} size mismatch (got {got_len} bytes, expected {}). Nothing was installed", file.path, file.bytes),
+            ));
+        }
+        let got_sha = sha256_file_hex(&out)
+            .map_err(|e| fail(Step::Verify, format!("cannot hash {}: {e}", file.path)))?;
+        if got_sha != file.sha256 {
+            return Err(fail(
+                Step::Verify,
+                format!("{} does not match its pinned SHA-256 hash. Nothing was installed", file.path),
+            ));
+        }
+        progress.set(
+            Step::Verify,
+            (idx + 1) as f32 / total_files.max(1) as f32,
+            format!("verified {}/{total_files} files", idx + 1),
+        );
+        tick();
+    }
+
+    // ── install ──
+    check()?;
+    progress.set(Step::Install, 0.0, "writing the model");
+    tick();
+    finish_direct(recipe, &staging, env.consented_at).map_err(|e| fail(Step::Install, e))?;
+    let dest = env.models_dir.join(&recipe.id);
+    replace_dir(&staging, &dest)
+        .map_err(|e| fail(Step::Install, format!("cannot install into {}: {e}", dest.display())))?;
+    staging_guard.0 = None;
+    progress.set(Step::Install, 1.0, "installed");
+    tick();
+    Ok(dest.join("manifest.json"))
 }
 
 /// The whole install, blocking.  `tick` is called whenever progress moves.
@@ -324,6 +495,22 @@ fn download(
     tick:       &dyn Fn(),
     check:      &dyn Fn() -> Result<(), InstallError>,
 ) -> Result<(), InstallError> {
+    download_ranged(url, dest, max_bytes, https_only, step, (0.0, 1.0), "", progress, tick, check)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_ranged(
+    url:        &str,
+    dest:       &Path,
+    max_bytes:  u64,
+    https_only: bool,
+    step:       Step,
+    range:      (f32, f32),
+    label:      &str,
+    progress:   &InstallProgress,
+    tick:       &dyn Fn(),
+    check:      &dyn Fn() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
     if https_only && !url.starts_with("https://") {
         return Err(fail(step, format!("refusing non-HTTPS download URL: {url}")));
     }
@@ -370,10 +557,12 @@ fn download(
         file.write_all(&buf[..n]).map_err(|e| fail(step, format!("cannot write the download ({e})")))?;
         if last_tick.elapsed().as_millis() > 100 {
             let mb = got as f64 / 1e6;
-            let (within, text) = match total {
+            let (local_frac, size_text) = match total {
                 Some(t) if t > 0 => (got as f32 / t as f32, format!("{mb:.0} of {:.0} MB", t as f64 / 1e6)),
                 _                => (0.5, format!("{mb:.0} MB")),
             };
+            let within = range.0 + (range.1 - range.0) * local_frac.clamp(0.0, 1.0);
+            let text = if label.is_empty() { size_text } else { format!("{label} · {size_text}") };
             progress.set(step, within, text);
             tick();
             last_tick = Instant::now();
@@ -766,6 +955,62 @@ fn validate_manifest_graph_paths(m: &crate::infer::ModelManifest) -> Result<(), 
     Ok(())
 }
 
+fn validate_manifest_graphs_present(m: &crate::infer::ModelManifest, dir: &Path) -> Result<(), String> {
+    use crate::infer::manifest::StageKind;
+    for stage in m.stages() {
+        let check = |file: &str| {
+            if !file.is_empty() && !dir.join(file).is_file() {
+                return Err(format!("manifest references missing ONNX graph: {file}"));
+            }
+            Ok(())
+        };
+        match &stage.kind {
+            StageKind::Windows { graph } | StageKind::Sequence { graph } => check(&graph.file)?,
+            StageKind::PerGroup { graph, single_channel } => {
+                check(&graph.file)?;
+                if let Some(sc) = single_channel { check(&sc.file)?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stamp provenance into a `DirectOnnx` bundle's `manifest.json` and verify that it parses as
+/// a valid `ModelManifest` whose referenced ONNX graphs all exist in `staging`.
+fn finish_direct(recipe: &catalog::DirectRecipe, staging: &Path, consented_at: Option<u64>) -> Result<PathBuf, String> {
+    let path = staging.join("manifest.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the downloaded manifest is unreadable ({e})"))?;
+    let obj = v.as_object_mut().ok_or("the manifest is not a JSON object")?;
+    if !recipe.source_url.is_empty() {
+        obj.insert("_source".into(), recipe.source_url.clone().into());
+    }
+    obj.insert("_license".into(), recipe.licence.name.clone().into());
+    if !recipe.attribution.is_empty() {
+        obj.insert("_attribution".into(), recipe.attribution.clone().into());
+    }
+    let files_sha256: serde_json::Map<String, serde_json::Value> = recipe.files.iter()
+        .map(|f| (f.path.clone(), serde_json::Value::String(f.sha256.clone())))
+        .collect();
+    obj.insert("_installed_by".into(), serde_json::json!({
+        "phasic":              env!("CARGO_PKG_VERSION"),
+        "recipe":              recipe.id,
+        "install_kind":        "direct_onnx",
+        "version":             recipe.version,
+        "files_sha256":        files_sha256,
+        "installed_unix_time": now_unix(),
+        "consent_unix_time":   consented_at,
+    }));
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
+    let parsed = serde_json::from_str::<crate::infer::ModelManifest>(&text)
+        .map_err(|e| format!("the downloaded manifest is not a valid model ({e})"))?;
+    validate_manifest_graph_paths(&parsed)?;
+    validate_manifest_graphs_present(&parsed, staging)?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 /// Stamp provenance into the converted manifest, check it parses as a model, and put the
 /// authors' licence beside it so the terms travel with the model.
 fn finish(recipe: &InstallRecipe, src: &Path, out: &Path, consented_at: Option<u64>) -> Result<PathBuf, String> {
@@ -1033,6 +1278,158 @@ pub(crate) fn manual_command(recipe: &InstallRecipe, script: &Path, models: &Pat
             url = shell_quote(&url), name = shell_quote(name), commit = shell_quote(recipe.upstream.commit),
             script = shell_quote(&script.display().to_string()),
             out = shell_quote(&models.join(recipe.id).display().to_string()))
+}
+
+// ── remote catalog cache & fetch ──────────────────────────────────────────────────────────
+
+/// Persisted snapshot of the last manual catalog refresh (`<user_dir>/catalog-cache.json`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedCatalog {
+    #[serde(default)]
+    pub fetched_unix_s: u64,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<catalog::DirectRecipe>,
+}
+
+fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))? + "\n";
+    let part = append_os(path, &format!(".part-{}", std::process::id()));
+    let mut guard = FileGuard(Some(part.clone()));
+    std::fs::write(&part, text)?;
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&part, path)?;
+    guard.0 = None;
+    Ok(())
+}
+
+/// Load the cached remote catalog, silently discarding missing/corrupt files or invalid entries.
+pub(crate) fn load_cached_catalog() -> CachedCatalog {
+    let Some(path) = crate::paths::catalog_cache_path() else { return CachedCatalog::default() };
+    let Ok(text) = std::fs::read_to_string(path) else { return CachedCatalog::default() };
+    let Ok(mut cached) = serde_json::from_str::<CachedCatalog>(&text) else {
+        return CachedCatalog::default();
+    };
+    cached.models.retain(|m| m.validate(true).is_ok() && catalog::find(&m.id).is_none());
+    cached
+}
+
+pub(crate) fn save_cached_catalog(cache: &CachedCatalog) -> std::io::Result<()> {
+    let Some(path) = crate::paths::catalog_cache_path() else { return Ok(()) };
+    atomic_write_json(&path, cache)
+}
+
+pub(crate) fn clear_cached_catalog() -> std::io::Result<()> {
+    let Some(path) = crate::paths::catalog_cache_path() else { return Ok(()) };
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn load_custom_catalog_urls() -> Vec<String> {
+    let Some(path) = crate::paths::catalog_sources_path() else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(urls) = serde_json::from_str::<Vec<String>>(&text) else { return Vec::new() };
+    urls.into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| u.starts_with("https://"))
+        .collect()
+}
+
+pub(crate) fn save_custom_catalog_urls(urls: &[String]) -> std::io::Result<()> {
+    let Some(path) = crate::paths::catalog_sources_path() else { return Ok(()) };
+    let cleaned: Vec<String> = urls.iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| u.starts_with("https://"))
+        .collect();
+    atomic_write_json(&path, &cleaned)
+}
+
+/// Effective catalog URLs: default (or `PHASIC_CATALOG_URL` override) followed by deduped custom URLs.
+pub(crate) fn effective_catalog_urls(custom_urls: &[String]) -> Vec<String> {
+    let primary = crate::paths::catalog_url_override()
+        .unwrap_or_else(|| catalog::DEFAULT_CATALOG_URL.to_string());
+    let mut out = vec![primary];
+    for u in custom_urls {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Fetch and validate one `catalog.json` document from `url`.
+pub(crate) fn fetch_catalog_index(url: &str, https_only: bool) -> Result<catalog::CatalogIndex, String> {
+    if https_only && !url.starts_with("https://") {
+        return Err(format!("refusing non-HTTPS catalog URL: {url}"));
+    }
+    let resp = agent(https_only).get(url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(t)    => format!("network error ({t})"),
+    })?;
+    if let Some(len) = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
+        if len > MAX_CATALOG_JSON_BYTES {
+            return Err(format!("catalog exceeds size limit ({len} > {MAX_CATALOG_JSON_BYTES} bytes)"));
+        }
+    }
+    let mut reader = resp.into_reader();
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut last_data = Instant::now();
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                last_data = Instant::now();
+                if bytes.len().saturating_add(n) as u64 > MAX_CATALOG_JSON_BYTES {
+                    return Err(format!("catalog exceeds size limit ({MAX_CATALOG_JSON_BYTES} bytes)"));
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if last_data.elapsed() > Duration::from_secs(DOWNLOAD_STALL_TIMEOUT_SECS) {
+                    return Err("timed out waiting for catalog data".into());
+                }
+            }
+            Err(e) => return Err(format!("read failed ({e})")),
+        }
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("catalog is not UTF-8 ({e})"))?;
+    catalog::CatalogIndex::from_json_str(&text, https_only)
+}
+
+/// Fetch every catalog URL in order, deduplicating models by lowercase `id` and skipping any id
+/// that collides with a compiled-in recipe. Returns the merged cache and any per-source warnings.
+pub(crate) fn fetch_and_merge_catalogs(urls: &[String], https_only: bool) -> (CachedCatalog, Vec<String>) {
+    let mut models = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+    let mut sources = Vec::new();
+    let mut warnings = Vec::new();
+    for url in urls {
+        match fetch_catalog_index(url, https_only) {
+            Ok(idx) => {
+                sources.push(url.clone());
+                for m in idx.models {
+                    let key = m.id.to_ascii_lowercase();
+                    if catalog::find(&m.id).is_some() || !seen_ids.insert(key) {
+                        continue;
+                    }
+                    models.push(m);
+                }
+            }
+            Err(e) => warnings.push(format!("{url}: {e}")),
+        }
+    }
+    (CachedCatalog { fetched_unix_s: now_unix(), sources, models }, warnings)
 }
 
 // ── the global job, for the UI ────────────────────────────────────────────────────────────
@@ -1399,5 +1796,306 @@ mod tests {
         // Already absent is a no-op.
         remove_user_model_in(&base, "custom_model").expect("absent is ok");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn serve_routes(routes: Vec<(String, u16, Vec<u8>)>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut req = [0u8; 4096];
+                let n = s.read(&mut req).unwrap_or(0);
+                let first_line = std::str::from_utf8(&req[..n]).unwrap_or("").lines().next().unwrap_or("");
+                let req_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = routes.iter()
+                    .find(|(p, _, _)| p == req_path)
+                    .map(|(_, st, b)| (*st, b.as_slice()))
+                    .unwrap_or((404, b"not found"));
+                let reason = match status { 200 => "OK", 500 => "Internal Server Error", _ => "Not Found" };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn direct_recipe_for(id: &str, files: Vec<catalog::DirectFile>) -> catalog::DirectRecipe {
+        catalog::DirectRecipe {
+            id: id.into(),
+            display_name: "Direct Test Model".into(),
+            version: "1.0.0".into(),
+            task: "5-class sleep staging".into(),
+            category: catalog::TaskCategory::Sleep,
+            specs: catalog::OwnedModelSpecs {
+                modalities: vec![crate::signal::ChannelKind::Eeg],
+                sfreq_hz: 100.0,
+                window_s: 30.0,
+                span_s: None,
+                channels_summary: "1 EEG channel".into(),
+                classes: vec!["W".into(), "N1".into()],
+                output_mb: 1,
+            },
+            licence: catalog::OwnedLicence {
+                name: "MIT".into(),
+                url: "https://opensource.org/license/mit".into(),
+                commercial_ok: true,
+            },
+            attribution: "Test Authors".into(),
+            notes: "Test note".into(),
+            source_url: "https://example.org/model".into(),
+            source_label: "example.org/model".into(),
+            parity_err: None,
+            files,
+        }
+    }
+
+    #[test]
+    fn direct_install_happy_path_stamps_provenance_without_uv() {
+        let onnx = b"fake-onnx-bytes";
+        let lic = b"MIT License";
+        let manifest = MANIFEST.as_bytes();
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, manifest.to_vec()),
+            ("/m.onnx".into(), 200, onnx.to_vec()),
+            ("/LICENSE".into(), 200, lic.to_vec()),
+        ]);
+        let recipe = direct_recipe_for("direct_happy", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(manifest),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/m.onnx"),
+                mirrors: vec![],
+                bytes: onnx.len() as u64,
+                sha256: catalog::sha256_hex(onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(lic),
+            },
+        ]);
+        let dir = std::env::temp_dir().join(format!("phasic-direct-happy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = DirectEnv { models_dir: dir.join("models"), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let manifest_path = install_direct(&recipe, &env, &p, &|| {}).expect("direct install");
+        assert!(manifest_path.is_file());
+        assert!(dir.join("models/direct_happy/m.onnx").is_file());
+        assert!(dir.join("models/direct_happy/LICENSE").is_file());
+        let text = std::fs::read_to_string(&manifest_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["_installed_by"]["install_kind"], "direct_onnx");
+        assert_eq!(v["_installed_by"]["recipe"], "direct_happy");
+        assert_eq!(v["_license"], "MIT");
+        assert_eq!(v["_installed_by"]["files_sha256"]["m.onnx"], catalog::sha256_hex(onnx));
+        assert!((p.fraction() - 1.0).abs() < 1e-6);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_install_falls_back_to_mirror_on_primary_500() {
+        let onnx = b"mirror-onnx-bytes";
+        let lic = b"MIT";
+        let manifest = MANIFEST.as_bytes();
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, manifest.to_vec()),
+            ("/bad-onnx".into(), 500, b"boom".to_vec()),
+            ("/mirror-onnx".into(), 200, onnx.to_vec()),
+            ("/LICENSE".into(), 200, lic.to_vec()),
+        ]);
+        let recipe = direct_recipe_for("direct_mirror", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(manifest),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/bad-onnx"),
+                mirrors: vec![format!("{base_url}/mirror-onnx")],
+                bytes: onnx.len() as u64,
+                sha256: catalog::sha256_hex(onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(lic),
+            },
+        ]);
+        let dir = std::env::temp_dir().join(format!("phasic-direct-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = DirectEnv { models_dir: dir.join("models"), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let manifest_path = install_direct(&recipe, &env, &p, &|| {}).expect("mirror fallback");
+        assert_eq!(std::fs::read(manifest_path.parent().unwrap().join("m.onnx")).unwrap(), onnx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_install_rejects_bad_hash_and_preserves_existing_model() {
+        let onnx = b"corrupted-onnx";
+        let lic = b"MIT";
+        let manifest = MANIFEST.as_bytes();
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, manifest.to_vec()),
+            ("/m.onnx".into(), 200, onnx.to_vec()),
+            ("/LICENSE".into(), 200, lic.to_vec()),
+        ]);
+        let recipe = direct_recipe_for("direct_bad_hash", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(manifest),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{base_url}/m.onnx"),
+                mirrors: vec![],
+                bytes: onnx.len() as u64,
+                sha256: "f".repeat(64),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(lic),
+            },
+        ]);
+        let dir = std::env::temp_dir().join(format!("phasic-direct-badhash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let existing = dir.join("models/direct_bad_hash");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("sentinel.txt"), "keep-me").unwrap();
+        let env = DirectEnv { models_dir: dir.join("models"), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let err = install_direct(&recipe, &env, &p, &|| {}).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Verify, .. }), "unexpected: {err:?}");
+        assert_eq!(std::fs::read_to_string(existing.join("sentinel.txt")).unwrap(), "keep-me");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_install_rejects_manifest_missing_referenced_graph() {
+        let other_onnx = b"other-onnx";
+        let lic = b"MIT";
+        let manifest = MANIFEST.as_bytes(); // references m.onnx, not other.onnx
+        let base_url = serve_routes(vec![
+            ("/manifest.json".into(), 200, manifest.to_vec()),
+            ("/other.onnx".into(), 200, other_onnx.to_vec()),
+            ("/LICENSE".into(), 200, lic.to_vec()),
+        ]);
+        let recipe = direct_recipe_for("direct_missing_graph", vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{base_url}/manifest.json"),
+                mirrors: vec![],
+                bytes: manifest.len() as u64,
+                sha256: catalog::sha256_hex(manifest),
+            },
+            catalog::DirectFile {
+                path: "other.onnx".into(),
+                url: format!("{base_url}/other.onnx"),
+                mirrors: vec![],
+                bytes: other_onnx.len() as u64,
+                sha256: catalog::sha256_hex(other_onnx),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{base_url}/LICENSE"),
+                mirrors: vec![],
+                bytes: lic.len() as u64,
+                sha256: catalog::sha256_hex(lic),
+            },
+        ]);
+        let dir = std::env::temp_dir().join(format!("phasic-direct-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = DirectEnv { models_dir: dir.join("models"), consented_at: None, https_only: false };
+        let p = InstallProgress::new_direct();
+        let err = install_direct(&recipe, &env, &p, &|| {}).unwrap_err();
+        assert!(matches!(err, InstallError::Failed { step: Step::Install, .. }), "unexpected: {err:?}");
+        assert!(!dir.join("models/direct_missing_graph").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fetch_and_merge_catalogs_deduplicates_and_tolerates_unreachable_source() {
+        let make_files = |prefix: &str| vec![
+            catalog::DirectFile {
+                path: "manifest.json".into(),
+                url: format!("{prefix}/manifest.json"),
+                mirrors: vec![],
+                bytes: 10,
+                sha256: "a".repeat(64),
+            },
+            catalog::DirectFile {
+                path: "m.onnx".into(),
+                url: format!("{prefix}/m.onnx"),
+                mirrors: vec![],
+                bytes: 20,
+                sha256: "b".repeat(64),
+            },
+            catalog::DirectFile {
+                path: "LICENSE".into(),
+                url: format!("{prefix}/LICENSE"),
+                mirrors: vec![],
+                bytes: 5,
+                sha256: "c".repeat(64),
+            },
+        ];
+        let mut r1 = direct_recipe_for("alpha", make_files("http://127.0.0.1/a"));
+        r1.display_name = "Alpha Primary".into();
+        let mut r1_dup = direct_recipe_for("ALPHA", make_files("http://127.0.0.1/a2"));
+        r1_dup.display_name = "Alpha Duplicate".into();
+        let r_builtin = direct_recipe_for("sleepfm", make_files("http://127.0.0.1/s"));
+        let r2 = direct_recipe_for("beta", make_files("http://127.0.0.1/b"));
+
+        let cat1 = serde_json::to_vec(&catalog::CatalogIndex {
+            schema_version: catalog::CATALOG_SCHEMA_VERSION,
+            catalog_name: "Cat 1".into(),
+            updated_at: "2026-04-01T00:00:00Z".into(),
+            models: vec![r1, r_builtin],
+        }).unwrap();
+        let cat2 = serde_json::to_vec(&catalog::CatalogIndex {
+            schema_version: catalog::CATALOG_SCHEMA_VERSION,
+            catalog_name: "Cat 2".into(),
+            updated_at: "2026-04-01T00:00:00Z".into(),
+            models: vec![r1_dup, r2],
+        }).unwrap();
+        let base_url = serve_routes(vec![
+            ("/cat1.json".into(), 200, cat1),
+            ("/cat2.json".into(), 200, cat2),
+            ("/broken.json".into(), 500, b"err".to_vec()),
+        ]);
+        let urls = vec![
+            format!("{base_url}/cat1.json"),
+            format!("{base_url}/broken.json"),
+            format!("{base_url}/cat2.json"),
+        ];
+        let (cached, warnings) = fetch_and_merge_catalogs(&urls, false);
+        assert_eq!(cached.sources.len(), 2);
+        assert_eq!(warnings.len(), 1);
+        let ids: Vec<&str> = cached.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert_eq!(cached.models[0].display_name, "Alpha Primary");
     }
 }

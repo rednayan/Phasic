@@ -34,39 +34,63 @@ use super::DocId;
 pub(crate) enum EntryStatus {
     InstalledRecipe { recipe: &'static InstallRecipe, manifest_path: PathBuf },
     AvailableRecipe { recipe: &'static InstallRecipe },
+    InstalledDirect { recipe: Box<catalog::DirectRecipe>, manifest_path: PathBuf },
+    AvailableDirect { recipe: Box<catalog::DirectRecipe> },
     Imported        { manifest_path: PathBuf },
     LocalZoo        { manifest_path: PathBuf },
 }
 
 impl EntryStatus {
     pub(crate) fn is_ready(&self) -> bool {
-        !matches!(self, Self::AvailableRecipe { .. })
+        !matches!(self, Self::AvailableRecipe { .. } | Self::AvailableDirect { .. })
     }
 
     pub(crate) fn manifest_path(&self) -> Option<&Path> {
         match self {
             Self::InstalledRecipe { manifest_path, .. }
+            | Self::InstalledDirect { manifest_path, .. }
             | Self::Imported { manifest_path }
             | Self::LocalZoo { manifest_path } => Some(manifest_path.as_path()),
-            Self::AvailableRecipe { .. } => None,
+            Self::AvailableRecipe { .. } | Self::AvailableDirect { .. } => None,
         }
     }
 
     pub(crate) fn recipe(&self) -> Option<&'static InstallRecipe> {
         match self {
             Self::InstalledRecipe { recipe, .. } | Self::AvailableRecipe { recipe } => Some(*recipe),
+            Self::InstalledDirect { .. }
+            | Self::AvailableDirect { .. }
+            | Self::Imported { .. }
+            | Self::LocalZoo { .. } => None,
+        }
+    }
+
+    pub(crate) fn direct_recipe(&self) -> Option<&catalog::DirectRecipe> {
+        match self {
+            Self::InstalledDirect { recipe, .. } | Self::AvailableDirect { recipe } => Some(recipe),
+            Self::InstalledRecipe { .. }
+            | Self::AvailableRecipe { .. }
+            | Self::Imported { .. }
+            | Self::LocalZoo { .. } => None,
+        }
+    }
+
+    pub(crate) fn install_kind(&self) -> Option<catalog::InstallKind> {
+        match self {
+            Self::InstalledRecipe { recipe, .. } | Self::AvailableRecipe { recipe } => Some(recipe.install_kind),
+            Self::InstalledDirect { .. } | Self::AvailableDirect { .. } => Some(catalog::InstallKind::DirectOnnx),
             Self::Imported { .. } | Self::LocalZoo { .. } => None,
         }
     }
 
     pub(crate) fn removable(&self) -> bool {
-        matches!(self, Self::InstalledRecipe { .. } | Self::Imported { .. })
+        matches!(self, Self::InstalledRecipe { .. } | Self::InstalledDirect { .. } | Self::Imported { .. })
     }
 
     pub(crate) fn badge_label(&self) -> &'static str {
         match self {
-            Self::InstalledRecipe { .. } => "Installed",
-            Self::AvailableRecipe { .. } => "Available",
+            Self::InstalledRecipe { .. } | Self::InstalledDirect { .. } => "Installed",
+            Self::AvailableRecipe { .. } | Self::AvailableDirect { .. } => "Available",
             Self::Imported { .. }        => "Imported",
             Self::LocalZoo { .. }        => "Local zoo",
         }
@@ -328,6 +352,55 @@ fn entry_from_recipe(r: &'static InstallRecipe) -> LibraryEntry {
     }
 }
 
+fn entry_from_direct(r: &catalog::DirectRecipe) -> LibraryEntry {
+    let installed_path = install::installed_manifest_path(&r.id);
+    let parsed = installed_path.as_ref().and_then(|p| {
+        std::fs::read_to_string(p).ok()
+            .and_then(|s| serde_json::from_str::<ModelManifest>(&s).ok())
+    });
+    let disk_bytes = installed_path.as_ref()
+        .and_then(|p| p.parent())
+        .and_then(dir_shallow_bytes)
+        .or_else(|| Some(r.total_bytes()));
+    let parity_err  = parsed.as_ref().and_then(ModelManifest::max_abs_error).or(r.parity_err);
+    let stage_count = parsed.as_ref().map(|m| m.stages().len());
+    let status = match installed_path {
+        Some(manifest_path) => EntryStatus::InstalledDirect { recipe: Box::new(r.clone()), manifest_path },
+        None                => EntryStatus::AvailableDirect { recipe: Box::new(r.clone()) },
+    };
+    let source_url = (!r.source_url.is_empty()).then(|| r.source_url.clone());
+    let source_label = (!r.source_label.is_empty())
+        .then(|| r.source_label.clone())
+        .or_else(|| source_url.as_ref().map(|u| {
+            u.trim_start_matches("https://").trim_start_matches("http://").to_string()
+        }));
+    LibraryEntry {
+        id:               r.id.clone(),
+        dir_name:         r.id.clone(),
+        name:             r.display_name.clone(),
+        summary:          r.task.clone(),
+        category:         r.category,
+        modalities:       r.specs.modalities.clone(),
+        status,
+        manifest:         parsed,
+        license_name:     r.licence.name.clone(),
+        license_url:      (!r.licence.url.is_empty()).then(|| r.licence.url.clone()),
+        commercial_ok:    r.licence.commercial_ok,
+        attribution:      (!r.attribution.is_empty()).then(|| r.attribution.clone()),
+        source_url,
+        source_label,
+        sfreq_hz:         Some(r.specs.sfreq_hz),
+        window_s:         Some(r.specs.window_s),
+        span_s:           r.specs.span_s,
+        labels:           r.specs.classes.clone(),
+        channels_summary: r.specs.channels_summary.clone(),
+        stage_count,
+        notes:            (!r.notes.is_empty()).then(|| r.notes.clone()),
+        disk_bytes,
+        parity_err,
+    }
+}
+
 fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> LibraryEntry {
     let parsed = std::fs::read_to_string(&manifest_path).ok()
         .and_then(|s| serde_json::from_str::<ModelManifest>(&s).ok());
@@ -396,12 +469,25 @@ fn entry_from_disk(manifest_path: PathBuf, dir_name: String, imported: bool) -> 
     }
 }
 
-fn build_catalog_entries() -> Vec<LibraryEntry> {
+fn build_catalog_entries(cached: &install::CachedCatalog) -> Vec<LibraryEntry> {
     let mut entries = Vec::new();
     let mut installed_dirs: HashSet<String> = HashSet::new();
+    let mut known_ids: HashSet<String> = HashSet::new();
 
     for r in catalog::builtin() {
         let e = entry_from_recipe(r);
+        if e.status.is_ready() {
+            installed_dirs.insert(e.dir_name.clone());
+        }
+        known_ids.insert(r.id.to_ascii_lowercase());
+        entries.push(e);
+    }
+
+    for r in &cached.models {
+        if !known_ids.insert(r.id.to_ascii_lowercase()) {
+            continue;
+        }
+        let e = entry_from_direct(r);
         if e.status.is_ready() {
             installed_dirs.insert(e.dir_name.clone());
         }
@@ -412,7 +498,10 @@ fn build_catalog_entries() -> Vec<LibraryEntry> {
         let Some(dir) = manifest.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).map(str::to_string) else {
             continue;
         };
-        if catalog::find(&dir).is_some() || !installed_dirs.insert(dir.clone()) {
+        if catalog::find(&dir).is_some()
+            || known_ids.contains(&dir.to_ascii_lowercase())
+            || !installed_dirs.insert(dir.clone())
+        {
             continue;
         }
         entries.push(entry_from_disk(manifest, dir, true));
@@ -438,12 +527,62 @@ fn build_catalog_entries() -> Vec<LibraryEntry> {
 
 // ── Shared runtime state & background jobs ────────────────────────────────────────────────
 
+enum InstallTarget {
+    Builtin(&'static InstallRecipe),
+    Direct(Box<catalog::DirectRecipe>),
+}
+
+impl InstallTarget {
+    fn id(&self) -> &str {
+        match self {
+            Self::Builtin(r) => r.id,
+            Self::Direct(r)  => &r.id,
+        }
+    }
+
+    fn attribution(&self) -> &str {
+        match self {
+            Self::Builtin(r) => r.attribution,
+            Self::Direct(r)  => &r.attribution,
+        }
+    }
+
+    fn licence_name(&self) -> &str {
+        match self {
+            Self::Builtin(r) => r.licence.name,
+            Self::Direct(r)  => &r.licence.name,
+        }
+    }
+
+    fn licence_url(&self) -> &str {
+        match self {
+            Self::Builtin(r) => r.licence.url,
+            Self::Direct(r)  => &r.licence.url,
+        }
+    }
+
+    fn commercial_ok(&self) -> bool {
+        match self {
+            Self::Builtin(r) => r.licence.commercial_ok,
+            Self::Direct(r)  => r.licence.commercial_ok,
+        }
+    }
+
+    fn download_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Builtin(_) => None,
+            Self::Direct(r)  => Some(r.total_bytes()),
+        }
+    }
+}
+
 struct BgResult {
     ok:              bool,
     message:         String,
     imported:        Option<PathBuf>,
     refresh_size:    bool,
     refresh_catalog: bool,
+    new_catalog:     Option<install::CachedCatalog>,
 }
 
 #[derive(Default)]
@@ -451,7 +590,9 @@ struct SharedState {
     initialized:       bool,
     entries:           Vec<LibraryEntry>,
     catalog_gen:       u64,
-    results:           Vec<(&'static str, Result<PathBuf, InstallError>)>,
+    cached_catalog:    install::CachedCatalog,
+    custom_urls:       Vec<String>,
+    results:           Vec<(String, Result<PathBuf, InstallError>)>,
     confirm_overwrite: Option<(PathBuf, String)>,
     tools_bytes:       Option<u64>,
     bg_size:           Option<Receiver<u64>>,
@@ -463,6 +604,12 @@ static STATE: Mutex<SharedState> = Mutex::new(SharedState {
     initialized: false,
     entries: Vec::new(),
     catalog_gen: 0,
+    cached_catalog: install::CachedCatalog {
+        fetched_unix_s: 0,
+        sources: Vec::new(),
+        models: Vec::new(),
+    },
+    custom_urls: Vec::new(),
     results: Vec::new(),
     confirm_overwrite: None,
     tools_bytes: None,
@@ -470,6 +617,44 @@ static STATE: Mutex<SharedState> = Mutex::new(SharedState {
     bg_action: None,
     note: None,
 });
+
+fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context) -> Receiver<BgResult> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let (fetched, warnings) = install::fetch_and_merge_catalogs(&urls, true);
+        let res = if !fetched.sources.is_empty() {
+            let save_warn = install::save_cached_catalog(&fetched).err().map(|e| format!(" (cache save failed: {e})"));
+            let n = fetched.models.len();
+            let mut msg = format!("Catalog updated: {n} downloadable model{}.", if n == 1 { "" } else { "s" });
+            if !warnings.is_empty() {
+                msg.push_str(&format!(" {} source{} unreachable.", warnings.len(), if warnings.len() == 1 { "" } else { "s" }));
+            }
+            if let Some(w) = save_warn { msg.push_str(&w); }
+            BgResult {
+                ok: true,
+                message: msg,
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: true,
+                new_catalog: Some(fetched),
+            }
+        } else {
+            let detail = warnings.first().cloned().unwrap_or_else(|| "no catalog URLs configured".into());
+            BgResult {
+                ok: false,
+                message: format!("Could not reach catalog ({detail}). Keeping cached list."),
+                imported: None,
+                refresh_size: false,
+                refresh_catalog: false,
+                new_catalog: None,
+            }
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
 
 fn spawn_tools_size(ctx: &egui::Context) -> Receiver<u64> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -492,6 +677,7 @@ fn spawn_import(dir: PathBuf, allow_overwrite: bool, ctx: &egui::Context) -> Rec
                 imported: Some(m),
                 refresh_size: false,
                 refresh_catalog: true,
+                new_catalog: None,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -499,6 +685,7 @@ fn spawn_import(dir: PathBuf, allow_overwrite: bool, ctx: &egui::Context) -> Rec
                 imported: None,
                 refresh_size: false,
                 refresh_catalog: false,
+                new_catalog: None,
             },
         };
         let _ = tx.send(res);
@@ -518,6 +705,7 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
                 imported: None,
                 refresh_size: true,
                 refresh_catalog: false,
+                new_catalog: None,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -525,6 +713,7 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
                 imported: None,
                 refresh_size: true,
                 refresh_catalog: false,
+                new_catalog: None,
             },
         };
         let _ = tx.send(res);
@@ -534,7 +723,7 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
 }
 
 fn reload_entries(s: &mut SharedState) {
-    s.entries = build_catalog_entries();
+    s.entries = build_catalog_entries(&s.cached_catalog);
     s.catalog_gen = s.catalog_gen.wrapping_add(1);
     s.initialized = true;
 }
@@ -562,12 +751,12 @@ pub(crate) fn poll_background(ctx: &egui::Context) {
         };
         match j.rx.try_recv() {
             Ok(result) => {
-                let id = j.recipe.id;
+                let id = j.id.clone();
                 *job = None;
                 Some((id, result))
             }
             Err(TryRecvError::Disconnected) => {
-                let id = j.recipe.id;
+                let id = j.id.clone();
                 let step = j.progress.step();
                 *job = None;
                 Some((id, Err(InstallError::Failed {
@@ -616,6 +805,7 @@ fn poll_bg(s: &mut SharedState, ctx: &egui::Context) {
             Ok(res) => {
                 s.bg_action = None;
                 if let Some(p) = res.imported { super::infer_view::push_recent(&p); }
+                if let Some(cat) = res.new_catalog { s.cached_catalog = cat; }
                 if res.refresh_catalog {
                     super::infer_view::invalidate_model_list();
                     reload_entries(s);
@@ -632,11 +822,19 @@ fn poll_bg(s: &mut SharedState, ctx: &egui::Context) {
     }
 }
 
-/// Kick off an install of `r` for this user.  At most one runs at a time.
-fn start_install(r: &'static InstallRecipe, consented_at: Option<u64>, ctx: &egui::Context) -> Result<(), InstallError> {
+/// Kick off an install of `target` for this user.  At most one runs at a time.
+fn start_install(target: InstallTarget, consented_at: Option<u64>, ctx: &egui::Context) -> Result<(), InstallError> {
     let Ok(mut job) = JOB.lock() else { return Ok(()) };
     if job.is_none() {
-        *job = Some(install::spawn(r, install::Env::for_user(r, consented_at)?, ctx.clone()));
+        let spawned = match target {
+            InstallTarget::Builtin(r) => {
+                install::spawn(r, install::Env::for_user(r, consented_at)?, ctx.clone())
+            }
+            InstallTarget::Direct(r) => {
+                install::spawn_direct(*r, install::DirectEnv::for_user(consented_at)?, ctx.clone())
+            }
+        };
+        *job = Some(spawned);
     }
     Ok(())
 }
@@ -646,25 +844,29 @@ fn start_install(r: &'static InstallRecipe, consented_at: Option<u64>, ctx: &egu
 /// State owned by one `Pane::ModelLibrary` tab.
 pub(crate) struct ModelLibraryView {
     /// Target document for compatibility preview and "Use now" (`None` when no file is open).
-    pub doc:        Option<DocId>,
-    selected_id:    Option<String>,
-    filter:         LibraryFilter,
-    consent:        Option<(&'static str, bool)>,
-    confirm_remove: Option<String>,
-    compat_key:     Option<(DocId, u64, u64)>,
-    compat_cache:   HashMap<String, CompatVerdict>,
+    pub doc:           Option<DocId>,
+    selected_id:       Option<String>,
+    filter:            LibraryFilter,
+    consent:           Option<(String, bool)>,
+    confirm_remove:    Option<String>,
+    catalog_urls_open: bool,
+    new_catalog_url:   String,
+    compat_key:        Option<(DocId, u64, u64)>,
+    compat_cache:      HashMap<String, CompatVerdict>,
 }
 
 impl ModelLibraryView {
     pub(crate) fn new(doc: Option<DocId>) -> Self {
         Self {
             doc,
-            selected_id:    None,
-            filter:         LibraryFilter::default(),
-            consent:        None,
-            confirm_remove: None,
-            compat_key:     None,
-            compat_cache:   HashMap::new(),
+            selected_id:       None,
+            filter:            LibraryFilter::default(),
+            consent:           None,
+            confirm_remove:    None,
+            catalog_urls_open: false,
+            new_catalog_url:   String::new(),
+            compat_key:        None,
+            compat_cache:      HashMap::new(),
         }
     }
 
@@ -709,19 +911,21 @@ pub(crate) fn render(
     let resp = ui.interact(ui.max_rect(), ui.id().with("model_library_pane"), egui::Sense::click());
 
     // Snapshot `JOB` *before* locking `STATE` so lock order stays strictly `JOB` → `STATE`.
-    let running: Option<(&'static str, &'static str, Arc<InstallProgress>)> = JOB
+    let running: Option<(String, String, catalog::InstallKind, Arc<InstallProgress>)> = JOB
         .lock()
         .ok()
-        .and_then(|j| j.as_ref().map(|j| (j.recipe.id, j.recipe.display_name, j.progress.clone())));
+        .and_then(|j| j.as_ref().map(|j| (j.id.clone(), j.display_name.clone(), j.install_kind, j.progress.clone())));
 
     let target_doc = view.doc.and_then(|id| documents.iter().find(|d| d.id == id));
     let has_doc = target_doc.is_some();
 
-    let mut to_start: Option<(&'static InstallRecipe, Option<u64>)> = None;
+    let mut to_start: Option<(InstallTarget, Option<u64>)> = None;
 
     {
         let Ok(mut s) = STATE.lock() else { return resp.clicked() };
         if !s.initialized {
+            s.cached_catalog = install::load_cached_catalog();
+            s.custom_urls = install::load_custom_catalog_urls();
             reload_entries(&mut s);
             s.bg_size = Some(spawn_tools_size(&ctx));
         }
@@ -733,6 +937,8 @@ pub(crate) fn render(
                 view.consent = None;
             } else if s.confirm_overwrite.is_some() {
                 s.confirm_overwrite = None;
+            } else if view.catalog_urls_open {
+                view.catalog_urls_open = false;
             }
         }
 
@@ -806,9 +1012,83 @@ pub(crate) fn render(
                         }
                     }
                 }
+                ui.menu_button(format!("{}  Catalog ▾", icon::CLOUD_ARROW_DOWN), |ui| {
+                    if ui.add_enabled(!any_busy, egui::Button::new("Check for online updates"))
+                        .on_hover_text("Manually fetch catalog.json from configured HTTPS sources")
+                        .clicked()
+                    {
+                        let urls = install::effective_catalog_urls(&s.custom_urls);
+                        s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, &ctx)));
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!any_busy, egui::Button::new("Load local catalog.json…"))
+                        .on_hover_text("Load a local catalog.json index for air-gapped or private registries")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Choose a catalog.json file")
+                            .add_filter("Catalog JSON", &["json"])
+                            .pick_file()
+                        {
+                            match std::fs::read_to_string(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|text| catalog::CatalogIndex::from_json_str(&text, true))
+                            {
+                                Ok(idx) => {
+                                    let mut added = 0usize;
+                                    let mut updated = 0usize;
+                                    for m in idx.models {
+                                        if catalog::find(&m.id).is_some() { continue; }
+                                        let key = m.id.to_ascii_lowercase();
+                                        if let Some(slot) = s.cached_catalog.models.iter_mut()
+                                            .find(|e| e.id.to_ascii_lowercase() == key)
+                                        {
+                                            *slot = m;
+                                            updated += 1;
+                                        } else {
+                                            s.cached_catalog.models.push(m);
+                                            added += 1;
+                                        }
+                                    }
+                                    s.cached_catalog.fetched_unix_s = install::now_unix();
+                                    let _ = install::save_cached_catalog(&s.cached_catalog);
+                                    reload_entries(&mut s);
+                                    super::infer_view::invalidate_model_list();
+                                    s.note = Some((true, format!(
+                                        "Loaded local catalog ({added} added, {updated} updated)."
+                                    )));
+                                }
+                                Err(e) => {
+                                    s.note = Some((false, format!("Invalid catalog.json: {e}")));
+                                }
+                            }
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Manage catalog URLs…").clicked() {
+                        view.catalog_urls_open = !view.catalog_urls_open;
+                        ui.close_menu();
+                    }
+                    if !s.cached_catalog.models.is_empty() && ui.button("Clear cached catalog").clicked() {
+                        s.cached_catalog = install::CachedCatalog::default();
+                        let _ = install::clear_cached_catalog();
+                        reload_entries(&mut s);
+                        s.note = Some((true, "Cleared cached remote catalog.".into()));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let n_cached = s.cached_catalog.models.len();
+                    let status_line = if n_cached == 0 {
+                        "No cached remote models (offline-first)".to_string()
+                    } else {
+                        format!("{n_cached} cached model{}", if n_cached == 1 { "" } else { "s" })
+                    };
+                    ui.label(egui::RichText::new(status_line)
+                        .size(theme::text::SMALL).color(theme::text_faint()));
+                });
                 if ui.add(egui::Button::new(icon::ARROW_CLOCKWISE)
                         .min_size(egui::vec2(theme::CONTROL_H, theme::CONTROL_H)))
-                    .on_hover_text("Refresh model list")
+                    .on_hover_text("Refresh local model list")
                     .clicked()
                 {
                     reload_entries(&mut s);
@@ -817,6 +1097,52 @@ pub(crate) fn render(
                 }
             });
         });
+
+        if view.catalog_urls_open {
+            theme::pane_bar_wrapped(ui, |ui| {
+                ui.label(egui::RichText::new("Catalog URLs:")
+                    .size(theme::text::SMALL).strong().color(theme::text_primary()));
+                let primary = crate::paths::catalog_url_override()
+                    .unwrap_or_else(|| catalog::DEFAULT_CATALOG_URL.to_string());
+                ui.label(egui::RichText::new(primary)
+                    .size(theme::text::SMALL).color(theme::text_muted()));
+                let mut remove_idx = None;
+                for (i, u) in s.custom_urls.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(u)
+                            .size(theme::text::SMALL).color(theme::text_primary()));
+                        if ui.add(egui::Button::new(icon::X).frame(false))
+                            .on_hover_text("Remove custom catalog URL")
+                            .clicked()
+                        {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    s.custom_urls.remove(i);
+                    let _ = install::save_custom_catalog_urls(&s.custom_urls);
+                }
+                ui.add(egui::TextEdit::singleline(&mut view.new_catalog_url)
+                    .desired_width(240.0)
+                    .hint_text("https://…/catalog.json"));
+                if ui.add(egui::Button::new("Add").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                    let candidate = view.new_catalog_url.trim().to_string();
+                    if candidate.starts_with("https://") {
+                        if !s.custom_urls.iter().any(|u| u == &candidate) {
+                            s.custom_urls.push(candidate);
+                            let _ = install::save_custom_catalog_urls(&s.custom_urls);
+                        }
+                        view.new_catalog_url.clear();
+                    } else {
+                        s.note = Some((false, "Catalog URL must start with https://".into()));
+                    }
+                }
+                if ui.add(egui::Button::new("Done").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                    view.catalog_urls_open = false;
+                }
+            });
+        }
 
         // ── 2. Search & filter bar ────────────────────────────────────────────
         let total_n = s.entries.len();
@@ -936,7 +1262,7 @@ pub(crate) fn render(
 
         let avail = ui.available_size();
         let wide = avail.x >= 640.0;
-        let running_id = running.as_ref().map(|(id, _, _)| *id);
+        let running_id = running.as_ref().map(|(id, _, _, _)| id.as_str());
 
         egui::Frame::none()
             .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
@@ -984,11 +1310,12 @@ pub(crate) fn render(
     }
 
     // Start the install job outside the `STATE` lock so lock ordering stays strictly `JOB` → `STATE`.
-    if let Some((r, consented)) = to_start {
-        if let Err(e) = start_install(r, consented, &ctx) {
+    if let Some((target, consented)) = to_start {
+        let target_id = target.id().to_string();
+        if let Err(e) = start_install(target, consented, &ctx) {
             if let Ok(mut s) = STATE.lock() {
-                s.results.retain(|(id, _)| *id != r.id);
-                s.results.push((r.id, Err(e)));
+                s.results.retain(|(id, _)| *id != target_id);
+                s.results.push((target_id, Err(e)));
             }
         }
     }
@@ -999,10 +1326,10 @@ pub(crate) fn render(
 fn status_strip(
     ui:      &mut egui::Ui,
     s:       &mut SharedState,
-    running: Option<&(&'static str, &'static str, Arc<InstallProgress>)>,
+    running: Option<&(String, String, catalog::InstallKind, Arc<InstallProgress>)>,
     ctx:     &egui::Context,
 ) {
-    if let Some((_, name, p)) = running {
+    if let Some((_, name, _, p)) = running {
         theme::pane_bar_wrapped(ui, |ui| {
             let pct = (p.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
             ui.label(egui::RichText::new(format!("{}  Installing {name} · {} ({pct}%)",
@@ -1050,7 +1377,7 @@ fn render_list(
     view:            &mut ModelLibraryView,
     entries:         &[LibraryEntry],
     visible_indices: &[usize],
-    running_id:      Option<&'static str>,
+    running_id:      Option<&str>,
 ) {
     if visible_indices.is_empty() {
         ui.add_space(theme::space::LG);
@@ -1160,10 +1487,10 @@ fn render_detail(
     ui:           &mut egui::Ui,
     view:         &mut ModelLibraryView,
     s:            &mut SharedState,
-    running:      Option<&(&'static str, &'static str, Arc<InstallProgress>)>,
+    running:      Option<&(String, String, catalog::InstallKind, Arc<InstallProgress>)>,
     has_doc:      bool,
     use_manifest: &mut Option<(Option<DocId>, PathBuf)>,
-) -> Option<(&'static InstallRecipe, Option<u64>)> {
+) -> Option<(InstallTarget, Option<u64>)> {
     let Some(entry) = view.selected_id.as_deref()
         .and_then(|sid| s.entries.iter().find(|e| e.id == sid))
         .cloned()
@@ -1193,8 +1520,8 @@ fn render_detail(
                     theme::chip_badge(ui, "NON-COMMERCIAL", theme::warn())
                         .on_hover_text("Commercial use is not permitted under this model's licence");
                 }
-                if let Some(r) = entry.status.recipe() {
-                    theme::chip_badge(ui, r.install_kind.label(), theme::text_muted());
+                if let Some(kind) = entry.status.install_kind() {
+                    theme::chip_badge(ui, kind.label(), theme::text_muted());
                 }
             });
 
@@ -1205,19 +1532,23 @@ fn render_detail(
 
             // ── Per-model action area ─────────────────────────────────────────
             let recipe = entry.status.recipe();
-            let installing_this = running.filter(|(rid, _, _)| *rid == entry.id);
+            let direct = entry.status.direct_recipe();
+            let install_target = recipe
+                .map(InstallTarget::Builtin)
+                .or_else(|| direct.map(|d| InstallTarget::Direct(Box::new(d.clone()))));
+            let installing_this = running.filter(|(rid, _, _, _)| rid == &entry.id);
 
-            if let Some((_, _, prog)) = installing_this {
+            if let Some((_, _, kind, prog)) = installing_this {
                 theme::card(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    progress_view(ui, prog);
+                    progress_view(ui, *kind, prog);
                 });
-            } else if let (Some(r), Some((cid, ticked))) = (recipe, view.consent.as_mut()) {
+            } else if let (Some(target), Some((cid, ticked))) = (install_target.as_ref(), view.consent.as_mut()) {
                 let mut consent_act = ConsentAction::None;
-                if *cid == r.id {
+                if cid == target.id() {
                     theme::card(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        consent_act = consent_view(ui, r, ticked);
+                        consent_act = consent_view(ui, target, ticked);
                     });
                 }
                 match consent_act {
@@ -1225,9 +1556,10 @@ fn render_detail(
                     ConsentAction::Back => view.consent = None,
                     ConsentAction::Install => {
                         view.consent = None;
-                        s.results.retain(|(id, _)| *id != r.id);
-                        let consented = (!r.licence.commercial_ok).then(install::now_unix);
-                        start_req = Some((r, consented));
+                        let tid = target.id().to_string();
+                        s.results.retain(|(id, _)| *id != tid);
+                        let consented = (!target.commercial_ok()).then(install::now_unix);
+                        start_req = install_target.map(|t| (t, consented));
                     }
                 }
             } else if view.confirm_remove.as_deref() == Some(entry.id.as_str()) {
@@ -1243,15 +1575,14 @@ fn render_detail(
                             view.confirm_remove = None;
                             let res = match &entry.status {
                                 EntryStatus::InstalledRecipe { recipe, .. } => install::remove(recipe.id),
-                                EntryStatus::Imported { .. } => install::remove_user_model(&entry.dir_name),
+                                EntryStatus::InstalledDirect { .. }
+                                | EntryStatus::Imported { .. } => install::remove_user_model(&entry.dir_name),
                                 _ => Ok(()),
                             };
                             s.note = Some(match res {
                                 Ok(()) => {
                                     super::infer_view::invalidate_model_list();
-                                    if let Some(r) = recipe {
-                                        s.results.retain(|(id, _)| *id != r.id);
-                                    }
+                                    s.results.retain(|(id, _)| *id != entry.id);
                                     reload_entries(s);
                                     (true, format!("Removed {}.", entry.name))
                                 }
@@ -1279,7 +1610,7 @@ fn render_detail(
                         }
                     }
 
-                    if let Some(r) = recipe {
+                    if let Some(target) = &install_target {
                         let another_running = running.is_some();
                         if entry.status.is_ready() {
                             if ui.add_enabled(!another_running,
@@ -1287,10 +1618,10 @@ fn render_detail(
                                         .min_size(egui::vec2(0.0, theme::CONTROL_H)))
                                 .clicked()
                             {
-                                view.consent = Some((r.id, false));
+                                view.consent = Some((target.id().to_string(), false));
                             }
                         } else {
-                            let failed = s.results.iter().any(|(id, res)| *id == r.id && res.is_err());
+                            let failed = s.results.iter().any(|(id, res)| id == target.id() && res.is_err());
                             let lbl = if failed { "Try again…" } else { "Install…" };
                             let resp = if another_running {
                                 ui.add_enabled(false, egui::Button::new(lbl)
@@ -1300,9 +1631,11 @@ fn render_detail(
                                 ui.primary_button(lbl)
                             };
                             if resp.clicked() {
-                                view.consent = Some((r.id, false));
+                                view.consent = Some((target.id().to_string(), false));
                             }
                         }
+                    }
+                    if let Some(r) = recipe {
                         if ui.add(egui::Button::new(format!("{}  Save script…", icon::TERMINAL_WINDOW))
                                 .min_size(egui::vec2(0.0, theme::CONTROL_H)))
                             .on_hover_text("Save this model's conversion script and copy the command to clipboard")
@@ -1328,9 +1661,9 @@ fn render_detail(
                 });
             }
 
-            // Post-install feedback for this recipe.
-            if let Some(r) = recipe {
-                if let Some((_, res)) = s.results.iter().find(|(id, _)| *id == r.id) {
+            // Post-install feedback for this model.
+            if entry.status.install_kind().is_some() {
+                if let Some((_, res)) = s.results.iter().find(|(id, _)| *id == entry.id) {
                     match res {
                         Ok(_) => {
                             let hint = if has_doc {
@@ -1506,14 +1839,26 @@ fn kv_row(ui: &mut egui::Ui, k: &str, v: &str) {
 #[derive(PartialEq, Eq)]
 enum ConsentAction { None, Back, Install }
 
-fn consent_view(ui: &mut egui::Ui, r: &'static InstallRecipe, ticked: &mut bool) -> ConsentAction {
+fn consent_view(ui: &mut egui::Ui, target: &InstallTarget, ticked: &mut bool) -> ConsentAction {
     let mut action = ConsentAction::None;
-    ui.label(egui::RichText::new(r.attribution).size(theme::text::SMALL).color(theme::text_muted()));
+    let attr = target.attribution();
+    if !attr.is_empty() {
+        ui.label(egui::RichText::new(attr).size(theme::text::SMALL).color(theme::text_muted()));
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Licence:").size(theme::text::SMALL).color(theme::text_faint()));
-        ui.hyperlink_to(egui::RichText::new(r.licence.name).size(theme::text::SMALL), r.licence.url);
+        let lic_url = target.licence_url();
+        if !lic_url.is_empty() {
+            ui.hyperlink_to(egui::RichText::new(target.licence_name()).size(theme::text::SMALL), lic_url);
+        } else {
+            ui.label(egui::RichText::new(target.licence_name()).size(theme::text::SMALL).color(theme::text_primary()));
+        }
+        if let Some(bytes) = target.download_bytes() {
+            ui.label(egui::RichText::new(format!("· Download: {}", fmt_bytes(bytes)))
+                .size(theme::text::SMALL).color(theme::text_muted()));
+        }
     });
-    let restricted = !r.licence.commercial_ok;
+    let restricted = !target.commercial_ok();
     if restricted {
         ui.label(egui::RichText::new(
             "Non-commercial use only. You may not use this model, or results produced with it, \
@@ -1539,9 +1884,13 @@ fn consent_view(ui: &mut egui::Ui, r: &'static InstallRecipe, ticked: &mut bool)
     action
 }
 
-fn progress_view(ui: &mut egui::Ui, p: &InstallProgress) {
+fn progress_view(ui: &mut egui::Ui, install_kind: catalog::InstallKind, p: &InstallProgress) {
     let current = p.step();
-    for step in Step::ALL {
+    let steps: &[Step] = match install_kind {
+        catalog::InstallKind::DirectOnnx   => &Step::DIRECT,
+        catalog::InstallKind::LocalConvert => &Step::ALL,
+    };
+    for &step in steps {
         let (glyph, col) = if (step as u8) < (current as u8) { (icon::CHECK, theme::success()) }
                            else if step == current         { (icon::CIRCLE_NOTCH, theme::accent()) }
                            else                             { (icon::CIRCLE, theme::text_faint()) };

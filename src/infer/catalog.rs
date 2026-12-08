@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::signal::ChannelKind;
 
 /// Broad task bucket used for catalog filtering and display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TaskCategory {
     Sleep,
     Seizure,
@@ -65,7 +65,7 @@ impl TaskCategory {
 }
 
 /// How a catalog recipe reaches disk on the user's machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InstallKind {
     /// Downloads upstream source + weights and converts to ONNX locally (required for
     /// restricted-licence models Phasic cannot redistribute).
@@ -209,6 +209,14 @@ pub enum RecipeError {
     MissingTerms,
     EmptyConverter,
     BadSpecs(&'static str),
+    BadUrl { what: String },
+    MissingManifest,
+    MissingOnnx,
+    MissingLicenseFile,
+    BadSize { path: String },
+    BundleTooLarge,
+    UnsupportedCatalogVersion { found: u32, supported: u32 },
+    DuplicateId(String),
 }
 
 impl std::fmt::Display for RecipeError {
@@ -224,6 +232,15 @@ impl std::fmt::Display for RecipeError {
             Self::MissingTerms            => write!(f, "restricted licence without attribution or licence link"),
             Self::EmptyConverter          => write!(f, "converter script or lock is empty"),
             Self::BadSpecs(what)          => write!(f, "invalid model specs: {what}"),
+            Self::BadUrl { what }         => write!(f, "invalid download URL ({what})"),
+            Self::MissingManifest         => write!(f, "direct bundle must include manifest.json"),
+            Self::MissingOnnx             => write!(f, "direct bundle must include at least one .onnx file"),
+            Self::MissingLicenseFile      => write!(f, "restricted-licence bundle must include a LICENSE file"),
+            Self::BadSize { path }        => write!(f, "{path}: file byte size must be > 0 and within limit"),
+            Self::BundleTooLarge          => write!(f, "total direct bundle size exceeds limit"),
+            Self::UnsupportedCatalogVersion { found, supported } =>
+                write!(f, "catalog schema_version {found} is not supported (expected {supported})"),
+            Self::DuplicateId(id)         => write!(f, "duplicate model id {id:?} in catalog"),
         }
     }
 }
@@ -321,6 +338,244 @@ impl InstallRecipe {
 /// Lowercase hex sha256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ── Direct SHA-256 ONNX bundles & remote catalog.json (v1) ───────────────────────────────
+
+/// Current remote `catalog.json` schema version.
+pub const CATALOG_SCHEMA_VERSION: u32 = 1;
+
+/// Default remote catalog URL (placeholder Hugging Face Hub org; overridable via
+/// `PHASIC_CATALOG_URL` or custom catalog URLs in the Model Library).
+pub const DEFAULT_CATALOG_URL: &str =
+    "https://huggingface.co/phasicapp/catalog/resolve/main/catalog.json";
+
+/// Maximum allowed size of a single direct-downloaded model file (4 GiB).
+pub const MAX_DIRECT_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum allowed combined size of one direct-downloaded model bundle (8 GiB).
+pub const MAX_DIRECT_BUNDLE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// One pinned file inside a [`DirectRecipe`] bundle (`manifest.json`, `.onnx`, `LICENSE`, …).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectFile {
+    /// Relative `/`-separated destination path inside `<user_models_dir>/<id>/`.
+    pub path:    String,
+    /// Primary HTTPS download URL (pinned revision URL on HF Hub, GitHub Releases, R2, …).
+    pub url:     String,
+    /// Optional fallback HTTPS mirror URLs, all verified against the same `sha256` and `bytes`.
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// Lowercase 64-character hex SHA-256 digest of the file.
+    pub sha256:  String,
+    /// Exact expected byte length of the file.
+    pub bytes:   u64,
+}
+
+/// Owned serialisable model specification summary carried by remote `catalog.json` entries.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OwnedModelSpecs {
+    pub sfreq_hz:         f32,
+    pub window_s:         f64,
+    #[serde(default)]
+    pub span_s:           Option<f64>,
+    pub channels_summary: String,
+    pub modalities:       Vec<ChannelKind>,
+    #[serde(default)]
+    pub classes:          Vec<String>,
+    pub output_mb:        u32,
+}
+
+/// Owned serialisable licence descriptor carried by remote `catalog.json` entries.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnedLicence {
+    pub name:          String,
+    pub url:           String,
+    pub commercial_ok: bool,
+}
+
+/// A data-only pre-converted ONNX bundle installable directly over HTTPS with zero Python.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DirectRecipe {
+    pub id:           String,
+    pub display_name: String,
+    pub task:         String,
+    pub category:     TaskCategory,
+    pub specs:        OwnedModelSpecs,
+    #[serde(default)]
+    pub notes:        String,
+    pub licence:      OwnedLicence,
+    #[serde(default)]
+    pub attribution:  String,
+    pub source_url:   String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub version:      String,
+    #[serde(default)]
+    pub parity_err:   Option<f64>,
+    pub files:        Vec<DirectFile>,
+}
+
+/// A remote or local `catalog.json` index of [`DirectRecipe`] bundles.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CatalogIndex {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub catalog_name:   String,
+    #[serde(default)]
+    pub updated_at:     String,
+    pub models:         Vec<DirectRecipe>,
+}
+
+fn is_valid_url(url: &str, https_only: bool) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed != url
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if https_only {
+        trimmed.starts_with("https://") && trimmed.len() > "https://".len()
+    } else {
+        (trimmed.starts_with("https://") && trimmed.len() > "https://".len())
+            || (trimmed.starts_with("http://") && trimmed.len() > "http://".len())
+    }
+}
+
+fn is_root_license_file(path: &str) -> bool {
+    !path.contains('/')
+        && matches!(
+            path.to_ascii_lowercase().as_str(),
+            "license" | "license.txt" | "license.md"
+        )
+}
+
+impl DirectRecipe {
+    /// Combined expected download size in bytes across all pinned files.
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.bytes))
+    }
+
+    /// Validate every path, hash, URL, size bound, licence term, and spec field before any
+    /// network request or disk write is attempted.
+    pub fn validate(&self, https_only: bool) -> Result<(), RecipeError> {
+        if !is_safe_relative(&self.id) || self.id.contains('/') {
+            return Err(RecipeError::BadId(self.id.clone()));
+        }
+        if self.display_name.trim().is_empty() {
+            return Err(RecipeError::BadSpecs("display_name must not be empty"));
+        }
+        if self.licence.name.trim().is_empty() {
+            return Err(RecipeError::BadSpecs("licence.name must not be empty"));
+        }
+        if !is_valid_url(&self.source_url, https_only) {
+            return Err(RecipeError::BadUrl { what: format!("source_url {:?}", self.source_url) });
+        }
+        if !self.licence.url.is_empty() && !is_valid_url(&self.licence.url, https_only) {
+            return Err(RecipeError::BadUrl { what: format!("licence.url {:?}", self.licence.url) });
+        }
+        if self.files.is_empty() {
+            return Err(RecipeError::NoFiles);
+        }
+
+        let mut seen: Vec<String> = Vec::with_capacity(self.files.len());
+        let mut total_bytes: u64 = 0;
+        let mut has_manifest = false;
+        let mut has_onnx = false;
+        let mut has_license = false;
+
+        for f in &self.files {
+            if !is_safe_relative(&f.path) {
+                return Err(RecipeError::BadPath { path: f.path.clone() });
+            }
+            if !is_hex(&f.sha256, 64) {
+                return Err(RecipeError::BadHash { path: f.path.clone() });
+            }
+            if f.bytes == 0 || f.bytes > MAX_DIRECT_FILE_BYTES {
+                return Err(RecipeError::BadSize { path: f.path.clone() });
+            }
+            if !is_valid_url(&f.url, https_only) {
+                return Err(RecipeError::BadUrl { what: format!("{} url {:?}", f.path, f.url) });
+            }
+            for m in &f.mirrors {
+                if !is_valid_url(m, https_only) {
+                    return Err(RecipeError::BadUrl { what: format!("{} mirror {:?}", f.path, m) });
+                }
+            }
+            total_bytes = total_bytes.checked_add(f.bytes).ok_or(RecipeError::BundleTooLarge)?;
+            if total_bytes > MAX_DIRECT_BUNDLE_BYTES {
+                return Err(RecipeError::BundleTooLarge);
+            }
+            let low = f.path.to_ascii_lowercase();
+            if seen.iter().any(|p| *p == low || p.starts_with(&format!("{low}/")) || low.starts_with(&format!("{p}/"))) {
+                return Err(RecipeError::DuplicatePath { path: f.path.clone() });
+            }
+            if low == "manifest.json" {
+                has_manifest = true;
+            }
+            if low.ends_with(".onnx") {
+                has_onnx = true;
+            }
+            if is_root_license_file(&f.path) {
+                has_license = true;
+            }
+            seen.push(low);
+        }
+
+        if !has_manifest {
+            return Err(RecipeError::MissingManifest);
+        }
+        if !has_onnx {
+            return Err(RecipeError::MissingOnnx);
+        }
+        if !self.licence.commercial_ok {
+            if self.attribution.trim().is_empty() || !is_valid_url(&self.licence.url, https_only) {
+                return Err(RecipeError::MissingTerms);
+            }
+            if !has_license {
+                return Err(RecipeError::MissingLicenseFile);
+            }
+        }
+        if !self.specs.sfreq_hz.is_finite() || self.specs.sfreq_hz <= 0.0 {
+            return Err(RecipeError::BadSpecs("sfreq_hz must be finite and > 0"));
+        }
+        if !self.specs.window_s.is_finite() || self.specs.window_s <= 0.0 {
+            return Err(RecipeError::BadSpecs("window_s must be finite and > 0"));
+        }
+        if let Some(sp) = self.specs.span_s {
+            if !sp.is_finite() || sp <= 0.0 {
+                return Err(RecipeError::BadSpecs("span_s must be finite and > 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CatalogIndex {
+    /// Parse and strictly validate a `catalog.json` document.
+    pub fn from_json_str(s: &str, https_only: bool) -> Result<Self, String> {
+        let index: Self = serde_json::from_str(s)
+            .map_err(|e| format!("invalid catalog JSON: {e}"))?;
+        if index.schema_version != CATALOG_SCHEMA_VERSION {
+            return Err(RecipeError::UnsupportedCatalogVersion {
+                found: index.schema_version,
+                supported: CATALOG_SCHEMA_VERSION,
+            }.to_string());
+        }
+        let mut ids: Vec<String> = Vec::with_capacity(index.models.len());
+        for m in &index.models {
+            let low = m.id.to_ascii_lowercase();
+            if ids.contains(&low) {
+                return Err(RecipeError::DuplicateId(m.id.clone()).to_string());
+            }
+            m.validate(https_only)
+                .map_err(|e| format!("model \"{}\": {e}", m.id))?;
+            ids.push(low);
+        }
+        Ok(index)
+    }
 }
 
 // ── uv, the converter's toolchain ─────────────────────────────────────────────────────────
@@ -613,5 +868,135 @@ mod tests {
         assert!(!SLEEPFM.specs.modalities.is_empty());
         let bad = InstallRecipe { specs: ModelSpecs { sfreq_hz: 0.0, ..SLEEPFM.specs }, ..SLEEPFM };
         assert!(matches!(bad.validate(), Err(RecipeError::BadSpecs(_))));
+    }
+
+    fn sample_direct_recipe() -> DirectRecipe {
+        let h = "a".repeat(64);
+        DirectRecipe {
+            id:           "biot-chbmit".into(),
+            display_name: "BIOT Seizure (CHB-MIT)".into(),
+            task:         "Seizure detection on 16-ch bipolar EEG".into(),
+            category:     TaskCategory::Seizure,
+            specs: OwnedModelSpecs {
+                sfreq_hz:         200.0,
+                window_s:         10.0,
+                span_s:           None,
+                channels_summary: "16 bipolar EEG".into(),
+                modalities:       vec![ChannelKind::Eeg],
+                classes:          vec!["non_seizure".into(), "seizure".into()],
+                output_mb:        14,
+            },
+            notes:        "Auto-derives bipolar montage from monopolar EEG.".into(),
+            licence: OwnedLicence {
+                name:          "MIT / ODC-By 1.0".into(),
+                url:           "https://opensource.org/licenses/MIT".into(),
+                commercial_ok: true,
+            },
+            attribution:  "Yang et al. (2023) BIOT; Shoeb (2009) CHB-MIT".into(),
+            source_url:   "https://huggingface.co/phasicapp/biot-chbmit-onnx".into(),
+            source_label: "phasicapp/biot-chbmit-onnx @ 0123456".into(),
+            version:      "0123456789abcdef0123456789abcdef01234567".into(),
+            parity_err:   Some(1.2e-6),
+            files: vec![
+                DirectFile {
+                    path:    "manifest.json".into(),
+                    url:     "https://huggingface.co/phasicapp/biot-chbmit-onnx/resolve/0123456/manifest.json".into(),
+                    mirrors: Vec::new(),
+                    sha256:  h.clone(),
+                    bytes:   1024,
+                },
+                DirectFile {
+                    path:    "classifier.onnx".into(),
+                    url:     "https://huggingface.co/phasicapp/biot-chbmit-onnx/resolve/0123456/classifier.onnx".into(),
+                    mirrors: vec!["https://mirror.example.org/biot/classifier.onnx".into()],
+                    sha256:  h.clone(),
+                    bytes:   14_000_000,
+                },
+                DirectFile {
+                    path:    "LICENSE".into(),
+                    url:     "https://huggingface.co/phasicapp/biot-chbmit-onnx/resolve/0123456/LICENSE".into(),
+                    mirrors: Vec::new(),
+                    sha256:  h,
+                    bytes:   512,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn catalog_index_round_trips_and_validates_direct_recipes() {
+        let r = sample_direct_recipe();
+        assert_eq!(r.validate(true), Ok(()));
+        assert_eq!(r.total_bytes(), 1024 + 14_000_000 + 512);
+
+        let idx = CatalogIndex {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            catalog_name:   "Phasic Official".into(),
+            updated_at:     "2026-12-08T00:00:00Z".into(),
+            models:         vec![r.clone()],
+        };
+        let json = serde_json::to_string_pretty(&idx).unwrap();
+        let parsed = CatalogIndex::from_json_str(&json, true).expect("valid catalog");
+        assert_eq!(parsed, idx);
+
+        // Unsupported schema version rejected.
+        let bad_ver = CatalogIndex { schema_version: 99, ..idx.clone() };
+        assert!(CatalogIndex::from_json_str(&serde_json::to_string(&bad_ver).unwrap(), true).is_err());
+
+        // Duplicate IDs (case-insensitive) rejected.
+        let mut r2 = r.clone();
+        r2.id = "BIOT-CHBMIT".into();
+        let dup = CatalogIndex { models: vec![r.clone(), r2], ..idx };
+        assert!(CatalogIndex::from_json_str(&serde_json::to_string(&dup).unwrap(), true).is_err());
+    }
+
+    #[test]
+    fn direct_recipe_rejects_bad_paths_hashes_urls_sizes_and_missing_files() {
+        let base = sample_direct_recipe();
+
+        // Unsafe path.
+        let mut bad = base.clone();
+        bad.files[1].path = "../escape.onnx".into();
+        assert!(matches!(bad.validate(true), Err(RecipeError::BadPath { .. })));
+
+        // Bad SHA-256 (uppercase / wrong length).
+        let mut bad = base.clone();
+        bad.files[0].sha256 = "A".repeat(64);
+        assert!(matches!(bad.validate(true), Err(RecipeError::BadHash { .. })));
+
+        // Non-HTTPS URL rejected in production mode, allowed in loopback test mode.
+        let mut bad = base.clone();
+        bad.files[1].url = "http://127.0.0.1:8080/classifier.onnx".into();
+        assert!(matches!(bad.validate(true), Err(RecipeError::BadUrl { .. })));
+        assert_eq!(bad.validate(false), Ok(()));
+
+        // Missing manifest.json or .onnx.
+        let mut bad = base.clone();
+        bad.files.retain(|f| f.path != "manifest.json");
+        assert_eq!(bad.validate(true), Err(RecipeError::MissingManifest));
+
+        let mut bad = base.clone();
+        bad.files.retain(|f| !f.path.ends_with(".onnx"));
+        assert_eq!(bad.validate(true), Err(RecipeError::MissingOnnx));
+
+        // Zero or oversized file bytes.
+        let mut bad = base.clone();
+        bad.files[0].bytes = 0;
+        assert!(matches!(bad.validate(true), Err(RecipeError::BadSize { .. })));
+
+        let mut bad = base.clone();
+        bad.files[1].bytes = MAX_DIRECT_FILE_BYTES + 1;
+        assert!(matches!(bad.validate(true), Err(RecipeError::BadSize { .. })));
+
+        // Non-commercial bundle requires attribution, https licence URL, and LICENSE file.
+        let mut nc = base.clone();
+        nc.licence.commercial_ok = false;
+        assert_eq!(nc.validate(true), Ok(()));
+        nc.files.retain(|f| f.path != "LICENSE");
+        assert_eq!(nc.validate(true), Err(RecipeError::MissingLicenseFile));
+        let mut nc2 = base;
+        nc2.licence.commercial_ok = false;
+        nc2.attribution.clear();
+        assert_eq!(nc2.validate(true), Err(RecipeError::MissingTerms));
     }
 }
