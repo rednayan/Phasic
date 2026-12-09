@@ -38,3 +38,19 @@ jobs:
           cargo test --features onnx --lib
           cargo test --test xdf_conformance
           cargo test --test lsl_smoke
+
+  check-cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check default features (with LSL & AI Models preview)
+        run: cargo check --bins
+
+      - name: Check --features onnx (CoreML / DirectML)
+        run: cargo check --features onnx --bins --tests
