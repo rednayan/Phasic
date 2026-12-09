@@ -191,6 +191,9 @@ pub(crate) enum Pane {
     /// Document-independent Model Library workspace tab (browse, search, install, inspect).
     #[cfg(feature = "onnx")]
     ModelLibrary(Box<super::model_library::ModelLibraryView>),
+    /// Document-independent Batch Cohort Inference workspace tab.
+    #[cfg(feature = "onnx")]
+    BatchInfer(Box<super::batch_infer_ui::BatchInferView>),
     /// Document-independent Python Script workspace tab (always compiled).
     Script(Box<super::script_view::ScriptView>),
 }
@@ -211,6 +214,8 @@ impl Pane {
             Pane::Infer(v)       => Some(v.doc),
             #[cfg(feature = "onnx")]
             Pane::ModelLibrary(v) => v.doc,
+            #[cfg(feature = "onnx")]
+            Pane::BatchInfer(_)   => None,
             Pane::Script(v)      => v.doc,
         }
     }
@@ -221,7 +226,7 @@ impl Pane {
     /// document-independent — they work even with zero files open or beside a recording that failed.
     pub(crate) fn shows_load_error(&self) -> bool {
         #[cfg(feature = "onnx")]
-        if matches!(self, Pane::ModelLibrary(_)) {
+        if matches!(self, Pane::ModelLibrary(_) | Pane::BatchInfer(_)) {
             return false;
         }
         !matches!(self, Pane::Plot(_) | Pane::Recipe(_) | Pane::Script(_))
@@ -525,7 +530,16 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 } else if let Some(first) = self.documents.first() {
                     view.doc = Some(first.id);
                 }
-                super::model_library::render(ui, view, self.documents, self.use_model_manifest)
+                let hit = super::model_library::render(ui, view, self.documents, self.use_model_manifest);
+                if let Some(m) = view.open_batch_request.take() {
+                    *self.open_batch_infer = Some(m);
+                }
+                hit
+            }
+            // Document-independent Batch Cohort Inference workspace tab.
+            #[cfg(feature = "onnx")]
+            Pane::BatchInfer(view) => {
+                super::batch_infer_ui::render(ui, view, self.mains_hz)
             }
             // Document-independent Python Script workspace tab.
             Pane::Script(view) => {
@@ -590,6 +604,14 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     format!("{} Models · {pct}%", icon::STACK).into()
                 } else {
                     format!("{} Models", icon::STACK).into()
+                }
+            }
+            #[cfg(feature = "onnx")]
+            Pane::BatchInfer(v) => {
+                if let Some(pct) = v.active_pct() {
+                    format!("{} Batch · {pct}%", icon::FOLDERS).into()
+                } else {
+                    format!("{} Batch", icon::FOLDERS).into()
                 }
             }
             Pane::Script(v) => {
@@ -4429,9 +4451,21 @@ fn render_infer_pane(
         ui.ctx().request_repaint();
     }
     if let Some(finished) = view.poll(ui.ctx()) {
-        doc.predictions = Some(*finished);
+        match finished {
+            super::infer_view::InferOutcome::Predictions(dp) => {
+                doc.predictions = Some(*dp);
+            }
+            super::infer_view::InferOutcome::Embeddings(de) => {
+                view.embeddings = Some(*de);
+                view.last_probe_summary = None;
+            }
+        }
         view.notice = None;
         view.confirm_sidecar_overwrite = false;
+    }
+    if let Some(dp) = view.projected_preds_request.take() {
+        doc.predictions = Some(*dp);
+        ui.ctx().request_repaint();
     }
     if run {
         view.error = None;
@@ -4478,9 +4512,11 @@ fn start_infer(view: &mut InferView, doc: &Document, mains_hz: f64, egui_ctx: &e
     let baked_applied = doc.baked_applied.clone();
     let profile = view.active_profile.clone();
     let progress = std::sync::Arc::new(super::infer_view::Progress::default());
+    let annotations = doc.edits.annotations_io();
     let rx = super::infer_view::spawn_run(
         plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
-        view.python_env_override.clone(), view.session_config, progress.clone(), egui_ctx.clone());
+        view.python_env_override.clone(), view.session_config, annotations,
+        progress.clone(), egui_ctx.clone());
     view.job = Some(super::infer_view::InferJob { rx, progress, running_model });
 }
 
@@ -5383,7 +5419,25 @@ fn render_pane(
     let mut nav_used = false;
     if view.cache.is_some() && !hide_overlay {
         let n_total = layout.as_ref().map_or(0, |l| l.n_total);
-        nav_used = ui::paneoverlay::bar(ui, body, ui.id().with("plotnav"), |ui| {
+        #[cfg(feature = "onnx")]
+        let lane_h = match doc.predictions.as_ref().filter(|p| p.lane_visible) {
+            Some(p) => ui::plot::prediction_lane_height(
+                p.display_curve().is_some_and(|(_, pts)| !pts.is_empty()),
+                !p.display_spans().is_empty(),
+            ),
+            None => 0.0,
+        };
+        #[cfg(not(feature = "onnx"))]
+        let lane_h = 0.0_f32;
+        let nav_body = if lane_h > 0.0 {
+            egui::Rect::from_min_max(
+                body.min,
+                egui::pos2(body.right(), (body.bottom() - lane_h - 4.0).max(body.top() + 48.0)),
+            )
+        } else {
+            body
+        };
+        nav_used = ui::paneoverlay::bar(ui, nav_body, ui.id().with("plotnav"), |ui| {
             let mut hit = false;
             // Fit: a file fits the whole recording; a live stream has no "whole", so the same
             // button is the way back to the default live view (Home does the same).
@@ -6412,6 +6466,12 @@ mod tests {
         cases.push((
             "ModelLibrary",
             Pane::ModelLibrary(Box::new(crate::app::model_library::ModelLibraryView::new(Some(d)))),
+            false,
+        ));
+        #[cfg(feature = "onnx")]
+        cases.push((
+            "BatchInfer",
+            Pane::BatchInfer(Box::new(crate::app::batch_infer_ui::BatchInferView::new(None, None))),
             false,
         ));
         for (name, pane, want) in &cases {

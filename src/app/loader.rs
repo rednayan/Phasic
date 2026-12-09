@@ -794,6 +794,8 @@ impl super::App {
                 egui_tiles::Tile::Pane(super::Pane::Script(_)) => None,
                 #[cfg(feature = "onnx")]
                 egui_tiles::Tile::Pane(super::Pane::ModelLibrary(_)) => None,
+                #[cfg(feature = "onnx")]
+                egui_tiles::Tile::Pane(super::Pane::BatchInfer(_)) => None,
                 egui_tiles::Tile::Pane(v) if v.doc() == Some(id) => Some(*tid),
                 _ => None,
             })

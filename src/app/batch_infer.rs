@@ -511,6 +511,26 @@ pub(crate) fn preflight_cohort(
     for (index, entry) in scan.entries.iter().enumerate() {
         let (output_tsv, output_json) = resolve_output_paths(&scan.root, layout, entry);
         let output_exists = output_tsv.is_file();
+        if manifest.is_embedding() {
+            rows.push(PreflightRow {
+                index,
+                entry: entry.clone(),
+                status: PreflightStatus::Blocked,
+                n_channels: 0,
+                sfreq: None,
+                duration_s: None,
+                windows: None,
+                profile_name: None,
+                xdf_stream_id: None,
+                xdf_stream_name: None,
+                adaptations: Vec::new(),
+                reason: Some("Embedding model: extract embeddings or train a few-shot probe in the Infer pane".into()),
+                output_tsv,
+                output_json,
+                output_exists,
+            });
+            continue;
+        }
         let profile = resolve_profile_for(&entry.path, profile_choice, &mut folder_cache);
         let profile_name = profile.as_ref().filter(|p| p.is_active()).map(|p| p.name.clone());
 
@@ -1117,7 +1137,14 @@ fn score_single_inner(
             .map_err(|e| e.to_string())?;
         let mut ad = profile_notes;
         ad.extend(compiled.adaptations.iter().map(|a| a.to_string()));
-        (compiled.prepare(&rec), ad)
+        let mut prep = compiled.prepare(&rec);
+        if matches!(opts.manifest.input.segmentation, crate::infer::Segmentation::Triggered { .. }) {
+            let n_ep = prep.apply_triggered_events(&existing_anns, &opts.manifest.input.segmentation);
+            if n_ep == 0 {
+                return Err("no matching event annotations fit within the recording".into());
+            }
+        }
+        (prep, ad)
     };
     // Drop raw decoded buffers before streaming ONNX batches.
     drop(data);

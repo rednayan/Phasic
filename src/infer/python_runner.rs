@@ -18,7 +18,8 @@ use crate::script::{
     ScriptRunOpts,
 };
 
-use super::manifest::{ModelBackend, ModelManifest};
+use super::embedding::{EmbeddingWindow, Embeddings};
+use super::manifest::{ModelBackend, ModelManifest, OutputKind};
 use super::predict::{decode_with_geometry, Prediction, Predictions};
 use super::runner::resolve_graph_path;
 use super::PreparedSignal;
@@ -37,6 +38,9 @@ pub fn resolve_python_script(
         bail!("Python model script not found: {}", path.display());
     }
     let env = match python.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exe) if exe.eq_ignore_ascii_case("uv") || exe.eq_ignore_ascii_case("uv run") => {
+            PythonEnv::UvRun
+        }
         Some(exe) => PythonEnv::Executable(PathBuf::from(exe)),
         None => crate::script::env::load_env_config().active,
     };
@@ -163,10 +167,14 @@ fn build_model_payload(
                 .get(i)
                 .and_then(|s| s.clone())
                 .unwrap_or_else(|| format!("pad_{i}")),
-            kind:  "Unknown".into(),
+            kind:  prep
+                .row_kind
+                .get(i)
+                .map(|k| format!("{k:?}"))
+                .unwrap_or_else(|| "Unknown".into()),
             unit:  String::new(),
             valid: prep.channel_mask.get(i).copied().unwrap_or(false),
-            pos:   None,
+            pos:   prep.row_pos.get(i).copied().flatten(),
         })
         .collect();
 
@@ -223,10 +231,103 @@ fn decode_model_output(
     bail!("Python model returned neither predictions.values_file nor predictions.items")
 }
 
-/// Execute a `ModelBackend::Python` model on `prep` and decode into [`Predictions`].
-/// Returns `Ok(None)` when cancelled.
+fn decode_model_embeddings(
+    manifest: &ModelManifest,
+    prep:     &PreparedSignal,
+    out:      ScriptOutput,
+) -> Result<Embeddings> {
+    if manifest.output.kind != OutputKind::Embedding {
+        bail!("manifest output kind is {:?}, not Embedding", manifest.output.kind);
+    }
+    let Some((shape, values)) = out.pred_values else {
+        bail!("Python embedding model did not emit values_file (call rec.set_embeddings(...))");
+    };
+    if shape.len() < 2 {
+        bail!("expected at least 2D [N, D] embedding shape, got {shape:?}");
+    }
+    let dim = *shape.last().unwrap();
+    if dim == 0 {
+        bail!("embedding dimension is 0");
+    }
+    let total_rows: usize = shape[..shape.len() - 1].iter().product();
+    let expected_vals = total_rows.checked_mul(dim).context("embedding size overflow")?;
+    if values.len() != expected_vals {
+        bail!(
+            "embedding value count {} != expected {} for shape {shape:?}",
+            values.len(),
+            expected_vals
+        );
+    }
+    let n_win = prep.n;
+    if n_win == 0 {
+        return Ok(Embeddings {
+            model_name: manifest.name.clone(),
+            dim,
+            items: Vec::new(),
+        });
+    }
+    if total_rows == 0 || total_rows % n_win != 0 {
+        bail!(
+            "embedding row count {total_rows} is not a positive multiple of window count {n_win}"
+        );
+    }
+    let tokens_per_win = total_rows / n_win;
+    let mut items = Vec::with_capacity(if manifest.output.span_s.is_some_and(|s| s > 0.0) && tokens_per_win > 1 {
+        total_rows
+    } else {
+        n_win
+    });
+    if let Some(span_s) = manifest.output.span_s.filter(|&s| s > 0.0 && tokens_per_win > 1) {
+        let mut idx = 0usize;
+        for w in 0..n_win {
+            let (base_t, _) = prep.window_span_s(w);
+            let lbl = prep.event_labels.get(w).and_then(|l| l.clone());
+            for t in 0..tokens_per_win {
+                let off = (w * tokens_per_win + t) * dim;
+                items.push(EmbeddingWindow {
+                    window:      idx,
+                    start_s:     base_t + t as f64 * span_s,
+                    end_s:       base_t + (t + 1) as f64 * span_s,
+                    event_label: lbl.clone(),
+                    vector:      values[off..off + dim].to_vec(),
+                });
+                idx += 1;
+            }
+        }
+    } else {
+        for w in 0..n_win {
+            let (start_s, end_s) = prep.window_span_s(w);
+            let mut pooled = vec![0.0f32; dim];
+            for t in 0..tokens_per_win {
+                let off = (w * tokens_per_win + t) * dim;
+                for (dst, &v) in pooled.iter_mut().zip(&values[off..off + dim]) {
+                    *dst += v;
+                }
+            }
+            if tokens_per_win > 1 {
+                let inv = 1.0 / tokens_per_win as f32;
+                for v in &mut pooled {
+                    *v *= inv;
+                }
+            }
+            items.push(EmbeddingWindow {
+                window:      w,
+                start_s,
+                end_s,
+                event_label: prep.event_labels.get(w).and_then(|l| l.clone()),
+                vector:      pooled,
+            });
+        }
+    }
+    Ok(Embeddings {
+        model_name: manifest.name.clone(),
+        dim,
+        items,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn run_python_model(
+fn run_python_script_raw(
     manifest:     &ModelManifest,
     model_dir:    &Path,
     prep:         &PreparedSignal,
@@ -235,7 +336,7 @@ pub fn run_python_model(
     log_sink:     Option<&Arc<Mutex<Vec<String>>>>,
     cancel:       &Arc<AtomicBool>,
     tick:         &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
-) -> Result<Option<Predictions>> {
+) -> Result<Option<ScriptOutput>> {
     let (script_path, default_env) = resolve_python_script(manifest, model_dir)?;
     let env = env_override.unwrap_or(default_env);
     let (channels, model_meta) = build_model_payload(manifest, model_dir, prep);
@@ -286,12 +387,53 @@ pub fn run_python_model(
         }
     }
 
-    let out = match res {
-        Ok(o) => o,
-        Err(ScriptError::Cancelled) => return Ok(None),
+    match res {
+        Ok(o) => Ok(Some(o)),
+        Err(ScriptError::Cancelled) => Ok(None),
         Err(e) => bail!("{e}"),
+    }
+}
+
+/// Execute a `ModelBackend::Python` model on `prep` and decode into [`Predictions`].
+/// Returns `Ok(None)` when cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_python_model(
+    manifest:     &ModelManifest,
+    model_dir:    &Path,
+    prep:         &PreparedSignal,
+    source_file:  Option<&str>,
+    env_override: Option<PythonEnv>,
+    log_sink:     Option<&Arc<Mutex<Vec<String>>>>,
+    cancel:       &Arc<AtomicBool>,
+    tick:         &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+) -> Result<Option<Predictions>> {
+    let Some(out) = run_python_script_raw(
+        manifest, model_dir, prep, source_file, env_override, log_sink, cancel, tick,
+    )? else {
+        return Ok(None);
     };
     Ok(Some(decode_model_output(manifest, prep, out)?))
+}
+
+/// Execute a `ModelBackend::Python` foundation model (`OutputKind::Embedding`) on `prep`
+/// and decode its `[N, D]` vectors into [`Embeddings`]. Returns `Ok(None)` when cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_python_embeddings(
+    manifest:     &ModelManifest,
+    model_dir:    &Path,
+    prep:         &PreparedSignal,
+    source_file:  Option<&str>,
+    env_override: Option<PythonEnv>,
+    log_sink:     Option<&Arc<Mutex<Vec<String>>>>,
+    cancel:       &Arc<AtomicBool>,
+    tick:         &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+) -> Result<Option<Embeddings>> {
+    let Some(out) = run_python_script_raw(
+        manifest, model_dir, prep, source_file, env_override, log_sink, cancel, tick,
+    )? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_model_embeddings(manifest, prep, out)?))
 }
 
 /// Warm persistent Python batch session (`persistent: true`) that keeps the Python
@@ -444,6 +586,118 @@ with phasic.open() as rec:
         assert_eq!(preds.items[1].class, 1);
         assert!(preds.items[1].score > 0.95);
         assert!((preds.items[1].start_s - 1.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_local_python_embedding_model_with_3d_coords_and_kinds() {
+        let dir = std::env::temp_dir().join(format!("phasic-py-emb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("predict.py"),
+            r#"import phasic
+with phasic.open() as rec:
+    meta = rec.model
+    chs = rec.channels
+    assert len(chs) == 2, f"expected 2 channels, got {len(chs)}"
+    assert chs[0]["kind"] == "Eeg", f"expected Eeg kind, got {chs[0]['kind']}"
+    p0 = chs[0].get("pos")
+    p1 = chs[1].get("pos")
+    assert p0 is not None and abs(p0[2] - 1.0) < 1e-4, f"bad pos0: {p0}"
+    assert p1 is not None and abs(p1[1] + 0.5) < 1e-4, f"bad pos1: {p1}"
+    c0 = rec.channel(0)
+    wlen = meta["window_len"]
+    rows = []
+    for s0 in meta["starts"]:
+        seg = c0[s0 : s0 + wlen]
+        mean_v = sum(seg) / max(1, len(seg))
+        rows.append([mean_v, p0[2], p1[1], p1[2]])
+    rec.set_embeddings(rows, name=meta["name"])
+"#,
+        )
+        .unwrap();
+
+        let manifest = ModelManifest {
+            version: MANIFEST_VERSION,
+            name: "PyEmbDemo".into(),
+            backend: ModelBackend::Python { script: "predict.py".into(), python: None, persistent: false },
+            input: InputSpec {
+                sfreq_hz: 10.0, window_s: 1.0, hop_s: 1.0, pad_last: false,
+                normalize: Normalize::Off, clamp: None, ..InputSpec::default()
+            },
+            groups: vec![GroupSpec {
+                name: "eeg".into(), count: None,
+                select: ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg] },
+                on_missing: OnMissing::Error, input_name: String::new(), optional: false,
+            }],
+            output: OutputSpec {
+                kind: OutputKind::Embedding, dim: 4,
+                labels: Vec::new(),
+                ..OutputSpec::default()
+            },
+            ..ModelManifest::default()
+        };
+
+        let mut s0 = vec![1.0f32; 10];
+        s0.extend(vec![3.0f32; 10]);
+        let s1 = vec![0.5f32; 20];
+        let chs = [
+            ChannelRef {
+                name: "Cz", kind: ChannelKind::Eeg, unit: "uV",
+                unit_declared: true, pos: Some([0.0, 0.0, 1.0]), samples: &s0,
+            },
+            ChannelRef {
+                name: "Pz", kind: ChannelKind::Eeg, unit: "uV",
+                unit_declared: true, pos: Some([0.0, -0.5, 0.866]), samples: &s1,
+            },
+        ];
+        let rec = Recording::new(&chs, 10.0, SignalProvenance::default());
+        let prep = manifest.compile(&rec).unwrap().prepare(&rec);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut tick = |_, _| ControlFlow::Continue(());
+        let embs = run_python_embeddings(
+            &manifest, &dir, &prep, Some("demo.edf"), Some(py_env()), None, &cancel, &mut tick,
+        )
+        .expect("python embedding run")
+        .expect("not cancelled");
+
+        assert_eq!(embs.model_name, "PyEmbDemo");
+        assert_eq!(embs.dim, 4);
+        assert_eq!(embs.items.len(), 2);
+        assert!((embs.items[0].start_s - 0.0).abs() < 1e-6);
+        assert!((embs.items[0].end_s - 1.0).abs() < 1e-6);
+        assert!((embs.items[1].start_s - 1.0).abs() < 1e-6);
+        assert!((embs.items[0].vector[0] - 1.0).abs() < 1e-5);
+        assert!((embs.items[1].vector[0] - 3.0).abs() < 1e-5);
+        assert!((embs.items[0].vector[1] - 1.0).abs() < 1e-5);
+        assert!((embs.items[0].vector[2] + 0.5).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_python_script_recognizes_uv_shorthand() {
+        let dir = std::env::temp_dir().join(format!("phasic-py-uv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("predict.py"), "pass\n").unwrap();
+
+        let manifest = ModelManifest {
+            version: MANIFEST_VERSION,
+            name: "UvTest".into(),
+            backend: ModelBackend::Python {
+                script: "predict.py".into(),
+                python: Some("uv".into()),
+                persistent: true,
+            },
+            ..ModelManifest::default()
+        };
+        let (_, env) = resolve_python_script(&manifest, &dir).unwrap();
+        assert_eq!(env, PythonEnv::UvRun);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

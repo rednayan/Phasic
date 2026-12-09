@@ -345,7 +345,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Current remote `catalog.json` schema version.
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 
-/// Default remote catalog URL (placeholder Hugging Face Hub org; overridable via
+/// Default remote catalog URL (official Hugging Face Hub org; overridable via
 /// `PHASIC_CATALOG_URL` or custom catalog URLs in the Model Library).
 pub const DEFAULT_CATALOG_URL: &str =
     "https://huggingface.co/phasicapp/catalog/resolve/main/catalog.json";
@@ -618,7 +618,7 @@ pub fn check_convert_platform() -> Result<(), &'static str> {
         return Err("in-app conversion requires glibc Linux (PyTorch/ONNX Runtime wheels are unavailable for musl); use Import converted folder…");
     }
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        return Err("in-app SleepFM conversion requires Apple Silicon on macOS (the pinned PyTorch 2.5.1 lockfile has no Intel x86_64 wheel); use Import converted folder…");
+        return Err("in-app model conversion requires Apple Silicon on macOS (the pinned PyTorch lockfile has no Intel x86_64 wheel); use Import converted folder…");
     }
     Ok(())
 }
@@ -705,8 +705,51 @@ pub const SLEEPFM: InstallRecipe = InstallRecipe {
     approx: Approx { disk_mb: 1_400, minutes: 2 },
 };
 
-/// The models Phasic can install.  SleepFM only, for now.
-pub fn builtin() -> &'static [InstallRecipe] { &[SLEEPFM] }
+/// Meta Universal Brain (xtiny) — arbitrary-montage 200 Hz EEG foundation encoder.
+pub const UNIVERSAL_BRAIN_XTINY: InstallRecipe = InstallRecipe {
+    id:           "universal-brain-xtiny",
+    display_name: "Universal Brain (xtiny) — EEG foundation encoder",
+    task:         "Arbitrary-montage 200 Hz EEG foundation embeddings (128-D) with 3D electrode coordinates for few-shot probes",
+    category:     TaskCategory::Foundation,
+    install_kind: InstallKind::LocalConvert,
+    specs: ModelSpecs {
+        sfreq_hz:         200.0,
+        window_s:         8.0,
+        span_s:           None,
+        channels_summary: "Dynamic: any EEG montage (auto 3D coords)",
+        modalities:       &[ChannelKind::Eeg],
+        classes:          &[],
+        output_mb:        7,
+    },
+    notes:        "Zero-shot arbitrary-montage EEG encoder (1.82M EEG params, 7 MB ONNX). Extracts 128-D \
+                   embeddings per 8 s window using Phasic's automatic 3D electrode coordinates; train a \
+                   Cosine or Ridge few-shot probe from annotations in the Infer pane. Code is MIT; \
+                   pretrained weights are CC BY-NC 4.0 (non-commercial research only).",
+    licence: Licence {
+        name:          "CC BY-NC 4.0",
+        url:           "https://creativecommons.org/licenses/by-nc/4.0/",
+        commercial_ok: false,
+    },
+    attribution:  "Universal Brain (xtiny), Copyright (c) Meta Platforms, Inc. and affiliates. \
+                   Code licensed MIT; pretrained weights licensed CC BY-NC 4.0 (non-commercial use only). \
+                   Converted to ONNX on this computer by Phasic; the conversion changes the format, not the model.",
+    upstream: Upstream {
+        repo:   "facebookresearch/universal-brain",
+        commit: "8bb91c7dfe6336eb3839436aee4568d4b9bad0ed",
+    },
+    files: &[
+        PinnedFile { path: "LICENSE", sha256: "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93" },
+    ],
+    converter: Converter {
+        script: include_str!("../../scripts/export_universal_brain.py"),
+        lock:   include_str!("../../scripts/export_universal_brain.py.lock"),
+    },
+    // Measured on Linux x86_64 (CPU-only PyTorch wheels): ~2.2 GB uv env + 185 MB HF checkpoint -> 7 MB ONNX.
+    approx: Approx { disk_mb: 2_400, minutes: 3 },
+};
+
+/// The built-in local-convert models Phasic can install on this machine.
+pub fn builtin() -> &'static [InstallRecipe] { &[SLEEPFM, UNIVERSAL_BRAIN_XTINY] }
 
 /// Look a recipe up by id.
 pub fn find(id: &str) -> Option<&'static InstallRecipe> { builtin().iter().find(|r| r.id == id) }
@@ -870,6 +913,19 @@ mod tests {
         assert!(matches!(bad.validate(), Err(RecipeError::BadSpecs(_))));
     }
 
+    #[test]
+    fn universal_brain_specs_are_valid() {
+        UNIVERSAL_BRAIN_XTINY.validate().expect("universal-brain-xtiny recipe validates");
+        assert_eq!(UNIVERSAL_BRAIN_XTINY.category, TaskCategory::Foundation);
+        assert_eq!(UNIVERSAL_BRAIN_XTINY.install_kind, InstallKind::LocalConvert);
+        assert!(!UNIVERSAL_BRAIN_XTINY.licence.commercial_ok);
+        assert_eq!(UNIVERSAL_BRAIN_XTINY.specs.output_mb, 7);
+        assert_eq!(UNIVERSAL_BRAIN_XTINY.specs.modalities, &[ChannelKind::Eeg]);
+        assert!(UNIVERSAL_BRAIN_XTINY.specs.classes.is_empty());
+        assert_eq!(UNIVERSAL_BRAIN_XTINY.upstream.commit.len(), 40);
+        assert!(find("universal-brain-xtiny").is_some());
+    }
+
     fn sample_direct_recipe() -> DirectRecipe {
         let h = "a".repeat(64);
         DirectRecipe {
@@ -998,5 +1054,27 @@ mod tests {
         nc2.licence.commercial_ok = false;
         nc2.attribution.clear();
         assert_eq!(nc2.validate(true), Err(RecipeError::MissingTerms));
+    }
+
+    #[test]
+    fn publish_script_task_categories_match_rust_enum() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("scripts/publish_hf_model.py");
+        let src = std::fs::read_to_string(&script)
+            .expect("read scripts/publish_hf_model.py");
+        let line = src.lines()
+            .find(|l| l.trim_start().starts_with("TASK_CATEGORIES"))
+            .expect("TASK_CATEGORIES line in publish_hf_model.py");
+        let inner = line.split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+            .map(|(inside, _)| inside)
+            .expect("parenthesised tuple in TASK_CATEGORIES");
+        let parsed: Vec<TaskCategory> = inner.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|tok| serde_json::from_str::<TaskCategory>(tok)
+                .unwrap_or_else(|e| panic!("unknown TaskCategory {tok} in publish_hf_model.py: {e}")))
+            .collect();
+        assert_eq!(parsed, TaskCategory::ALL);
     }
 }

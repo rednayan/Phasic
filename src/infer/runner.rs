@@ -31,10 +31,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use super::manifest::{BindDtype, GraphRef, InputBinding, InputRole, ModelManifest, StageKind};
+use super::embedding::{EmbeddingWindow, Embeddings};
+use super::manifest::{
+    BindDtype, BipolarCoordRule, GraphRef, InputBinding, InputRole, ModelManifest, OutputKind,
+    StageKind,
+};
 use super::onnx::{ActiveEp, Binding, OnnxModel, SessionConfig};
 use super::predict::{decode_with_geometry, Predictions};
 use super::{ModelInput, PreparedSignal, Tensor, TensorData};
+use crate::signal::ChannelKind;
 
 /// Abstraction over a whole materialized [`ModelInput`] and a streaming [`PreparedSignal`]
 /// so `Pipeline::run` and `Pipeline::run_streaming` share one execution path.
@@ -43,6 +48,11 @@ trait BatchSource {
     fn n_rows(&self) -> usize;
     fn groups(&self) -> &[(String, Range<usize>)];
     fn channel_mask(&self) -> &[bool];
+    fn row_source(&self) -> &[Option<String>];
+    fn row_pos(&self) -> &[Option<[f32; 3]>];
+    fn row_anode_pos(&self) -> &[Option<[f32; 3]>];
+    fn row_kind(&self) -> &[ChannelKind];
+    fn event_labels(&self) -> &[Option<String>];
     fn valid_len(&self) -> &[usize];
     fn starts(&self) -> &[usize];
     fn window_len(&self) -> usize;
@@ -55,6 +65,11 @@ impl BatchSource for ModelInput {
     fn n_rows(&self) -> usize { self.tensor.shape.get(1).copied().unwrap_or(0) }
     fn groups(&self) -> &[(String, Range<usize>)] { &self.groups }
     fn channel_mask(&self) -> &[bool] { &self.channel_mask }
+    fn row_source(&self) -> &[Option<String>] { &self.row_source }
+    fn row_pos(&self) -> &[Option<[f32; 3]>] { &self.row_pos }
+    fn row_anode_pos(&self) -> &[Option<[f32; 3]>] { &self.row_anode_pos }
+    fn row_kind(&self) -> &[ChannelKind] { &self.row_kind }
+    fn event_labels(&self) -> &[Option<String>] { &self.event_labels }
     fn valid_len(&self) -> &[usize] { &self.valid_len }
     fn starts(&self) -> &[usize] { &self.starts }
     fn window_len(&self) -> usize { self.window_len }
@@ -69,6 +84,11 @@ impl BatchSource for PreparedSignal {
     fn n_rows(&self) -> usize { self.n_rows() }
     fn groups(&self) -> &[(String, Range<usize>)] { &self.groups }
     fn channel_mask(&self) -> &[bool] { &self.channel_mask }
+    fn row_source(&self) -> &[Option<String>] { &self.row_source }
+    fn row_pos(&self) -> &[Option<[f32; 3]>] { &self.row_pos }
+    fn row_anode_pos(&self) -> &[Option<[f32; 3]>] { &self.row_anode_pos }
+    fn row_kind(&self) -> &[ChannelKind] { &self.row_kind }
+    fn event_labels(&self) -> &[Option<String>] { &self.event_labels }
     fn valid_len(&self) -> &[usize] { &self.valid_len }
     fn starts(&self) -> &[usize] { &self.starts }
     fn window_len(&self) -> usize { self.window_len }
@@ -261,12 +281,33 @@ impl Pipeline {
         self.run_source(prep, batch, progress)
     }
 
-    fn run_source(
+    /// Extract continuous window embeddings from a materialized [`ModelInput`] for
+    /// `OutputKind::Embedding` foundation models.
+    pub fn run_embeddings(
+        &mut self,
+        input:    &ModelInput,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Embeddings>> {
+        self.run_embeddings_source(input, batch, progress)
+    }
+
+    /// Stream window batches directly from a [`PreparedSignal`] and extract embeddings.
+    pub fn run_embeddings_streaming(
+        &mut self,
+        prep:     &PreparedSignal,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Embeddings>> {
+        self.run_embeddings_source(prep, batch, progress)
+    }
+
+    fn run_stages_raw(
         &mut self,
         input:    &dyn BatchSource,
         batch:    usize,
         progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
-    ) -> Result<Option<Predictions>> {
+    ) -> Result<Option<Flow>> {
         let batch = batch.max(1);
         let total = self.total_units(input);
         let mut done = 0usize;
@@ -281,6 +322,18 @@ impl Pipeline {
                 None       => return Ok(None),        // cancelled mid-stage
             }
         }
+        Ok(Some(flow))
+    }
+
+    fn run_source(
+        &mut self,
+        input:    &dyn BatchSource,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Predictions>> {
+        let Some(flow) = self.run_stages_raw(input, batch, progress)? else {
+            return Ok(None);
+        };
 
         let Flow::Rows { tail, values } = flow else {
             bail!("the pipeline's last stage produced embeddings, not predictions — \
@@ -297,6 +350,137 @@ impl Pipeline {
             .map(Some)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("decoding model output into predictions")
+    }
+
+    fn run_embeddings_source(
+        &mut self,
+        input:    &dyn BatchSource,
+        batch:    usize,
+        progress: &mut dyn FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Result<Option<Embeddings>> {
+        if self.manifest.output.kind != OutputKind::Embedding {
+            bail!("manifest output kind is {:?}, not Embedding", self.manifest.output.kind);
+        }
+        let Some(flow) = self.run_stages_raw(input, batch, progress)? else {
+            return Ok(None);
+        };
+        let sf = input.sfreq().max(1e-6) as f64;
+        let win_dur = input.window_len() as f64 / sf;
+        let starts = input.starts();
+        let ev_labels = input.event_labels();
+
+        match flow {
+            Flow::Rows { tail, values } => {
+                if tail.is_empty() {
+                    bail!("embedding model returned scalar output (shape tail empty)");
+                }
+                let dim = *tail.last().unwrap();
+                if dim == 0 {
+                    bail!("embedding dimension is 0");
+                }
+                let tokens_per_win: usize = tail[..tail.len() - 1].iter().product::<usize>().max(1);
+                let n_win = input.n();
+                let expected = n_win * tokens_per_win * dim;
+                if values.len() != expected {
+                    bail!(
+                        "embedding output len {} != expected {} (n={n_win}, tokens={tokens_per_win}, dim={dim})",
+                        values.len(),
+                        expected
+                    );
+                }
+                let mut items = Vec::new();
+                if let Some(span_s) = self.manifest.output.span_s.filter(|&s| s > 0.0 && tokens_per_win > 1) {
+                    let mut idx = 0usize;
+                    for (w, &st) in starts.iter().enumerate() {
+                        let base_t = st as f64 / sf;
+                        let lbl = ev_labels.get(w).and_then(|l| l.clone());
+                        for t in 0..tokens_per_win {
+                            let off = (w * tokens_per_win + t) * dim;
+                            items.push(EmbeddingWindow {
+                                window:      idx,
+                                start_s:     base_t + t as f64 * span_s,
+                                end_s:       base_t + (t + 1) as f64 * span_s,
+                                event_label: lbl.clone(),
+                                vector:      values[off..off + dim].to_vec(),
+                            });
+                            idx += 1;
+                        }
+                    }
+                } else {
+                    for (w, &st) in starts.iter().enumerate() {
+                        let base_t = st as f64 / sf;
+                        let mut pooled = vec![0.0f32; dim];
+                        for t in 0..tokens_per_win {
+                            let off = (w * tokens_per_win + t) * dim;
+                            for (dst, &v) in pooled.iter_mut().zip(&values[off..off + dim]) {
+                                *dst += v;
+                            }
+                        }
+                        if tokens_per_win > 1 {
+                            let inv = 1.0 / tokens_per_win as f32;
+                            for v in &mut pooled {
+                                *v *= inv;
+                            }
+                        }
+                        items.push(EmbeddingWindow {
+                            window:      w,
+                            start_s:     base_t,
+                            end_s:       base_t + win_dur,
+                            event_label: ev_labels.get(w).and_then(|l| l.clone()),
+                            vector:      pooled,
+                        });
+                    }
+                }
+                Ok(Some(Embeddings {
+                    model_name: self.manifest.name.clone(),
+                    dim,
+                    items,
+                }))
+            }
+            Flow::Groups { dim, seq_len, tokens_per_window, values, .. } => {
+                if dim == 0 {
+                    bail!("group embedding dimension is 0");
+                }
+                let tpw = tokens_per_window.max(1);
+                let active_groups: Vec<&Vec<f32>> = values.iter().filter(|v| !v.is_empty()).collect();
+                if active_groups.is_empty() {
+                    bail!("no active modality groups produced embeddings");
+                }
+                let n_win = input.n().min(seq_len / tpw);
+                let mut items = Vec::with_capacity(n_win);
+                for (w, &st) in starts.iter().enumerate().take(n_win) {
+                    let base_t = st as f64 / sf;
+                    let mut acc = vec![0.0f32; dim];
+                    let denom = (active_groups.len() * tpw) as f32;
+                    for g in &active_groups {
+                        for t in 0..tpw {
+                            let off = (w * tpw + t) * dim;
+                            if off + dim <= g.len() {
+                                for (dst, &v) in acc.iter_mut().zip(&g[off..off + dim]) {
+                                    *dst += v;
+                                }
+                            }
+                        }
+                    }
+                    for v in &mut acc {
+                        *v /= denom;
+                    }
+                    items.push(EmbeddingWindow {
+                        window:      w,
+                        start_s:     base_t,
+                        end_s:       base_t + win_dur,
+                        event_label: ev_labels.get(w).and_then(|l| l.clone()),
+                        vector:      acc,
+                    });
+                }
+                Ok(Some(Embeddings {
+                    model_name: self.manifest.name.clone(),
+                    dim,
+                    items,
+                }))
+            }
+            Flow::Signal => bail!("pipeline had no stages"),
+        }
     }
 
     /// Work units the run will report, so the progress fraction is monotone rather than
@@ -533,7 +717,7 @@ fn bind_sequence(
     let mut out = Vec::with_capacity(graph.inputs.len());
     let mut data = Some(data);
     for b in &graph.inputs {
-        let bound = match b.role {
+        let bound = match &b.role {
             InputRole::Data => OwnedBinding::F32 {
                 shape: shape.clone(),
                 data:  data.take().context("a sequence stage binds exactly one data input")?,
@@ -545,9 +729,10 @@ fn bind_sequence(
                     let ti = if seq_len > 0 { idx % seq_len } else { 0 };
                     let is_real = group_real.get(gi).copied().unwrap_or(false)
                         && token_real.get(ti).copied().unwrap_or(false);
-                    is_real != padding_is_true
+                    is_real != *padding_is_true
                 })
             }
+            role => bail!("input role {role:?} is only supported on Windows / PerGroup stages, not Sequence stages"),
         };
         out.push((b.name.clone(), bound));
     }
@@ -562,6 +747,7 @@ enum OwnedBinding {
     Tensor(Tensor),
     F32 { shape: Vec<usize>, data: Vec<f32> },
     Bool { shape: Vec<usize>, data: Vec<bool> },
+    I64 { shape: Vec<usize>, data: Vec<i64> },
 }
 
 fn borrow(b: &OwnedBinding) -> Binding<'_> {
@@ -571,11 +757,24 @@ fn borrow(b: &OwnedBinding) -> Binding<'_> {
             Binding::F32 { shape: shape.as_slice(), data: data.as_slice() },
         OwnedBinding::Bool { shape, data } =>
             Binding::Bool { shape: shape.as_slice(), data: data.as_slice() },
+        OwnedBinding::I64 { shape, data } =>
+            Binding::I64 { shape: shape.as_slice(), data: data.as_slice() },
     }
 }
 
 fn out_name(graph: &GraphRef) -> Option<&str> {
     Some(graph.output.as_str()).filter(|s| !s.is_empty())
+}
+
+fn normalize_vocab_key(s: &str) -> String {
+    let up = s.trim().to_ascii_uppercase();
+    let up = up.strip_prefix("EEG ").unwrap_or(&up);
+    let up = up
+        .strip_suffix("-REF")
+        .or_else(|| up.strip_suffix("-AVG"))
+        .or_else(|| up.strip_suffix("-LE"))
+        .unwrap_or(up);
+    up.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
 /// Build one binding's value for a batch of windows over `rows`.
@@ -586,7 +785,7 @@ fn owned_binding(
     start: usize,
     take:  usize,
 ) -> OwnedBinding {
-    match b.role {
+    match &b.role {
         InputRole::Data => OwnedBinding::Tensor(input.slice_rows(rows, start, take)),
         // Per-row validity, repeated for every window in the batch.  Our mask is
         // `true = real`; a graph exported from a PyTorch `key_padding_mask` wants the
@@ -597,8 +796,87 @@ fn owned_binding(
                 .map(|r| channel_mask.get(r).copied().unwrap_or(false)).collect();
             let n = take * real.len();
             mask_binding(b.dtype, vec![take, real.len()], n,
-                         |i| real[i % real.len()] != padding_is_true)
+                         |i| real[i % real.len()] != *padding_is_true)
         }
+        InputRole::Coords { frame, bipolar, unbatched } => {
+            let scale = frame.scale();
+            let pos_src = match bipolar {
+                BipolarCoordRule::Midpoint => input.row_pos(),
+                BipolarCoordRule::Anode    => input.row_anode_pos(),
+            };
+            let c = rows.len();
+            let mut one = Vec::with_capacity(c * 3);
+            for r in rows.clone() {
+                let [x, y, z] = pos_src.get(r).and_then(|p| *p).unwrap_or([0.0, 0.0, 0.0]);
+                one.push(x * scale);
+                one.push(y * scale);
+                one.push(z * scale);
+            }
+            if *unbatched {
+                OwnedBinding::F32 { shape: vec![c, 3], data: one }
+            } else {
+                let mut data = Vec::with_capacity(take * one.len());
+                for _ in 0..take {
+                    data.extend_from_slice(&one);
+                }
+                OwnedBinding::F32 { shape: vec![take, c, 3], data }
+            }
+        }
+        InputRole::VocabIds { vocab, unknown_id, unbatched } => {
+            let keys: Vec<String> = vocab.iter().map(|v| normalize_vocab_key(v)).collect();
+            let src = input.row_source();
+            let one: Vec<i64> = rows
+                .clone()
+                .map(|r| {
+                    let Some(name) = src.get(r).and_then(|o| o.as_deref()) else {
+                        return *unknown_id;
+                    };
+                    let nk = normalize_vocab_key(name);
+                    keys.iter()
+                        .position(|k| !k.is_empty() && k == &nk)
+                        .map_or(*unknown_id, |idx| idx as i64)
+                })
+                .collect();
+            int_ids_binding(b.dtype, &one, take, *unbatched)
+        }
+        InputRole::ChannelKind { map, default_id, unbatched } => {
+            let kinds = input.row_kind();
+            let one: Vec<i64> = rows
+                .clone()
+                .map(|r| {
+                    let Some(k) = kinds.get(r) else { return *default_id };
+                    let kname = format!("{k:?}");
+                    map.iter()
+                        .find(|(mk, _)| mk.eq_ignore_ascii_case(&kname))
+                        .map_or(*default_id, |(_, &id)| id)
+                })
+                .collect();
+            int_ids_binding(b.dtype, &one, take, *unbatched)
+        }
+    }
+}
+
+fn int_ids_binding(dtype: BindDtype, one: &[i64], take: usize, unbatched: bool) -> OwnedBinding {
+    let c = one.len();
+    let (shape, ids) = if unbatched {
+        (vec![c], one.to_vec())
+    } else {
+        let mut data = Vec::with_capacity(take * c);
+        for _ in 0..take {
+            data.extend_from_slice(one);
+        }
+        (vec![take, c], data)
+    };
+    match dtype {
+        BindDtype::F32 => OwnedBinding::F32 {
+            shape,
+            data: ids.into_iter().map(|v| v as f32).collect(),
+        },
+        BindDtype::Bool => OwnedBinding::Bool {
+            shape,
+            data: ids.into_iter().map(|v| v != 0).collect(),
+        },
+        BindDtype::I64 => OwnedBinding::I64 { shape, data: ids },
     }
 }
 
@@ -614,6 +892,8 @@ fn mask_binding(
             shape, data: (0..n).map(value).collect() },
         BindDtype::F32 => OwnedBinding::F32 {
             shape, data: (0..n).map(|i| if value(i) { 1.0 } else { 0.0 }).collect() },
+        BindDtype::I64 => OwnedBinding::I64 {
+            shape, data: (0..n).map(|i| if value(i) { 1 } else { 0 }).collect() },
     }
 }
 
@@ -682,6 +962,8 @@ mod tests {
                              data: TensorData::F32((0..24).map(|i| i as f32).collect()) },
             n: 4, valid_len: vec![3; 4], channel_mask: vec![true; 2],
             row_source: vec![Some("a".into()), Some("b".into())],
+            row_pos: vec![None; 2], row_anode_pos: vec![None; 2],
+            row_kind: vec![ChannelKind::Eeg; 2], event_labels: Vec::new(),
             groups: vec![("g".into(), 0..2)], starts: vec![0, 3, 6, 9],
             window_len: 3, sfreq: 1.0, adaptations: Vec::new(),
         };
@@ -956,6 +1238,147 @@ mod tests {
     }
 
     #[test]
+    fn foundation_model_coords_vocab_and_kind_bindings_build_accurately() {
+        let ch0 = vec![1.0f32; 8];
+        let ch1 = vec![2.0f32; 8];
+        let ch2 = vec![3.0f32; 8];
+        let refs = [
+            ChannelRef::new("EEG C3-REF", ChannelKind::Eeg, &ch0),
+            ChannelRef::new("FP1-F7", ChannelKind::Eeg, &ch1),
+            ChannelRef::new("EOG-L", ChannelKind::Eog, &ch2),
+        ];
+        let rec = Recording::new(&refs, 4.0, Applied::default());
+        let mut m = class_manifest(4.0, false);
+        m.groups[0].select = ChannelSelect::Kinds { kinds: vec![ChannelKind::Eeg, ChannelKind::Eog] };
+        let input = tensorize(&rec, &m).expect("tensorize");
+
+        // 1. Coords: Midpoint vs Anode for bipolar FP1-F7, scaled to Millimeters (85.0).
+        let b_mid = InputBinding {
+            name: "coords_mid".into(),
+            role: InputRole::Coords {
+                frame: crate::infer::CoordFrame::Millimeters,
+                bipolar: BipolarCoordRule::Midpoint,
+                unbatched: true,
+            },
+            dtype: BindDtype::F32,
+            group: None,
+        };
+        let b_anode = InputBinding {
+            name: "coords_anode".into(),
+            role: InputRole::Coords {
+                frame: crate::infer::CoordFrame::Millimeters,
+                bipolar: BipolarCoordRule::Anode,
+                unbatched: true,
+            },
+            dtype: BindDtype::F32,
+            group: None,
+        };
+        let OwnedBinding::F32 { shape: sm, data: dm } = owned_binding(&b_mid, &input, &(0..3), 0, 2) else {
+            panic!("expected F32 coords");
+        };
+        let OwnedBinding::F32 { shape: sa, data: da } = owned_binding(&b_anode, &input, &(0..3), 0, 2) else {
+            panic!("expected F32 anode coords");
+        };
+        assert_eq!(sm, vec![3, 3]);
+        assert_eq!(sa, vec![3, 3]);
+        // Row 0 (C3) has non-zero 10-20 coord; row 1 (FP1-F7) midpoint != anode; row 2 (EOG-L) = [0,0,0].
+        assert!(dm[0..3].iter().any(|&v| v.abs() > 1.0));
+        assert_ne!(&dm[3..6], &da[3..6], "bipolar midpoint and anode coordinates must differ");
+        assert_eq!(&dm[6..9], &[0.0, 0.0, 0.0]);
+
+        // 2. VocabIds: normalized lookup (`EEG C3-REF` -> `C3` = 1; unknown -> 0).
+        let b_vocab = InputBinding {
+            name: "ch_ids".into(),
+            role: InputRole::VocabIds {
+                vocab: vec!["UNK".into(), "C3".into(), "FP1F7".into()],
+                unknown_id: 0,
+                unbatched: true,
+            },
+            dtype: BindDtype::I64,
+            group: None,
+        };
+        let OwnedBinding::I64 { shape: sv, data: dv } = owned_binding(&b_vocab, &input, &(0..3), 0, 2) else {
+            panic!("expected I64 vocab ids");
+        };
+        assert_eq!(sv, vec![3]);
+        assert_eq!(dv, vec![1, 2, 0]);
+
+        // 3. ChannelKind: Eeg -> 10, Eog -> 20.
+        let mut km = std::collections::BTreeMap::new();
+        km.insert("Eeg".into(), 10);
+        km.insert("Eog".into(), 20);
+        let b_kind = InputBinding {
+            name: "kinds".into(),
+            role: InputRole::ChannelKind { map: km, default_id: 99, unbatched: false },
+            dtype: BindDtype::I64,
+            group: None,
+        };
+        let OwnedBinding::I64 { shape: sk, data: dk } = owned_binding(&b_kind, &input, &(0..3), 0, 2) else {
+            panic!("expected I64 kind ids");
+        };
+        assert_eq!(sk, vec![2, 3]);
+        assert_eq!(dk, vec![10, 10, 20, 10, 10, 20]);
+    }
+
+    #[test]
+    fn triggered_segmentation_extracts_baseline_corrected_epochs() {
+        // 10 s at 10 Hz = 100 samples; channel has DC offset 100.0 + step +5.0 after onset.
+        let mut s = vec![100.0f32; 100];
+        for v in &mut s[50..60] {
+            *v = 105.0; // event at t = 5.0s -> samples 50..60
+        }
+        let refs = [ChannelRef::new("C3", ChannelKind::Eeg, &s)];
+        let rec = Recording::new(&refs, 10.0, Applied::default());
+        let mut m = class_manifest(10.0, false);
+        m.groups[0].count = Some(1);
+        m.input.segmentation = crate::infer::Segmentation::Triggered {
+            labels:     vec!["Target".into()],
+            tmin_s:     -0.5,
+            tmax_s:     0.5,
+            baseline_s: Some((-0.5, 0.0)),
+        };
+        let compiled = m.compile(&rec).expect("compile");
+        let mut prep = compiled.prepare(&rec);
+        let anns = vec![
+            crate::io::Annotation { onset_s: 0.1, duration_s: 0.0, text: "Target".into() }, // too early, skipped
+            crate::io::Annotation { onset_s: 2.0, duration_s: 0.0, text: "Distractor".into() }, // label mismatch
+            crate::io::Annotation { onset_s: 5.0, duration_s: 0.0, text: "Target".into() }, // fits [4.5, 5.5)
+        ];
+        let n_ep = prep.apply_triggered_events(&anns, &m.input.segmentation);
+        assert_eq!(n_ep, 1);
+        assert_eq!(prep.event_labels, vec![Some("Target".to_string())]);
+        let batch = prep.slice_batch(&(0..1), 0, 1);
+        let vals = batch.data.as_f32().unwrap();
+        assert_eq!(vals.len(), 10);
+        // Pre-onset baseline [0..5) was 100.0 -> subtracted to ~0.0; post-onset [5..10) -> ~5.0.
+        for &v in &vals[0..5] {
+            assert!(v.abs() < 1e-4, "expected ~0 baseline, got {v}");
+        }
+        for &v in &vals[5..10] {
+            assert!((v - 5.0).abs() < 1e-4, "expected ~5.0 post-onset, got {v}");
+        }
+    }
+
+    #[test]
+    fn pipeline_run_embeddings_returns_window_vectors() {
+        if skip_without_runtime("pipeline_run_embeddings_returns_window_vectors") { return; }
+        let mut m = class_manifest(4.0, false);
+        m.output.kind = OutputKind::Embedding;
+        m.output.labels.clear();
+        let (_d, input) = staged_input(&m, false);
+        let mut p = pipeline(&m, &[("", mean_classifier_bytes(3, 4))]);
+        let embs = p
+            .run_embeddings(&input, DEFAULT_BATCH, &mut |_, _| ControlFlow::Continue(()))
+            .expect("run_embeddings")
+            .expect("not cancelled");
+        assert_eq!(embs.dim, 3);
+        assert_eq!(embs.items.len(), 3);
+        assert!((embs.items[0].vector[0] - 9.0).abs() < 1e-4);
+        assert!((embs.items[1].vector[1] - 9.0).abs() < 1e-4);
+        assert!((embs.items[2].vector[2] - 9.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn bind_sequence_marks_padded_groups_and_pad_last_tails() {
         let input = ModelInput {
             tensor:       Tensor { shape: vec![2, 2, 4], data: TensorData::F32(vec![0.0; 16]) },
@@ -963,6 +1386,10 @@ mod tests {
             valid_len:    vec![4, 2],                 // second window is half-padded
             channel_mask: vec![true, false],          // group 0 real, group 1 all-padded
             row_source:   vec![Some("C3".into()), None],
+            row_pos:      vec![None, None],
+            row_anode_pos: vec![None, None],
+            row_kind:     vec![ChannelKind::Eeg, ChannelKind::Misc],
+            event_labels: Vec::new(),
             groups:       vec![("g0".into(), 0..1), ("g1".into(), 1..2)],
             starts:       vec![0, 4],
             window_len:   4,

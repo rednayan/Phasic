@@ -326,6 +326,15 @@ class Recording:
             track["items"] = list(items)
         self._predictions = track
 
+    def set_embeddings(
+        self,
+        values: Any,
+        *,
+        name: str | None = None,
+    ) -> None:
+        """Emit per-window embedding vectors (`[N, D]`) for an `OutputKind::Embedding` model."""
+        self.set_predictions([], values=values, kind="Embedding", name=name)
+
     def flag_bad_channels(self, names: list[str]) -> None:
         for n in names:
             s = str(n)
@@ -507,13 +516,21 @@ class Recording:
         *,
         items: list[dict[str, Any]] | None = ...,
         values: Any = ...,
-        kind: Literal["Probs", "Logits"] | str = ...,
+        kind: Literal["Probs", "Logits", "Embedding"] | str = ...,
         name: str | None = ...,
         start_s: float | None = ...,
         window_s: float | None = ...,
         hop_s: float | None = ...,
     ) -> None:
         """Emit a prediction lane (either inline `items` or a 2D `[N, C]` `values` array)."""
+        ...
+    def set_embeddings(
+        self,
+        values: Any,
+        *,
+        name: str | None = ...,
+    ) -> None:
+        """Emit per-window embedding vectors (`[N, D]`) for an `OutputKind::Embedding` model."""
         ...
     def flag_bad_channels(self, names: list[str]) -> None:
         """Suggest channels to flag as bad for spherical-spline interpolation."""

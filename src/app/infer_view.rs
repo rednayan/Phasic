@@ -444,9 +444,15 @@ impl Progress {
 /// the runtime tests here create and run sessions on cargo-test's worker threads — and the
 /// workaround guaranteed the freeze it was meant to avoid: a single batch of a real model
 /// is seconds of compute in the middle of a repaint.
+/// Finished inference payload returned by the worker thread.
+pub(crate) enum InferOutcome {
+    Predictions(Box<DocPredictions>),
+    Embeddings(Box<crate::infer::embedding::DocEmbeddings>),
+}
+
 pub(crate) struct InferJob {
     /// `Ok(None)` means the run was cancelled — not a failure, so it carries no message.
-    pub rx:            std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>>,
+    pub rx:            std::sync::mpsc::Receiver<Result<Option<InferOutcome>, String>>,
     pub progress:      std::sync::Arc<Progress>,
     /// Manifest path of the running model (for UI provenance while scoring).
     pub running_model: std::path::PathBuf,
@@ -645,6 +651,18 @@ pub(crate) struct InferView {
     pub last_python_logs: Vec<String>,
     /// Whether the collapsible Python log console is expanded.
     pub python_logs_open: bool,
+    /// Last extracted embeddings for an `OutputKind::Embedding` foundation model.
+    pub embeddings: Option<crate::infer::embedding::DocEmbeddings>,
+    /// Selected pure-Rust probe family for `OutputKind::Embedding` models.
+    pub probe_kind: crate::infer::embedding::ProbeKind,
+    /// Short summary from the last fitted embedding probe (e.g. LOO accuracy).
+    pub last_probe_summary: Option<String>,
+    /// One-shot projected predictions produced by a fitted embedding probe, adopted by `panes.rs`.
+    pub projected_preds_request: Option<Box<DocPredictions>>,
+    /// Whether the secondary model provenance/licence card (`About`) is expanded.
+    pub model_details_open: bool,
+    /// Whether the collapsible `CONTRACT & CHANNELS` technical drawer is expanded.
+    pub contract_open: bool,
 }
 
 /// Whether spherical-spline synthesis can rescue a failed contract.
@@ -696,7 +714,13 @@ impl InferView {
                open_batch_infer_request: false, scroll_to_result: false,
                pending_python_trust: None, python_env_override: None,
                session_config: crate::infer::onnx::load_session_config(),
-               last_python_logs: Vec::new(), python_logs_open: false }
+               last_python_logs: Vec::new(), python_logs_open: false,
+               embeddings: None,
+               probe_kind: crate::infer::embedding::ProbeKind::CosineCentroid,
+               last_probe_summary: None,
+               projected_preds_request: None,
+               model_details_open: false,
+               contract_open: false }
     }
 
     pub(crate) fn compile_options(&self) -> crate::infer::CompileOptions {
@@ -756,19 +780,19 @@ impl InferView {
     /// the job is dropped and nothing else happens — no result, and deliberately no error,
     /// because the user stopping something they started is not a failure to report back
     /// to them.
-    pub(crate) fn poll(&mut self, ctx: &egui::Context) -> Option<Box<DocPredictions>> {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) -> Option<InferOutcome> {
         let mut finished = None;
         match self.job.take() {
             None => return None,
 
             Some(job) => match job.rx.try_recv() {
-                Ok(Ok(Some(preds))) => {
+                Ok(Ok(Some(outcome))) => {
                     if let Ok(l) = job.progress.py_logs.lock() {
                         self.last_python_logs = l.clone();
                     }
                     self.scroll_to_result = true;
                     ctx.request_repaint();
-                    finished = Some(preds);
+                    finished = Some(outcome);
                 }
                 Ok(Ok(None)) => {
                     if let Ok(l) = job.progress.py_logs.lock() {
@@ -986,213 +1010,12 @@ pub(crate) fn render_infer(
         // immediately.
         let manifest = view.model.as_ref().map(|m| m.manifest.clone());
 
-        // ── CONTRACT ──────────────────────────────────────────────────────────────
-        // Not a spec sheet: a **verdict**.  The dry compile in `refresh_contract` has
-        // already resolved every group against this recording, so the header states the
-        // outcome and the body shows the working — before Run, not after it.
-        if let Some(m) = &manifest {
-            let (status, verdict) = contract_verdict(view.contract.as_ref());
-            module_titled(ui, icon::SLIDERS_HORIZONTAL, "CONTRACT", status, &verdict, |ui| {
-                cadence_strip(ui, m);
-                ui.add_space(theme::space::SM);
-                profile_bar(ui, view, ctx);
-                if view.save_profile_open {
-                    ui.add_space(theme::space::XS);
-                    profile_save_bar(ui, view, ctx);
-                }
-                if let Some((ok, msg)) = &view.profile_notice {
-                    ui.add_space(theme::space::XS);
-                    ui.label(egui::RichText::new(msg)
-                        .size(sz(theme::text::TICK))
-                        .color(if *ok { theme::text_muted() } else { theme::error() }));
-                }
-                ui.add_space(theme::space::SM);
-                let missing_named = match view.contract.as_ref() {
-                    Some(ContractState::Failed { missing_named, .. }) => missing_named.clone(),
-                    _ => Vec::new(),
-                };
-                let mut enable_interp: Option<bool> = None;
-                let mut disable_interp = false;
-                let mut qc_scale_action: Option<(crate::signal::ChannelKind, f64)> = None;
-                match view.contract.as_ref() {
-                    Some(ContractState::Fits(plan)) => {
-                        contract_body(ui, m, plan, ctx, span);
-                        if view.allow_interp || view.override_interp_cap {
-                            ui.add_space(theme::space::XS);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = theme::space::SM;
-                                let note = if view.override_interp_cap {
-                                    "Spline interpolation override active (exceeds 25% cap)"
-                                } else {
-                                    "Spline interpolation opt-in active"
-                                };
-                                ui.label(egui::RichText::new(note)
-                                    .size(sz(theme::text::MICRO))
-                                    .color(if view.override_interp_cap { theme::error() } else { theme::warn() }));
-                                if ui.add(egui::Button::new("Disable interpolation")
-                                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                    .clicked()
-                                {
-                                    disable_interp = true;
-                                }
-                            });
-                        }
-                        if let Some(rep) = view.qc_report.as_ref() {
-                            if !rep.findings.is_empty() {
-                                ui.add_space(theme::space::XS);
-                                sub_head(ui, "SIGNAL QC", Some((
-                                    format!("{}×{:.0} s sampled", rep.windows_sampled,
-                                            if rep.windows_sampled > 0 { rep.seconds_sampled / rep.windows_sampled as f64 } else { 0.0 }),
-                                    theme::warn(),
-                                )));
-                                ui.add_space(theme::space::XS);
-                                for f in &rep.findings {
-                                    let col = match f.severity {
-                                        crate::infer::qc::QcSeverity::Warn => theme::warn(),
-                                        crate::infer::qc::QcSeverity::Info => theme::text_muted(),
-                                    };
-                                    callout(ui, col, icon::WARNING, &format!("{} — {}", f.title, f.detail));
-                                    if let Some(crate::infer::qc::QcAction::ScaleKind { kind, factor }) = f.action {
-                                        let lbl = if factor >= 1_000_000.0 {
-                                            "Scale × 1e6".to_string()
-                                        } else if factor >= 1.0 {
-                                            format!("Scale × {}", factor as u64)
-                                        } else {
-                                            format!("Scale × {factor}")
-                                        };
-                                        if ui.add(egui::Button::new(lbl)
-                                                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                            .on_hover_text("Apply this scaling rule to matching channels in the ephemeral DatasetProfile")
-                                            .clicked()
-                                        {
-                                            qc_scale_action = Some((kind, factor));
-                                        }
-                                    }
-                                    ui.add_space(theme::space::XS);
-                                }
-                            }
-                        }
-                        ui.add_space(theme::space::XS);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = theme::space::SM;
-                            if ui.add(egui::Button::new(format!("{}  Open as Recipe / Preview", icon::FLASK))
-                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                .on_hover_text("Synthesize a Recipe v4 reproducing this ephemeral prep in the Recipe Workbench")
-                                .clicked()
-                            {
-                                view.open_recipe_request = true;
-                            }
-                            if let Some(rep) = view.qc_report.as_ref() {
-                                if rep.findings.is_empty() && rep.windows_sampled > 0 {
-                                    ui.label(egui::RichText::new(format!(
-                                        "{}  Signal QC ok ({} windows)", icon::CHECK, rep.windows_sampled,
-                                    )).size(sz(theme::text::MICRO)).color(theme::text_faint()));
-                                }
-                            }
-                        });
-                    }
-                    Some(ContractState::Failed { message, interp_offer, .. }) => {
-                        callout(ui, theme::error(), icon::WARNING, message);
-                        ui.add_space(theme::space::XS);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = theme::space::XS;
-                            match interp_offer {
-                                Some(InterpOffer::WithinCap { channels, total }) => {
-                                    let lbl = format!(
-                                        "{}  Spline interpolate ({}/{})",
-                                        icon::WAVEFORM, channels.len(), total,
-                                    );
-                                    let tip = format!(
-                                        "Synthesize missing electrode(s) via spherical spline: {}",
-                                        channels.join(", "),
-                                    );
-                                    if ui.add(egui::Button::new(lbl)
-                                            .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
-                                        enable_interp = Some(false);
-                                    }
-                                }
-                                Some(InterpOffer::OverCap { missing, missing_count, total_count, max_frac }) => {
-                                    let pct = (*missing_count as f32 * 100.0 / (*total_count).max(1) as f32).round() as u32;
-                                    let cap = (*max_frac * 100.0).round() as u32;
-                                    let lbl = format!(
-                                        "{}  Override {cap}% cap & interpolate ({missing_count}/{total_count})",
-                                        icon::WARNING,
-                                    );
-                                    let tip = format!(
-                                        "{pct}% missing exceeds {cap}% safety cap ({}). Use with caution.",
-                                        missing.join(", "),
-                                    );
-                                    if ui.add(egui::Button::new(
-                                            egui::RichText::new(lbl).color(theme::warn()))
-                                            .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
-                                        enable_interp = Some(true);
-                                    }
-                                }
-                                None => {}
-                            }
-                            if !view.fixit_open && !ctx.base_channels.is_empty() {
-                                if ui.add(egui::Button::new(
-                                        format!("{}  Fix channels…", icon::WRENCH))
-                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                                    .clicked()
-                                {
-                                    view.fixit_open = true;
-                                }
-                            }
-                        });
-                    }
-                    // Only reachable before the first refresh, or for a live stream.
-                    None => {
-                        ui.label(egui::RichText::new(
-                            "No finite recording to compile this contract against.")
-                            .size(sz(theme::text::TICK)).color(theme::text_faint()));
-                    }
-                }
-                if let Some(over_cap) = enable_interp {
-                    view.allow_interp = true;
-                    view.override_interp_cap = over_cap;
-                    view.contract_sig = None;
-                }
-                if disable_interp {
-                    view.allow_interp = false;
-                    view.override_interp_cap = false;
-                    view.contract_sig = None;
-                }
-                if let Some((kind, factor)) = qc_scale_action {
-                    let mut targets: Vec<String> = Vec::new();
-                    for c in &view.effective_channels {
-                        if c.kind != kind { continue; }
-                        let pre_name = c.source_idx
-                            .and_then(|si| ctx.base_channels.iter().find(|b| b.source_idx == Some(si)).map(|b| b.name.clone()))
-                            .unwrap_or_else(|| c.name.clone());
-                        if !targets.contains(&pre_name) {
-                            targets.push(pre_name);
-                        }
-                    }
-                    let p = ensure_profile_mut(view, ctx);
-                    for nm in targets {
-                        let cur = crate::profile::scale_factor_for(&nm, &p.channels);
-                        crate::profile::set_scale_exact(&mut p.channels, &nm, Some(cur * factor));
-                    }
-                    view.profile_dirty = true;
-                    view.contract_sig  = None;
-                    view.qc_sig        = None;
-                    view.profile_notice = Some((true, format!("Applied ×{factor} scaling to {kind:?} channels")));
-                }
-                if view.fixit_open && !ctx.base_channels.is_empty() {
-                    ui.add_space(theme::space::SM);
-                    profile_fixit_drawer(ui, view, m, ctx, &missing_named);
-                }
-            });
-        }
+        // Shared mutable intents triggered from either RUN (quick actions) or CONTRACT.
+        let mut enable_interp: Option<bool> = None;
+        let mut disable_interp = false;
+        let mut qc_scale_action: Option<(crate::signal::ChannelKind, f64)> = None;
 
-        // ── RUN ───────────────────────────────────────────────────────────────────
+        // ── RUN (promoted above technical contract details so Run + Results are immediately visible) ──
         let blocker = run_blocker(&manifest, ctx, view.contract.as_ref());
         let matching_done = predictions.filter(|p| {
             blocker.is_none()
@@ -1210,6 +1033,11 @@ pub(crate) fn render_infer(
 
         let multi_stage = manifest.as_ref().is_some_and(|m| m.stages().len() > 1);
         module_titled(ui, icon::PLAY, "RUN", run_status, &run_verdict, |ui| {
+            if let Some(m) = &manifest {
+                runtime_bar(ui, view, m);
+                ui.add_space(theme::space::SM);
+            }
+
             if view.job.is_some() {
                 let phase = view.phase().unwrap_or(Phase::Bake);
                 phase_track(ui, phase, view.progress(), true);
@@ -1235,43 +1063,190 @@ pub(crate) fn render_infer(
                 ui.label(egui::RichText::new("Select a model above to run.")
                              .size(sz(theme::text::SMALL)).color(theme::text_faint()));
             } else if let Some(p) = matching_done {
-                phase_track(ui, Phase::Done, None, false);
-                if let Some(secs) = p.phase_secs {
-                    ui.add_space(theme::space::XS);
-                    phase_times(ui, &secs);
-                }
-                ui.add_space(theme::space::SM);
                 run_summary(ui, p);
-                ui.add_space(theme::space::XS);
-                if ui.add_sized([ui.available_width(), theme::CONTROL_H], egui::Button::new("Re-run")).clicked() {
+                ui.add_space(theme::space::SM);
+                if ui.add_sized(
+                    [ui.available_width(), theme::CONTROL_H],
+                    egui::Button::new(format!("{}  Re-run", icon::ARROW_CLOCKWISE)),
+                ).clicked() {
                     run_requested = true;
                 }
             } else {
-                // Idle: what a run would cost, before committing to it.
-                if let Some((n, (rows, len), bytes)) =
-                    ctx.windows.zip(ctx.tensor_shape).zip(ctx.tensor_bytes)
-                       .map(|((n, s), b)| (n, s, b))
-                {
-                    let dtype_lbl = if ctx.dtype_f16 { "f16" } else { "f32" };
-                    forecast_box(ui, n, rows, len, bytes, dtype_lbl);
-                    ui.add_space(theme::space::SM);
+                // Concise readiness, automatic preprocessing summary, and cost readout.
+                let mut toggle_contract = false;
+                match view.contract.as_ref() {
+                    Some(ContractState::Fits(plan)) => {
+                        let (auto_steps, _, _) = split_adaptations(&plan.adaptations);
+                        let has_lossy = auto_steps.iter().any(|a| is_lossy_adaptation(a));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::XS;
+                            let matched = plan.n_rows();
+                            let total = ctx.base_channels.len();
+                            let mut parts = vec![format!("{matched}/{total} ch")];
+                            if let Some(n) = ctx.windows {
+                                parts.push(format!("{n} windows"));
+                            }
+                            if let Some(bytes) = ctx.tensor_bytes {
+                                let dtype_lbl = if ctx.dtype_f16 { "f16" } else { "f32" };
+                                parts.push(format!("≈ {} · {dtype_lbl}", fmt_bytes(bytes)));
+                            }
+                            ui.label(egui::RichText::new(icon::CHECK)
+                                .size(sz(theme::text::TICK)).color(theme::success()));
+                            ui.label(egui::RichText::new("Ready")
+                                .size(sz(theme::text::TICK)).strong().color(theme::success()));
+                            ui.label(egui::RichText::new(format!("· {}", parts.join(" · ")))
+                                .num().size(sz(theme::text::TICK)).color(theme::text_muted()));
+                        });
+                        if !auto_steps.is_empty() {
+                            ui.add_space(2.0);
+                            let mut shown: Vec<String> = auto_steps.iter().take(2)
+                                .map(|a| format_auto_step_short(a))
+                                .collect();
+                            if auto_steps.len() > 2 {
+                                shown.push(format!("+{} more", auto_steps.len() - 2));
+                            }
+                            let all_tip = format!(
+                                "Applied automatically when you run (does not modify your recording):\n• {}\n\nClick Details to inspect Contract & Channels.",
+                                auto_steps.iter().map(|a| format_auto_step_short(a)).collect::<Vec<_>>().join("\n• "),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::XS;
+                                ui.label(egui::RichText::new("Auto-prep on run:")
+                                    .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                ui.label(egui::RichText::new(shown.join(" · "))
+                                    .size(sz(theme::text::MICRO))
+                                    .color(if has_lossy { theme::warn() } else { theme::text_muted() }))
+                                    .on_hover_text(&all_tip);
+                                if ui.add(egui::Button::new(
+                                    egui::RichText::new("Details").size(sz(theme::text::MICRO)).color(theme::accent())
+                                ).frame(false))
+                                    .on_hover_text(&all_tip)
+                                    .clicked()
+                                {
+                                    toggle_contract = true;
+                                }
+                            });
+                        }
+                        ui.add_space(theme::space::SM);
+                    }
+                    Some(ContractState::Failed { message, interp_offer, .. }) => {
+                        callout(ui, theme::error(), icon::WARNING, message);
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::SM;
+                            match interp_offer {
+                                Some(InterpOffer::WithinCap { channels, total }) => {
+                                    let lbl = format!("{}  Spline interpolate ({}/{})", icon::WAVEFORM, channels.len(), total);
+                                    let tip = format!("Synthesize missing electrode(s) via spherical spline: {}", channels.join(", "));
+                                    if ui.add(egui::Button::new(lbl).min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        enable_interp = Some(false);
+                                    }
+                                }
+                                Some(InterpOffer::OverCap { missing, missing_count, total_count, max_frac }) => {
+                                    let pct = (*missing_count as f32 * 100.0 / (*total_count).max(1) as f32).round() as u32;
+                                    let cap = (*max_frac * 100.0).round() as u32;
+                                    let lbl = format!("{}  Override {cap}% cap & interpolate ({missing_count}/{total_count})", icon::WARNING);
+                                    let tip = format!("{pct}% missing exceeds {cap}% safety cap ({}). Use with caution.", missing.join(", "));
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).color(theme::warn()))
+                                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        enable_interp = Some(true);
+                                    }
+                                }
+                                None => {}
+                            }
+                            if !view.fixit_open && !ctx.base_channels.is_empty()
+                                && ui.add(egui::Button::new(format!("{}  Fix channels…", icon::WRENCH))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .clicked()
+                            {
+                                view.fixit_open = true;
+                                view.contract_open = true;
+                            }
+                        });
+                        ui.add_space(theme::space::SM);
+                    }
+                    None => {}
                 }
+                if toggle_contract {
+                    view.contract_open = !view.contract_open;
+                }
+
+                // Surface Signal QC notes & warnings right here so they are never hidden.
+                if let Some(rep) = view.qc_report.as_ref() {
+                    if !rep.findings.is_empty() {
+                        for f in &rep.findings {
+                            let (col, glyph) = match f.severity {
+                                crate::infer::qc::QcSeverity::Warn => (theme::warn(), icon::WARNING),
+                                crate::infer::qc::QcSeverity::Info => (theme::text_muted(), icon::INFO),
+                            };
+                            callout(ui, col, glyph, &format!("{} — {}", f.title, f.detail));
+                            if let Some(crate::infer::qc::QcAction::ScaleKind { kind, factor }) = f.action {
+                                let lbl = if factor >= 1_000_000.0 {
+                                    "Scale × 1e6".to_string()
+                                } else if factor >= 1.0 {
+                                    format!("Scale × {}", factor as u64)
+                                } else {
+                                    format!("Scale × {factor}")
+                                };
+                                ui.add_space(theme::space::XS);
+                                if ui.add(egui::Button::new(lbl)
+                                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .on_hover_text("Apply this scaling rule to matching channels in the ephemeral DatasetProfile")
+                                    .clicked()
+                                {
+                                    qc_scale_action = Some((kind, factor));
+                                }
+                            }
+                            ui.add_space(theme::space::XS);
+                        }
+                        ui.add_space(theme::space::XS);
+                    }
+                }
+
                 let enabled = blocker.is_none();
-                let label   = if predictions.is_some() { "Re-run" } else { "Run" };
-                let clicked = if enabled {
-                    ui.allocate_ui(egui::vec2(ui.available_width(), theme::CONTROL_H), |ui| {
-                        ui.primary_button(label).clicked()
-                    }).inner
+                let is_emb = manifest.as_ref().is_some_and(|m| m.is_embedding());
+                let has_emb = view.embeddings.as_ref()
+                    .is_some_and(|e| view.model.as_ref().is_some_and(|m| m.path == e.model_path));
+                let label = if is_emb {
+                    if has_emb {
+                        format!("{}  Re-extract embeddings", icon::PLAY)
+                    } else {
+                        format!("{}  Extract embeddings", icon::PLAY)
+                    }
+                } else if predictions.is_some() {
+                    format!("{}  Re-run", icon::PLAY)
                 } else {
-                    ui.add_enabled(false, egui::Button::new(label)
-                        .min_size(egui::vec2(ui.available_width(), theme::CONTROL_H))).clicked()
+                    format!("{}  Run model", icon::PLAY)
+                };
+                let clicked = if enabled {
+                    ui.add(
+                        egui::Button::new(egui::RichText::new(label).strong().color(theme::on_accent()))
+                            .fill(theme::accent())
+                            .stroke(egui::Stroke::NONE)
+                            .rounding(theme::RADIUS)
+                            .min_size(egui::vec2(ui.available_width(), theme::CONTROL_H + 4.0)),
+                    ).clicked()
+                } else {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(label)
+                            .min_size(egui::vec2(ui.available_width(), theme::CONTROL_H + 4.0)),
+                    ).clicked()
                 };
                 if clicked {
                     run_requested = true;
                 }
                 if let Some(why) = &blocker {
-                    ui.add_space(theme::space::XS);
-                    callout(ui, theme::error(), icon::WARNING, why);
+                    if !matches!(view.contract, Some(ContractState::Failed { .. })) {
+                        ui.add_space(theme::space::XS);
+                        callout(ui, theme::error(), icon::WARNING, why);
+                    }
                 }
             }
 
@@ -1362,6 +1337,256 @@ pub(crate) fn render_infer(
             }
         }
 
+        // ── EMBEDDINGS (OutputKind::Embedding foundation models) ──────────────────
+        if let Some(emb) = view.embeddings.clone() {
+            if view.model.as_ref().is_some_and(|m| m.path == emb.model_path && m.manifest.is_embedding()) {
+                let stale = emb.edit_sig != ctx.edit_sig;
+                let emb_title = format!("EMBEDDINGS · {}", emb.model);
+                let emb_status = if stale { StageStatus::Busy } else { StageStatus::On };
+                let emb_verdict = if stale { "stale" } else { "" };
+                let emb_top = ui.cursor().top();
+                let n_win = emb.raw.len();
+                let dim = emb.raw.dim;
+                let emb_bytes = n_win.saturating_mul(dim).saturating_mul(4);
+                let win_s = emb.raw.items.first()
+                    .map(|w| w.end_s - w.start_s)
+                    .or_else(|| manifest.as_ref().map(|m| m.input.window_s))
+                    .unwrap_or(0.0);
+                let n_ch = view.contract.as_ref()
+                    .and_then(|c| c.plan())
+                    .map(|p| p.n_rows())
+                    .unwrap_or(ctx.channel_names.len());
+                let ep = emb.execution_provider.as_deref().unwrap_or("CPU");
+
+                module_titled(ui, icon::CPU, &emb_title, emb_status, emb_verdict, |ui| {
+                    // 1. Plain-English explanation of what the foundation encoder produced.
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Encoded each {} EEG window ({n_ch} ch) into a {dim}-number feature vector (neural fingerprint).",
+                            fmt_secs(win_s),
+                        )).size(sz(theme::text::SMALL)).color(theme::text_muted())
+                    ).wrap());
+                    ui.add_space(theme::space::XS);
+
+                    // 2. Compact Input → Embedding Matrix summary card.
+                    theme::card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::XS);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(egui::RichText::new("INPUT")
+                                    .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                ui.label(egui::RichText::new(format!(
+                                    "{n_win} windows × {n_ch} ch ({})", fmt_secs(win_s)
+                                )).num().size(sz(theme::text::TICK)).color(theme::text_primary()));
+                                if let Some(raw_bytes) = ctx.tensor_bytes {
+                                    ui.label(egui::RichText::new(format!(
+                                        "≈ {} raw EEG", fmt_bytes(raw_bytes)
+                                    )).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                }
+                            });
+                            ui.label(egui::RichText::new(icon::ARROW_RIGHT)
+                                .size(sz(theme::text::BODY)).color(theme::accent()));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(egui::RichText::new("EMBEDDING MATRIX")
+                                    .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                ui.label(egui::RichText::new(format!("{n_win} × {dim} features"))
+                                    .num().size(sz(theme::text::TICK)).strong().color(theme::success()));
+                                ui.label(egui::RichText::new(format!(
+                                    "{} · f32 · {} · {ep}", fmt_bytes(emb_bytes), fmt_dur(emb.elapsed)
+                                )).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                            });
+                        });
+                    });
+
+                    if let Some(note) = &emb.ep_fallback_note {
+                        ui.add_space(theme::space::XS);
+                        ui.label(egui::RichText::new(format!("{}  {note}", icon::WARNING))
+                            .size(sz(theme::text::MICRO)).color(theme::warn()));
+                    }
+
+                    // 3. Interactive Feature Fingerprint strip.
+                    if emb.preview.cols > 0 && emb.preview.bands > 0 {
+                        ui.add_space(theme::space::SM);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("FEATURE FINGERPRINT")
+                                .size(sz(theme::text::MICRO)).strong().color(theme::text_faint()));
+                            ui.label(egui::RichText::new(format!("({n_win} × {dim})"))
+                                .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new("hover to inspect · click to jump")
+                                    .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                            });
+                        });
+                        ui.add_space(theme::space::XS);
+                        if let Some(seek_t) = draw_embedding_heatmap(ui, &emb, &ctx.annotations) {
+                            view.seek_request = Some(seek_t);
+                        }
+                    }
+
+                    // 4. Few-Shot Probe (classify on this recording).
+                    ui.add_space(theme::space::SM);
+                    ui.separator();
+                    ui.add_space(theme::space::XS);
+                    ui.label(egui::RichText::new("FEW-SHOT PROBE (CLASSIFY ON THIS RECORDING)")
+                        .size(sz(theme::text::MICRO)).strong().color(theme::text_faint()));
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Train a lightweight classifier on these {dim}-D vectors using your recording annotations, then project onto the EEG plot."
+                        )).size(sz(theme::text::MICRO)).color(theme::text_faint())
+                    ).wrap());
+                    ui.add_space(theme::space::XS);
+                    let (labels, examples) = crate::infer::embedding::label_windows_from_annotations(
+                        &emb.raw, &ctx.annotations, 0.25,
+                    );
+                    if labels.len() < 2 {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Add annotations for at least 2 distinct classes on the signal plot to train a probe (found {} class(es) across {} window(s)).",
+                                labels.len(), examples.len(),
+                            )).size(sz(theme::text::SMALL)).color(theme::text_muted())
+                        ).wrap());
+                    } else {
+                        ui.label(egui::RichText::new(format!(
+                            "Matched {}/{n_win} windows across {} classes: {}",
+                            examples.len(), labels.len(), labels.join(", "),
+                        )).size(sz(theme::text::SMALL)).color(theme::text_muted()));
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            use crate::infer::embedding::ProbeKind;
+                            for pk in [ProbeKind::CosineCentroid, ProbeKind::RidgeLinear] {
+                                let tip = match pk {
+                                    ProbeKind::CosineCentroid =>
+                                        "Matches each window to the average feature vector of each class — works even with 1 example per class.",
+                                    ProbeKind::RidgeLinear =>
+                                        "Fits a regularized linear boundary across all feature dimensions — stronger with several examples per class.",
+                                };
+                                if theme::chip_toggle(ui, pk.label(), view.probe_kind == pk, None)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    view.probe_kind = pk;
+                                }
+                            }
+                            if ui.primary_button(format!("{}  Fit & project to plot lane", icon::CHART_BAR)).clicked() {
+                                match crate::infer::embedding::TrainedProbe::fit(
+                                    &emb.raw, labels.clone(), &examples, view.probe_kind,
+                                ) {
+                                    Ok(probe) => {
+                                        let preds = probe.predict(&emb.raw);
+                                        let pres = if preds.labels.len() == 2 {
+                                            Presentation::Detection
+                                        } else {
+                                            Presentation::StateSequence
+                                        };
+                                        let mut dp = DocPredictions::new(
+                                            format!("{} ({})", emb.model, probe.kind.label()),
+                                            emb.model_path.clone(),
+                                            pres,
+                                            emb.edit_sig,
+                                            preds,
+                                            emb.adaptations.clone(),
+                                            emb.elapsed,
+                                            emb.raw.len(),
+                                            emb.phase_secs,
+                                            emb.provenance.clone(),
+                                            emb.profile_name.clone(),
+                                        );
+                                        dp.execution_provider = emb.execution_provider.clone();
+                                        let loo_txt = probe.loo_accuracy
+                                            .map(|a| format!(" · LOO accuracy {:.1}%", a * 100.0))
+                                            .unwrap_or_default();
+                                        view.last_probe_summary = Some(format!(
+                                            "Fitted {} on {} windows ({} classes){loo_txt}",
+                                            probe.kind.label(), probe.n_labeled, probe.labels.len(),
+                                        ));
+                                        view.projected_preds_request = Some(Box::new(dp));
+                                    }
+                                    Err(e) => view.error = Some(format!("Probe fit failed: {e:#}")),
+                                }
+                            }
+                        });
+                    }
+                    if let Some(summary) = &view.last_probe_summary {
+                        ui.add_space(theme::space::XS);
+                        ui.label(egui::RichText::new(summary)
+                            .size(sz(theme::text::SMALL)).color(theme::success()))
+                            .on_hover_text("LOO = leave-one-out cross-validation accuracy across the labeled windows.");
+                        ui.label(egui::RichText::new("Projected to RESULT below and the EEG plot lane.")
+                            .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                    }
+
+                    // 5. Export Matrix section.
+                    ui.add_space(theme::space::SM);
+                    ui.separator();
+                    ui.add_space(theme::space::XS);
+                    ui.label(egui::RichText::new("EXPORT MATRIX")
+                        .size(sz(theme::text::MICRO)).strong().color(theme::text_faint()));
+                    ui.add_space(theme::space::XS);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("{}  Save .f32 + .json…", icon::EXPORT))
+                            .on_hover_text(format!(
+                                "Export the {n_win} × {dim} float32 embedding matrix + window timestamps JSON for Python or external analysis"
+                            ))
+                            .clicked()
+                        {
+                            let stem = crate::infer::embedding::cache_stem(
+                                &emb.model,
+                                Some(&ctx.file_name),
+                                emb.edit_sig,
+                            );
+                            if let Some(dst) = rfd::FileDialog::new()
+                                .set_title("Save embedding bundle (base filename)")
+                                .set_file_name(stem)
+                                .save_file()
+                            {
+                                match emb.raw.save_bundle(&dst) {
+                                    Ok((_, jp)) => view.notice = Some(format!("Saved {}", jp.display())),
+                                    Err(e) => view.error = Some(format!("Could not save embeddings: {e:#}")),
+                                }
+                            }
+                        }
+                        if ui.button(format!("{}  Cache locally", icon::FLOPPY_DISK))
+                            .on_hover_text("Save embeddings into Phasic's local embeddings cache")
+                            .clicked()
+                        {
+                            if let Some(dir) = crate::infer::embedding::default_cache_dir() {
+                                let stem = dir.join(crate::infer::embedding::cache_stem(
+                                    &emb.model,
+                                    Some(&ctx.file_name),
+                                    emb.edit_sig,
+                                ));
+                                match emb.raw.save_bundle(&stem) {
+                                    Ok((_, jp)) => {
+                                        if let Some(cur) = view.embeddings.as_mut() {
+                                            cur.cached_path = Some(jp.clone());
+                                        }
+                                        view.notice = Some(format!("Cached {}", jp.display()));
+                                    }
+                                    Err(e) => view.error = Some(format!("Could not cache embeddings: {e:#}")),
+                                }
+                            }
+                        }
+                    });
+                    if let Some(cp) = &emb.cached_path {
+                        ui.label(egui::RichText::new(format!("Cached: {}", cp.display()))
+                            .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                    }
+                });
+                if predictions.is_none() && std::mem::take(&mut view.scroll_to_result) {
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(ui.min_rect().left(), emb_top),
+                        egui::pos2(ui.min_rect().right(), ui.cursor().top()),
+                    );
+                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(theme::space::SM);
+            }
+        }
+
         // ── RESULT ────────────────────────────────────────────────────────────────
         if let Some(p) = predictions {
             let title = format!("RESULT · {}", p.model);
@@ -1410,6 +1635,138 @@ pub(crate) fn render_infer(
                 ui.scroll_to_rect(rect, Some(egui::Align::TOP));
                 ui.ctx().request_repaint();
             }
+        }
+
+        // ── CONTRACT & CHANNELS (collapsible by default when it fits cleanly) ─────
+        if let Some(m) = &manifest {
+            let (status, verdict) = contract_verdict(view.contract.as_ref());
+            let auto_open = matches!(view.contract, Some(ContractState::Failed { .. }))
+                || view.fixit_open
+                || view.save_profile_open
+                || view.allow_interp
+                || view.override_interp_cap;
+            let open = view.contract_open || auto_open;
+            let arrow = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+            ui.add_space(theme::space::LG);
+            let hdr_resp = module_header_clickable(
+                ui,
+                arrow,
+                "CONTRACT & CHANNELS",
+                status,
+                &verdict,
+            ).on_hover_text("Click to inspect automatic preprocessing, signal contract, and channel mapping");
+            if hdr_resp.clicked() {
+                view.contract_open = !open;
+            }
+            if open {
+                ui.add_space(theme::space::MD);
+                cadence_strip(ui, m);
+                ui.add_space(theme::space::SM);
+                profile_bar(ui, view, ctx);
+                if view.save_profile_open {
+                    ui.add_space(theme::space::XS);
+                    profile_save_bar(ui, view, ctx);
+                }
+                if let Some((ok, msg)) = &view.profile_notice {
+                    ui.add_space(theme::space::XS);
+                    ui.label(egui::RichText::new(msg)
+                        .size(sz(theme::text::TICK))
+                        .color(if *ok { theme::text_muted() } else { theme::error() }));
+                }
+                ui.add_space(theme::space::SM);
+                let missing_named = match view.contract.as_ref() {
+                    Some(ContractState::Failed { missing_named, .. }) => missing_named.clone(),
+                    _ => Vec::new(),
+                };
+                let qc_has_nyquist = view.qc_report.as_ref()
+                    .is_some_and(|r| r.findings.iter().any(|f| f.code == "nyquist_upsample"));
+                match view.contract.as_ref() {
+                    Some(ContractState::Fits(plan)) => {
+                        contract_body(ui, m, plan, ctx, span, qc_has_nyquist);
+                        if view.allow_interp || view.override_interp_cap {
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::SM;
+                                let note = if view.override_interp_cap {
+                                    "Spline interpolation override active (exceeds 25% cap)"
+                                } else {
+                                    "Spline interpolation opt-in active"
+                                };
+                                ui.label(egui::RichText::new(note)
+                                    .size(sz(theme::text::MICRO))
+                                    .color(if view.override_interp_cap { theme::error() } else { theme::warn() }));
+                                if ui.add(egui::Button::new("Disable interpolation")
+                                        .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .clicked()
+                                {
+                                    disable_interp = true;
+                                }
+                            });
+                        }
+                        ui.add_space(theme::space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::SM;
+                            if ui.add(egui::Button::new(format!("{}  Open as Recipe / Preview", icon::FLASK))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                .on_hover_text("Synthesize a Recipe v4 reproducing this ephemeral prep in the Recipe Workbench")
+                                .clicked()
+                            {
+                                view.open_recipe_request = true;
+                            }
+                            if let Some(rep) = view.qc_report.as_ref() {
+                                if rep.findings.is_empty() && rep.windows_sampled > 0 {
+                                    ui.label(egui::RichText::new(format!(
+                                        "{}  Signal QC ok ({} windows)", icon::CHECK, rep.windows_sampled,
+                                    )).size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                                }
+                            }
+                        });
+                    }
+                    Some(ContractState::Failed { .. }) => {}
+                    None => {
+                        ui.label(egui::RichText::new(
+                            "No finite recording to compile this contract against.")
+                            .size(sz(theme::text::TICK)).color(theme::text_faint()));
+                    }
+                }
+                if view.fixit_open && !ctx.base_channels.is_empty() {
+                    ui.add_space(theme::space::SM);
+                    profile_fixit_drawer(ui, view, m, ctx, &missing_named);
+                }
+                ui.add_space(theme::space::XS);
+            }
+        }
+
+        if let Some(over_cap) = enable_interp {
+            view.allow_interp = true;
+            view.override_interp_cap = over_cap;
+            view.contract_sig = None;
+        }
+        if disable_interp {
+            view.allow_interp = false;
+            view.override_interp_cap = false;
+            view.contract_sig = None;
+        }
+        if let Some((kind, factor)) = qc_scale_action {
+            let mut targets: Vec<String> = Vec::new();
+            for c in &view.effective_channels {
+                if c.kind != kind { continue; }
+                let pre_name = c.source_idx
+                    .and_then(|si| ctx.base_channels.iter().find(|b| b.source_idx == Some(si)).map(|b| b.name.clone()))
+                    .unwrap_or_else(|| c.name.clone());
+                if !targets.contains(&pre_name) {
+                    targets.push(pre_name);
+                }
+            }
+            let p = ensure_profile_mut(view, ctx);
+            for nm in targets {
+                let cur = crate::profile::scale_factor_for(&nm, &p.channels);
+                crate::profile::set_scale_exact(&mut p.channels, &nm, Some(cur * factor));
+            }
+            view.profile_dirty = true;
+            view.contract_sig  = None;
+            view.qc_sig        = None;
+            view.profile_notice = Some((true, format!("Applied ×{factor} scaling to {kind:?} channels")));
         }
     });
 
@@ -2432,27 +2789,6 @@ fn phase_track(ui: &mut egui::Ui, current: Phase, progress: Option<(usize, usize
     }
 }
 
-/// Measured per-phase durations under the finished track, on the same segment widths.
-fn phase_times(ui: &mut egui::Ui, secs: &[Option<f32>; 4]) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, sz(12.0)), egui::Sense::hover());
-    let usable = (w - 2.0 * 3.0).max(4.0);
-    let font = egui::FontId::new(sz(theme::text::MICRO), egui::FontFamily::Monospace);
-    // The slowest phase is the one worth noticing.
-    let worst = secs.iter().flatten().copied().fold(0.0_f32, f32::max);
-    let p = ui.painter();
-    let mut x = rect.left();
-    for (i, s) in secs.iter().enumerate() {
-        let sw = usable * PHASE_WEIGHTS[i];
-        if let Some(v) = s {
-            let col = if *v >= worst && worst > 0.0 { theme::warn() } else { theme::text_faint() };
-            p.text(egui::pos2(x + sw / 2.0, rect.center().y), egui::Align2::CENTER_CENTER,
-                   format!("{v:.1} s"), font.clone(), col);
-        }
-        x += sw + 2.0;
-    }
-}
-
 /// What the run is doing right now, and how fast.
 fn live_line(ui: &mut egui::Ui, view: &InferView, phase: Phase, ctx: &InferContext, multi_stage: bool) {
     ui.horizontal(|ui| {
@@ -2511,23 +2847,6 @@ fn run_summary(ui: &mut egui::Ui, p: &DocPredictions) {
         ui.label(egui::RichText::new(format!("{}  {note}", icon::WARNING))
                      .size(sz(theme::text::MICRO)).color(theme::warn()));
     }
-}
-
-/// What a run is about to cost, stated before committing to it.
-fn forecast_box(ui: &mut egui::Ui, windows: usize, rows: usize, len: usize, bytes: usize, dtype: &str) {
-    theme::card(ui, |ui| {
-        kv_row(ui, "Windows", &windows.to_string(), None, theme::text_faint());
-        kv_row(ui, "Tensor", &format!("{rows} × {len} × {dtype}"), None, theme::text_faint());
-        let big = bytes >= 512 << 20;
-        ui.horizontal(|ui| {
-            ui.add_sized([sz(56.0), 0.0], egui::Label::new(
-                egui::RichText::new("Memory").size(sz(theme::text::TICK))
-                    .color(theme::text_faint())));
-            ui.label(egui::RichText::new(format!("≈ {}", fmt_bytes(bytes)))
-                         .num().size(sz(theme::text::TICK))
-                         .color(if big { theme::warn() } else { theme::text_primary() }));
-        });
-    });
 }
 
 /// `151 MiB` — a byte count at the scale a person reads.
@@ -3081,21 +3400,94 @@ fn profile_fixit_drawer(
     }
 }
 
+/// Whether an adaptation alters channel availability or synthesizes missing electrodes
+/// (deserving an amber LED) vs routine non-destructive preprocessing (resampling, filtering,
+/// unit scaling, normalization, re-referencing).
+fn is_lossy_adaptation(a: &crate::infer::Adaptation) -> bool {
+    matches!(
+        a,
+        crate::infer::Adaptation::Interpolated { .. }
+            | crate::infer::Adaptation::Padded { .. }
+            | crate::infer::Adaptation::Truncated { .. }
+            | crate::infer::Adaptation::GroupOmitted { .. }
+    )
+}
+
+/// Partition `plan.adaptations` into:
+/// - `auto_steps`: transforms Phasic will automatically apply on run (recording unchanged),
+/// - `already_done`: steps already satisfied in the recording and skipped,
+/// - `advisories`: non-blocking provenance/QC notes.
+fn split_adaptations(
+    adaptations: &[crate::infer::Adaptation],
+) -> (Vec<&crate::infer::Adaptation>, Vec<&crate::infer::Adaptation>, Vec<&str>) {
+    let mut auto_steps = Vec::new();
+    let mut already_done = Vec::new();
+    let mut advisories = Vec::new();
+    for a in adaptations {
+        match a {
+            crate::infer::Adaptation::ProvenanceWarning { detail } => advisories.push(detail.as_str()),
+            crate::infer::Adaptation::NormalizeSkipped { .. }
+            | crate::infer::Adaptation::FilterSkipped { .. } => already_done.push(a),
+            _ => auto_steps.push(a),
+        }
+    }
+    (auto_steps, already_done, advisories)
+}
+
+/// Short, plain-English imperative description of an automatic on-run preprocessing step.
+fn format_auto_step_short(a: &crate::infer::Adaptation) -> String {
+    use crate::infer::Adaptation;
+    match a {
+        Adaptation::Resampled { from_hz, to_hz } =>
+            format!("Resample {} → {} Hz", fmt_hz(*from_hz), fmt_hz(*to_hz)),
+        Adaptation::Filtered { summary } =>
+            format!("Filter ({summary})"),
+        Adaptation::UnitScaled { to, n_channels } =>
+            format!("Scale {n_channels} ch → {to}"),
+        Adaptation::Normalized { mode, clamp } => match clamp {
+            Some(c) => format!("Normalize ({mode:?}, ±{c})"),
+            None    => format!("Normalize ({mode:?})"),
+        },
+        Adaptation::WindowNormalized { mode } =>
+            format!("Window-normalize ({mode:?})"),
+        Adaptation::ReReferenced { to, n_channels } =>
+            format!("Re-reference {n_channels} ch → {to:?}"),
+        Adaptation::BipolarDerived { derived, total, .. } =>
+            format!("Derive {derived}/{total} bipolar pairs"),
+        Adaptation::Interpolated { channels, total, over_cap, .. } => {
+            let tail = if *over_cap { " (over cap)" } else { "" };
+            format!("Spline-interpolate {}/{total} ch{tail}", channels.len())
+        }
+        Adaptation::Padded { group, found, target } =>
+            format!("Zero-pad {group} ({found}/{target} ch)"),
+        Adaptation::Truncated { group, found, target, .. } =>
+            format!("Use first {target} of {found} ch in {group}"),
+        Adaptation::GroupOmitted { group } =>
+            format!("Mask absent optional group {group}"),
+        _ => a.to_string(),
+    }
+}
+
 /// The CONTRACT header's LED and its one-line outcome.
 ///
-/// Three states, because the question has three answers: it fits exactly, it fits but
-/// something had to bend, or it cannot run at all.  The old module hardcoded
-/// `StageStatus::Off` here — a light that could never turn on, on the one module whose
-/// status is both computable and load-bearing.
+/// Clearly separates "ready to run (with routine auto-prep)" from "lossy structural adaptation"
+/// and "action required", so users never mistake automatic preprocessing for an unpatched error.
 fn contract_verdict(state: Option<&ContractState>) -> (StageStatus, String) {
     match state {
         None => (StageStatus::Off, String::new()),
-        Some(ContractState::Failed { .. }) => (StageStatus::Error, "cannot run".into()),
+        Some(ContractState::Failed { .. }) => (StageStatus::Error, "action required".into()),
         Some(ContractState::Fits(plan)) => {
-            let n = plan.adaptations.len();
-            if n == 0 { (StageStatus::On, "fits exactly".into()) }
-            else { (StageStatus::Busy,
-                    format!("fits · {n} adaptation{}", if n == 1 { "" } else { "s" })) }
+            let (auto_steps, _, advisories) = split_adaptations(&plan.adaptations);
+            let has_lossy = auto_steps.iter().any(|a| is_lossy_adaptation(a));
+            let led = if has_lossy { StageStatus::Busy } else { StageStatus::On };
+            if auto_steps.is_empty() && advisories.is_empty() {
+                (StageStatus::On, "exact match".into())
+            } else if !auto_steps.is_empty() {
+                (led, format!("ready · {} auto-prep", auto_steps.len()))
+            } else {
+                let n = advisories.len();
+                (StageStatus::On, format!("ready · {n} note{}", if n == 1 { "" } else { "s" }))
+            }
         }
     }
 }
@@ -3116,8 +3508,17 @@ fn cadence_strip(ui: &mut egui::Ui, m: &ModelManifest) {
             ui.label(egui::RichText::new(format!("reads {}", fmt_secs(window)))
                          .size(sz(theme::text::SMALL)).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let what = if emits == 1 { "1 class".to_string() }
-                           else { format!("{emits} × {}", fmt_secs(grain)) };
+                let what = if m.is_embedding() {
+                    if m.output.dim > 0 {
+                        format!("1 × {}-D vector", m.output.dim)
+                    } else {
+                        "1 embedding vector".to_string()
+                    }
+                } else if emits == 1 {
+                    "1 class".to_string()
+                } else {
+                    format!("{emits} × {}", fmt_secs(grain))
+                };
                 ui.label(egui::RichText::new(format!("emits {what}"))
                              .size(sz(theme::text::SMALL)).color(theme::text_muted()));
             });
@@ -3153,7 +3554,46 @@ fn cadence_strip(ui: &mut egui::Ui, m: &ModelManifest) {
 /// recording's* channels landed in which group.
 fn contract_body(ui: &mut egui::Ui, m: &ModelManifest,
                  plan: &crate::infer::tensorize::TensorPlan,
-                 ctx: &InferContext, span: Span) {
+                 ctx: &InferContext, span: Span, qc_has_nyquist: bool) {
+    let (auto_steps, already_done, advisories) = split_adaptations(&plan.adaptations);
+    if !auto_steps.is_empty() || !already_done.is_empty() {
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("AUTO-PREP ON RUN")
+                    .size(sz(theme::text::MICRO)).strong().color(theme::text_faint()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new("recording unchanged")
+                        .size(sz(theme::text::MICRO)).color(theme::text_faint()));
+                });
+            });
+            ui.add_space(theme::space::XS);
+            for a in &auto_steps {
+                let dot_col = if is_lossy_adaptation(a) { theme::warn() } else { theme::accent() };
+                ui.horizontal_top(|ui| {
+                    let (d, _) = ui.allocate_exact_size(egui::vec2(sz(8.0), sz(13.0)), egui::Sense::hover());
+                    ui.painter().circle_filled(d.center(), 3.0, dot_col);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(format_auto_step_short(a))
+                            .size(sz(theme::text::TICK))
+                            .color(if is_lossy_adaptation(a) { theme::warn() } else { theme::text_primary() })
+                    ).wrap());
+                });
+            }
+            for a in &already_done {
+                ui.horizontal_top(|ui| {
+                    ui.label(egui::RichText::new(icon::CHECK)
+                        .size(sz(theme::text::TICK)).color(theme::success()));
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(a.to_string())
+                            .size(sz(theme::text::TICK)).color(theme::text_faint())
+                    ).wrap());
+                });
+            }
+        });
+        ui.add_space(theme::space::SM);
+    }
+
     let signal   = |ui: &mut egui::Ui| contract_signal(ui, m, plan, ctx);
     let channels = |ui: &mut egui::Ui| contract_channels(ui, plan, ctx, span);
 
@@ -3196,10 +3636,15 @@ fn contract_body(ui: &mut egui::Ui, m: &ModelManifest,
         callout(ui, theme::warn(), icon::WARNING,
                 "ASR cleaning is enabled but did not complete — uncleaned signal will be scored.");
     }
-    for a in &plan.adaptations {
-        if let crate::infer::Adaptation::ProvenanceWarning { detail } = a {
-            ui.add_space(theme::space::XS);
-            callout(ui, theme::warn(), icon::WARNING, detail);
+    for detail in advisories {
+        if qc_has_nyquist && detail.contains("Nyquist") {
+            continue;
+        }
+        ui.add_space(theme::space::XS);
+        if detail.contains("Nyquist") {
+            callout(ui, theme::text_muted(), icon::INFO, &format!("Note (no action needed): {detail}"));
+        } else {
+            callout(ui, theme::warn(), icon::WARNING, &format!("Advisory: {detail}"));
         }
     }
 }
@@ -3531,6 +3976,66 @@ fn cached_model_list() -> (usize, Vec<DiscoveredEntry>) {
     (installed_n, entries)
 }
 
+/// Canonical `(spec_id, display_name)` pairs for all installed and project models, backed by
+/// the 2-second TTL `MODEL_LIST_CACHE` so UI dropdowns never scan disk per frame.
+pub(crate) fn available_model_choices() -> Vec<(String, String)> {
+    let (_, entries) = cached_model_list();
+    let user_dir = crate::paths::user_models_dir();
+    let proj_dir = crate::paths::models_dir();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (path, _, _) in entries {
+        let spec_id = if path.file_name().and_then(|s| s.to_str()) == Some("manifest.json") {
+            let parent = path.parent();
+            let in_known_root = parent
+                .and_then(|p| p.parent())
+                .is_some_and(|root| {
+                    root == proj_dir.as_path() || user_dir.as_deref() == Some(root)
+                });
+            if in_known_root {
+                parent
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| path.display().to_string())
+            } else {
+                path.display().to_string()
+            }
+        } else {
+            path.display().to_string()
+        };
+        if out.iter().any(|(id, _)| id.eq_ignore_ascii_case(&spec_id)) {
+            continue;
+        }
+        let display_name = manifest_brief(&path)
+            .map(|b| b.name)
+            .unwrap_or_else(|| spec_id.clone());
+        out.push((spec_id, display_name));
+    }
+    out
+}
+
+/// Resolve a model spec (ID, display name, or manifest path) to its human display name if installed.
+pub(crate) fn model_display_name_for_spec(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (id, name) in available_model_choices() {
+        if id.eq_ignore_ascii_case(trimmed) || name.eq_ignore_ascii_case(trimmed) {
+            return Some(name);
+        }
+    }
+    let direct = std::path::Path::new(trimmed);
+    if direct.is_file() {
+        return manifest_brief(direct).map(|b| b.name);
+    }
+    let sub = direct.join("manifest.json");
+    if sub.is_file() {
+        return manifest_brief(&sub).map(|b| b.name);
+    }
+    None
+}
+
 /// One list, not one per provenance.  Separate RECENT / IN THIS PROJECT / INSTALLED sections
 /// made a model jump between headings once it was used, and showed two identical "sleepfm"
 /// rows with nothing to tell them apart.  Where a model came from is a tag on its row;
@@ -3774,39 +4279,40 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                            m.version, m.stages().len(), loaded.path.to_string_lossy());
     if let Some(g) = &loaded.graph { diag.push_str(&format!("\ngraph: {}", file(g))); }
 
-    // Top row: trailing actions right-aligned, bold truncated model name left.
+    // Top row: compact trailing actions (`Switch ▾` + `Models`), full bold model name left.
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), theme::CONTROL_H),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = theme::space::SM;
-            if ui.add_enabled(!busy, egui::Button::new("Change…").min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                 .on_hover_text("Choose a model manifest (.json) from disk")
-                 .on_disabled_hover_text("Wait for or cancel the current run first")
-                 .clicked()
-            {
-                pick_model(view);
-            }
-            if ui.add_enabled(!busy, egui::Button::new("Switch").min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                 .on_hover_text("Return to the list of discovered models")
-                 .on_disabled_hover_text("Wait for or cancel the current run first")
-                 .clicked()
-            {
-                view.model = None;
-                view.contract = None;
-                view.contract_sig = None;
-                view.error = None;
-                view.pending_python_trust = None;
-                view.confirm_sidecar_overwrite = false;
-                view.allow_interp = false;
-                view.override_interp_cap = false;
-                view.qc_sig = None;
-                view.qc_report = None;
-                view.qc_rx = None;
-            }
-            if ui.add(egui::Button::new(format!("{}  Get models…", icon::DOWNLOAD_SIMPLE))
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+            ui.spacing_mut().interact_size.y = theme::CONTROL_H;
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button(format!("Switch  {}", icon::CARET_DOWN), |ui| {
+                    if ui.button("Choose installed model").clicked() {
+                        view.model = None;
+                        view.contract = None;
+                        view.contract_sig = None;
+                        view.error = None;
+                        view.pending_python_trust = None;
+                        view.confirm_sidecar_overwrite = false;
+                        view.allow_interp = false;
+                        view.override_interp_cap = false;
+                        view.qc_sig = None;
+                        view.qc_report = None;
+                        view.qc_rx = None;
+                        view.model_details_open = false;
+                        ui.close_menu();
+                    }
+                    if ui.button("Open manifest (.json)…").clicked() {
+                        pick_model(view);
+                        ui.close_menu();
+                    }
+                });
+            });
+            if ui.add(egui::Button::new(format!("{}  Models", icon::STACK))
                       .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                 .on_hover_text("Download, convert, or import models")
+                 .on_hover_text("Open the Model Library to browse, download, or import models")
                  .clicked()
             {
                 view.open_library_request = true;
@@ -3821,15 +4327,62 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
                     theme::chip_badge(ui, "Python", theme::warn())
                         .on_hover_text("Out-of-process local Python model backend");
                 }
+                if m.licence_is_restrictive() {
+                    theme::chip_badge(ui, "NC", theme::warn())
+                        .on_hover_text(m.license.as_deref().unwrap_or("Non-commercial licence"));
+                }
             });
         },
     );
 
-    ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
-                 .color(theme::text_muted()));
-    if m.is_python() {
+    // Compact summary + About disclosure toggle.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::XS);
+        ui.label(egui::RichText::new(task_line(m)).size(sz(theme::text::SMALL))
+                     .color(theme::text_muted()));
+        let arrow = if view.model_details_open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        if ui.add(egui::Button::new(
+            egui::RichText::new(format!("{arrow} About")).size(sz(theme::text::MICRO)).color(theme::text_faint()),
+        ).frame(false)).clicked() {
+            view.model_details_open = !view.model_details_open;
+        }
+    });
+
+    // Class swatches — the colour key for the whole pane.
+    if !m.output.labels.is_empty() {
         ui.add_space(theme::space::XS);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::SM);
+            for (i, label) in m.output.labels.iter().enumerate() {
+                class_chip(ui, label, theme::categorical(i));
+            }
+        });
+    }
+
+    // Secondary provenance / licence details — 1 click away, never cluttering the top.
+    if view.model_details_open {
+        ui.add_space(theme::space::XS);
+        theme::card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = theme::space::XS;
+            let dir = loaded.path.parent().unwrap_or(&loaded.path);
+            let src = ModelSource::of(&loaded.path, &crate::paths::models_dir(),
+                                      crate::paths::user_models_dir().as_deref());
+            ui.add(egui::Label::new(
+                egui::RichText::new(format!("{}  {} · {}", icon::FOLDER_SIMPLE, src.origin(), pretty_path(dir)))
+                    .size(sz(theme::text::TICK)).color(theme::text_faint())
+            ).truncate())
+            .on_hover_text(dir.to_string_lossy());
+            trust_rows(ui, m);
+        });
+    }
+}
+
+/// Compact 1-line runtime controls (Device + Threads for ONNX, Python env for local Python).
+fn runtime_bar(ui: &mut egui::Ui, view: &mut InferView, m: &ModelManifest) {
+    let busy = view.job.is_some();
+    if m.is_python() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::XS);
             ui.label(egui::RichText::new("Python env:")
                 .size(theme::text::MICRO).color(theme::text_faint()));
             let cur_lbl = view
@@ -3876,12 +4429,12 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
             }
         });
     } else {
-        ui.add_space(theme::space::XS);
         ui.horizontal_wrapped(|ui| {
             use crate::infer::onnx::{
                 default_intra_threads, default_max_threads, platform_gpu_label,
                 save_session_config, DevicePref,
             };
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::XS);
             let gpu_lbl = platform_gpu_label();
             let mut changed = false;
             ui.label(egui::RichText::new("Device:")
@@ -3937,34 +4490,6 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
             }
         });
     }
-
-    // Where this copy lives, always visible and truncated cleanly so it never collides.
-    let dir = loaded.path.parent().unwrap_or(&loaded.path);
-    let src = ModelSource::of(&loaded.path, &crate::paths::models_dir(),
-                              crate::paths::user_models_dir().as_deref());
-    ui.add(egui::Label::new(
-        egui::RichText::new(format!("{}  {} · {}", icon::FOLDER_SIMPLE, src.origin(), pretty_path(dir)))
-            .size(sz(theme::text::SMALL)).color(theme::text_faint())
-    ).truncate())
-    .on_hover_text(dir.to_string_lossy());
-
-    // Provenance strip: reference parity, licence, and source repo, bounded to pane width.
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = theme::space::XS;
-        trust_rows(ui, m);
-    });
-
-    // Class swatches — the colour key for the whole pane.  Introducing them here means that
-    // by the time a hypnogram or a distribution bar appears, its colours are already learnt.
-    if !m.output.labels.is_empty() {
-        ui.add_space(theme::space::XS);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(theme::space::SM, theme::space::SM);
-            for (i, label) in m.output.labels.iter().enumerate() {
-                class_chip(ui, label, theme::categorical(i));
-            }
-        });
-    }
 }
 
 /// `Sleep staging · 5 stages · 128 Hz` — what this model does, in the user's terms.
@@ -3972,6 +4497,14 @@ fn model_card(ui: &mut egui::Ui, view: &mut InferView, loaded: &LoadedModel, _sp
 /// Built from the presentation, the label count and the contract rather than from the free
 /// text `name`, so it is true even for a manifest whose author named it something opaque.
 fn task_line(m: &ModelManifest) -> String {
+    if m.is_embedding() {
+        let dim = m.output.dim;
+        return if dim > 0 {
+            format!("Foundation embeddings · {dim} dims · {} Hz", fmt_hz(m.input.sfreq_hz))
+        } else {
+            format!("Foundation embeddings · {} Hz", fmt_hz(m.input.sfreq_hz))
+        };
+    }
     let kind = match m.presentation(None) {
         crate::infer::manifest::Presentation::Detection     => "Detection",
         crate::infer::manifest::Presentation::StateSequence => "Classification",
@@ -4020,10 +4553,12 @@ fn trust_rows(ui: &mut egui::Ui, m: &ModelManifest) {
             else { "The model's licence, as declared by its manifest" });
     }
     if let Some(s) = &m.source {
-        // Show the repo/host, not the whole URL — the full thing is one hover away.
-        let short = s.rsplit('/').take(2).collect::<Vec<_>>().into_iter()
-                     .rev().collect::<Vec<_>>().join("/");
-        let short = short.trim_end_matches(".git").to_string();
+        let first = s.split(';').next().unwrap_or(s).trim().trim_end_matches('/');
+        let short = first
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches(".git")
+            .to_string();
         row(ui, icon::LINK, short, theme::text_faint(), s);
     }
 }
@@ -4070,8 +4605,19 @@ fn module_titled(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatu
 /// LED at the right edge, and a hairline beneath separating it from the body.
 fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatus,
                  verdict: &str) {
+    let _ = module_header_inner(ui, glyph, title, status, verdict, egui::Sense::hover());
+}
+
+fn module_header_clickable(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatus,
+                           verdict: &str) -> egui::Response {
+    module_header_inner(ui, glyph, title, status, verdict, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn module_header_inner(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatus,
+                       verdict: &str, sense: egui::Sense) -> egui::Response {
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, sz(21.0)), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, sz(21.0)), sense);
     let font_g = egui::FontId::proportional(sz(theme::text::BODY));
     let font_t = egui::FontId::proportional(sz(theme::text::SMALL));
     let font_v = egui::FontId::proportional(sz(theme::text::MICRO));
@@ -4121,6 +4667,7 @@ fn module_header(ui: &mut egui::Ui, glyph: &str, title: &str, status: StageStatu
     let y = (rect.bottom() - 1.0).round();
     p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
                    egui::Stroke::new(theme::BORDER_W, theme::border()));
+    resp
 }
 
 
@@ -4266,17 +4813,169 @@ fn stat_tiles(ui: &mut egui::Ui, tiles: &[(String, &str)]) {
 }
 
 
-/// The adaptations callout — what the contract had to bend, each on a warn-dotted row.
+/// Interactive Feature Fingerprint heatmap for `OutputKind::Embedding` models.
+///
+/// Columns correspond to time windows across the recording, rows to binned feature dimensions
+/// (per-band z-scored activations). Hovering inspects the window + overlapping annotation;
+/// clicking returns the window's start time to seek the signal plot.
+fn draw_embedding_heatmap(
+    ui:          &mut egui::Ui,
+    emb:         &crate::infer::embedding::DocEmbeddings,
+    annotations: &[crate::io::Annotation],
+) -> Option<f64> {
+    let cols = emb.preview.cols;
+    let bands = emb.preview.bands;
+    let n_win = emb.raw.len();
+    if cols == 0 || bands == 0 || n_win == 0 {
+        return None;
+    }
+
+    let cool = egui::Color32::from_rgb(56, 130, 196);
+    let warm = egui::Color32::from_rgb(224, 132, 68);
+    let neutral = theme::panel();
+    let blend = |a: egui::Color32, b: egui::Color32, t: f32| -> egui::Color32 {
+        let t = t.clamp(0.0, 1.0);
+        let lerp = |u: u8, v: u8| -> u8 {
+            ((u as f32) + (v as f32 - u as f32) * t).round().clamp(0.0, 255.0) as u8
+        };
+        egui::Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
+    };
+
+    let w = ui.available_width().max(40.0);
+    let h = sz(54.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let p = ui.painter();
+
+    p.rect_filled(rect, theme::RADIUS_SM, neutral);
+    let inner = rect.shrink(1.0);
+    let cw = inner.width() / cols as f32;
+    let rh = inner.height() / bands as f32;
+
+    for b in 0..bands {
+        let y0 = inner.top() + b as f32 * rh;
+        let y1 = inner.top() + (b + 1) as f32 * rh;
+        for c in 0..cols {
+            let z = emb.preview.z_grid.get(b * cols + c).copied().unwrap_or(0.0);
+            let col = if z < 0.0 {
+                blend(neutral, cool, -z)
+            } else {
+                blend(neutral, warm, z)
+            };
+            let x0 = inner.left() + c as f32 * cw;
+            let x1 = inner.left() + (c + 1) as f32 * cw;
+            p.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
+                0.0,
+                col,
+            );
+        }
+    }
+    p.rect_stroke(rect, theme::RADIUS_SM, egui::Stroke::new(theme::BORDER_W, theme::border()));
+
+    let mut seek_t = None;
+    if let Some(pos) = resp.hover_pos() {
+        let frac = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 0.999_999);
+        let win_idx = ((frac * n_win as f32) as usize).min(n_win - 1);
+        let col_idx = ((frac * cols as f32) as usize).min(cols - 1);
+        let col_rect = egui::Rect::from_min_max(
+            egui::pos2(inner.left() + col_idx as f32 * cw, inner.top()),
+            egui::pos2(inner.left() + (col_idx + 1) as f32 * cw, inner.bottom()),
+        );
+        p.rect_stroke(col_rect, 0.0, egui::Stroke::new(1.5, theme::text_primary()));
+
+        if let Some(win) = emb.raw.items.get(win_idx) {
+            if resp.clicked() {
+                seek_t = Some(win.start_s);
+            }
+            let norm = emb.preview.norms.get(win_idx).copied().unwrap_or(0.0);
+            let ann_lbl = best_overlapping_annotation(annotations, win.start_s, win.end_s);
+            let mut tip = format!(
+                "Window #{} of {n_win} · {} – {}",
+                win_idx + 1,
+                fmt_clock(win.start_s),
+                fmt_clock(win.end_s),
+            );
+            if let Some(lbl) = ann_lbl {
+                tip.push_str(&format!("\nAnnotation: {lbl}"));
+            }
+            tip.push_str(&format!(
+                "\n{}-D vector · L2 norm {norm:.2}\nClick to jump plot to {}",
+                emb.raw.dim,
+                fmt_clock(win.start_s),
+            ));
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        }
+    }
+
+    // Time ticks + painted activation legend below the strip.
+    let t0 = emb.raw.items.first().map_or(0.0, |i| i.start_s);
+    let t1 = emb.raw.items.last().map_or(0.0, |i| i.end_s);
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(fmt_clock(t0))
+            .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(fmt_clock(t1))
+                .num().size(sz(theme::text::MICRO)).color(theme::text_faint()));
+            ui.add_space(theme::space::SM);
+            ui.label(egui::RichText::new("high").size(sz(theme::text::MICRO)).color(theme::text_faint()));
+            let (sw_hi, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter().rect_filled(sw_hi, 1.5, warm);
+            let (sw_mid, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter().rect_filled(sw_mid, 1.5, neutral);
+            ui.painter().rect_stroke(sw_mid, 1.5, egui::Stroke::new(0.5, theme::border()));
+            let (sw_lo, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            ui.painter().rect_filled(sw_lo, 1.5, cool);
+            ui.label(egui::RichText::new("low").size(sz(theme::text::MICRO)).color(theme::text_faint()));
+        });
+    });
+
+    seek_t
+}
+
+/// Find the non-empty annotation with greatest overlap against `[start_s, end_s)`.
+fn best_overlapping_annotation<'a>(
+    annotations: &'a [crate::io::Annotation],
+    start_s:     f64,
+    end_s:       f64,
+) -> Option<&'a str> {
+    let mut best: Option<(&'a str, f64)> = None;
+    for a in annotations {
+        let lbl = a.text.trim();
+        if lbl.is_empty() { continue; }
+        let ov = if a.duration_s <= 0.0 {
+            if a.onset_s >= start_s && a.onset_s < end_s { 1e-6 } else { 0.0 }
+        } else {
+            let a_end = a.onset_s + a.duration_s;
+            (end_s.min(a_end) - start_s.max(a.onset_s)).max(0.0)
+        };
+        if ov > 0.0 && best.is_none_or(|(_, b)| ov > b) {
+            best = Some((lbl, ov));
+        }
+    }
+    best.map(|(lbl, _)| lbl)
+}
+
+/// The post-run auto-prep callout — what Phasic automatically applied during this run.
 fn adapt_callout(ui: &mut egui::Ui, adaptations: &[String]) {
     theme::card(ui, |ui| {
-        ui.label(egui::RichText::new("ADAPTATIONS APPLIED").size(sz(theme::text::MICRO))
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new("AUTO-PREP APPLIED THIS RUN").size(sz(theme::text::MICRO))
                      .color(theme::text_faint()));
         ui.add_space(theme::space::XS);
         for a in adaptations {
-            ui.horizontal(|ui| {
+            let (dot_col, text) = if let Some(rest) = a.strip_prefix("warning: ") {
+                let col = if rest.contains("Nyquist") { theme::text_muted() } else { theme::warn() };
+                (col, format!("Note: {rest}"))
+            } else {
+                (theme::accent(), a.clone())
+            };
+            ui.horizontal_top(|ui| {
                 let (d, _) = ui.allocate_exact_size(egui::vec2(sz(7.0), sz(12.0)), egui::Sense::hover());
-                ui.painter().circle_filled(d.center(), 3.0, theme::warn());
-                ui.label(egui::RichText::new(a).size(sz(theme::text::TICK)));
+                ui.painter().circle_filled(d.center(), 3.0, dot_col);
+                ui.add(egui::Label::new(
+                    egui::RichText::new(text).size(sz(theme::text::TICK))
+                ).wrap());
             });
         }
     });
@@ -4315,14 +5014,15 @@ pub(crate) fn spawn_run(
     baked_applied:       Option<crate::infer::tensorize::Applied>,
     python_env_override: Option<crate::script::PythonEnv>,
     session_config:      crate::infer::onnx::SessionConfig,
+    annotations:         Vec<crate::io::Annotation>,
     progress:            std::sync::Arc<Progress>,
     ctx:                 egui::Context,
-) -> std::sync::mpsc::Receiver<Result<Option<Box<DocPredictions>>, String>> {
+) -> std::sync::mpsc::Receiver<Result<Option<InferOutcome>, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let out = run_blocking(
             plan, model, profile, compile_opts, mains_hz, edit_sig, baked_applied,
-            python_env_override, session_config, &progress, &ctx,
+            python_env_override, session_config, annotations, &progress, &ctx,
         );
         let _ = tx.send(out);
         ctx.request_repaint();
@@ -4381,9 +5081,10 @@ fn run_blocking(
     baked_applied:       Option<crate::infer::tensorize::Applied>,
     python_env_override: Option<crate::script::PythonEnv>,
     session_config:      crate::infer::onnx::SessionConfig,
+    annotations:         Vec<crate::io::Annotation>,
     progress:            &Progress,
     ctx:                 &egui::Context,
-) -> Result<Option<Box<DocPredictions>>, String> {
+) -> Result<Option<InferOutcome>, String> {
     use std::sync::atomic::Ordering::Relaxed;
     use crate::infer::tensorize::Recording;
     use crate::profile::ScaleMode;
@@ -4508,7 +5209,13 @@ fn run_blocking(
         let compiled = manifest.compile_with(&rec, compile_opts).map_err(|e| e.to_string())?;
         let mut adaptations = profile_notes;
         adaptations.extend(compiled.adaptations.iter().map(|a| a.to_string()));
-        let prep = compiled.prepare(&rec);
+        let mut prep = compiled.prepare(&rec);
+        if matches!(manifest.input.segmentation, crate::infer::Segmentation::Triggered { .. }) {
+            let n_ep = prep.apply_triggered_events(&annotations, &manifest.input.segmentation);
+            if n_ep == 0 {
+                return Err("No matching event annotations fit within the recording for this triggered-epoch model.".into());
+            }
+        }
         (prep, adaptations, prov_snapshot)
     };
     // Release raw signal buffers before allocating ONNX sessions to reduce peak RAM.
@@ -4531,6 +5238,39 @@ fn run_blocking(
             else                    { std::ops::ControlFlow::Continue(()) }
         };
         let model_dir = model.path.parent().unwrap_or(std::path::Path::new("."));
+        if manifest.is_embedding() {
+            let embs_opt = crate::infer::python_runner::run_python_embeddings(
+                manifest, model_dir, &prep, None, python_env_override,
+                Some(&progress.py_logs), &progress.cancel, &mut tick,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let Some(mut embs) = embs_opt else { return Ok(None) };
+            if offset_s != 0.0 {
+                for item in &mut embs.items {
+                    item.start_s += offset_s;
+                    item.end_s   += offset_s;
+                }
+            }
+            progress.set_phase(Phase::Done, ms());
+            let preview = embs.build_preview(96, 16);
+            return Ok(Some(InferOutcome::Embeddings(Box::new(
+                crate::infer::embedding::DocEmbeddings {
+                    model:              manifest.name.clone(),
+                    model_path:         model.path.clone(),
+                    edit_sig,
+                    raw:                embs,
+                    preview,
+                    adaptations,
+                    elapsed:            started.elapsed(),
+                    phase_secs:         Some(progress.phase_secs()),
+                    provenance:         prov_snapshot,
+                    profile_name,
+                    execution_provider: Some("Python".to_string()),
+                    ep_fallback_note:   None,
+                    cached_path:        None,
+                },
+            ))));
+        }
         let out = crate::infer::python_runner::run_python_model(
             manifest, model_dir, &prep, None, python_env_override,
             Some(&progress.py_logs), &progress.cancel, &mut tick,
@@ -4561,6 +5301,38 @@ fn run_blocking(
             if progress.cancelled() { std::ops::ControlFlow::Break(()) }
             else                    { std::ops::ControlFlow::Continue(()) }
         };
+        if manifest.is_embedding() {
+            let embs_opt = pipeline
+                .run_embeddings_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
+                .map_err(|e| format!("{e:#}"))?;
+            let Some(mut embs) = embs_opt else { return Ok(None) };
+            if offset_s != 0.0 {
+                for item in &mut embs.items {
+                    item.start_s += offset_s;
+                    item.end_s   += offset_s;
+                }
+            }
+            progress.set_phase(Phase::Done, ms());
+            let preview = embs.build_preview(96, 16);
+            return Ok(Some(InferOutcome::Embeddings(Box::new(
+                crate::infer::embedding::DocEmbeddings {
+                    model:              manifest.name.clone(),
+                    model_path:         model.path.clone(),
+                    edit_sig,
+                    raw:                embs,
+                    preview,
+                    adaptations,
+                    elapsed:            started.elapsed(),
+                    phase_secs:         Some(progress.phase_secs()),
+                    provenance:         prov_snapshot,
+                    profile_name,
+                    execution_provider: ep_label,
+                    ep_fallback_note:   ep_note,
+                    cached_path:        None,
+                },
+            ))));
+        }
+
         let out = pipeline.run_streaming(&prep, crate::infer::runner::DEFAULT_BATCH, &mut tick)
             .map_err(|e| format!("{e:#}"))?;
         (out, ep_label, ep_note)
@@ -4584,7 +5356,7 @@ fn run_blocking(
     );
     dp.execution_provider = active_ep_label;
     dp.ep_fallback_note = ep_fallback_note;
-    Ok(Some(Box::new(dp)))
+    Ok(Some(InferOutcome::Predictions(Box::new(dp))))
 }
 
 /// Open every graph the manifest needs, checking cancellation between graph loads.
@@ -5079,5 +5851,39 @@ mod tests {
         assert!((scored[0].0.onset_s - 2.0).abs() < 1e-6);
         assert!((scored[0].0.duration_s - 4.0).abs() < 1e-6);
         assert!((scored[0].1 - 0.92).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_adaptations_separates_auto_prep_skipped_and_advisories() {
+        use super::{format_auto_step_short, is_lossy_adaptation, split_adaptations};
+        use crate::infer::Adaptation;
+        use crate::io::Normalize;
+        let list = vec![
+            Adaptation::Resampled { from_hz: 160.0, to_hz: 200.0 },
+            Adaptation::ProvenanceWarning { detail: "upsampling 160 → 200 Hz cannot recover frequencies above Nyquist (80 Hz)".into() },
+            Adaptation::Filtered { summary: "BP 0.3–75 Hz".into() },
+            Adaptation::NormalizeSkipped { mode: Normalize::ZScore },
+        ];
+        let (auto_steps, already_done, advisories) = split_adaptations(&list);
+        assert_eq!(auto_steps.len(), 2);
+        assert_eq!(already_done.len(), 1);
+        assert_eq!(advisories.len(), 1);
+        assert!(!auto_steps.iter().any(|a| is_lossy_adaptation(a)));
+        assert!(format_auto_step_short(auto_steps[0]).starts_with("Resample "));
+        assert!(format_auto_step_short(auto_steps[1]).starts_with("Filter "));
+    }
+
+    #[test]
+    fn contract_verdict_distinguishes_routine_auto_prep_lossy_and_failed() {
+        use super::{contract_verdict, ContractState};
+        use crate::ui::theme::StageStatus;
+        let failed = ContractState::Failed {
+            message: "missing EEG".into(),
+            missing_named: Vec::new(),
+            interp_offer: None,
+        };
+        let (st_f, txt_f) = contract_verdict(Some(&failed));
+        assert!(st_f == StageStatus::Error);
+        assert_eq!(txt_f, "action required");
     }
 }

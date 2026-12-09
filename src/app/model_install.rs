@@ -935,6 +935,7 @@ fn convert(
              // tools" really frees it, and never touch the user's own Python setup.
              .env("UV_CACHE_DIR", env.tools_dir.join("uv-cache"))
              .env("UV_PYTHON_INSTALL_DIR", env.tools_dir.join("python"))
+             .env("HF_HOME", env.tools_dir.join("hf-cache"))
              .env("UV_PYTHON_PREFERENCE", "only-managed")
              .env("UV_NO_PROGRESS", "1")
              .env("PYTHONUTF8", "1")
@@ -2632,6 +2633,60 @@ mod tests {
         assert_eq!(index.models.len(), 1);
         assert_eq!(index.models[0].id, "my_model");
         assert_eq!(index.models[0].files.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_chbmit_and_publish_dry_run_validates_catalog() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let chbmit_onnx = root.join("models/chbmit/classifier.onnx");
+        if !chbmit_onnx.is_file() {
+            eprintln!("SKIP package_chbmit_and_publish_dry_run_validates_catalog: models/chbmit/classifier.onnx absent");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("phasic-biot-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let py = if cfg!(windows) { "python" } else { "python3" };
+
+        let pkg_out = std::process::Command::new(py)
+            .arg("-B")
+            .arg(root.join("scripts/package_chbmit_bundle.py"))
+            .args(["--out"])
+            .arg(&dir)
+            .output()
+            .expect("run package_chbmit_bundle.py");
+        assert!(
+            pkg_out.status.success(),
+            "package_chbmit_bundle.py failed: {}",
+            String::from_utf8_lossy(&pkg_out.stderr)
+        );
+        assert!(dir.join("LICENSE").is_file());
+
+        let pub_out = std::process::Command::new(py)
+            .arg("-B")
+            .arg(root.join("scripts/publish_hf_model.py"))
+            .arg(&dir)
+            .args([
+                "--org", "phasicapp",
+                "--id", "biot-chbmit",
+                "--category", "Seizure",
+                "--license-name", "MIT",
+                "--dry-run",
+            ])
+            .output()
+            .expect("run publish_hf_model.py --dry-run on BIOT");
+        assert!(
+            pub_out.status.success(),
+            "publish_hf_model.py failed: {}",
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+        let stdout = String::from_utf8(pub_out.stdout).expect("utf-8 catalog");
+        let idx = catalog::CatalogIndex::from_json_str(&stdout, true)
+            .expect("Rust CatalogIndex must accept packaged BIOT CHB-MIT bundle");
+        assert_eq!(idx.models.len(), 1);
+        assert_eq!(idx.models[0].id, "biot-chbmit");
+        assert_eq!(idx.models[0].files.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

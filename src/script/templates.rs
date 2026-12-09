@@ -178,7 +178,7 @@ if __name__ == "__main__":
         filename:    "load_and_infer.py",
         code: r#"# phasic:param duration_s float 10.0 min=1.0 max=120.0 label="Duration (s)"
 # phasic:param sfreq_hz float 100.0 min=20.0 max=500.0 label="Sample rate (Hz)"
-# phasic:param run_model str "" label="Run model ID (optional)"
+# phasic:param run_model model "" label="Run model"
 """Standalone loader template — works even when no file is open in Phasic.
 
 Replace the synthetic generator below with `mne.io.read_raw_fif(...)`,

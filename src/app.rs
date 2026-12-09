@@ -316,9 +316,6 @@ pub struct App {
     pub(crate) pending_recipe_applies: Vec<batch_ui::PendingRecipeApply>,
     /// The batch-run dialog + job, when open (recipe applied across a BIDS dataset).
     pub(crate) batch: Option<Batch>,
-    /// Batch Cohort Inference modal dialog (BIDS or plain folder), when open.
-    #[cfg(feature = "onnx")]
-    pub(crate) batch_infer: Option<batch_infer_ui::BatchInferDialog>,
     /// In-flight background Save As + move/copy for finalized live XDF recordings, so the
     /// live plot keeps scrolling smoothly while the user picks a file or copies across drives.
     pub(crate) rec_saving:
@@ -481,8 +478,6 @@ impl Default for App {
             recipe_path: None,
             pending_recipe_applies: Vec::new(),
             batch: None,
-            #[cfg(feature = "onnx")]
-            batch_infer: None,
             rec_saving: Vec::new(),
             plot_screenshot: None,
             png_saving: Vec::new(),
@@ -630,6 +625,10 @@ impl App {
                 if v.poll_job() {
                     ctx.request_repaint();
                 }
+            }
+            #[cfg(feature = "onnx")]
+            if let Tile::Pane(Pane::BatchInfer(v)) = tile {
+                v.poll(ctx);
             }
         }
         // Each open pane declares its background data need (`Pane::data_need`), so
@@ -1025,10 +1024,18 @@ impl App {
             for tile in tree.tiles.tiles_mut() {
                 if let Tile::Pane(Pane::Infer(view)) = tile {
                     if let Some(finished) = view.poll(ctx) {
-                        if let Some(doc) = documents.iter_mut().find(|d| d.id == view.doc) {
-                            doc.predictions = Some(*finished);
-                            view.notice = None;
+                        match finished {
+                            infer_view::InferOutcome::Predictions(dp) => {
+                                if let Some(doc) = documents.iter_mut().find(|d| d.id == view.doc) {
+                                    doc.predictions = Some(*dp);
+                                }
+                            }
+                            infer_view::InferOutcome::Embeddings(de) => {
+                                view.embeddings = Some(*de);
+                                view.last_probe_summary = None;
+                            }
                         }
+                        view.notice = None;
                     }
                 }
             }
@@ -1394,7 +1401,7 @@ impl App {
             let model = self.focused_doc_id()
                 .and_then(|id| self.infer_view_mut(id))
                 .and_then(|v| v.model.as_ref().map(|m| m.path.clone()));
-            self.open_batch_infer_dialog(model, None);
+            self.add_batch_infer_pane(model, None);
         }
         if cmd.open_shortcuts {
             self.show_shortcuts = !self.show_shortcuts;
@@ -1808,6 +1815,16 @@ impl App {
         }
         if let Some(di) = res.run_recipe_on {
             self.open_batch_dialog(di);
+        }
+        #[cfg(feature = "onnx")]
+        if let Some(di) = res.batch_infer_on {
+            if let Some(ds) = self.datasets.get(di) {
+                let root = ds.root.clone();
+                let model = self.focused_doc_id()
+                    .and_then(|id| self.infer_view_mut(id))
+                    .and_then(|v| v.model.as_ref().map(|m| m.path.clone()));
+                self.add_batch_infer_pane(model, Some(root));
+            }
         }
 
         // ── Files ─────────────────────────────────────────────────────────────
@@ -2341,7 +2358,7 @@ impl App {
         }
         #[cfg(feature = "onnx")]
         if let Some(model_path) = open_batch_infer_req {
-            self.open_batch_infer_dialog(model_path, None);
+            self.add_batch_infer_pane(model_path, None);
             ctx.request_repaint();
         }
         if let Some(action) = script_action_req {
@@ -2421,7 +2438,11 @@ impl App {
                                 infer_view::load_manifest(v, manifest_path);
                                 v.pending = Some(PendingInfer::Run);
                             }
-                            self.set_notice(format!("Opened derived tab \"{title}\" and queued model \"{spec}\""));
+                            let m_name = infer_view::model_display_name_for_spec(&spec)
+                                .unwrap_or_else(|| spec.clone());
+                            self.set_notice(format!(
+                                "Opened \"{title}\" beside script & running {m_name} in Model pane"
+                            ));
                         } else {
                             self.set_notice(format!("Opened derived tab \"{title}\" (model \"{spec}\" not found)"));
                         }
@@ -2456,6 +2477,14 @@ impl App {
                             None,
                         ));
                         self.set_notice(format!("Applied {n_items} prediction(s) from \"{name}\""));
+                        ctx.request_repaint();
+                    }
+                }
+                #[cfg(feature = "onnx")]
+                script_view::ScriptAction::ClearPredictions { doc_id } => {
+                    if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
+                        doc.predictions = None;
+                        self.set_notice("Cleared prediction lane.".to_string());
                         ctx.request_repaint();
                     }
                 }
@@ -2771,12 +2800,6 @@ impl App {
         // Batch-run dialog (config → progress).
         if self.batch.is_some() {
             self.show_batch_window(ctx);
-        }
-
-        // Batch Cohort Inference modal (BIDS dataset or plain folder).
-        #[cfg(feature = "onnx")]
-        if self.batch_infer.is_some() {
-            self.show_batch_infer_window(ctx);
         }
 
         // LSL live-stream connect browser.
@@ -3720,6 +3743,25 @@ fn resolve_model_spec(spec: &str) -> Option<std::path::PathBuf> {
         let cand = crate::paths::models_dir().join(trimmed).join("manifest.json");
         if cand.is_file() {
             return Some(cand);
+        }
+    }
+    // Fallback: match case-insensitively against discovered model IDs / display names.
+    for (spec_id, display_name) in infer_view::available_model_choices() {
+        if spec_id.eq_ignore_ascii_case(trimmed) || display_name.eq_ignore_ascii_case(trimmed) {
+            let direct = std::path::PathBuf::from(&spec_id);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Some(dir) = crate::paths::user_models_dir() {
+                let cand = dir.join(&spec_id).join("manifest.json");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            let cand = crate::paths::models_dir().join(&spec_id).join("manifest.json");
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None

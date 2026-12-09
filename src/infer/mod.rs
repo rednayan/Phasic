@@ -55,8 +55,12 @@ pub mod onnx;
 /// other module that touches the runtime.
 pub mod runner;
 
+/// Embedding storage, disk caching, and pure-Rust few-shot probes for `OutputKind::Embedding`.
+pub mod embedding;
+
 pub use manifest::{
-    ModelManifest, ModelReference, NotchSpec, PrepSpec, QcGuidance, WindowNorm, MANIFEST_VERSION,
+    BipolarCoordRule, CoordFrame, ModelManifest, ModelReference, NotchSpec, PrepSpec, QcGuidance,
+    Segmentation, WindowNorm, MANIFEST_VERSION,
 };
 pub use onnx::{ActiveEp, DevicePref, SessionConfig};
 pub use predict::{

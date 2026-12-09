@@ -260,18 +260,206 @@ impl LibraryFilter {
                 if !c.is_compatible() { return false; }
             }
         }
-        let q = self.query.trim().to_ascii_lowercase();
-        if !q.is_empty() {
-            let hit = entry.name.to_ascii_lowercase().contains(&q)
-                || entry.id.to_ascii_lowercase().contains(&q)
-                || entry.summary.to_ascii_lowercase().contains(&q)
-                || entry.category.label().to_ascii_lowercase().contains(&q)
-                || entry.license_name.to_ascii_lowercase().contains(&q)
-                || entry.channels_summary.to_ascii_lowercase().contains(&q)
-                || entry.labels.iter().any(|l| l.to_ascii_lowercase().contains(&q));
-            if !hit { return false; }
+        self.query_score(entry).is_some()
+    }
+
+    /// Relevance score for `self.query` against `entry`, or `None` when a query token does not match.
+    /// Multi-token (AND across words), punctuation-insensitive, domain-synonym aware, and typo-tolerant.
+    pub(crate) fn query_score(&self, entry: &LibraryEntry) -> Option<i32> {
+        let trimmed = self.query.trim();
+        if trimmed.is_empty() {
+            return Some(0);
         }
-        true
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Some(0);
+        }
+
+        let primary_raw = format!(
+            "{} {} {}",
+            entry.name.to_ascii_lowercase(),
+            entry.id.to_ascii_lowercase(),
+            entry.dir_name.to_ascii_lowercase(),
+        );
+        let primary_compact = normalize_compact(&primary_raw);
+        let primary_words: Vec<&str> = primary_raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        let mut secondary_parts = vec![
+            entry.category.label().to_ascii_lowercase(),
+            entry.summary.to_ascii_lowercase(),
+            entry.channels_summary.to_ascii_lowercase(),
+        ];
+        for l in &entry.labels {
+            secondary_parts.push(l.to_ascii_lowercase());
+        }
+        for &m in &entry.modalities {
+            secondary_parts.push(modality_search_terms(m).to_string());
+        }
+        let secondary_raw = secondary_parts.join(" ");
+        let secondary_compact = normalize_compact(&secondary_raw);
+        let secondary_words: Vec<&str> = secondary_raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        let mut tertiary_parts = vec![
+            entry.license_name.to_ascii_lowercase(),
+            entry.status.badge_label().to_ascii_lowercase(),
+            if entry.is_python_backend { "python".into() } else { "onnx".into() },
+            if entry.commercial_ok {
+                "commercial permissive open free".into()
+            } else {
+                "non-commercial noncommercial academic nc research".into()
+            },
+            if entry.status.is_ready() { "ready installed local".into() } else { "available download online".into() },
+            domain_synonyms(entry).to_string(),
+        ];
+        if let Some(n) = &entry.notes { tertiary_parts.push(n.to_ascii_lowercase()); }
+        if let Some(a) = &entry.attribution { tertiary_parts.push(a.to_ascii_lowercase()); }
+        if let Some(s) = &entry.source_label { tertiary_parts.push(s.to_ascii_lowercase()); }
+        if let Some(hz) = entry.sfreq_hz {
+            tertiary_parts.push(format!("{hz}hz {hz}"));
+        }
+        if let Some(win) = entry.window_s {
+            tertiary_parts.push(format!("{win}s {win}"));
+        }
+        if entry.manifest.as_ref().is_some_and(|m| m.output.kind == OutputKind::Embedding) {
+            tertiary_parts.push("embedding embeddings encoder foundation probe few-shot".into());
+        }
+        if entry.modalities.contains(&ChannelKind::Eeg)
+            && entry.modalities.contains(&ChannelKind::Resp)
+            && entry.modalities.contains(&ChannelKind::Ecg)
+        {
+            tertiary_parts.push("psg polysomnography".into());
+        }
+        let tertiary_raw = tertiary_parts.join(" ");
+        let tertiary_compact = normalize_compact(&tertiary_raw);
+
+        let mut total = 0i32;
+        let bump = |best: &mut Option<i32>, score: i32| {
+            *best = Some(best.map_or(score, |cur| cur.max(score)));
+        };
+        for tok in &tokens {
+            let tok_c = normalize_compact(tok);
+            let mut best: Option<i32> = None;
+
+            if primary_words.iter().any(|&w| w == tok.as_str() || (!tok_c.is_empty() && w == tok_c.as_str())) {
+                bump(&mut best, 100);
+            } else if primary_words.iter().any(|&w| w.starts_with(tok.as_str()) || (!tok_c.is_empty() && w.starts_with(tok_c.as_str()))) {
+                bump(&mut best, 80);
+            } else if primary_raw.contains(tok.as_str()) || (!tok_c.is_empty() && primary_compact.contains(tok_c.as_str())) {
+                bump(&mut best, 60);
+            }
+
+            if secondary_words.iter().any(|&w| w.starts_with(tok.as_str()) || (!tok_c.is_empty() && w.starts_with(tok_c.as_str()))) {
+                bump(&mut best, 45);
+            } else if secondary_raw.contains(tok.as_str()) || (!tok_c.is_empty() && secondary_compact.contains(tok_c.as_str())) {
+                bump(&mut best, 35);
+            }
+
+            if tertiary_raw.contains(tok.as_str()) || (!tok_c.is_empty() && tertiary_compact.contains(tok_c.as_str())) {
+                bump(&mut best, 22);
+            }
+
+            if best.is_none() && tok_c.len() >= 3 {
+                let max_d = if tok_c.len() >= 7 { 2 } else if tok_c.len() >= 4 { 1 } else { 0 };
+                if max_d > 0 {
+                    let tb = tok_c.as_bytes();
+                    if primary_words.iter().any(|w| w.len().abs_diff(tb.len()) <= max_d && damerau_levenshtein(tb, w.as_bytes()) <= max_d) {
+                        bump(&mut best, 20);
+                    } else if secondary_words.iter().any(|w| w.len().abs_diff(tb.len()) <= max_d && damerau_levenshtein(tb, w.as_bytes()) <= max_d) {
+                        bump(&mut best, 12);
+                    }
+                }
+                if best.is_none() && is_subsequence(tok_c.as_bytes(), primary_compact.as_bytes()) {
+                    bump(&mut best, 14);
+                }
+            }
+
+            total += best?;
+        }
+        Some(total)
+    }
+}
+
+fn normalize_compact(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
+    let mut ni = 0usize;
+    for &b in haystack {
+        if ni < needle.len() && b == needle[ni] {
+            ni += 1;
+        }
+    }
+    ni == needle.len()
+}
+
+/// Optimal string alignment (Damerau–Levenshtein) distance for ASCII lowercase words.
+fn damerau_levenshtein(a: &[u8], b: &[u8]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m == 0 { return n; }
+    if n == 0 { return m; }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            curr[j] = v;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+fn domain_synonyms(entry: &LibraryEntry) -> &'static str {
+    match entry.category {
+        TaskCategory::Seizure    => "epilepsy ictal spike seizure detection",
+        TaskCategory::Sleep      => "sleep staging hypnogram psg polysomnography rem nrem wake",
+        TaskCategory::Foundation => "foundation embedding embeddings encoder pretrained probe few-shot representation backbone",
+        TaskCategory::Bci        => "bci motor imagery mi decoding",
+        TaskCategory::Erp        => "erp p300 evoked triggered event",
+        TaskCategory::Artifacts  => "artifact noise blink muscle ic",
+        TaskCategory::Pathology  => "abnormal pathology clinical",
+        TaskCategory::Other      => "",
+    }
+}
+
+fn modality_search_terms(k: ChannelKind) -> &'static str {
+    match k {
+        ChannelKind::Eeg   => "eeg scalp electroencephalogram brain",
+        ChannelKind::Eog   => "eog eye ocular",
+        ChannelKind::Ecg   => "ecg ekg heart cardiac",
+        ChannelKind::Emg   => "emg muscle electromyogram",
+        ChannelKind::Resp  => "resp respiration breathing airflow",
+        ChannelKind::Spo2  => "spo2 oxygen oximetry",
+        ChannelKind::Snore => "snore",
+        ChannelKind::Temp  => "temp temperature",
+        ChannelKind::Ppg   => "ppg photoplethysmography pulse",
+        ChannelKind::Eda   => "eda gsr skin conductance",
+        ChannelKind::Accel => "accel accelerometer imu motion",
+        ChannelKind::Gyro  => "gyro gyroscope imu",
+        ChannelKind::Mag   => "mag magnetometer",
+        ChannelKind::Audio => "audio sound mic",
+        _                  => "other",
     }
 }
 
@@ -590,6 +778,8 @@ impl InstallTarget {
     }
 }
 
+const CATALOG_AUTO_REFRESH_SECS: u64 = 15 * 60;
+
 struct BgResult {
     ok:              bool,
     message:         String,
@@ -597,11 +787,13 @@ struct BgResult {
     refresh_size:    bool,
     refresh_catalog: bool,
     new_catalog:     Option<install::CachedCatalog>,
+    silent:          bool,
 }
 
 #[derive(Default)]
 struct SharedState {
     initialized:       bool,
+    auto_checked:      bool,
     entries:           Vec<LibraryEntry>,
     catalog_gen:       u64,
     cached_catalog:    install::CachedCatalog,
@@ -616,6 +808,7 @@ struct SharedState {
 
 static STATE: Mutex<SharedState> = Mutex::new(SharedState {
     initialized: false,
+    auto_checked: false,
     entries: Vec::new(),
     catalog_gen: 0,
     cached_catalog: install::CachedCatalog {
@@ -632,7 +825,7 @@ static STATE: Mutex<SharedState> = Mutex::new(SharedState {
     note: None,
 });
 
-fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context) -> Receiver<BgResult> {
+fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context, silent: bool) -> Receiver<BgResult> {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -652,6 +845,7 @@ fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context) -> Receiver<BgRes
                 refresh_size: false,
                 refresh_catalog: true,
                 new_catalog: Some(fetched),
+                silent,
             }
         } else {
             let detail = warnings.first().cloned().unwrap_or_else(|| "no catalog URLs configured".into());
@@ -662,6 +856,7 @@ fn spawn_fetch_catalog(urls: Vec<String>, ctx: &egui::Context) -> Receiver<BgRes
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent,
             }
         };
         let _ = tx.send(res);
@@ -682,6 +877,7 @@ fn spawn_test_catalog_url(url: String, ctx: &egui::Context) -> Receiver<BgResult
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -690,6 +886,7 @@ fn spawn_test_catalog_url(url: String, ctx: &egui::Context) -> Receiver<BgResult
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
         };
         let _ = tx.send(res);
@@ -714,6 +911,7 @@ fn spawn_verify_direct(
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -722,6 +920,7 @@ fn spawn_verify_direct(
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
         };
         let _ = tx.send(res);
@@ -769,6 +968,7 @@ fn spawn_import(dir: PathBuf, allow_overwrite: bool, ctx: &egui::Context) -> Rec
                 refresh_size: false,
                 refresh_catalog: true,
                 new_catalog: None,
+                silent: false,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -777,6 +977,7 @@ fn spawn_import(dir: PathBuf, allow_overwrite: bool, ctx: &egui::Context) -> Rec
                 refresh_size: false,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
         };
         let _ = tx.send(res);
@@ -797,6 +998,7 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
                 refresh_size: true,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
             Err(e) => BgResult {
                 ok: false,
@@ -805,6 +1007,7 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
                 refresh_size: true,
                 refresh_catalog: false,
                 new_catalog: None,
+                silent: false,
             },
         };
         let _ = tx.send(res);
@@ -816,14 +1019,40 @@ fn spawn_free_tools(ctx: &egui::Context) -> Receiver<BgResult> {
 fn reload_entries(s: &mut SharedState) {
     s.entries = build_catalog_entries(&s.cached_catalog);
     s.catalog_gen = s.catalog_gen.wrapping_add(1);
+}
+
+fn ensure_initialized(s: &mut SharedState, ctx: &egui::Context) -> bool {
+    if s.initialized {
+        return false;
+    }
+    s.cached_catalog = install::load_cached_catalog();
+    s.custom_urls = install::load_custom_catalog_urls();
     s.initialized = true;
+    reload_entries(s);
+    s.bg_size = Some(spawn_tools_size(ctx));
+    true
+}
+
+fn maybe_auto_fetch_catalog(s: &mut SharedState, ctx: &egui::Context) {
+    if s.auto_checked || s.bg_action.is_some() {
+        return;
+    }
+    s.auto_checked = true;
+    let stale = s.cached_catalog.models.is_empty()
+        || install::now_unix().saturating_sub(s.cached_catalog.fetched_unix_s) >= CATALOG_AUTO_REFRESH_SECS;
+    if stale {
+        let urls = install::effective_catalog_urls(&s.custom_urls);
+        s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, ctx, true)));
+    }
 }
 
 /// Refresh the cached catalog entries and conversion-tools disk measurement.
 pub(crate) fn refresh(ctx: &egui::Context) {
     if let Ok(mut s) = STATE.lock() {
-        reload_entries(&mut s);
-        s.bg_size = Some(spawn_tools_size(ctx));
+        if !ensure_initialized(&mut s, ctx) {
+            reload_entries(&mut s);
+            s.bg_size = Some(spawn_tools_size(ctx));
+        }
     }
     super::infer_view::invalidate_model_list();
 }
@@ -902,7 +1131,13 @@ fn poll_bg(s: &mut SharedState, ctx: &egui::Context) {
                     reload_entries(s);
                 }
                 if res.refresh_size { s.bg_size = Some(spawn_tools_size(ctx)); }
-                s.note = Some((res.ok, res.message));
+                if res.silent {
+                    if !res.ok && s.cached_catalog.models.is_empty() {
+                        s.note = Some((true, "Offline — showing local models. Click Check updates when back online.".into()));
+                    }
+                } else {
+                    s.note = Some((res.ok, res.message));
+                }
             }
             Err(TryRecvError::Disconnected) => {
                 s.bg_action = None;
@@ -944,6 +1179,8 @@ pub(crate) struct ModelLibraryView {
     new_catalog_url:   String,
     compat_key:        Option<(DocId, u64, u64)>,
     compat_cache:      HashMap<String, CompatVerdict>,
+    /// One-shot request to open the Batch Cohort Inference dialog (optionally pre-selecting a model).
+    pub open_batch_request: Option<Option<PathBuf>>,
 }
 
 impl ModelLibraryView {
@@ -958,6 +1195,7 @@ impl ModelLibraryView {
             new_catalog_url:   String::new(),
             compat_key:        None,
             compat_cache:      HashMap::new(),
+            open_batch_request: None,
         }
     }
 
@@ -1014,12 +1252,8 @@ pub(crate) fn render(
 
     {
         let Ok(mut s) = STATE.lock() else { return resp.clicked() };
-        if !s.initialized {
-            s.cached_catalog = install::load_cached_catalog();
-            s.custom_urls = install::load_custom_catalog_urls();
-            reload_entries(&mut s);
-            s.bg_size = Some(spawn_tools_size(&ctx));
-        }
+        ensure_initialized(&mut s, &ctx);
+        maybe_auto_fetch_catalog(&mut s, &ctx);
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if view.confirm_remove.is_some() {
@@ -1030,6 +1264,8 @@ pub(crate) fn render(
                 s.confirm_overwrite = None;
             } else if view.catalog_urls_open {
                 view.catalog_urls_open = false;
+            } else if view.selected_id.is_some() {
+                view.selected_id = None;
             }
         }
 
@@ -1040,6 +1276,10 @@ pub(crate) fn render(
 
         // ── 1. Top pane bar ───────────────────────────────────────────────────
         theme::pane_bar_wrapped(ui, |ui| {
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            ui.spacing_mut().interact_size.y = theme::CONTROL_H;
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+
             ui.label(egui::RichText::new(icon::STACK)
                 .size(theme::text::BODY).color(theme::accent()));
             ui.label(egui::RichText::new("Model Library")
@@ -1070,46 +1310,33 @@ pub(crate) fn render(
                     });
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let bytes = s.tools_bytes.unwrap_or(0);
-                if bytes > 0
-                    && ui.add_enabled(
-                            !any_busy,
-                            egui::Button::new(format!("{}  Free tools ({:.1} GB)",
-                                                      icon::TRASH, bytes as f64 / 1e9))
-                                .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-                        )
-                        .on_hover_text("Delete downloaded Python/PyTorch conversion tools; installed models stay")
-                        .clicked()
-                {
-                    s.bg_action = Some(("Removing conversion tools…".into(), spawn_free_tools(&ctx)));
-                }
+            let show_actions = |ui: &mut egui::Ui, s: &mut SharedState, view: &mut ModelLibraryView| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                ui.spacing_mut().interact_size.y = theme::CONTROL_H;
+
                 if ui.add_enabled(
                         !any_busy,
-                        egui::Button::new(format!("{}  Import folder…", icon::FOLDER_OPEN))
+                        egui::Button::new(format!("{}  Check updates", icon::ARROW_CLOCKWISE))
                             .min_size(egui::vec2(0.0, theme::CONTROL_H)),
                     )
-                    .on_hover_text("Install a converted model folder (containing manifest.json)")
+                    .on_hover_text("Refresh local models and check online catalog for updates")
                     .clicked()
                 {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("Choose a converted model folder")
-                        .pick_folder()
-                    {
-                        if let Some(existing) = install::import_target_exists(&dir) {
-                            s.confirm_overwrite = Some((dir, existing));
-                        } else {
-                            s.bg_action = Some(("Importing model…".into(), spawn_import(dir, false, &ctx)));
-                        }
-                    }
+                    reload_entries(s);
+                    s.bg_size = Some(spawn_tools_size(&ctx));
+                    super::infer_view::invalidate_model_list();
+                    let urls = install::effective_catalog_urls(&s.custom_urls);
+                    s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, &ctx, false)));
                 }
-                ui.menu_button(format!("{}  Catalog ▾", icon::CLOUD_ARROW_DOWN), |ui| {
+                ui.menu_button(format!("{}  Catalog  {}", icon::CLOUD_ARROW_DOWN, icon::CARET_DOWN), |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::space::SM;
                     if ui.add_enabled(!any_busy, egui::Button::new("Check for online updates"))
-                        .on_hover_text("Manually fetch catalog.json from configured HTTPS sources")
+                        .on_hover_text("Fetch catalog.json from configured HTTPS sources")
                         .clicked()
                     {
                         let urls = install::effective_catalog_urls(&s.custom_urls);
-                        s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, &ctx)));
+                        s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, &ctx, false)));
                         ui.close_menu();
                     }
                     if ui.add_enabled(!any_busy, egui::Button::new("Load local catalog.json…"))
@@ -1143,7 +1370,7 @@ pub(crate) fn render(
                                     }
                                     s.cached_catalog.fetched_unix_s = install::now_unix();
                                     let _ = install::save_cached_catalog(&s.cached_catalog);
-                                    reload_entries(&mut s);
+                                    reload_entries(s);
                                     super::infer_view::invalidate_model_list();
                                     s.note = Some((true, format!(
                                         "Loaded local catalog ({added} added, {updated} updated)."
@@ -1163,7 +1390,7 @@ pub(crate) fn render(
                     if !s.cached_catalog.models.is_empty() && ui.button("Clear cached catalog").clicked() {
                         s.cached_catalog = install::CachedCatalog::default();
                         let _ = install::clear_cached_catalog();
-                        reload_entries(&mut s);
+                        reload_entries(s);
                         s.note = Some((true, "Cleared cached remote catalog.".into()));
                         ui.close_menu();
                     }
@@ -1181,28 +1408,79 @@ pub(crate) fn render(
                     ui.label(egui::RichText::new(status_line)
                         .size(theme::text::SMALL).color(theme::text_faint()));
                 });
-                if ui.add(egui::Button::new(icon::ARROW_CLOCKWISE)
-                        .min_size(egui::vec2(theme::CONTROL_H, theme::CONTROL_H)))
-                    .on_hover_text("Refresh local model list")
+                if ui.add_enabled(
+                        !any_busy,
+                        egui::Button::new(format!("{}  Batch folder / BIDS…", icon::FOLDERS))
+                            .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                    )
+                    .on_hover_text("Score a whole BIDS dataset or plain folder with zero-decode preflight")
                     .clicked()
                 {
-                    reload_entries(&mut s);
-                    s.bg_size = Some(spawn_tools_size(&ctx));
-                    super::infer_view::invalidate_model_list();
+                    view.open_batch_request = Some(None);
                 }
-            });
+                if ui.add_enabled(
+                        !any_busy,
+                        egui::Button::new(format!("{}  Import folder…", icon::FOLDER_OPEN))
+                            .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                    )
+                    .on_hover_text("Install a converted model folder (containing manifest.json)")
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Choose a converted model folder")
+                        .pick_folder()
+                    {
+                        if let Some(existing) = install::import_target_exists(&dir) {
+                            s.confirm_overwrite = Some((dir, existing));
+                        } else {
+                            s.bg_action = Some(("Importing model…".into(), spawn_import(dir, false, &ctx)));
+                        }
+                    }
+                }
+                let bytes = s.tools_bytes.unwrap_or(0);
+                if bytes > 0
+                    && ui.add_enabled(
+                            !any_busy,
+                            egui::Button::new(format!("{}  Free tools ({:.1} GB)",
+                                                      icon::TRASH, bytes as f64 / 1e9))
+                                .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                        )
+                        .on_hover_text("Delete downloaded Python/PyTorch conversion tools; installed models stay")
+                        .clicked()
+                {
+                    s.bg_action = Some(("Removing conversion tools…".into(), spawn_free_tools(&ctx)));
+                }
+            };
+
+            if ui.available_width() >= 640.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| show_actions(ui, &mut s, view));
+                });
+            } else {
+                show_actions(ui, &mut s, view);
+            }
         });
 
         if view.catalog_urls_open {
-            theme::pane_bar_wrapped(ui, |ui| {
-                ui.label(egui::RichText::new("Catalog URLs:")
-                    .size(theme::text::SMALL).strong().color(theme::text_primary()));
+            theme::pane_bar(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Catalog URLs")
+                        .size(theme::text::SMALL).strong().color(theme::text_primary()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new("Done").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                            view.catalog_urls_open = false;
+                        }
+                    });
+                });
                 let primary = crate::paths::catalog_url_override()
                     .unwrap_or_else(|| catalog::DEFAULT_CATALOG_URL.to_string());
                 ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Default:").size(theme::text::MICRO).color(theme::text_faint()));
                     ui.label(egui::RichText::new(&primary)
                         .size(theme::text::SMALL).color(theme::text_muted()));
-                    if ui.add_enabled(!any_busy, egui::Button::new("Test").frame(false))
+                    if ui.add_enabled(!any_busy, egui::Button::new("Test").min_size(egui::vec2(0.0, 22.0)))
                         .on_hover_text("Test fetching this catalog URL")
                         .clicked()
                     {
@@ -1213,9 +1491,10 @@ pub(crate) fn render(
                 let mut test_url = None;
                 for (i, u) in s.custom_urls.iter().enumerate() {
                     ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Custom:").size(theme::text::MICRO).color(theme::text_faint()));
                         ui.label(egui::RichText::new(u)
                             .size(theme::text::SMALL).color(theme::text_primary()));
-                        if ui.add_enabled(!any_busy, egui::Button::new("Test").frame(false))
+                        if ui.add_enabled(!any_busy, egui::Button::new("Test").min_size(egui::vec2(0.0, 22.0)))
                             .on_hover_text("Test fetching this custom catalog URL")
                             .clicked()
                         {
@@ -1236,28 +1515,31 @@ pub(crate) fn render(
                     s.custom_urls.remove(i);
                     let _ = install::save_custom_catalog_urls(&s.custom_urls);
                 }
-                ui.add(egui::TextEdit::singleline(&mut view.new_catalog_url)
-                    .desired_width(240.0)
-                    .hint_text("https://…/catalog.json"));
-                if ui.add(egui::Button::new("Add").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
-                    let candidate = view.new_catalog_url.trim().to_string();
-                    if candidate.starts_with("https://") {
-                        if !s.custom_urls.iter().any(|u| u == &candidate) {
-                            s.custom_urls.push(candidate);
-                            let _ = install::save_custom_catalog_urls(&s.custom_urls);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut view.new_catalog_url)
+                        .desired_width(340.0)
+                        .hint_text("https://…/catalog.json"));
+                    if ui.add(egui::Button::new("Add").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                        let candidate = view.new_catalog_url.trim().to_string();
+                        if candidate.starts_with("https://") {
+                            if !s.custom_urls.iter().any(|u| u == &candidate) {
+                                s.custom_urls.push(candidate);
+                                let _ = install::save_custom_catalog_urls(&s.custom_urls);
+                                if !any_busy {
+                                    let urls = install::effective_catalog_urls(&s.custom_urls);
+                                    s.bg_action = Some(("Checking online catalog…".into(), spawn_fetch_catalog(urls, &ctx, false)));
+                                }
+                            }
+                            view.new_catalog_url.clear();
+                        } else {
+                            s.note = Some((false, "Catalog URL must start with https://".into()));
                         }
-                        view.new_catalog_url.clear();
-                    } else {
-                        s.note = Some((false, "Catalog URL must start with https://".into()));
                     }
-                }
-                if ui.add(egui::Button::new("Done").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
-                    view.catalog_urls_open = false;
-                }
+                });
             });
         }
 
-        // ── 2. Search & filter bar ────────────────────────────────────────────
+        // ── 2. Search & filter bar (clean 2-row layout) ───────────────────────
         let total_n = s.entries.len();
         let ready_n = s.entries.iter().filter(|e| e.status.is_ready()).count();
         let avail_n = total_n.saturating_sub(ready_n);
@@ -1265,19 +1547,55 @@ pub(crate) fn render(
         let ready_lbl = format!("Ready ({ready_n})");
         let avail_lbl = format!("Available ({avail_n})");
 
+        let mut scored_visible: Vec<(usize, i32)> = s.entries.iter().enumerate()
+            .filter_map(|(i, e)| {
+                if !view.filter.matches(e, view.compat_cache.get(&e.id)) {
+                    return None;
+                }
+                let sc = view.filter.query_score(e).unwrap_or(0);
+                Some((i, sc))
+            })
+            .collect();
+        if !view.filter.query.trim().is_empty() {
+            scored_visible.sort_by(|&(ia, sa), &(ib, sb)| {
+                sb.cmp(&sa)
+                    .then_with(|| s.entries[ib].status.is_ready().cmp(&s.entries[ia].status.is_ready()))
+                    .then_with(|| s.entries[ia].name.to_ascii_lowercase().cmp(&s.entries[ib].name.to_ascii_lowercase()))
+            });
+        }
+        let visible_indices: Vec<usize> = scored_visible.into_iter().map(|(i, _)| i).collect();
+
         theme::pane_bar_wrapped(ui, |ui| {
-            ui.label(egui::RichText::new(icon::MAGNIFYING_GLASS)
-                .size(theme::text::SMALL).color(theme::text_faint()));
-            ui.add(egui::TextEdit::singleline(&mut view.filter.query)
-                .desired_width(175.0)
-                .hint_text("Search models, tasks, labels…"));
-            if !view.filter.query.is_empty()
-                && ui.add(egui::Button::new(icon::X).frame(false))
-                    .on_hover_text("Clear search")
-                    .clicked()
-            {
-                view.filter.query.clear();
-            }
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            ui.spacing_mut().interact_size.y = theme::CONTROL_H;
+
+            egui::Frame::none()
+                .fill(theme::surface())
+                .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+                .rounding(theme::RADIUS_SM)
+                .inner_margin(egui::Margin::symmetric(8.0, 0.0))
+                .show(ui, |ui| {
+                    ui.set_height(theme::CONTROL_H - 2.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::space::GAP;
+                        ui.label(egui::RichText::new(icon::MAGNIFYING_GLASS)
+                            .size(theme::text::SMALL).color(theme::text_faint()));
+                        ui.add(egui::TextEdit::singleline(&mut view.filter.query)
+                            .frame(false)
+                            .font(egui::FontId::proportional(theme::text::SMALL))
+                            .desired_width(230.0)
+                            .hint_text(egui::RichText::new("Search models, tasks, keywords…")
+                                .size(theme::text::SMALL).color(theme::text_faint())));
+                        if !view.filter.query.is_empty()
+                            && ui.add(egui::Button::new(icon::X).frame(false))
+                                .on_hover_text("Clear search")
+                                .clicked()
+                        {
+                            view.filter.query.clear();
+                        }
+                    });
+                });
 
             theme::bar_divider(ui);
             let scope_idx = match view.filter.scope {
@@ -1297,7 +1615,7 @@ pub(crate) fn render(
             let cat_lbl = view.filter.category.map_or("All tasks", TaskCategory::label);
             egui::ComboBox::from_id_salt(ui.id().with("ml_cat"))
                 .selected_text(egui::RichText::new(cat_lbl).size(theme::text::SMALL))
-                .width(96.0)
+                .width(104.0)
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(view.filter.category.is_none(), "All tasks").clicked() {
                         view.filter.category = None;
@@ -1312,7 +1630,7 @@ pub(crate) fn render(
             let mod_lbl = view.filter.modality.map_or("All modalities", modality_label);
             egui::ComboBox::from_id_salt(ui.id().with("ml_mod"))
                 .selected_text(egui::RichText::new(mod_lbl).size(theme::text::SMALL))
-                .width(104.0)
+                .width(114.0)
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(view.filter.modality.is_none(), "All modalities").clicked() {
                         view.filter.modality = None;
@@ -1326,7 +1644,7 @@ pub(crate) fn render(
 
             egui::ComboBox::from_id_salt(ui.id().with("ml_lic"))
                 .selected_text(egui::RichText::new(view.filter.licence.label()).size(theme::text::SMALL))
-                .width(114.0)
+                .width(116.0)
                 .show_ui(ui, |ui| {
                     for l in [LicenceFilter::All, LicenceFilter::CommercialOk, LicenceFilter::NonCommercial] {
                         if ui.selectable_label(view.filter.licence == l, l.label()).clicked() {
@@ -1349,6 +1667,15 @@ pub(crate) fn render(
             {
                 view.filter.clear();
             }
+
+            let shown_n = visible_indices.len();
+            let count_txt = if shown_n == total_n {
+                format!("{total_n} model{}", if total_n == 1 { "" } else { "s" })
+            } else {
+                format!("{shown_n} of {total_n}")
+            };
+            ui.label(egui::RichText::new(count_txt)
+                .size(theme::text::SMALL).color(theme::text_faint()));
         });
 
         // ── 3. Non-blocking status / overwrite / advisory banner ──────────────
@@ -1360,66 +1687,74 @@ pub(crate) fn render(
         }
         status_strip(ui, &mut s, running.as_ref(), &ctx);
 
-        // ── 4. Master–Detail body ─────────────────────────────────────────────
-        let visible_indices: Vec<usize> = s.entries.iter().enumerate()
-            .filter(|(_, e)| view.filter.matches(e, view.compat_cache.get(&e.id)))
-            .map(|(i, _)| i)
-            .collect();
-
-        // Keep selection valid as filters or catalog change.
+        // ── 4. Browse-first Gallery OR Master–Detail body ─────────────────────
+        // Never auto-select a model by default: start in the full-width gallery.
         let sel_valid = view.selected_id.as_deref()
             .is_some_and(|sid| visible_indices.iter().any(|&i| s.entries[i].id == sid));
         if !sel_valid {
-            view.selected_id = visible_indices.first().map(|&i| s.entries[i].id.clone());
+            view.selected_id = None;
         }
 
         let avail = ui.available_size();
-        let wide = avail.x >= 640.0;
+        let wide = avail.x >= 680.0;
         let running_id = running.as_ref().map(|(id, _, _, _)| id.as_str());
 
-        egui::Frame::none()
-            .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
-            .show(ui, |ui| {
-                let inner_w = ui.available_width();
-                if wide {
-                    let list_w = (inner_w * 0.36).clamp(240.0, 340.0);
-                    let detail_w = (inner_w - list_w - theme::space::MD * 2.0).max(260.0);
-                    ui.horizontal_top(|ui| {
+        if view.selected_id.is_none() {
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(theme::space::XL, theme::space::LG))
+                .show(ui, |ui| {
+                    render_gallery(
+                        ui, view, &s.entries, &visible_indices, running.as_ref(), has_doc, use_manifest,
+                    );
+                });
+        } else {
+            egui::Frame::none()
+                .inner_margin(egui::Margin::symmetric(theme::space::LG, theme::space::MD))
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width();
+                    if wide {
+                        let list_w = (inner_w * 0.34).clamp(250.0, 340.0);
+                        let detail_w = (inner_w - list_w - theme::space::LG * 2.0).max(280.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::LG;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(list_w, ui.available_height()),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    render_list(ui, view, &s.entries, &visible_indices, running_id);
+                                },
+                            );
+                            ui.separator();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(detail_w, ui.available_height()),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    let out = render_detail(
+                                        ui, view, &mut s, running.as_ref(), has_doc, use_manifest,
+                                    );
+                                    if out.is_some() { to_start = out; }
+                                },
+                            );
+                        });
+                    } else {
+                        let list_h = (ui.available_height() * 0.34).clamp(130.0, 220.0);
                         ui.allocate_ui_with_layout(
-                            egui::vec2(list_w, ui.available_height()),
+                            egui::vec2(inner_w, list_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 render_list(ui, view, &s.entries, &visible_indices, running_id);
                             },
                         );
+                        ui.add_space(theme::space::SM);
                         ui.separator();
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(detail_w, ui.available_height()),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                let out = render_detail(
-                                    ui, view, &mut s, running.as_ref(), has_doc, use_manifest,
-                                );
-                                if out.is_some() { to_start = out; }
-                            },
+                        ui.add_space(theme::space::SM);
+                        let out = render_detail(
+                            ui, view, &mut s, running.as_ref(), has_doc, use_manifest,
                         );
-                    });
-                } else {
-                    let list_h = (ui.available_height() * 0.35).clamp(120.0, 220.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(inner_w, list_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            render_list(ui, view, &s.entries, &visible_indices, running_id);
-                        },
-                    );
-                    ui.separator();
-                    let out = render_detail(
-                        ui, view, &mut s, running.as_ref(), has_doc, use_manifest,
-                    );
-                    if out.is_some() { to_start = out; }
-                }
-            });
+                        if out.is_some() { to_start = out; }
+                    }
+                });
+        }
     }
 
     // Start the install job outside the `STATE` lock so lock ordering stays strictly `JOB` → `STATE`.
@@ -1485,6 +1820,318 @@ fn status_strip(
     }
 }
 
+fn render_gallery(
+    ui:              &mut egui::Ui,
+    view:            &mut ModelLibraryView,
+    entries:         &[LibraryEntry],
+    visible_indices: &[usize],
+    running:         Option<&(String, String, catalog::InstallKind, Arc<InstallProgress>)>,
+    has_doc:         bool,
+    use_manifest:    &mut Option<(Option<DocId>, PathBuf)>,
+) {
+    if visible_indices.is_empty() {
+        ui.add_space(theme::space::XL);
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("No models match your filters.")
+                .size(theme::text::BODY).color(theme::text_muted()));
+            if view.filter.is_active() {
+                ui.add_space(theme::space::MD);
+                if ui.add(egui::Button::new("Clear filters")
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                    .clicked()
+                {
+                    view.filter.clear();
+                }
+            }
+        });
+        return;
+    }
+
+    let searching = !view.filter.query.trim().is_empty();
+    let split_sections = view.filter.scope == ScopeFilter::All && !searching;
+
+    egui::ScrollArea::vertical()
+        .id_salt(ui.id().with("ml_gallery_scroll"))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let avail_w = (ui.available_width() - 14.0).max(240.0);
+            let gap = theme::space::LG;
+            let cols = ((avail_w + gap) / 340.0).floor().clamp(1.0, 3.0) as usize;
+            let card_w = ((avail_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(240.0);
+
+            if split_sections {
+                let ready: Vec<usize> = visible_indices.iter().copied()
+                    .filter(|&i| entries[i].status.is_ready()).collect();
+                let avail: Vec<usize> = visible_indices.iter().copied()
+                    .filter(|&i| !entries[i].status.is_ready()).collect();
+                if !ready.is_empty() {
+                    render_gallery_section(
+                        ui,
+                        &format!("INSTALLED & READY ({})", ready.len()),
+                        &ready, cols, card_w, gap, view, entries, running, has_doc, use_manifest,
+                    );
+                }
+                if !ready.is_empty() && !avail.is_empty() {
+                    ui.add_space(theme::space::XL);
+                }
+                if !avail.is_empty() {
+                    render_gallery_section(
+                        ui,
+                        &format!("AVAILABLE TO INSTALL ({})", avail.len()),
+                        &avail, cols, card_w, gap, view, entries, running, has_doc, use_manifest,
+                    );
+                }
+            } else {
+                let heading = if searching {
+                    format!("MATCHING MODELS ({})", visible_indices.len())
+                } else {
+                    format!("MODELS ({})", visible_indices.len())
+                };
+                render_gallery_section(
+                    ui, &heading, visible_indices, cols, card_w, gap, view, entries, running, has_doc, use_manifest,
+                );
+            }
+        });
+}
+
+const GALLERY_CARD_H: f32 = 166.0;
+
+#[allow(clippy::too_many_arguments)]
+fn render_gallery_section(
+    ui:           &mut egui::Ui,
+    heading:      &str,
+    indices:      &[usize],
+    cols:         usize,
+    card_w:       f32,
+    gap:          f32,
+    view:         &mut ModelLibraryView,
+    entries:      &[LibraryEntry],
+    running:      Option<&(String, String, catalog::InstallKind, Arc<InstallProgress>)>,
+    has_doc:      bool,
+    use_manifest: &mut Option<(Option<DocId>, PathBuf)>,
+) {
+    ui.label(egui::RichText::new(heading)
+        .size(theme::text::MICRO).strong().color(theme::text_faint()));
+    ui.add_space(theme::space::MD);
+    for (row_i, row) in indices.chunks(cols).enumerate() {
+        if row_i > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &idx in row {
+                let e = &entries[idx];
+                ui.allocate_ui_with_layout(
+                    egui::vec2(card_w, GALLERY_CARD_H),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(card_w, GALLERY_CARD_H));
+                        ui.set_max_width(card_w);
+                        render_gallery_card(ui, card_w, view, e, running, has_doc, use_manifest);
+                    },
+                );
+            }
+        });
+    }
+}
+
+fn render_gallery_card(
+    ui:           &mut egui::Ui,
+    card_w:       f32,
+    view:         &mut ModelLibraryView,
+    e:            &LibraryEntry,
+    running:      Option<&(String, String, catalog::InstallKind, Arc<InstallProgress>)>,
+    has_doc:      bool,
+    use_manifest: &mut Option<(Option<DocId>, PathBuf)>,
+) {
+    let installing_pct = running
+        .filter(|(rid, _, _, _)| rid == &e.id)
+        .map(|(_, _, _, p)| (p.fraction().clamp(0.0, 1.0) * 100.0).round() as u8);
+    let compat = view.compat_cache.get(&e.id);
+    let inner_w = (card_w - 28.0 - 2.0).max(180.0);
+    let inner_h = GALLERY_CARD_H - 24.0 - 2.0;
+
+    egui::Frame::none()
+        .fill(theme::panel())
+        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+        .rounding(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, inner_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(inner_w);
+                    let body_h = (inner_h - theme::CONTROL_H - 13.0).max(70.0);
+
+                    // Clickable top/body region (kept strictly separate from footer buttons).
+                    let body_resp = ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = theme::space::GAP;
+
+                            // Row 1: Title + right status badge + compat dot
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = theme::space::GAP;
+                                    let status_col = if installing_pct.is_some() {
+                                        theme::accent()
+                                    } else if e.status.is_ready() {
+                                        theme::success()
+                                    } else {
+                                        theme::text_muted()
+                                    };
+                                    let badge_txt = if let Some(pct) = installing_pct {
+                                        format!("{pct}%")
+                                    } else {
+                                        e.status.badge_label().to_string()
+                                    };
+                                    theme::chip_badge(ui, &badge_txt, status_col);
+
+                                    if let Some(c) = compat {
+                                        let (dot_col, dot_tip) = match c {
+                                            CompatVerdict::Exact            => (theme::success(), "Fits recording exactly"),
+                                            CompatVerdict::Adapted(_)       => (theme::warn(),    "Fits recording with adaptations"),
+                                            CompatVerdict::Failed(_)        => (theme::error(),   "Does not fit current recording"),
+                                            CompatVerdict::LikelyFits       => (theme::success(), "Modalities present (estimated)"),
+                                            CompatVerdict::LikelyMissing(_) => (theme::warn(),    "Some modalities missing (estimated)"),
+                                        };
+                                        paint_compat_dot(ui, dot_col, dot_tip);
+                                    }
+
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(&e.name)
+                                                .size(theme::text::BODY)
+                                                .strong()
+                                                .color(theme::text_primary()),
+                                        ).truncate());
+                                    });
+                                });
+                            });
+
+                            // Row 2: Left-aligned wrapped summary
+                            let summary_txt = if e.summary.is_empty() { "—" } else { e.summary.as_str() };
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, 34.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(summary_txt)
+                                            .size(theme::text::SMALL)
+                                            .color(theme::text_muted()),
+                                    ).wrap());
+                                },
+                            );
+
+                            // Row 3: Metadata chips
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
+                                theme::chip_badge(ui, e.category.label(), theme::text_muted());
+                                let mods = format_modalities_short(&e.modalities);
+                                if mods != "—" {
+                                    theme::chip_badge(ui, &mods, theme::text_muted());
+                                }
+                                if let Some(hz) = e.sfreq_hz {
+                                    let spec = match e.disk_bytes {
+                                        Some(b) => format!("{hz} Hz · {}", fmt_bytes(b)),
+                                        None    => format!("{hz} Hz"),
+                                    };
+                                    ui.label(egui::RichText::new(spec)
+                                        .size(theme::text::MICRO).color(theme::text_faint()));
+                                }
+                                if e.is_python_backend {
+                                    theme::chip_badge(ui, "Python", theme::warn());
+                                } else if e.status.is_ready() {
+                                    theme::chip_badge(ui, "ONNX", theme::text_muted());
+                                }
+                                if !e.commercial_ok {
+                                    theme::chip_badge(ui, "NC", theme::warn());
+                                }
+                                if e.update_available {
+                                    theme::chip_badge(ui, "Update", theme::accent());
+                                }
+                            });
+                        },
+                    ).response;
+
+                    let body_click = ui.interact(
+                        body_resp.rect,
+                        ui.id().with(("ml_card_body", &e.id)),
+                        egui::Sense::click(),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if body_click.clicked() {
+                        view.selected_id = Some(e.id.clone());
+                        view.consent = None;
+                        view.confirm_remove = None;
+                    }
+
+                    // Crisp 1 px horizontal divider above footer (never ui.separator()).
+                    let (div_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 9.0), egui::Sense::hover());
+                    let dy = div_rect.center().y;
+                    ui.painter().line_segment(
+                        [egui::pos2(div_rect.left(), dy), egui::pos2(div_rect.right(), dy)],
+                        egui::Stroke::new(theme::BORDER_W, theme::border()),
+                    );
+
+                    // Row 4: Footer action buttons (unoccluded)
+                    ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.x = theme::space::SM;
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                        if let Some(pct) = installing_pct {
+                            ui.label(egui::RichText::new(format!("{}  Installing ({pct}%)", icon::CIRCLE_NOTCH))
+                                .size(theme::text::SMALL).color(theme::accent()));
+                        } else if let Some(mpath) = e.status.manifest_path() {
+                            let lbl = if has_doc {
+                                format!("{}  Use now", icon::PLAY)
+                            } else {
+                                format!("{}  Open file…", icon::FOLDER_OPEN)
+                            };
+                            if ui.primary_button(lbl).clicked() {
+                                *use_manifest = Some((view.doc, mpath.to_path_buf()));
+                            }
+                            if ui.add(egui::Button::new(format!("{}  Batch…", icon::FOLDERS))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                .on_hover_text("Batch score a folder or BIDS dataset with this model")
+                                .clicked()
+                            {
+                                view.open_batch_request = Some(Some(mpath.to_path_buf()));
+                            }
+                        } else {
+                            let another_running = running.is_some();
+                            let resp = if another_running {
+                                ui.add_enabled(false, egui::Button::new(format!("{}  Install…", icon::DOWNLOAD_SIMPLE))
+                                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                    .on_disabled_hover_text("Wait for the current install to finish")
+                            } else {
+                                ui.primary_button(format!("{}  Install…", icon::DOWNLOAD_SIMPLE))
+                            };
+                            if resp.clicked() {
+                                view.selected_id = Some(e.id.clone());
+                                view.consent = Some((e.id.clone(), false));
+                                view.confirm_remove = None;
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new("Details")
+                                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                                .clicked()
+                            {
+                                view.selected_id = Some(e.id.clone());
+                                view.consent = None;
+                                view.confirm_remove = None;
+                            }
+                        });
+                    });
+                },
+            );
+        });
+}
+
 fn render_list(
     ui:              &mut egui::Ui,
     view:            &mut ModelLibraryView,
@@ -1497,8 +2144,8 @@ fn render_list(
         ui.label(egui::RichText::new("No models match your filters.")
             .size(theme::text::SMALL).color(theme::text_muted()));
         if view.filter.is_active() {
-            ui.add_space(theme::space::XS);
-            if ui.button("Clear filters").clicked() {
+            ui.add_space(theme::space::SM);
+            if ui.add(egui::Button::new("Clear filters").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
                 view.filter.clear();
             }
         }
@@ -1509,7 +2156,7 @@ fn render_list(
         .id_salt(ui.id().with("ml_list_scroll"))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = theme::space::XS;
+            ui.spacing_mut().item_spacing.y = theme::space::GAP;
             let row_w = ui.available_width();
             for &idx in visible_indices {
                 let e = &entries[idx];
@@ -1532,11 +2179,13 @@ fn render_list(
                     .fill(fill)
                     .stroke(stroke)
                     .rounding(theme::RADIUS_SM)
-                    .inner_margin(egui::Margin::symmetric(theme::space::SM, theme::space::XS))
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
-                        ui.set_width((row_w - theme::space::SM * 2.0 - 2.0).max(100.0));
+                        ui.set_width((row_w - 20.0 - 2.0).max(100.0));
+                        ui.spacing_mut().item_spacing.y = theme::space::SM;
                         ui.horizontal(|ui| {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = theme::space::GAP;
                                 let (glyph, col, tip) = if is_installing {
                                     (icon::CIRCLE_NOTCH, theme::accent(), "Installing…")
                                 } else if e.status.is_ready() {
@@ -1555,8 +2204,7 @@ fn render_list(
                                         CompatVerdict::LikelyFits     => (theme::success(), "Modalities present (estimated)"),
                                         CompatVerdict::LikelyMissing(_) => (theme::warn(),  "Some modalities missing (estimated)"),
                                     };
-                                    ui.label(egui::RichText::new("●").size(theme::text::MICRO).color(dot_col))
-                                        .on_hover_text(dot_tip);
+                                    paint_compat_dot(ui, dot_col, dot_tip);
                                 }
 
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1571,7 +2219,7 @@ fn render_list(
                         });
 
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = theme::space::XS;
+                            ui.spacing_mut().item_spacing.x = theme::space::GAP;
                             let mods = format_modalities_short(&e.modalities);
                             let sub = format!("{} · {} · {}", e.category.label(), mods, e.status.badge_label());
                             ui.label(egui::RichText::new(sub)
@@ -1630,10 +2278,25 @@ fn render_detail(
         .id_salt(ui.id().with("ml_detail_scroll"))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = theme::space::SM;
+            ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::MD);
+            ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
+
+            // ── Back to gallery breadcrumb ────────────────────────────────────
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(format!("{}  All models", icon::ARROW_LEFT))
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                    .on_hover_text("Return to the full model gallery (Esc)")
+                    .clicked()
+                {
+                    view.selected_id = None;
+                    view.consent = None;
+                    view.confirm_remove = None;
+                }
+            });
 
             // ── Header ────────────────────────────────────────────────────────
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::GAP, theme::space::SM);
                 ui.label(egui::RichText::new(&entry.name)
                     .size(theme::text::HEADING).strong().color(theme::text_primary()));
                 let status_col = if entry.status.is_ready() { theme::success() } else { theme::text_muted() };
@@ -1731,6 +2394,8 @@ fn render_detail(
                 });
             } else {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(theme::space::MD, theme::space::GAP);
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
                     if let Some(mpath) = entry.status.manifest_path() {
                         let use_lbl = if has_doc {
                             format!("{}  Use now", icon::PLAY)
@@ -1739,6 +2404,13 @@ fn render_detail(
                         };
                         if ui.primary_button(use_lbl).clicked() {
                             *use_manifest = Some((view.doc, mpath.to_path_buf()));
+                        }
+                        if ui.add(egui::Button::new(format!("{}  Batch folder / BIDS…", icon::FOLDERS))
+                                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                            .on_hover_text("Score a whole BIDS dataset or folder with this model")
+                            .clicked()
+                        {
+                            view.open_batch_request = Some(Some(mpath.to_path_buf()));
                         }
                     }
 
@@ -1892,7 +2564,7 @@ fn render_detail(
                 ui.add_space(theme::space::XS);
                 egui::Grid::new(ui.id().with("ml_req_grid"))
                     .num_columns(2)
-                    .spacing([theme::space::MD, theme::space::XS])
+                    .spacing([theme::space::XL, theme::space::GAP])
                     .show(ui, |ui| {
                         kv_row(ui, "Task", entry.category.label());
                         if let Some(hz) = entry.sfreq_hz {
@@ -1981,6 +2653,12 @@ fn render_detail(
     start_req
 }
 
+fn paint_compat_dot(ui: &mut egui::Ui, col: egui::Color32, tip: &str) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, col);
+    resp.on_hover_text(tip);
+}
+
 fn kv_row(ui: &mut egui::Ui, k: &str, v: &str) {
     ui.label(egui::RichText::new(k).size(theme::text::SMALL).color(theme::text_faint()));
     ui.label(egui::RichText::new(v).size(theme::text::SMALL).color(theme::text_primary()));
@@ -2019,6 +2697,8 @@ fn consent_view(ui: &mut egui::Ui, target: &InstallTarget, ticked: &mut bool) ->
             .size(theme::text::SMALL));
     }
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::space::MD;
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 5.0);
         let ok = !restricted || *ticked;
         let resp = if ok {
             ui.primary_button(format!("{}  Install", icon::DOWNLOAD_SIMPLE))
@@ -2241,5 +2921,66 @@ mod tests {
         let dry_psg = dummy_dry(&["C3", "Airflow"], &[ChannelKind::Eeg, ChannelKind::Resp]);
         assert_eq!(evaluate_compat(&avail, &dry_psg), CompatVerdict::LikelyFits);
         assert_eq!(evaluate_compat(&avail, &dry_ok), CompatVerdict::LikelyMissing(vec![ChannelKind::Resp]));
+    }
+
+    #[test]
+    fn smart_search_handles_multi_token_punctuation_synonyms_typos_and_ranking() {
+        let mut biot = dummy_entry("biot-chbmit", "BIOT — CHB-MIT Seizure", TaskCategory::Seizure,
+                                   &[ChannelKind::Eeg], true, true, None);
+        biot.summary = "Seizure detection on scalp EEG".into();
+        let mut cbra = dummy_entry("cbramod-base", "CBraMod — EEG Foundation", TaskCategory::Foundation,
+                                   &[ChannelKind::Eeg], true, false, None);
+        cbra.summary = "Arbitrary-montage 200 Hz EEG foundation embeddings".into();
+        cbra.labels.clear();
+        let mut sleep = dummy_entry("sleepfm", "SleepFM Staging", TaskCategory::Sleep,
+                                    &[ChannelKind::Eeg, ChannelKind::Resp, ChannelKind::Ecg], false, false, None);
+        sleep.labels = vec!["Wake".into(), "N1".into(), "REM".into()];
+
+        let mut f = LibraryFilter::default();
+
+        // Multi-token AND across different fields.
+        f.query = "eeg foundation".into();
+        assert!(f.matches(&cbra, None) && !f.matches(&biot, None) && !f.matches(&sleep, None));
+
+        f.query = "mit seizure".into();
+        assert!(f.matches(&biot, None) && !f.matches(&cbra, None));
+
+        // Punctuation-insensitive compact match.
+        f.query = "chbmit".into();
+        assert!(f.matches(&biot, None) && !f.matches(&cbra, None));
+
+        // Domain synonyms.
+        f.query = "epilepsy".into();
+        assert!(f.matches(&biot, None) && !f.matches(&sleep, None));
+
+        f.query = "embedding probe".into();
+        assert!(f.matches(&cbra, None) && !f.matches(&biot, None));
+
+        f.query = "hypnogram psg".into();
+        assert!(f.matches(&sleep, None) && !f.matches(&biot, None));
+
+        // Typo tolerance (transposition / 1-char edit) and ordered subsequence.
+        f.query = "cbramdo".into();
+        assert!(f.matches(&cbra, None) && !f.matches(&biot, None));
+
+        f.query = "slpefm".into();
+        assert!(f.matches(&sleep, None) && !f.matches(&cbra, None));
+
+        f.query = "cbm".into();
+        assert!(f.matches(&cbra, None));
+
+        // Relevance ranking: primary name match outranks tertiary/synonym match.
+        f.query = "cbramod".into();
+        let sc_cbra = f.query_score(&cbra).unwrap_or(0);
+        assert!(sc_cbra >= 80, "expected strong primary match score, got {sc_cbra}");
+    }
+
+    #[test]
+    fn reload_entries_does_not_mark_state_initialized() {
+        let mut s = SharedState::default();
+        assert!(!s.initialized);
+        reload_entries(&mut s);
+        assert!(!s.initialized, "reload_entries must not bypass ensure_initialized()");
+        assert_eq!(s.catalog_gen, 1);
     }
 }

@@ -143,6 +143,20 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     {
                         cmd.open_script = true;
                     }
+                    #[cfg(feature = "onnx")]
+                    if ui.button(format!("{}  Models", icon::STACK))
+                        .on_hover_text("Open the Model Library (browse, install, and manage local ONNX models)")
+                        .clicked()
+                    {
+                        cmd.infer_get_models = true;
+                    }
+                    #[cfg(feature = "onnx")]
+                    if ui.button(format!("{}  Batch score…", icon::FOLDERS))
+                        .on_hover_text("Score a whole BIDS dataset or folder of recordings with a model")
+                        .clicked()
+                    {
+                        cmd.infer_batch = true;
+                    }
                 }
 
                 // View group: inspect the focused file.

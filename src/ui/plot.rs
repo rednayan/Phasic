@@ -188,6 +188,19 @@ const CURVE_H: f32 = 44.0;
 /// Height of the prediction lane when one is present (zero when it is not).
 const TRACK_H: f32 = 22.0;
 
+/// Pixel height occupied by the plot's prediction lane above the X-axis strip
+/// (`0.0` when no predictions are drawn). Shared with `app::panes` so the floating
+/// navigation overlay lifts cleanly above the prediction bar/curve.
+pub fn prediction_lane_height(has_curve: bool, has_spans: bool) -> f32 {
+    if has_curve {
+        CURVE_H
+    } else if has_spans {
+        TRACK_H
+    } else {
+        0.0
+    }
+}
+
 /// Show the plot within an existing `Ui` (fills its available rect).
 pub fn show_in(ui: &mut egui::Ui, content: PlotContent<'_>) -> AppCmd {
     match content {
@@ -266,13 +279,7 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     // The prediction lane takes height only when there is something to draw, so an
     // unscored recording lays out byte-for-byte as it did before the lane existed.
     let has_curve = s.prediction_curve.as_ref().is_some_and(|c| !c.points.is_empty());
-    let track_h = if has_curve {
-        CURVE_H
-    } else if !s.predictions.is_empty() {
-        TRACK_H
-    } else {
-        0.0
-    };
+    let track_h = prediction_lane_height(has_curve, !s.predictions.is_empty());
     let track_top = plot_bottom - AXIS_H - track_h;
 
     let labels_rect = egui::Rect::from_min_max(full.min, egui::pos2(mid_left, full.bottom()));
@@ -312,23 +319,39 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
     let painter = ui.painter_at(content_rect);
     draw_plot(&ctx, &resp, &painter, plot_rect, axis_rect, s, &mut cmd);
     if track_h > 0.0 {
-        draw_prediction_track(&painter, track_rect, s);
-        // Gutter caption, vertically centred on the lane like the channel names above it.
-        // Elided to the gutter width — a model name is arbitrary text and would otherwise
-        // run under the traces (or, right-aligned, show only its tail).
+        draw_prediction_track(&ctx, &painter, track_rect, plot_rect, s);
+        // Gutter caption in its own horizontal band aligned with the prediction lane,
+        // separated from the channel traces above and the axis/scale strip below.
         let lp = ui.painter_at(labels_rect);
+        let lane_gutter = egui::Rect::from_min_max(
+            egui::pos2(labels_rect.left(), track_rect.top()),
+            egui::pos2(labels_rect.right(), track_rect.bottom()),
+        );
+        lp.rect_filled(lane_gutter, 0.0, theme::axis_bg());
+        lp.line_segment(
+            [egui::pos2(labels_rect.left(), track_rect.top()), egui::pos2(labels_rect.right(), track_rect.top())],
+            egui::Stroke::new(theme::BORDER_W, theme::border()),
+        );
+        lp.line_segment(
+            [egui::pos2(labels_rect.left(), axis_rect.top()), egui::pos2(labels_rect.right(), axis_rect.top())],
+            egui::Stroke::new(theme::BORDER_W, theme::border()),
+        );
         let font = egui::FontId::proportional(theme::text::TICK);
-        let avail = labels_rect.width() - 10.0;
+        let curve_col = s.prediction_curve.as_ref().map(|c| theme::categorical(c.class));
+        let swatch_reserve = if curve_col.is_some() { 9.0 } else { 0.0 };
+        let avail = (labels_rect.width() - 10.0 - swatch_reserve).max(16.0);
         let label = elide_to_width(s.prediction_label, avail, |t| {
             lp.layout_no_wrap(t.to_string(), font.clone(), theme::text_muted()).size().x
         });
-        lp.text(
-            egui::pos2(labels_rect.right() - 6.0, track_rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            label,
-            font,
-            theme::text_muted(),
-        );
+        let galley = lp.layout_no_wrap(label, font, theme::text_primary());
+        let text_w = galley.size().x;
+        let text_h = galley.size().y;
+        let text_x = labels_rect.right() - 6.0 - text_w;
+        let cy = track_rect.center().y;
+        if let Some(col) = curve_col {
+            lp.circle_filled(egui::pos2(text_x - 5.0, cy), 2.8, col);
+        }
+        lp.galley(egui::pos2(text_x, cy - text_h * 0.5), galley, theme::text_primary());
     }
 
     // ── Channel-label gutter (mapped over the plot rect so names align with
@@ -413,13 +436,13 @@ fn draw_widget(ui: &mut egui::Ui, s: &PlotState<'_>) -> AppCmd {
             );
         }
 
-        // Amplitude scale — the I-beam's label, moved out of the plot (where it
-        // overlapped the traces) into the empty gutter strip below the channel
-        // names, aligned with their right-hand column.  Tabular numeric face.
+        // Amplitude scale — anchored in the bottom-left gutter aligned with the X-axis
+        // tick strip (`axis_rect`), so a prediction lane above `axis_rect` never collides
+        // with the µV/div readout.
         if !s.scale_label.is_empty() {
             lp.text(
-                egui::pos2(labels_rect.right() - 6.0, plot_rect.bottom() + 3.0),
-                egui::Align2::RIGHT_TOP,
+                egui::pos2(labels_rect.right() - 6.0, axis_rect.center().y + 1.0),
+                egui::Align2::RIGHT_CENTER,
                 s.scale_label,
                 theme::num_font(theme::text::SMALL),
                 theme::text_muted(),
@@ -486,7 +509,13 @@ fn elide_to_width(text: &str, avail: f32, measure: impl Fn(&str) -> f32) -> Stri
 /// than marking instants, so they read as a track (a hypnogram) rather than as clutter over
 /// the traces.  Spans outside the view are skipped; a span straddling an edge is clipped to
 /// it, so a bar wider than the screen still fills the lane.
-fn draw_prediction_track(painter: &egui::Painter, rect: egui::Rect, s: &PlotState<'_>) {
+fn draw_prediction_track(
+    ctx:       &egui::Context,
+    painter:   &egui::Painter,
+    rect:      egui::Rect,
+    plot_rect: egui::Rect,
+    s:         &PlotState<'_>,
+) {
     let (x0, x1) = (s.view_x0, s.view_x0 + s.view_width);
     if x1 <= x0 { return; }
     let pw = rect.width() as f64;
@@ -524,6 +553,106 @@ fn draw_prediction_track(painter: &egui::Painter, rect: egui::Rect, s: &PlotStat
         [egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), rect.top())],
         egui::Stroke::new(theme::BORDER_W, theme::border()),
     );
+
+    // Live hover cursor & exact numeric readout on the prediction lane.
+    if !s.sweep {
+        if let Some(hp) = ctx.pointer_hover_pos() {
+            let in_track = rect.contains(hp);
+            let in_plot = plot_rect.contains(hp);
+            if in_track || in_plot {
+                let x = hp.x.clamp(rect.left(), rect.right());
+                let t = x0 + (x as f64 - rect.left() as f64) / pw * (x1 - x0);
+                painter.line_segment(
+                    [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                    egui::Stroke::new(1.0, theme::cursor()),
+                );
+                match &s.prediction_curve {
+                    Some(curve) => {
+                        let mut p_at_t: Option<f32> = None;
+                        for &(a, b, p) in curve.points {
+                            if a <= t && t <= b && p.is_finite() {
+                                let clamped = p.clamp(0.0, 1.0);
+                                p_at_t = Some(p_at_t.map_or(clamped, |prev| prev.max(clamped)));
+                            }
+                        }
+                        if let Some(p) = p_at_t {
+                            let h = (bot - top).max(1.0);
+                            let y = bot - p * h;
+                            let dot_col = if curve.threshold.is_some_and(|th| p >= th) {
+                                theme::warn()
+                            } else {
+                                theme::categorical(curve.class)
+                            };
+                            painter.circle_filled(egui::pos2(x, y), 3.2, dot_col);
+                            painter.circle_stroke(
+                                egui::pos2(x, y),
+                                3.2,
+                                egui::Stroke::new(1.0, theme::surface()),
+                            );
+                            if in_track {
+                                let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                    egui::Order::Tooltip,
+                                    egui::Id::new("pred_lane_tip"),
+                                ));
+                                let short_lbl = s.prediction_label
+                                    .split(" · ")
+                                    .next()
+                                    .unwrap_or(s.prediction_label);
+                                let txt = format!(
+                                    "{short_lbl} = {p:.2} · {}",
+                                    crate::format::format_seconds_fixed(t + s.time_origin, 2),
+                                );
+                                draw_chip(
+                                    &tip_painter,
+                                    x,
+                                    (rect.top() - 22.0).max(plot_rect.top() + 2.0),
+                                    (rect.left() + 2.0, rect.right() - 2.0),
+                                    &txt,
+                                    theme::text_primary(),
+                                );
+                            } else {
+                                let txt = format!("{p:.2}");
+                                draw_chip(
+                                    painter,
+                                    x,
+                                    rect.top() + 2.0,
+                                    (rect.left() + 2.0, rect.right() - 2.0),
+                                    &txt,
+                                    dot_col,
+                                );
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => {
+                        if in_track {
+                            if let Some(sp) = s.predictions.iter().find(|sp| sp.start_s <= t && t <= sp.end_s) {
+                                let tip_painter = ctx.layer_painter(egui::LayerId::new(
+                                    egui::Order::Tooltip,
+                                    egui::Id::new("pred_lane_tip"),
+                                ));
+                                let txt = format!(
+                                    "{} · {}–{}",
+                                    sp.label,
+                                    crate::format::format_seconds_fixed(sp.start_s + s.time_origin, 1),
+                                    crate::format::format_seconds_fixed(sp.end_s + s.time_origin, 1),
+                                );
+                                draw_chip(
+                                    &tip_painter,
+                                    x,
+                                    (rect.top() - 22.0).max(plot_rect.top() + 2.0),
+                                    (rect.left() + 2.0, rect.right() - 2.0),
+                                    &txt,
+                                    theme::text_primary(),
+                                );
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Draw one class's probability as a step area over the lane.
@@ -569,8 +698,10 @@ fn draw_prediction_curve(painter: &egui::Painter, curve: &PredCurve<'_>,
     let warn_fill = warn.gamma_multiply(0.65);
 
     let col_w = plot_w / cols as f32;
+    let mut vis_max = -1.0f32;
     for (c, &p) in col_max.iter().enumerate() {
         if p < 0.0 { continue; }
+        vis_max = vis_max.max(p);
         let l = px_l + c as f32 * col_w;
         let r = (l + col_w).max(l + 1.0);
         let y = to_y(p);
@@ -592,6 +723,38 @@ fn draw_prediction_curve(painter: &egui::Painter, curve: &PredCurve<'_>,
     let thr_col = if curve.threshold.is_some() { warn } else { theme::grid() };
     painter.line_segment([egui::pos2(px_l, thr_y), egui::pos2(px_r, thr_y)],
                          egui::Stroke::new(theme::BORDER_W, thr_col));
+
+    // Crisp micro Y-axis scale ticks (1.0 / 0.0) and top-right summary (max · thr).
+    let tick_font = theme::num_font(theme::text::MICRO);
+    painter.text(
+        egui::pos2(px_l + 3.0, top),
+        egui::Align2::LEFT_TOP,
+        "1.0",
+        tick_font.clone(),
+        theme::text_faint(),
+    );
+    painter.text(
+        egui::pos2(px_l + 3.0, bot),
+        egui::Align2::LEFT_BOTTOM,
+        "0.0",
+        tick_font.clone(),
+        theme::text_faint(),
+    );
+    let summary = match (vis_max >= 0.0, curve.threshold.is_some()) {
+        (true, true)   => format!("max {vis_max:.2} · thr {thr:.2}"),
+        (true, false)  => format!("max {vis_max:.2}"),
+        (false, true)  => format!("thr {thr:.2}"),
+        (false, false) => String::new(),
+    };
+    if !summary.is_empty() {
+        let galley = painter.layout_no_wrap(summary, tick_font, theme::text_muted());
+        let pad = egui::vec2(3.0, 1.0);
+        let pill_sz = galley.size() + pad * 2.0;
+        let pill_min = egui::pos2((px_r - 3.0 - pill_sz.x).max(px_l + 24.0), top + 1.0);
+        let pill = egui::Rect::from_min_size(pill_min, pill_sz);
+        painter.rect_filled(pill, 2.0, theme::axis_bg().gamma_multiply(0.85));
+        painter.galley(pill.min + pad, galley, theme::text_muted());
+    }
 }
 
 fn draw_plot(

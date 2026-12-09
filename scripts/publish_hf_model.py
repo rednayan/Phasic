@@ -12,10 +12,13 @@ Usage:
   # Validate locally and preview catalog.json (works with plain python3, no HF_TOKEN):
   python3 scripts/publish_hf_model.py ./my_model --license-name MIT --dry-run
 
-  # Upload to Hugging Face Hub and push updated catalog.json:
-  HF_TOKEN=hf_... uv run scripts/publish_hf_model.py ./my_model \\
+  # Upload to Hugging Face Hub and push updated catalog.json (uses HF_TOKEN or `huggingface-cli login`):
+  uv run scripts/publish_hf_model.py ./my_model \\
       --org phasicapp --license-name MIT --license-url https://opensource.org/license/mit \\
       --category Sleep --push-catalog
+
+  # Normalize legacy categories in phasicapp/catalog/catalog.json in place:
+  uv run scripts/publish_hf_model.py --fix-catalog
 """
 
 from __future__ import annotations
@@ -43,7 +46,104 @@ RESTRICTED_LICENSE_PATTERNS = (
     "proprietary",
 )
 
-TASK_CATEGORIES = ("Sleep", "Seizure", "Event", "Embedding", "Other")
+TASK_CATEGORIES = ("Sleep", "Seizure", "Pathology", "Artifacts", "Erp", "Bci", "Foundation", "Other")
+
+LEGACY_CATEGORY_MAP = {
+    "Embedding": "Foundation",
+    "Event": "Other",
+}
+
+
+def resolve_hf_token() -> str:
+    env_tok = (os.environ.get("HF_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    from huggingface_hub import get_token  # lazy import so --dry-run works with plain python3
+
+    saved = (get_token() or "").strip()
+    if saved:
+        return saved
+    sys.exit(
+        'ERROR: No Hugging Face token found. Set HF_TOKEN or run '
+        '`uv run --with "huggingface_hub>=0.26,<1.0" huggingface-cli login` first '
+        '(or pass --dry-run for local validation).'
+    )
+
+
+def fix_catalog(catalog_repo: str, catalog_out: Path | None, dry_run: bool) -> int:
+    token: str | None = None
+    if dry_run and catalog_out is not None and catalog_out.is_file():
+        cat = json.loads(catalog_out.read_text(encoding="utf-8"))
+    else:
+        token = resolve_hf_token()
+        from huggingface_hub import hf_hub_download
+
+        cached_path = hf_hub_download(
+            repo_id=catalog_repo,
+            filename="catalog.json",
+            repo_type="model",
+            token=token,
+            force_download=True,
+        )
+        cat = json.loads(Path(cached_path).read_text(encoding="utf-8"))
+
+    models = cat.get("models")
+    if not isinstance(models, list):
+        sys.exit("ERROR: catalog.json has no 'models' list")
+
+    changed: list[tuple[str, str, str]] = []
+    invalid: list[tuple[str, Any]] = []
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id", "<unknown>"))
+        old_cat = m.get("category")
+        if isinstance(old_cat, str) and old_cat in LEGACY_CATEGORY_MAP:
+            new_cat = LEGACY_CATEGORY_MAP[old_cat]
+            m["category"] = new_cat
+            changed.append((mid, old_cat, new_cat))
+        if m.get("category") not in TASK_CATEGORIES:
+            invalid.append((mid, m.get("category")))
+
+    if invalid:
+        sys.exit(
+            f"ERROR: catalog.json still has unsupported categories {invalid}; "
+            f"expected one of {TASK_CATEGORIES}"
+        )
+
+    if changed:
+        cat["updated_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    catalog_json = json.dumps(cat, indent=2) + "\n"
+    if catalog_out is not None:
+        catalog_out.parent.mkdir(parents=True, exist_ok=True)
+        catalog_out.write_text(catalog_json, encoding="utf-8")
+
+    summary = [(m.get("id"), m.get("category")) for m in models if isinstance(m, dict)]
+    if not changed:
+        print(f"catalog.json already uses valid categories: {summary}", file=sys.stderr)
+        return 0
+
+    for mid, old_cat, new_cat in changed:
+        print(f"Remapped {mid}: {old_cat} -> {new_cat}", file=sys.stderr)
+
+    if dry_run:
+        if catalog_out is None:
+            print(catalog_json, end="")
+        return 0
+
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    api.upload_file(
+        path_or_fileobj=catalog_json.encode("utf-8"),
+        path_in_repo="catalog.json",
+        repo_id=catalog_repo,
+        repo_type="model",
+        commit_message="Normalize catalog.json categories",
+    )
+    print(f"Pushed updated catalog.json to {catalog_repo}: {summary}", file=sys.stderr)
+    return 0
 
 
 def is_safe_relative(rel: str) -> bool:
@@ -140,6 +240,25 @@ def find_license_file(model_dir: Path) -> Path:
     )
 
 
+HF_KNOWN_LICENSES = frozenset({
+    "mit",
+    "apache-2.0",
+    "bsd-3-clause",
+    "bsd-2-clause",
+    "isc",
+    "mpl-2.0",
+    "unlicense",
+    "cc0-1.0",
+    "cc-by-4.0",
+    "cc-by-sa-4.0",
+    "odc-by",
+    "zlib",
+    "lgpl-3.0",
+    "gpl-3.0",
+    "agpl-3.0",
+})
+
+
 def build_readme(
     display_name: str,
     model_id: str,
@@ -148,11 +267,20 @@ def build_readme(
     license_url: str,
     attribution: str,
     notes: str,
+    license_file_name: str = "LICENSE",
 ) -> str:
-    lic_slug = re.sub(r"[^a-z0-9.-]+", "-", license_name.lower()).strip("-") or "other"
+    raw_slug = re.sub(r"[^a-z0-9.-]+", "-", license_name.lower()).strip("-")
+    if raw_slug in HF_KNOWN_LICENSES:
+        lic_yaml = [f"license: {raw_slug}"]
+    else:
+        lic_yaml = [
+            "license: other",
+            f"license_name: {raw_slug or 'custom'}",
+            f"license_link: {license_file_name}",
+        ]
     lines = [
         "---",
-        f"license: {lic_slug}",
+        *lic_yaml,
         "tags:",
         "  - phasic",
         "  - onnx",
@@ -202,7 +330,13 @@ def merge_catalog(existing: dict[str, Any] | None, entry: dict[str, Any]) -> dic
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Publish a Phasic DirectOnnx model bundle to Hugging Face Hub.")
-    ap.add_argument("model_dir", type=Path, help="Local directory containing manifest.json, .onnx graphs, and LICENSE")
+    ap.add_argument(
+        "model_dir",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Local directory containing manifest.json, .onnx graphs, and LICENSE",
+    )
     ap.add_argument("--org", default="phasicapp", help="Hugging Face organization or username (default: phasicapp)")
     ap.add_argument("--id", dest="model_id", default=None, help="Stable model id (default: folder name)")
     ap.add_argument("--repo", default=None, help="Target HF repo id (default: <org>/<id>)")
@@ -218,7 +352,17 @@ def main() -> int:
     ap.add_argument("--catalog-out", type=Path, default=None, help="Path to write/merge catalog.json")
     ap.add_argument("--push-catalog", action="store_true", help="Upload updated catalog.json to --catalog-repo")
     ap.add_argument("--dry-run", action="store_true", help="Validate and emit catalog.json locally without uploading")
+    ap.add_argument(
+        "--fix-catalog",
+        action="store_true",
+        help="Normalize legacy categories in catalog.json (Embedding -> Foundation, Event -> Other) and push unless --dry-run",
+    )
     args = ap.parse_args()
+
+    if args.fix_catalog:
+        return fix_catalog(args.catalog_repo or f"{args.org}/catalog", args.catalog_out, args.dry_run)
+    if args.model_dir is None:
+        ap.error("model_dir is required unless --fix-catalog is set")
 
     model_dir: Path = args.model_dir.resolve()
     if not model_dir.is_dir():
@@ -270,29 +414,41 @@ def main() -> int:
 
     readme_path = model_dir / "README.md"
     readme_text = build_readme(
-        display_name, model_id, task, license_name, args.license_url, attribution, args.notes
+        display_name,
+        model_id,
+        task,
+        license_name,
+        args.license_url,
+        attribution,
+        args.notes,
+        license_file_name=license_file.name,
     )
 
+    token: str | None = None
     if args.dry_run:
         commit_oid = "0" * 40
     else:
-        token = os.environ.get("HF_TOKEN")
-        if not token:
-            sys.exit("ERROR: HF_TOKEN environment variable is required unless --dry-run is set")
+        token = resolve_hf_token()
         from huggingface_hub import HfApi  # lazy import so --dry-run works with plain python3
 
         api = HfApi(token=token)
         api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-        if not readme_path.is_file():
+        created_readme = not readme_path.is_file()
+        if created_readme:
             readme_path.write_text(readme_text, encoding="utf-8")
         allow_patterns = list(bundle_rel_paths) + ["README.md"]
-        commit_info = api.upload_folder(
-            folder_path=str(model_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            allow_patterns=allow_patterns,
-            commit_message=f"Publish {display_name} ({args.version})",
-        )
+        try:
+            commit_info = api.upload_folder(
+                folder_path=str(model_dir),
+                repo_id=repo_id,
+                repo_type="model",
+                allow_patterns=allow_patterns,
+                commit_message=f"Publish {display_name} ({args.version})",
+            )
+        except Exception:
+            if created_readme and readme_path.is_file():
+                readme_path.unlink()
+            raise
         commit_oid = getattr(commit_info, "oid", None) or "main"
         if args.collection:
             api.add_collection_item(
@@ -357,7 +513,7 @@ def main() -> int:
                 repo_id=catalog_repo,
                 filename="catalog.json",
                 repo_type="model",
-                token=os.environ["HF_TOKEN"],
+                token=token,
             )
             existing_cat = json.loads(Path(cached_path).read_text(encoding="utf-8"))
         except (EntryNotFoundError, RepositoryNotFoundError):
@@ -388,7 +544,7 @@ def main() -> int:
     if args.push_catalog and not args.dry_run:
         from huggingface_hub import HfApi
 
-        api = HfApi(token=os.environ["HF_TOKEN"])
+        api = HfApi(token=token)
         api.create_repo(repo_id=catalog_repo, repo_type="model", exist_ok=True)
         api.upload_file(
             path_or_fileobj=catalog_json.encode("utf-8"),

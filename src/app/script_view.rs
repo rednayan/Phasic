@@ -59,6 +59,10 @@ pub(crate) enum ScriptAction {
         preds:       crate::infer::Predictions,
         elapsed:     Duration,
     },
+    #[cfg(feature = "onnx")]
+    ClearPredictions {
+        doc_id: DocId,
+    },
     FlagBadChannels {
         doc_id: DocId,
         names:  Vec<String>,
@@ -114,6 +118,11 @@ pub(crate) struct ScriptView {
     last_error:               Option<String>,
     logs:                     Vec<String>,
     note:                     Option<(bool, String)>,
+    applied_annotations:      bool,
+    applied_predictions:      bool,
+    output_open:              bool,
+    opened_derived_note:      Option<String>,
+    ran_model_note:           Option<String>,
 }
 
 fn hash_code(s: &str) -> u64 {
@@ -166,6 +175,11 @@ impl ScriptView {
             last_error: None,
             logs: Vec::new(),
             note: None,
+            applied_annotations: false,
+            applied_predictions: false,
+            output_open: true,
+            opened_derived_note: None,
+            ran_model_note: None,
         }
     }
 
@@ -263,6 +277,10 @@ impl ScriptView {
                             self.logs = out.logs.clone();
                             self.last_error = None;
                             self.last_output = Some((done.doc_id, done.script_label, done.script_path, out));
+                            self.applied_annotations = false;
+                            self.applied_predictions = false;
+                            self.opened_derived_note = None;
+                            self.ran_model_note = None;
                         }
                         Err(ScriptError::Cancelled) => {
                             self.logs = done.progress.logs_snapshot();
@@ -297,6 +315,10 @@ impl ScriptView {
             self.disk_changed_while_dirty = false;
             self.pending_trust = None;
             self.pending_replace = None;
+            self.applied_annotations = false;
+            self.applied_predictions = false;
+            self.opened_derived_note = None;
+            self.ran_model_note = None;
             self.note = Some((true, format!("Loaded template: {}", tpl.name)));
             self.sync_params();
         }
@@ -313,6 +335,10 @@ impl ScriptView {
                 self.disk_changed_while_dirty = false;
                 self.pending_trust = None;
                 self.pending_replace = None;
+                self.applied_annotations = false;
+                self.applied_predictions = false;
+                self.opened_derived_note = None;
+                self.ran_model_note = None;
                 self.note = None;
                 self.sync_params();
             }
@@ -488,16 +514,39 @@ pub(crate) fn render(
 
     let target_doc = view.doc.and_then(|id| documents.iter().find(|d| d.id == id));
     let busy = view.job.is_some();
+    // Capture true pane width BEFORE rendering any toolbars so wrapped controls never
+    // inflate `available_width()` or shift the pane leftward in side-by-side splits.
+    let pane_w = ui.available_width().max(260.0);
+    let compact = pane_w < 680.0;
+    let wide = pane_w >= 760.0;
 
-    // ── 1. Top bar ────────────────────────────────────────────────────────────
+    let editor_id = ui.id().with("sc_code_edit");
+    let loading_doc = target_doc.is_some_and(|d| d.source.is_none());
+    let mod_k = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
+    let mut trigger_run = false;
+    if !busy
+        && !loading_doc
+        && ui.memory(|m| m.has_focus(editor_id))
+        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+    {
+        trigger_run = true;
+    }
+
+    // ── 1. Top bar (strictly left-to-right; never overflows narrow side splits) ──
     theme::pane_bar_wrapped(ui, |ui| {
+        ui.set_max_width(pane_w);
+        if compact {
+            ui.spacing_mut().item_spacing.x = theme::space::SM;
+        }
         ui.label(egui::RichText::new(icon::CODE).size(theme::text::BODY).color(theme::accent()));
         let title = if view.is_dirty() { "Script *" } else { "Script" };
         ui.label(egui::RichText::new(title).size(theme::text::BODY).strong().color(theme::text_primary()));
-        theme::bar_divider(ui);
+        if !compact {
+            theme::bar_divider(ui);
+        }
 
         if documents.is_empty() {
-            ui.label(egui::RichText::new("Standalone (no recording)")
+            ui.label(egui::RichText::new("Standalone")
                 .size(theme::text::SMALL).color(theme::text_faint()))
                 .on_hover_text("No recording open — scripts can still load or synthesize signals and return a derived tab");
         } else {
@@ -505,7 +554,7 @@ pub(crate) fn render(
                 Some(d) => {
                     let base = d.file_name.as_deref().unwrap_or("(unsaved)");
                     if d.is_live() {
-                        format!("{base} (live snapshot)")
+                        format!("{base} (live)")
                     } else {
                         base.to_string()
                     }
@@ -514,7 +563,7 @@ pub(crate) fn render(
             };
             egui::ComboBox::from_id_salt(ui.id().with("sc_doc_pick"))
                 .selected_text(egui::RichText::new(sel_name).size(theme::text::SMALL))
-                .width(185.0)
+                .width(if compact { 112.0 } else { 185.0 })
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(view.doc.is_none(), "(None — standalone)").clicked() {
                         view.doc = None;
@@ -533,56 +582,54 @@ pub(crate) fn render(
                 });
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::chip_toggle(ui, "Auto-reload", view.auto_reload, None)
-                .on_hover_text("Reload the script automatically when saved in an external editor")
-                .clicked()
-            {
-                view.auto_reload = !view.auto_reload;
+        ui.menu_button(format!("Templates {}", icon::CARET_DOWN), |ui| {
+            for (idx, tpl) in TEMPLATES.iter().enumerate() {
+                if ui
+                    .add_enabled(!busy, egui::Button::new(tpl.name))
+                    .on_hover_text(tpl.description)
+                    .clicked()
+                {
+                    view.request_replace(PendingReplace::Template(idx));
+                    ui.close_menu();
+                }
             }
+        });
 
+        ui.menu_button(format!("File {}", icon::CARET_DOWN), |ui| {
+            if ui.add_enabled(!busy, egui::Button::new(format!("{}  Open…", icon::FOLDER_OPEN))).clicked() {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Open Python script")
+                    .add_filter("Python script", &["py"]);
+                if let Some(dir) = crate::paths::user_scripts_dir().filter(|d| d.is_dir()) {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    view.request_replace(PendingReplace::File(p));
+                }
+                ui.close_menu();
+            }
             if ui.add_enabled(
-                !busy,
-                egui::Button::new(format!("{}  Open in editor", icon::ARROW_SQUARE_OUT))
-                    .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-            )
-            .on_hover_text("Open this script file in your external code editor")
-            .clicked()
-            {
-                let path_to_open = if let Some(p) = view.script_path.clone() {
-                    if view.is_dirty() {
-                        view.save_to_path(p.clone());
-                    }
-                    Some(p)
+                !busy && (view.is_dirty() || view.script_path.is_none()),
+                egui::Button::new(format!("{}  Save", icon::FLOPPY_DISK)),
+            ).clicked() {
+                if let Some(p) = view.script_path.clone() {
+                    view.save_to_path(p);
                 } else {
                     let mut dlg = rfd::FileDialog::new()
-                        .set_title("Save script before opening in external editor")
+                        .set_title("Save Python script")
                         .set_file_name("phasic_script.py")
                         .add_filter("Python script", &["py"]);
                     if let Some(dir) = crate::paths::user_scripts_dir() {
                         let _ = std::fs::create_dir_all(&dir);
                         dlg = dlg.set_directory(dir);
                     }
-                    dlg.save_file().filter(|p| view.save_to_path(p.clone()))
-                };
-                if let Some(p) = path_to_open {
-                    if let Some(parent) = p.parent() {
-                        if crate::paths::user_scripts_dir().as_deref() == Some(parent) {
-                            let _ = crate::script::sdk::ensure_sdk_stub(parent);
-                        }
-                    }
-                    if let Err(e) = open_in_external_editor(&p) {
-                        view.note = Some((false, e));
+                    if let Some(p) = dlg.save_file() {
+                        view.save_to_path(p);
                     }
                 }
+                ui.close_menu();
             }
-
-            if ui.add_enabled(
-                !busy,
-                egui::Button::new("Save as…").min_size(egui::vec2(0.0, theme::CONTROL_H)),
-            )
-            .clicked()
-            {
+            if ui.add_enabled(!busy, egui::Button::new("Save as…")).clicked() {
                 let mut dlg = rfd::FileDialog::new()
                     .set_title("Save Python script as…")
                     .set_file_name(
@@ -600,87 +647,10 @@ pub(crate) fn render(
                 if let Some(p) = dlg.save_file() {
                     view.save_to_path(p);
                 }
+                ui.close_menu();
             }
-
-            if ui.add_enabled(
-                !busy && (view.is_dirty() || view.script_path.is_none()),
-                egui::Button::new(format!("{}  Save", icon::FLOPPY_DISK))
-                    .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-            )
-            .clicked()
-            {
-                if let Some(p) = view.script_path.clone() {
-                    view.save_to_path(p);
-                } else {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_title("Save Python script")
-                        .set_file_name("phasic_script.py")
-                        .add_filter("Python script", &["py"]);
-                    if let Some(dir) = crate::paths::user_scripts_dir() {
-                        let _ = std::fs::create_dir_all(&dir);
-                        dlg = dlg.set_directory(dir);
-                    }
-                    if let Some(p) = dlg.save_file() {
-                        view.save_to_path(p);
-                    }
-                }
-            }
-
-            if ui.add_enabled(
-                !busy,
-                egui::Button::new(format!("{}  Open…", icon::FOLDER_OPEN))
-                    .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-            )
-            .clicked()
-            {
-                let mut dlg = rfd::FileDialog::new()
-                    .set_title("Open Python script")
-                    .add_filter("Python script", &["py"]);
-                if let Some(dir) = crate::paths::user_scripts_dir().filter(|d| d.is_dir()) {
-                    dlg = dlg.set_directory(dir);
-                }
-                if let Some(p) = dlg.pick_file() {
-                    view.request_replace(PendingReplace::File(p));
-                }
-            }
-
-            ui.menu_button("Trust ▾", |ui| {
-                let entries = crate::script::trust::list_trusted();
-                if entries.is_empty() {
-                    ui.label(egui::RichText::new("No trusted external scripts.")
-                        .size(theme::text::SMALL).color(theme::text_faint()));
-                } else {
-                    ui.label(egui::RichText::new(format!("Trusted scripts ({})", entries.len()))
-                        .size(theme::text::MICRO).strong().color(theme::text_faint()));
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                        for (key, sha) in &entries {
-                            let short_name = Path::new(key)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(key.as_str());
-                            let short_sha = sha.get(..12).unwrap_or(sha.as_str());
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("{short_name} ({short_sha}…)"))
-                                    .size(theme::text::SMALL))
-                                    .on_hover_text(key);
-                                if ui.small_button("Revoke").clicked() {
-                                    let _ = crate::script::trust::revoke_trusted(key);
-                                    view.note = Some((true, format!("Revoked trust for {short_name}.")));
-                                }
-                            });
-                        }
-                    });
-                    ui.separator();
-                    if ui.button("Clear all trusted scripts").clicked() {
-                        let _ = crate::script::trust::clear_trusted();
-                        view.note = Some((true, "Cleared all trusted scripts.".into()));
-                        ui.close_menu();
-                    }
-                }
-            });
-
-            ui.menu_button("My Scripts ▾", |ui| {
+            ui.separator();
+            ui.menu_button("My Scripts", |ui| {
                 let scripts = list_user_scripts();
                 if scripts.is_empty() {
                     ui.label(egui::RichText::new("(No saved scripts yet)")
@@ -728,41 +698,150 @@ pub(crate) fn render(
                     }
                 }
             });
-
-            ui.menu_button("Templates ▾", |ui| {
-                for (idx, tpl) in TEMPLATES.iter().enumerate() {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(tpl.name))
-                        .on_hover_text(tpl.description)
-                        .clicked()
-                    {
-                        view.request_replace(PendingReplace::Template(idx));
+            ui.separator();
+            if ui.add_enabled(!busy, egui::Button::new(format!("{}  Open in external editor", icon::ARROW_SQUARE_OUT)))
+                .on_hover_text("Open this script file in your external code editor")
+                .clicked()
+            {
+                let path_to_open = if let Some(p) = view.script_path.clone() {
+                    if view.is_dirty() {
+                        view.save_to_path(p.clone());
+                    }
+                    Some(p)
+                } else {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Save script before opening in external editor")
+                        .set_file_name("phasic_script.py")
+                        .add_filter("Python script", &["py"]);
+                    if let Some(dir) = crate::paths::user_scripts_dir() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        dlg = dlg.set_directory(dir);
+                    }
+                    dlg.save_file().filter(|p| view.save_to_path(p.clone()))
+                };
+                if let Some(p) = path_to_open {
+                    if let Some(parent) = p.parent() {
+                        if crate::paths::user_scripts_dir().as_deref() == Some(parent) {
+                            let _ = crate::script::sdk::ensure_sdk_stub(parent);
+                        }
+                    }
+                    if let Err(e) = open_in_external_editor(&p) {
+                        view.note = Some((false, e));
+                    }
+                }
+                ui.close_menu();
+            }
+            ui.checkbox(&mut view.auto_reload, "Auto-reload on disk change")
+                .on_hover_text("Reload the script automatically when saved in an external editor");
+            ui.separator();
+            ui.menu_button("Trusted scripts", |ui| {
+                let entries = crate::script::trust::list_trusted();
+                if entries.is_empty() {
+                    ui.label(egui::RichText::new("No trusted external scripts.")
+                        .size(theme::text::SMALL).color(theme::text_faint()));
+                } else {
+                    ui.label(egui::RichText::new(format!("Trusted scripts ({})", entries.len()))
+                        .size(theme::text::MICRO).strong().color(theme::text_faint()));
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for (key, sha) in &entries {
+                            let short_name = Path::new(key)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(key.as_str());
+                            let short_sha = sha.get(..12).unwrap_or(sha.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("{short_name} ({short_sha}…)"))
+                                    .size(theme::text::SMALL))
+                                    .on_hover_text(key);
+                                if ui.small_button("Revoke").clicked() {
+                                    let _ = crate::script::trust::revoke_trusted(key);
+                                    view.note = Some((true, format!("Revoked trust for {short_name}.")));
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Clear all trusted scripts").clicked() {
+                        let _ = crate::script::trust::clear_trusted();
+                        view.note = Some((true, "Cleared all trusted scripts.".into()));
                         ui.close_menu();
                     }
                 }
             });
         });
+
+        if view.is_dirty() && !busy {
+            if ui.add(
+                egui::Button::new(format!("{} Save", icon::FLOPPY_DISK))
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+            )
+            .on_hover_text("Save edits to disk")
+            .clicked()
+            {
+                if let Some(p) = view.script_path.clone() {
+                    view.save_to_path(p);
+                } else {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Save Python script")
+                        .set_file_name("phasic_script.py")
+                        .add_filter("Python script", &["py"]);
+                    if let Some(dir) = crate::paths::user_scripts_dir() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(p) = dlg.save_file() {
+                        view.save_to_path(p);
+                    }
+                }
+            }
+        }
+
+        if let Some(j) = &view.job {
+            let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
+            if ui.add(egui::Button::new(format!("{}  Cancel ({pct}%)", icon::STOP))
+                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .clicked()
+            {
+                j.progress.cancel();
+            }
+            ui.label(egui::RichText::new(format!("{:.1}s", j.started.elapsed().as_secs_f32()))
+                .size(theme::text::SMALL).color(theme::accent()));
+        } else {
+            let run_resp = if !loading_doc {
+                let lbl = if target_doc.is_none() {
+                    format!("{}  Run standalone", icon::PLAY)
+                } else {
+                    format!("{}  Run", icon::PLAY)
+                };
+                ui.primary_button(lbl)
+                    .on_hover_text(format!("Run script  ·  {mod_k}+Enter"))
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(format!("{}  Run", icon::PLAY))
+                        .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+                )
+                .on_disabled_hover_text("Waiting for recording to finish loading")
+            };
+            if run_resp.clicked() {
+                trigger_run = true;
+            }
+        }
     });
 
-    // ── 2. Python environment & Run bar ───────────────────────────────────────
-    let editor_id = ui.id().with("sc_code_edit");
-    let loading_doc = target_doc.is_some_and(|d| d.source.is_none());
-    let mod_k = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
-    let mut trigger_run = false;
-    if !busy
-        && !loading_doc
-        && ui.memory(|m| m.has_focus(editor_id))
-        && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
-    {
-        trigger_run = true;
-    }
+    // ── 2. Compact execution context strip ────────────────────────────────────
     theme::pane_bar_wrapped(ui, |ui| {
+        ui.set_max_width(pane_w);
+        if compact {
+            ui.spacing_mut().item_spacing.x = theme::space::SM;
+        }
         ui.label(egui::RichText::new("Python:")
             .size(theme::text::SMALL).color(theme::text_faint()));
         let active_lbl = view.env_config.active.short_label();
         egui::ComboBox::from_id_salt(ui.id().with("sc_env_pick"))
             .selected_text(egui::RichText::new(active_lbl).size(theme::text::SMALL))
-            .width(170.0)
+            .width(if compact { 96.0 } else { 165.0 })
             .show_ui(ui, |ui| {
                 let envs = view.detected_envs.clone();
                 for (lbl, env) in envs {
@@ -802,7 +881,6 @@ pub(crate) fn render(
         }
 
         if target_doc.is_some() {
-            theme::bar_divider(ui);
             if theme::chip_toggle(ui, "Edited view", view.use_edited_signal, None)
                 .on_hover_text("Pass the full edited view (ASR, interpolation, montage/ICA, filters, preprocessing, crops). Off = raw source samples.")
                 .clicked()
@@ -811,47 +889,27 @@ pub(crate) fn render(
             }
         }
 
-        let path_lbl = view
-            .script_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Unsaved scratchpad".into());
-        ui.label(egui::RichText::new(path_lbl)
-            .size(theme::text::MICRO).color(theme::text_faint()));
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(j) = &view.job {
-                let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
-                if ui.add(egui::Button::new(format!("{}  Cancel ({pct}%)", icon::STOP))
-                    .min_size(egui::vec2(0.0, theme::CONTROL_H)))
-                    .clicked()
-                {
-                    j.progress.cancel();
-                }
-                ui.label(egui::RichText::new(format!("{:.1}s", j.started.elapsed().as_secs_f32()))
-                    .size(theme::text::SMALL).color(theme::accent()));
-            } else {
-                let run_resp = if !loading_doc {
-                    let lbl = if target_doc.is_none() {
-                        format!("{}  Run standalone", icon::PLAY)
-                    } else {
-                        format!("{}  Run", icon::PLAY)
-                    };
-                    ui.primary_button(lbl)
-                        .on_hover_text(format!("Run script  ·  {mod_k}+Enter"))
+        let (path_lbl, path_tip) = match &view.script_path {
+            Some(p) => {
+                let full = p.display().to_string();
+                let short = if compact {
+                    p.file_name().and_then(|s| s.to_str()).unwrap_or(&full).to_string()
                 } else {
-                    ui.add_enabled(
-                        false,
-                        egui::Button::new(format!("{}  Run", icon::PLAY))
-                            .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-                    )
-                    .on_disabled_hover_text("Waiting for recording to finish loading")
+                    full.clone()
                 };
-                if run_resp.clicked() {
-                    trigger_run = true;
-                }
+                (short, Some(full))
             }
-        });
+            None => (if compact { "Scratchpad" } else { "Unsaved scratchpad" }.into(), None),
+        };
+        let path_resp = ui.label(egui::RichText::new(path_lbl)
+            .size(theme::text::MICRO).color(theme::text_faint()));
+        if let Some(tip) = path_tip {
+            path_resp.on_hover_text(tip);
+        }
+        if view.auto_reload && view.script_path.is_some() {
+            ui.label(egui::RichText::new("· auto-reload")
+                .size(theme::text::MICRO).color(theme::text_faint()));
+        }
     });
 
     // ── 2b. Declarative `# phasic:param` UI bar ───────────────────────────────
@@ -900,13 +958,13 @@ pub(crate) fn render(
                     (ParamKind::Str, ParamValue::Str(s)) => {
                         ui.add_enabled(
                             !busy,
-                            egui::TextEdit::singleline(s).desired_width(110.0),
+                            egui::TextEdit::singleline(s).desired_width(82.0),
                         );
                     }
                     (ParamKind::Choice { options }, ParamValue::Str(s)) => {
                         egui::ComboBox::from_id_salt(ui.id().with(("sc_p_choice", &spec.key)))
                             .selected_text(egui::RichText::new(s.as_str()).size(theme::text::SMALL))
-                            .width(105.0)
+                            .width(92.0)
                             .show_ui(ui, |ui| {
                                 for opt in options {
                                     ui.selectable_value(s, opt.clone(), opt);
@@ -923,12 +981,52 @@ pub(crate) fn render(
                                 .unwrap_or_else(|| format!("Ch {idx}"));
                             egui::ComboBox::from_id_salt(ui.id().with(("sc_p_ch", &spec.key)))
                                 .selected_text(egui::RichText::new(cur_lbl).size(theme::text::SMALL))
-                                .width(105.0)
+                                .width(92.0)
                                 .show_ui(ui, |ui| {
                                     for (i, nm) in ch_names.iter().enumerate() {
                                         ui.selectable_value(idx, i, nm);
                                     }
                                 });
+                        }
+                    }
+                    (ParamKind::Model, ParamValue::Str(s)) => {
+                        #[cfg(feature = "onnx")]
+                        {
+                            let choices = super::infer_view::available_model_choices();
+                            let sel_lbl = if s.trim().is_empty() {
+                                "(None)".to_string()
+                            } else if let Some((_, name)) = choices.iter().find(|(id, nm)| {
+                                id.eq_ignore_ascii_case(s.trim()) || nm.eq_ignore_ascii_case(s.trim())
+                            }) {
+                                short_model_label(name)
+                            } else {
+                                format!("{s} (not found)")
+                            };
+                            egui::ComboBox::from_id_salt(ui.id().with(("sc_p_model", &spec.key)))
+                                .selected_text(egui::RichText::new(sel_lbl).size(theme::text::SMALL))
+                                .width(if compact { 128.0 } else { 175.0 })
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(s.trim().is_empty(), "(None)").clicked() {
+                                        s.clear();
+                                    }
+                                    if choices.is_empty() {
+                                        ui.label(egui::RichText::new("(No models installed — open Models to install)")
+                                            .size(theme::text::MICRO).color(theme::text_faint()));
+                                    }
+                                    for (spec_id, display_name) in &choices {
+                                        let selected = s.trim().eq_ignore_ascii_case(spec_id);
+                                        if ui.selectable_label(selected, display_name)
+                                            .on_hover_text(format!("ID: {spec_id}"))
+                                            .clicked()
+                                        {
+                                            *s = spec_id.clone();
+                                        }
+                                    }
+                                });
+                        }
+                        #[cfg(not(feature = "onnx"))]
+                        {
+                            ui.add_enabled(!busy, egui::TextEdit::singleline(s).desired_width(110.0));
                         }
                     }
                     _ => {}
@@ -1040,45 +1138,98 @@ pub(crate) fn render(
         spawn_script(view, target_doc, &ctx);
     }
 
-    // ── 4. Responsive split body: code editor + outputs/logs ──────────────────
-    let avail = ui.available_size();
-    let wide = avail.x >= 720.0;
+    // ── 4. Responsive split body: code editor + collapsible outputs/logs ─────
+    let target_doc_name = target_doc.and_then(|d| d.file_name.as_deref());
     egui::Frame::none()
         .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
         .show(ui, |ui| {
-            let inner_w = ui.available_width();
-            if wide {
-                let left_w = (inner_w * 0.56).clamp(320.0, inner_w - 260.0);
+            let inner_w = (pane_w - theme::space::MD * 2.0).max(220.0);
+            ui.set_max_width(inner_w);
+            if !view.output_open {
+                let ed_h = (ui.available_height() - 34.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, ed_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| render_editor(ui, view, busy, editor_id, 30),
+                );
+                ui.add_space(theme::space::XS);
+                theme::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(
+                            egui::RichText::new(format!("{}  Output", icon::CARET_UP))
+                                .size(theme::text::MICRO).strong().color(theme::text_muted()),
+                        ).frame(false))
+                            .on_hover_text("Expand script outputs & console")
+                            .clicked()
+                        {
+                            view.output_open = true;
+                        }
+                        if let Some(j) = &view.job {
+                            let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
+                            ui.label(egui::RichText::new(format!("Running… {pct}%"))
+                                .size(theme::text::MICRO).color(theme::accent()));
+                        } else if view.last_error.is_some() {
+                            ui.label(egui::RichText::new(format!("{}  Error", icon::WARNING_CIRCLE))
+                                .size(theme::text::MICRO).color(theme::error()));
+                        } else if let Some((_, _, _, out)) = &view.last_output {
+                            let summary = out.response.summary.as_deref().unwrap_or("Finished");
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(format!("{}  {summary}", icon::CHECK_CIRCLE))
+                                    .size(theme::text::MICRO).color(theme::success()),
+                            ).truncate());
+                        } else {
+                            ui.label(egui::RichText::new(format!("Ready · {mod_k}+Enter to run"))
+                                .size(theme::text::MICRO).color(theme::text_faint()));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(
+                                egui::RichText::new("Show output")
+                                    .size(theme::text::MICRO).color(theme::accent()),
+                            ).frame(false)).clicked() {
+                                view.output_open = true;
+                            }
+                        });
+                    });
+                });
+            } else if wide {
+                let left_w = (inner_w * 0.56).clamp(320.0, (inner_w - 260.0).max(320.0));
                 let right_w = (inner_w - left_w - theme::space::MD * 2.0).max(240.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_w, ui.available_height()),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| render_editor(ui, view, busy, editor_id),
+                        |ui| render_editor(ui, view, busy, editor_id, 24),
                     );
                     ui.separator();
                     ui.allocate_ui_with_layout(
                         egui::vec2(right_w, ui.available_height()),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| render_outputs(ui, view, action_out),
+                        |ui| render_outputs(ui, view, action_out, wide, target_doc_name),
                     );
                 });
             } else {
-                let top_h = (ui.available_height() * 0.50).clamp(160.0, 360.0);
+                let top_h = (ui.available_height() * 0.48).clamp(150.0, 320.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(inner_w, top_h),
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| render_editor(ui, view, busy, editor_id),
+                    |ui| render_editor(ui, view, busy, editor_id, 11),
                 );
                 ui.separator();
-                render_outputs(ui, view, action_out);
+                render_outputs(ui, view, action_out, wide, target_doc_name);
             }
         });
 
     resp.clicked()
 }
 
-fn render_editor(ui: &mut egui::Ui, view: &mut ScriptView, busy: bool, editor_id: egui::Id) {
+fn render_editor(
+    ui:           &mut egui::Ui,
+    view:         &mut ScriptView,
+    busy:         bool,
+    editor_id:    egui::Id,
+    desired_rows: usize,
+) {
     // Convert bare Tab presses into 4 spaces while this code editor has focus.
     if !busy && ui.memory(|m| m.has_focus(editor_id)) {
         ui.ctx().input_mut(|i| {
@@ -1142,7 +1293,7 @@ fn render_editor(ui: &mut egui::Ui, view: &mut ScriptView, busy: bool, editor_id
                         .code_editor()
                         .margin(egui::Margin::symmetric(6.0, 4.0))
                         .desired_width(f32::INFINITY)
-                        .desired_rows(26)
+                        .desired_rows(desired_rows)
                         .lock_focus(true)
                         .layouter(&mut layouter),
                 );
@@ -1353,11 +1504,46 @@ fn highlight_python(text: &str, font: egui::FontId, dark: bool) -> egui::text::L
     job
 }
 
+#[cfg(feature = "onnx")]
+fn short_model_label(name: &str) -> String {
+    let base = name.split(" — ").next().unwrap_or(name).trim();
+    if base.chars().count() <= 28 {
+        base.to_string()
+    } else {
+        let mut s: String = base.chars().take(27).collect();
+        s.push('…');
+        s
+    }
+}
+
 fn render_outputs(
-    ui:         &mut egui::Ui,
-    view:       &mut ScriptView,
-    action_out: &mut Option<ScriptAction>,
+    ui:              &mut egui::Ui,
+    view:            &mut ScriptView,
+    action_out:      &mut Option<ScriptAction>,
+    wide:            bool,
+    target_doc_name: Option<&str>,
 ) {
+    #[cfg(not(feature = "onnx"))]
+    let _ = target_doc_name;
+
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("OUTPUT")
+            .size(theme::text::MICRO).strong().color(theme::text_faint()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let arrow = if wide { icon::CARET_RIGHT } else { icon::CARET_DOWN };
+            if ui.add(egui::Button::new(
+                egui::RichText::new(format!("{arrow}  Hide output"))
+                    .size(theme::text::MICRO).color(theme::text_faint()),
+            ).frame(false))
+                .on_hover_text("Collapse output panel to give full space to the script editor")
+                .clicked()
+            {
+                view.output_open = false;
+            }
+        });
+    });
+    ui.add_space(theme::space::XS);
+
     egui::ScrollArea::vertical()
         .id_salt(ui.id().with("sc_out_scroll"))
         .auto_shrink([false, false])
@@ -1383,6 +1569,14 @@ fn render_outputs(
             }
 
             let mut next_note: Option<(bool, String)> = None;
+            let mut mark_applied_anns = false;
+            #[cfg(feature = "onnx")]
+            let mut mark_applied_preds = false;
+            #[cfg(feature = "onnx")]
+            let mut clear_applied_preds = false;
+            let mut next_derived_note: Option<String> = None;
+            #[cfg(feature = "onnx")]
+            let mut next_ran_model_note: Option<String> = None;
             if let Some((doc_id, label, script_path, out)) = &view.last_output {
                 #[cfg(not(feature = "onnx"))]
                 let _ = script_path;
@@ -1423,78 +1617,276 @@ fn render_outputs(
                             .size(theme::text::MICRO).color(theme::text_faint()));
                     });
 
-                    ui.horizontal_wrapped(|ui| {
-                        let replace_anns = out.response.annotation_mode.eq_ignore_ascii_case("replace");
-                        if let Some(doc_id) = *doc_id {
-                            if !out.annotations.is_empty() {
-                                let btn_lbl = if replace_anns {
-                                    format!("{}  Replace annotations ({})", icon::TAG, out.annotations.len())
+                    // ── 1. Annotations output ─────────────────────────────────
+                    let replace_anns = out.response.annotation_mode.eq_ignore_ascii_case("replace");
+                    if !out.annotations.is_empty() {
+                        ui.add_space(theme::space::XS);
+                        let n = out.annotations.len();
+                        let mut uniq: Vec<&str> = Vec::new();
+                        let mut first_t = f64::INFINITY;
+                        let mut last_t = f64::NEG_INFINITY;
+                        for a in &out.annotations {
+                            first_t = first_t.min(a.onset_s);
+                            last_t = last_t.max(a.onset_s);
+                            let t = a.text.trim();
+                            if !t.is_empty() && !uniq.contains(&t) && uniq.len() < 3 {
+                                uniq.push(t);
+                            }
+                        }
+                        let lbl_preview = if uniq.is_empty() {
+                            "unlabeled".to_string()
+                        } else {
+                            uniq.join(", ")
+                        };
+                        ui.label(egui::RichText::new(format!(
+                            "{n} annotation{} ({lbl_preview}) · {} – {}",
+                            if n == 1 { "" } else { "s" },
+                            fmt_clock_s(first_t),
+                            fmt_clock_s(last_t),
+                        )).size(theme::text::SMALL).color(theme::text_muted()));
+
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(doc_id) = *doc_id {
+                                if !view.applied_annotations {
+                                    let btn_lbl = if replace_anns {
+                                        format!("{}  Replace annotations ({n}) on plot", icon::TAG)
+                                    } else {
+                                        format!("{}  Apply {n} annotation{} to plot", icon::TAG, if n == 1 { "" } else { "s" })
+                                    };
+                                    let tip = if replace_anns {
+                                        "Replace the recording's annotations with the script's output (single undoable step)"
+                                    } else {
+                                        "Add returned annotations onto the recording plot (single undoable step)"
+                                    };
+                                    if ui.primary_button(btn_lbl).on_hover_text(tip).clicked() {
+                                        *action_out = Some(ScriptAction::MergeAnnotations {
+                                            doc_id,
+                                            anns:    out.annotations.clone(),
+                                            replace: replace_anns,
+                                            label:   label.clone(),
+                                        });
+                                        mark_applied_anns = true;
+                                    }
                                 } else {
-                                    format!("{}  Apply annotations ({})", icon::TAG, out.annotations.len())
-                                };
-                                let tip = if replace_anns {
-                                    "Replace the recording's annotations with the script's output (single undoable step)"
+                                    ui.label(egui::RichText::new(format!("{}  Applied to plot", icon::CHECK))
+                                        .size(theme::text::SMALL).strong().color(theme::success()));
+                                    if ui.button("Re-apply").clicked() {
+                                        *action_out = Some(ScriptAction::MergeAnnotations {
+                                            doc_id,
+                                            anns:    out.annotations.clone(),
+                                            replace: replace_anns,
+                                            label:   label.clone(),
+                                        });
+                                    }
+                                    ui.label(egui::RichText::new("Ctrl+Z to undo")
+                                        .size(theme::text::MICRO).color(theme::text_faint()));
+                                }
+                                if first_t.is_finite()
+                                    && ui.button(format!("{}  Jump to first ({})", icon::CROSSHAIR, fmt_clock_s(first_t)))
+                                        .on_hover_text("Scroll the EEG plot to the earliest detected annotation")
+                                        .clicked()
+                                {
+                                    *action_out = Some(ScriptAction::SeekTo { doc_id, time_s: first_t });
+                                }
+                            }
+                            if ui.button(format!("{}  Save _events.tsv…", icon::EXPORT)).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Save script annotations as BIDS _events.tsv")
+                                    .set_file_name("script_events.tsv")
+                                    .add_filter("TSV", &["tsv"])
+                                    .save_file()
+                                {
+                                    let mut tsv = String::from("onset\tduration\ttrial_type\n");
+                                    for a in &out.annotations {
+                                        let txt = a.text.replace(['\t', '\n', '\r'], " ");
+                                        tsv.push_str(&format!("{:.6}\t{:.6}\t{txt}\n", a.onset_s, a.duration_s));
+                                    }
+                                    match std::fs::write(&path, tsv) {
+                                        Ok(()) => next_note = Some((true, format!("Saved {}.", path.display()))),
+                                        Err(e) => next_note = Some((false, format!("Could not save {}: {e}", path.display()))),
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    // ── 2. Predictions / score lane output ────────────────────
+                    #[cfg(feature = "onnx")]
+                    if let Some(res) = &decoded_preds {
+                        ui.add_space(theme::space::XS);
+                        match res {
+                            Ok((name, preds)) => {
+                                let (preview_line, peak_t) = if preds.labels.len() == 2 {
+                                    let pos_lbl = &preds.labels[1];
+                                    let mut min_p = f32::INFINITY;
+                                    let mut max_p = f32::NEG_INFINITY;
+                                    let mut n_above = 0usize;
+                                    let mut best_t: Option<f64> = None;
+                                    for it in &preds.items {
+                                        let p = it.probs.get(1).copied().unwrap_or(0.0);
+                                        if !p.is_finite() { continue; }
+                                        min_p = min_p.min(p);
+                                        if p > max_p {
+                                            max_p = p;
+                                            best_t = Some(it.start_s);
+                                        }
+                                        if p >= 0.5 { n_above += 1; }
+                                    }
+                                    let line = if min_p.is_finite() && max_p.is_finite() {
+                                        format!(
+                                            "P({pos_lbl}) · {} windows · range {min_p:.2}–{max_p:.2} · {n_above} ≥ 0.50",
+                                            preds.len(),
+                                        )
+                                    } else {
+                                        format!("P({pos_lbl}) · {} windows", preds.len())
+                                    };
+                                    (line, best_t)
                                 } else {
-                                    "Merge returned annotations onto the recording as a single undoable step"
+                                    (
+                                        format!("{name} · {} windows · {}", preds.len(), preds.labels.join(", ")),
+                                        None,
+                                    )
                                 };
-                                if ui.primary_button(btn_lbl).on_hover_text(tip).clicked() {
-                                    *action_out = Some(ScriptAction::MergeAnnotations {
-                                        doc_id,
-                                        anns:    out.annotations.clone(),
-                                        replace: replace_anns,
-                                        label:   label.clone(),
+                                ui.label(egui::RichText::new(preview_line)
+                                    .size(theme::text::SMALL).color(theme::text_muted()));
+
+                                if let Some(doc_id) = *doc_id {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !view.applied_predictions {
+                                            let btn_lbl = format!(
+                                                "{}  Show lane on plot ({} windows)",
+                                                icon::CHART_BAR,
+                                                preds.len(),
+                                            );
+                                            if ui.primary_button(btn_lbl)
+                                                .on_hover_text("Attach this prediction lane below the EEG plot (hover the lane to inspect exact values)")
+                                                .clicked()
+                                            {
+                                                *action_out = Some(ScriptAction::ApplyPredictions {
+                                                    doc_id,
+                                                    name:        name.clone(),
+                                                    script_path: script_path.clone(),
+                                                    preds:       preds.clone(),
+                                                    elapsed:     out.elapsed,
+                                                });
+                                                mark_applied_preds = true;
+                                            }
+                                        } else {
+                                            ui.label(egui::RichText::new(format!("{}  Shown on plot", icon::CHECK))
+                                                .size(theme::text::SMALL).strong().color(theme::success()));
+                                            if ui.button("Clear lane")
+                                                .on_hover_text("Remove this prediction lane from the recording plot")
+                                                .clicked()
+                                            {
+                                                *action_out = Some(ScriptAction::ClearPredictions { doc_id });
+                                                clear_applied_preds = true;
+                                            }
+                                        }
+                                        if let Some(pt) = peak_t {
+                                            if ui.button(format!("{}  Jump to peak ({})", icon::CROSSHAIR, fmt_clock_s(pt)))
+                                                .on_hover_text("Scroll the EEG plot to the highest-scoring window")
+                                                .clicked()
+                                            {
+                                                *action_out = Some(ScriptAction::SeekTo { doc_id, time_s: pt });
+                                            }
+                                        }
                                     });
                                 }
                             }
+                            Err(e) => {
+                                ui.label(egui::RichText::new(format!("Prediction decode error: {e}"))
+                                    .size(theme::text::MICRO).color(theme::error()));
+                            }
+                        }
+                    }
+
+                    #[cfg(not(feature = "onnx"))]
+                    if let Some(track) = &out.response.predictions {
+                        let count = if !track.items.is_empty() {
+                            track.items.len()
+                        } else {
+                            out.pred_values
+                                .as_ref()
+                                .and_then(|(s, _)| s.first().copied())
+                                .unwrap_or(0)
+                        };
+                        if count > 0 {
+                            ui.label(egui::RichText::new(format!(
+                                "{count} predictions returned (build with --features onnx to attach lane)"
+                            ))
+                            .size(theme::text::MICRO).color(theme::text_faint()));
+                        }
+                    }
+
+                    // ── 3. Derived signal output ──────────────────────────────
+                    if let Some(derived) = &out.derived {
+                        ui.add_space(theme::space::XS);
+                        let n_ch = derived.channels.len();
+                        let dur_s = if derived.sfreq > 0.0 {
+                            derived.n_samples as f64 / derived.sfreq as f64
+                        } else {
+                            0.0
+                        };
+                        let title = out
+                            .response
+                            .derived
+                            .as_ref()
+                            .map(|d| d.title.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(label.as_str())
+                            .to_string();
+                        let ch_preview = {
+                            let first: Vec<&str> = derived.channels.iter().take(3).map(|c| c.name.as_str()).collect();
+                            if n_ch > 3 {
+                                format!("{}, +{}", first.join(", "), n_ch - 3)
+                            } else {
+                                first.join(", ")
+                            }
+                        };
+                        let ann_note = if out.annotations.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {} ann.", out.annotations.len())
+                        };
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(format!(
+                                "New tab \"{title}\" · {n_ch} ch ({ch_preview}) · {:.0} Hz · {}{ann_note}",
+                                derived.sfreq,
+                                fmt_clock_s(dur_s),
+                            )).size(theme::text::SMALL).color(theme::text_muted()),
+                        ).wrap());
+
+                        #[cfg(feature = "onnx")]
+                        let run_model_spec = out
+                            .response
+                            .run_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+
+                        #[cfg(feature = "onnx")]
+                        let resolved_model = run_model_spec.map(|spec| {
+                            (spec, super::infer_view::model_display_name_for_spec(spec))
+                        });
+
+                        #[cfg(feature = "onnx")]
+                        if let Some((spec, None)) = &resolved_model {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{}  Model \"{spec}\" not found locally — pick an installed model in Params above or install it from Models.",
+                                    icon::WARNING,
+                                )).size(theme::text::MICRO).color(theme::warn()),
+                            ).wrap());
                         }
 
-                        if let Some(derived) = &out.derived {
-                            let n_ch = derived.channels.len();
-                            let title = out
-                                .response
-                                .derived
-                                .as_ref()
-                                .map(|d| d.title.trim())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(label.as_str())
-                                .to_string();
-
-                            let open_clicked = if doc_id.is_none() {
-                                ui.primary_button(format!("{}  Open derived tab ({n_ch} ch)", icon::WAVEFORM))
-                                    .on_hover_text("Open the script's signal, annotations, and predictions in a side pane beside the script")
-                                    .clicked()
-                            } else {
-                                ui.button(format!("{}  Open derived tab ({n_ch} ch)", icon::WAVEFORM))
-                                    .on_hover_text("Open the script's derived channels in a side pane beside the script")
-                                    .clicked()
-                            };
-                            if open_clicked {
-                                #[cfg(feature = "onnx")]
-                                let bundled_preds = decoded_preds
-                                    .as_ref()
-                                    .and_then(|r| r.as_ref().ok())
-                                    .map(|(nm, p)| (nm.clone(), script_path.clone(), p.clone(), out.elapsed));
-                                *action_out = Some(ScriptAction::OpenDerivedTab {
-                                    title: title.clone(),
-                                    data:  clone_export_data(derived),
-                                    anns:  out.annotations.clone(),
-                                    #[cfg(feature = "onnx")]
-                                    preds: bundled_preds,
-                                    #[cfg(feature = "onnx")]
-                                    run_model: None,
-                                });
-                            }
-
+                        ui.horizontal_wrapped(|ui| {
                             #[cfg(feature = "onnx")]
-                            if let Some(spec) = out
-                                .response
-                                .run_model
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if ui.primary_button(format!("{}  Open & run {spec}", icon::PLAY))
-                                    .on_hover_text("Open the derived signal in a new tab and immediately run this model on it")
+                            let handled_with_model = if let Some((spec, Some(full_name))) = &resolved_model {
+                                let short = short_model_label(full_name);
+                                if ui.primary_button(format!("{}  Open \"{title}\" & run {short}", icon::PLAY))
+                                    .on_hover_text(format!(
+                                        "Creates tab \"{title}\" beside script, opens Model pane, and runs {full_name}."
+                                    ))
                                     .clicked()
                                 {
                                     let bundled_preds = decoded_preds
@@ -1502,131 +1894,158 @@ fn render_outputs(
                                         .and_then(|r| r.as_ref().ok())
                                         .map(|(nm, p)| (nm.clone(), script_path.clone(), p.clone(), out.elapsed));
                                     *action_out = Some(ScriptAction::OpenDerivedTab {
-                                        title,
+                                        title: title.clone(),
                                         data: clone_export_data(derived),
                                         anns: out.annotations.clone(),
                                         preds: bundled_preds,
-                                        run_model: Some(spec.to_string()),
+                                        run_model: Some((*spec).to_string()),
                                     });
+                                    next_derived_note = Some(format!(
+                                        "Opened \"{title}\" beside script & started {short} in Model pane"
+                                    ));
                                 }
-                            }
-                        }
-
-                        #[cfg(feature = "onnx")]
-                        if let Some(res) = &decoded_preds {
-                            match res {
-                                Ok((name, preds)) => {
-                                    if let Some(doc_id) = *doc_id {
-                                        if ui.button(format!(
-                                            "{}  Apply predictions ({})",
-                                            icon::CHART_BAR,
-                                            preds.len()
-                                        ))
-                                        .on_hover_text("Attach returned predictions as a lane on the recording plot")
-                                        .clicked()
-                                        {
-                                            *action_out = Some(ScriptAction::ApplyPredictions {
-                                                doc_id,
-                                                name:        name.clone(),
-                                                script_path: script_path.clone(),
-                                                preds:       preds.clone(),
-                                                elapsed:     out.elapsed,
-                                            });
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    ui.label(egui::RichText::new(format!("Prediction decode error: {e}"))
-                                        .size(theme::text::MICRO).color(theme::error()));
-                                }
-                            }
-                        }
-
-                        #[cfg(not(feature = "onnx"))]
-                        if let Some(track) = &out.response.predictions {
-                            let count = if !track.items.is_empty() {
-                                track.items.len()
-                            } else {
-                                out.pred_values
-                                    .as_ref()
-                                    .and_then(|(s, _)| s.first().copied())
-                                    .unwrap_or(0)
-                            };
-                            if count > 0 {
-                                ui.label(egui::RichText::new(format!(
-                                    "{count} predictions returned (build with --features onnx to attach lane)"
-                                ))
-                                .size(theme::text::MICRO).color(theme::text_faint()));
-                            }
-                        }
-
-                        if let Some(doc_id) = *doc_id {
-                            if !out.response.flag_bad_channels.is_empty()
-                                && ui.button(format!(
-                                    "{}  Flag bad channels ({})",
-                                    icon::WARNING,
-                                    out.response.flag_bad_channels.len()
-                                ))
-                                .on_hover_text("Mark returned channels as bad for interpolation (single undoable step)")
-                                .clicked()
-                            {
-                                *action_out = Some(ScriptAction::FlagBadChannels {
-                                    doc_id,
-                                    names: out.response.flag_bad_channels.clone(),
-                                });
-                            }
-
-                            if let Some(t) = out.response.seek_s.filter(|t| t.is_finite()) {
-                                if ui.button(format!("{}  Seek to {t:.2}s", icon::CROSSHAIR))
-                                    .on_hover_text("Jump the recording plot to this timestamp")
+                                if ui.button(format!("{}  Open \"{title}\" only", icon::WAVEFORM))
+                                    .on_hover_text(format!("Creates tab \"{title}\" beside script without running a model"))
                                     .clicked()
                                 {
-                                    *action_out = Some(ScriptAction::SeekTo { doc_id, time_s: t });
+                                    let bundled_preds = decoded_preds
+                                        .as_ref()
+                                        .and_then(|r| r.as_ref().ok())
+                                        .map(|(nm, p)| (nm.clone(), script_path.clone(), p.clone(), out.elapsed));
+                                    *action_out = Some(ScriptAction::OpenDerivedTab {
+                                        title: title.clone(),
+                                        data: clone_export_data(derived),
+                                        anns: out.annotations.clone(),
+                                        preds: bundled_preds,
+                                        run_model: None,
+                                    });
+                                    next_derived_note = Some(format!("Opened \"{title}\" beside script"));
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(not(feature = "onnx"))]
+                            let handled_with_model = false;
+
+                            if !handled_with_model {
+                                let clicked = if view.opened_derived_note.is_none() {
+                                    ui.primary_button(format!("{}  Open \"{title}\" beside script", icon::WAVEFORM))
+                                        .on_hover_text(format!("Creates a new baked tab \"{title}\" in a side pane beside this script"))
+                                        .clicked()
+                                } else {
+                                    ui.button(format!("{}  Open another copy of \"{title}\"", icon::WAVEFORM))
+                                        .on_hover_text(format!("Creates a fresh duplicate tab \"{title}\" beside this script"))
+                                        .clicked()
+                                };
+                                if clicked {
+                                    #[cfg(feature = "onnx")]
+                                    let bundled_preds = decoded_preds
+                                        .as_ref()
+                                        .and_then(|r| r.as_ref().ok())
+                                        .map(|(nm, p)| (nm.clone(), script_path.clone(), p.clone(), out.elapsed));
+                                    *action_out = Some(ScriptAction::OpenDerivedTab {
+                                        title: title.clone(),
+                                        data:  clone_export_data(derived),
+                                        anns:  out.annotations.clone(),
+                                        #[cfg(feature = "onnx")]
+                                        preds: bundled_preds,
+                                        #[cfg(feature = "onnx")]
+                                        run_model: None,
+                                    });
+                                    next_derived_note = Some(format!("Opened \"{title}\" beside script"));
                                 }
                             }
+                        });
 
-                            #[cfg(feature = "onnx")]
-                            if let Some(spec) = out
-                                .response
+                        if let Some(note) = &view.opened_derived_note {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(format!("{}  {note}", icon::CHECK))
+                                    .size(theme::text::MICRO).color(theme::success()),
+                            ).wrap());
+                        }
+                    }
+
+                    // ── 4. Secondary actions (bad channels, seek, model handoff) ─
+                    if let Some(doc_id) = *doc_id {
+                        #[cfg(feature = "onnx")]
+                        let direct_run_model = if out.derived.is_none() {
+                            out.response
                                 .run_model
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                            {
-                                if ui.button(format!("{}  Run model: {spec}", icon::CPU))
-                                    .on_hover_text("Open Pane::Infer for this recording and run the requested model")
+                        } else {
+                            None
+                        };
+                        let has_secondary = !out.response.flag_bad_channels.is_empty()
+                            || out.response.seek_s.is_some_and(f64::is_finite)
+                            || {
+                                #[cfg(feature = "onnx")]
+                                { direct_run_model.is_some() }
+                                #[cfg(not(feature = "onnx"))]
+                                { false }
+                            };
+                        if has_secondary {
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                if !out.response.flag_bad_channels.is_empty()
+                                    && ui.button(format!(
+                                        "{}  Flag bad channels ({})",
+                                        icon::WARNING,
+                                        out.response.flag_bad_channels.len()
+                                    ))
+                                    .on_hover_text("Mark returned channels as bad for interpolation (single undoable step)")
                                     .clicked()
                                 {
-                                    *action_out = Some(ScriptAction::RunModel {
+                                    *action_out = Some(ScriptAction::FlagBadChannels {
                                         doc_id,
-                                        model_spec: spec.to_string(),
+                                        names: out.response.flag_bad_channels.clone(),
                                     });
                                 }
-                            }
-                        }
 
-                        if !out.annotations.is_empty()
-                            && ui.button(format!("{}  Save _events.tsv…", icon::EXPORT))
-                                .clicked()
-                        {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Save script annotations as BIDS _events.tsv")
-                                .set_file_name("script_events.tsv")
-                                .add_filter("TSV", &["tsv"])
-                                .save_file()
-                            {
-                                let mut tsv = String::from("onset\tduration\ttrial_type\n");
-                                for a in &out.annotations {
-                                    let txt = a.text.replace(['\t', '\n', '\r'], " ");
-                                    tsv.push_str(&format!("{:.6}\t{:.6}\t{txt}\n", a.onset_s, a.duration_s));
+                                if let Some(t) = out.response.seek_s.filter(|t| t.is_finite()) {
+                                    if ui.button(format!("{}  Seek to {}", icon::CROSSHAIR, fmt_clock_s(t)))
+                                        .on_hover_text("Jump the recording plot to this timestamp")
+                                        .clicked()
+                                    {
+                                        *action_out = Some(ScriptAction::SeekTo { doc_id, time_s: t });
+                                    }
                                 }
-                                match std::fs::write(&path, tsv) {
-                                    Ok(()) => next_note = Some((true, format!("Saved {}.", path.display()))),
-                                    Err(e) => next_note = Some((false, format!("Could not save {}: {e}", path.display()))),
+
+                                #[cfg(feature = "onnx")]
+                                if let Some(spec) = direct_run_model {
+                                    let rec_name = target_doc_name.unwrap_or("recording");
+                                    if let Some(full_name) = super::infer_view::model_display_name_for_spec(spec) {
+                                        let short = short_model_label(&full_name);
+                                        if ui.button(format!("{}  Run {short} on {rec_name}", icon::CPU))
+                                            .on_hover_text(format!("Opens Model pane for {rec_name} and runs {full_name}"))
+                                            .clicked()
+                                        {
+                                            *action_out = Some(ScriptAction::RunModel {
+                                                doc_id,
+                                                model_spec: spec.to_string(),
+                                            });
+                                            next_ran_model_note = Some(format!(
+                                                "Started {short} on {rec_name} in Model pane"
+                                            ));
+                                        }
+                                    } else {
+                                        ui.label(egui::RichText::new(format!(
+                                            "{}  Model \"{spec}\" not found locally",
+                                            icon::WARNING,
+                                        )).size(theme::text::MICRO).color(theme::warn()));
+                                    }
                                 }
+                            });
+                            if let Some(note) = &view.ran_model_note {
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(format!("{}  {note}", icon::CHECK))
+                                        .size(theme::text::MICRO).color(theme::success()),
+                                ).wrap());
                             }
                         }
-                    });
+                    }
 
                     if !out.response.metrics.is_empty() {
                         ui.add_space(theme::space::XS);
@@ -1662,6 +2081,24 @@ fn render_outputs(
                             });
                     }
                 });
+            }
+            if mark_applied_anns {
+                view.applied_annotations = true;
+            }
+            #[cfg(feature = "onnx")]
+            if mark_applied_preds {
+                view.applied_predictions = true;
+            }
+            #[cfg(feature = "onnx")]
+            if clear_applied_preds {
+                view.applied_predictions = false;
+            }
+            if let Some(note) = next_derived_note {
+                view.opened_derived_note = Some(note);
+            }
+            #[cfg(feature = "onnx")]
+            if let Some(note) = next_ran_model_note {
+                view.ran_model_note = Some(note);
             }
             if let Some(n) = next_note {
                 view.note = Some(n);
@@ -1708,6 +2145,17 @@ fn render_outputs(
                 }
             });
         });
+}
+
+fn fmt_clock_s(secs: f64) -> String {
+    let s = secs.max(0.0);
+    let m = (s / 60.0).floor() as u64;
+    let rem = s - (m as f64 * 60.0);
+    if m > 0 {
+        format!("{m}:{rem:04.1}")
+    } else {
+        format!("{rem:.1} s")
+    }
 }
 
 fn clone_export_data(d: &ExportData) -> ExportData {

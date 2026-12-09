@@ -565,6 +565,14 @@ pub struct ModelInput {
     /// Which source channel fed each row (`None` = padding).  This is what makes "never a
     /// silent substitution" checkable rather than aspirational.
     pub row_source:   Vec<Option<String>>,
+    /// Per-row 3D unit-sphere coordinate (midpoint for bipolar derivations, `None` for pad/unknown).
+    pub row_pos:      Vec<Option<[f32; 3]>>,
+    /// Per-row 3D unit-sphere anode coordinate (positive pole for bipolar derivations).
+    pub row_anode_pos: Vec<Option<[f32; 3]>>,
+    /// Per-row resolved [`ChannelKind`].
+    pub row_kind:     Vec<ChannelKind>,
+    /// Optional event label per window (populated by `Segmentation::Triggered`).
+    pub event_labels: Vec<Option<String>>,
     /// Group name → contiguous row range, in manifest order.  A multi-input ONNX graph
     /// slices axis 1 with these.
     pub groups:       Vec<(String, Range<usize>)>,
@@ -2112,6 +2120,10 @@ pub struct PreparedSignal {
     pub valid_len:    Vec<usize>,
     pub channel_mask: Vec<bool>,
     pub row_source:   Vec<Option<String>>,
+    pub row_pos:      Vec<Option<[f32; 3]>>,
+    pub row_anode_pos: Vec<Option<[f32; 3]>>,
+    pub row_kind:     Vec<ChannelKind>,
+    pub event_labels: Vec<Option<String>>,
     pub groups:       Vec<(String, Range<usize>)>,
     pub starts:       Vec<usize>,
     pub window_len:   usize,
@@ -2121,6 +2133,7 @@ pub struct PreparedSignal {
     patch:            Option<PatchSpec>,
     dtype:            Dtype,
     window_norm:      Option<WindowNorm>,
+    baseline_samples: Option<(usize, usize)>,
 }
 
 impl PreparedSignal {
@@ -2137,13 +2150,78 @@ impl PreparedSignal {
         self.channels.iter().map(|c| c.as_deref()).collect()
     }
 
+    /// Replace sliding windows with event-locked epochs when `seg` is
+    /// [`crate::infer::manifest::Segmentation::Triggered`].  Returns the resulting epoch count.
+    pub fn apply_triggered_events(
+        &mut self,
+        anns: &[crate::io::Annotation],
+        seg:  &crate::infer::manifest::Segmentation,
+    ) -> usize {
+        let crate::infer::manifest::Segmentation::Triggered {
+            labels, tmin_s, tmax_s, baseline_s,
+        } = seg else {
+            return self.n;
+        };
+        if !tmin_s.is_finite() || !tmax_s.is_finite() || tmax_s <= tmin_s || self.sfreq <= 0.0 {
+            self.starts.clear();
+            self.valid_len.clear();
+            self.event_labels.clear();
+            self.n = 0;
+            return 0;
+        }
+        let sf = self.sfreq as f64;
+        let win_len = ((tmax_s - tmin_s) * sf).round().max(1.0) as usize;
+        let mut starts = Vec::new();
+        let mut event_labels = Vec::new();
+        for ann in anns {
+            let txt = ann.text.trim();
+            if txt.is_empty() {
+                continue;
+            }
+            let matched = if labels.is_empty() {
+                !crate::infer::predict::is_bad_annotation(txt)
+            } else {
+                labels.iter().any(|l| l.trim().eq_ignore_ascii_case(txt))
+            };
+            if !matched {
+                continue;
+            }
+            let s = ((ann.onset_s + tmin_s) * sf).round() as isize;
+            if s < 0 {
+                continue;
+            }
+            let su = s as usize;
+            if su + win_len <= self.total_samples {
+                starts.push(su);
+                event_labels.push(Some(txt.to_string()));
+            }
+        }
+        self.n = starts.len();
+        self.starts = starts;
+        self.valid_len = vec![win_len; self.n];
+        self.window_len = win_len;
+        self.window.len = win_len;
+        self.event_labels = event_labels;
+        self.baseline_samples = baseline_s.and_then(|(b0, b1)| {
+            if !b0.is_finite() || !b1.is_finite() || b1 <= b0 {
+                return None;
+            }
+            let lo = ((b0 - tmin_s) * sf).round().clamp(0.0, win_len as f64) as usize;
+            let hi = ((b1 - tmin_s) * sf).round().clamp(0.0, win_len as f64) as usize;
+            (hi > lo).then_some((lo, hi))
+        });
+        self.n
+    }
+
     /// Slice `take` windows starting at `start`, narrowed to `rows` on the channel axis,
-    /// applying any declared `window_norm` per `(window, row)` identically to [`TensorPlan::run`].
+    /// applying any declared baseline correction and `window_norm` per `(window, row)`
+    /// identically to [`TensorPlan::run`].
     pub fn slice_batch(&self, rows: &Range<usize>, start: usize, take: usize) -> Tensor {
         let actual_take = take.min(self.n.saturating_sub(start));
         let r_start = rows.start.min(self.channels.len());
         let r_end   = rows.end.min(self.channels.len()).max(r_start);
-        let build_dtype = if self.window_norm.is_some() && self.dtype == Dtype::F16 {
+        let need_f32_post = self.window_norm.is_some() || self.baseline_samples.is_some();
+        let build_dtype = if need_f32_post && self.dtype == Dtype::F16 {
             Dtype::F32
         } else {
             self.dtype
@@ -2158,6 +2236,15 @@ impl PreparedSignal {
             self.patch,
             build_dtype,
         );
+        if let Some((b0, b1)) = self.baseline_samples {
+            apply_baseline_correction(
+                &mut tensor,
+                actual_take,
+                &self.channel_mask[r_start..r_end],
+                b0,
+                b1,
+            );
+        }
         if let Some(wn) = self.window_norm {
             apply_window_norm(
                 &mut tensor,
@@ -2191,6 +2278,10 @@ impl PreparedSignal {
             valid_len:    self.valid_len,
             channel_mask: self.channel_mask,
             row_source:   self.row_source,
+            row_pos:      self.row_pos,
+            row_anode_pos: self.row_anode_pos,
+            row_kind:     self.row_kind,
+            event_labels: self.event_labels,
             groups:       self.groups,
             starts:       self.starts,
             window_len:   self.window_len,
@@ -2202,6 +2293,69 @@ impl PreparedSignal {
 
 /// Apply per-window, per-channel normalization in place on an `F32` tensor,
 /// skipping padded rows (`!channel_mask[ri]`) and honoring `valid_len` for unpatched `[N, C, T]` windows.
+fn apply_baseline_correction(
+    tensor:       &mut Tensor,
+    n_windows:    usize,
+    channel_mask: &[bool],
+    b0:           usize,
+    b1:           usize,
+) {
+    let TensorData::F32(ref mut data) = tensor.data else { return };
+    if tensor.shape.len() < 3 || b1 <= b0 { return; }
+    let c = tensor.shape[1];
+    let inner: usize = tensor.shape[2..].iter().product();
+    if c == 0 || inner == 0 { return; }
+    let lo = b0.min(inner);
+    let hi = b1.min(inner);
+    if hi <= lo { return; }
+    let count = (hi - lo) as f64;
+
+    for wi in 0..n_windows {
+        for (ri, &is_real) in channel_mask.iter().enumerate().take(c) {
+            if !is_real { continue; }
+            let base = (wi * c + ri) * inner;
+            let slice = &mut data[base..base + inner];
+            let mean = slice[lo..hi].iter().map(|&v| v as f64).sum::<f64>() / count;
+            let mean_f32 = mean as f32;
+            for v in slice.iter_mut() {
+                *v -= mean_f32;
+            }
+        }
+    }
+}
+
+fn resolve_channel_coords(
+    name:     &str,
+    measured: Option<[f32; 3]>,
+) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
+    if measured.is_some() {
+        return (measured, measured);
+    }
+    let clean = name.trim();
+    let stripped = clean
+        .strip_prefix("EEG ")
+        .or_else(|| clean.strip_prefix("eeg "))
+        .unwrap_or(clean);
+    // Check explicit two-electrode bipolar pairs (e.g. `FP1-F7`) before single-name lookup,
+    // because `topo::lookup` strips `-<suffix>` and would otherwise return only the anode.
+    if let Some((a, b)) = stripped.split_once('-') {
+        let pa = crate::topo::lookup(a.trim()).map(|e| e.pos3);
+        let pb = crate::topo::lookup(b.trim()).map(|e| e.pos3);
+        if let (Some(va), Some(vb)) = (pa, pb) {
+            let mid = [
+                0.5 * (va[0] + vb[0]),
+                0.5 * (va[1] + vb[1]),
+                0.5 * (va[2] + vb[2]),
+            ];
+            return (Some(mid), Some(va));
+        }
+    }
+    if let Some(e) = crate::topo::lookup(name) {
+        return (Some(e.pos3), Some(e.pos3));
+    }
+    (None, None)
+}
+
 fn apply_window_norm(
     tensor:       &mut Tensor,
     n_windows:    usize,
@@ -2357,6 +2511,73 @@ impl TensorPlan {
         let l = self.window.len;
         let valid_len: Vec<usize> = starts.iter().map(|&s| (total_samples - s).min(l)).collect();
 
+        let mut row_pos = Vec::with_capacity(self.rows.len());
+        let mut row_anode_pos = Vec::with_capacity(self.rows.len());
+        let mut row_kind = Vec::with_capacity(self.rows.len());
+        for r in &self.rows {
+            match r {
+                RowSource::Pad => {
+                    row_pos.push(None);
+                    row_anode_pos.push(None);
+                    row_kind.push(ChannelKind::Misc);
+                }
+                RowSource::Direct(i) => {
+                    if let Some(ch) = rec.channels.get(*i) {
+                        let (mid, anode) = resolve_channel_coords(ch.name, ch.pos);
+                        row_pos.push(mid);
+                        row_anode_pos.push(anode);
+                        row_kind.push(ch.kind);
+                    } else {
+                        row_pos.push(None);
+                        row_anode_pos.push(None);
+                        row_kind.push(ChannelKind::Misc);
+                    }
+                }
+                RowSource::Derived { terms, label, .. } => {
+                    let dom_idx = terms
+                        .iter()
+                        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                        .map(|&(idx, _)| idx);
+                    let kind = dom_idx
+                        .and_then(|i| rec.channels.get(i))
+                        .map_or(ChannelKind::Eeg, |c| c.kind);
+                    let pos_for = |idx: usize| -> Option<[f32; 3]> {
+                        let ch = rec.channels.get(idx)?;
+                        ch.pos.or_else(|| crate::topo::lookup(ch.name).map(|e| e.pos3))
+                    };
+                    let (mid, anode) = if terms.len() == 2
+                        && (terms[0].1 * terms[1].1) < 0.0
+                    {
+                        let (a_idx, b_idx) = if terms[0].1 > 0.0 {
+                            (terms[0].0, terms[1].0)
+                        } else {
+                            (terms[1].0, terms[0].0)
+                        };
+                        match (pos_for(a_idx), pos_for(b_idx)) {
+                            (Some(va), Some(vb)) => (
+                                Some([
+                                    0.5 * (va[0] + vb[0]),
+                                    0.5 * (va[1] + vb[1]),
+                                    0.5 * (va[2] + vb[2]),
+                                ]),
+                                Some(va),
+                            ),
+                            (Some(va), None) => (Some(va), Some(va)),
+                            _ => resolve_channel_coords(label, None),
+                        }
+                    } else if let Some(di) = dom_idx {
+                        let p = pos_for(di);
+                        (p, p)
+                    } else {
+                        resolve_channel_coords(label, None)
+                    };
+                    row_pos.push(mid);
+                    row_anode_pos.push(anode);
+                    row_kind.push(kind);
+                }
+            }
+        }
+
         PreparedSignal {
             channels:     prepared,
             total_samples,
@@ -2368,6 +2589,10 @@ impl TensorPlan {
                               RowSource::Direct(i) => rec.channels.get(*i).map(|c| c.name.to_string()),
                               RowSource::Derived { label, .. } => Some(label.clone()),
                           }).collect(),
+            row_pos,
+            row_anode_pos,
+            row_kind,
+            event_labels: Vec::new(),
             groups:       self.groups.clone(),
             starts,
             window_len:   l,
@@ -2377,6 +2602,7 @@ impl TensorPlan {
             patch:        self.patch,
             dtype:        self.dtype,
             window_norm:  self.window_norm,
+            baseline_samples: None,
         }
     }
 

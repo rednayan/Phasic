@@ -143,6 +143,9 @@ pub struct SidePanelResult {
     pub dataset_close:  Option<usize>,
     /// Run the working recipe across every recording in this dataset (by index).
     pub run_recipe_on:  Option<usize>,
+    /// Batch-score every recording in this dataset with an ONNX / Python model (by index).
+    #[cfg(feature = "onnx")]
+    pub batch_infer_on: Option<usize>,
     /// Toggle (open / close) a processing feature's dialog.
     pub toggle_processing: Option<ProcessingTool>,
 }
@@ -311,6 +314,13 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                             {
                                 res.run_recipe_on = Some(di);
                             }
+                            #[cfg(feature = "onnx")]
+                            if ui.add(egui::Button::new(icon::CPU).frame(false))
+                                .on_hover_text("Batch score dataset with a model…")
+                                .clicked()
+                            {
+                                res.batch_infer_on = Some(di);
+                            }
                             let summary = format!("{} sub · {}", ds.subject_count, ds.recordings.len());
                             ui.label(egui::RichText::new(summary).small().color(theme::text_faint()));
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -322,6 +332,11 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                                 resp.context_menu(|ui| {
                                     if ui.button(format!("{}  Run recipe on dataset…", icon::FLASK)).clicked() {
                                         res.run_recipe_on = Some(di);
+                                        ui.close_menu();
+                                    }
+                                    #[cfg(feature = "onnx")]
+                                    if ui.button(format!("{}  Batch score dataset with model…", icon::CPU)).clicked() {
+                                        res.batch_infer_on = Some(di);
                                         ui.close_menu();
                                     }
                                     if ui.button(format!("{}  Close dataset", icon::X)).clicked() {

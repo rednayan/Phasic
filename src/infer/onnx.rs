@@ -352,6 +352,8 @@ pub enum Binding<'a> {
     F32 { shape: &'a [usize], data: &'a [f32] },
     /// A boolean mask.
     Bool { shape: &'a [usize], data: &'a [bool] },
+    /// Integer token / vocabulary / modality IDs (`int64`).
+    I64 { shape: &'a [usize], data: &'a [i64] },
 }
 
 impl OnnxModel {
@@ -514,6 +516,9 @@ impl OnnxModel {
                 Binding::Bool { shape, data } =>
                     ort::value::TensorRef::from_array_view((dims(shape)?, *data))
                         .with_context(|| format!("building bool input \"{name}\""))?.into(),
+                Binding::I64 { shape, data } =>
+                    ort::value::TensorRef::from_array_view((dims(shape)?, *data))
+                        .with_context(|| format!("building int64 input \"{name}\""))?.into(),
             };
             values.push(((*name).into(), value));
         }

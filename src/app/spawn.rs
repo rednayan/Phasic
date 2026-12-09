@@ -29,15 +29,10 @@ impl App {
         self.insert_pane(Pane::Plot(PlotView::new(doc_id)));
     }
 
-    /// Insert a new plot pane for `doc_id` in a side pane beside `Pane::Script` so both
-    /// the script and the waveform remain visible simultaneously:
-    /// - If a Plot pane already exists outside `Script`'s `Tabs` container, dock beside
-    ///   it as a sibling tab (keeping a clean 2-column `[Plots | Script]` split).
-    /// - Otherwise (standalone `Script` mode, or if `Plot` and `Script` share one `Tabs`),
-    ///   split 50/50 horizontally with the new Plot on the left and `Script` on the right.
+    /// Insert a new plot pane for `doc_id` in a side pane beside any open analysis pane
+    /// (`Script`, `ModelLibrary`, `Infer`, `Recipe`, …) so both remain visible together.
     pub(crate) fn add_pane_beside_script(&mut self, doc_id: DocId) {
-        let pane_id = dock_plot_beside_script(&mut self.tree, Pane::Plot(PlotView::new(doc_id)));
-        self.focused = Some(pane_id);
+        self.add_pane(doc_id);
     }
 
     /// Focus the existing pane matching `is_match` for this doc, or dock
@@ -228,6 +223,32 @@ impl App {
             || Pane::ModelLibrary(Box::new(super::model_library::ModelLibraryView::new(doc_id))),
         );
     }
+    /// Open (or focus) the document-independent Batch Cohort Inference workspace tab.
+    #[cfg(feature = "onnx")]
+    pub(crate) fn add_batch_infer_pane(
+        &mut self,
+        initial_model: Option<std::path::PathBuf>,
+        initial_root:  Option<std::path::PathBuf>,
+    ) {
+        let explicit_root = initial_root.clone();
+        let fallback_root = self.datasets.first().map(|d| d.root.clone());
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::BatchInfer(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::BatchInfer(v))) = self.tree.tiles.get_mut(tid) {
+                v.apply_target(initial_model, explicit_root, fallback_root);
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        let root = initial_root.or(fallback_root);
+        self.open_or_focus_pane(
+            |p| matches!(p, Pane::BatchInfer(_)),
+            || Pane::BatchInfer(Box::new(super::batch_infer_ui::BatchInferView::new(initial_model, root))),
+        );
+    }
     /// Open (or focus) the document-independent Python Script workspace tab.
     pub(crate) fn add_script_pane(&mut self, doc_id: Option<DocId>) {
         let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
@@ -249,9 +270,15 @@ impl App {
         );
     }
 
-    /// Insert `pane` into the tree (as a new tab of the root container, creating
-    /// the root if needed) and focus it.
+    /// Insert `pane` into the tree and focus it.
+    /// Plot panes automatically dock on the left side beside any standalone analysis pane
+    /// (`Models`, `Model`, `Script`, `Recipe`, …) or as a sibling tab in the existing Plot dock.
     pub(super) fn insert_pane(&mut self, pane: Pane) {
+        if matches!(pane, Pane::Plot(_)) {
+            let pane_id = dock_plot_beside_analysis(&mut self.tree, pane);
+            self.focused = Some(pane_id);
+            return;
+        }
         let pane_id = self.tree.tiles.insert_pane(pane);
         match self.tree.root {
             Some(root) => {
@@ -285,26 +312,23 @@ impl App {
     }
 }
 
-fn dock_plot_beside_script(tree: &mut egui_tiles::Tree<Pane>, pane: Pane) -> egui_tiles::TileId {
-    let pane_id = tree.tiles.insert_pane(pane);
+fn is_analysis_tabs(tree: &egui_tiles::Tree<Pane>, tid: egui_tiles::TileId) -> bool {
+    matches!(
+        tree.tiles.get(tid),
+        Some(Tile::Container(egui_tiles::Container::Tabs(tabs)))
+            if tabs.children.iter().any(|&c| matches!(
+                tree.tiles.get(c),
+                Some(Tile::Pane(p)) if !matches!(p, Pane::Plot(_))
+            ))
+    )
+}
 
-    let script_tabs = tree
-        .tiles
-        .iter()
-        .find_map(|(&tid, t)| matches!(t, Tile::Pane(Pane::Script(_))).then_some(tid))
-        .and_then(|sid| {
-            let pid = tree.tiles.parent_of(sid)?;
-            matches!(
-                tree.tiles.get(pid),
-                Some(Tile::Container(egui_tiles::Container::Tabs(_)))
-            )
-            .then_some(pid)
-        });
+fn dock_plot_beside_analysis(tree: &mut egui_tiles::Tree<Pane>, pane: Pane) -> egui_tiles::TileId {
+    let pane_id = tree.tiles.insert_pane(pane);
 
     let existing_plot = tree.tiles.iter().find_map(|(&id, t)| match t {
         Tile::Pane(Pane::Plot(_)) if id != pane_id => {
-            let parent = tree.tiles.parent_of(id);
-            if script_tabs.is_some() && parent == script_tabs {
+            if tree.tiles.parent_of(id).is_some_and(|pid| is_analysis_tabs(tree, pid)) {
                 None
             } else {
                 Some(id)
@@ -380,7 +404,7 @@ mod tests {
         let script_tabs = tree.tiles.insert_tab_tile(vec![script_id]);
         tree.root = Some(script_tabs);
 
-        let plot_id = dock_plot_beside_script(&mut tree, Pane::Plot(PlotView::new(1)));
+        let plot_id = dock_plot_beside_analysis(&mut tree, Pane::Plot(PlotView::new(1)));
         let root_id = tree.root.expect("root exists");
         match tree.tiles.get(root_id) {
             Some(Tile::Container(egui_tiles::Container::Linear(lin))) => {
@@ -418,7 +442,7 @@ mod tests {
         let root = tree.tiles.insert_horizontal_tile(vec![plot_tabs, script_tabs]);
         tree.root = Some(root);
 
-        let plot2 = dock_plot_beside_script(&mut tree, Pane::Plot(PlotView::new(2)));
+        let plot2 = dock_plot_beside_analysis(&mut tree, Pane::Plot(PlotView::new(2)));
 
         // Still a 2-column Horizontal split (no 3rd skinny column).
         match tree.tiles.get(root) {
@@ -441,6 +465,64 @@ mod tests {
                 assert_eq!(tabs.active, Some(script_id));
             }
             _ => panic!("expected Script Tabs"),
+        }
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn opening_recording_from_models_splits_plot_on_left_and_keeps_model_on_right() {
+        let mut tree = empty_tree();
+        let models_id = tree.tiles.insert_pane(Pane::ModelLibrary(Box::new(
+            super::super::model_library::ModelLibraryView::new(None),
+        )));
+        let models_tabs = tree.tiles.insert_tab_tile(vec![models_id]);
+        tree.root = Some(models_tabs);
+
+        let plot_id = dock_plot_beside_analysis(&mut tree, Pane::Plot(PlotView::new(1)));
+        let root_id = tree.root.expect("root exists");
+        match tree.tiles.get(root_id) {
+            Some(Tile::Container(egui_tiles::Container::Linear(lin))) => {
+                assert_eq!(lin.dir, egui_tiles::LinearDir::Horizontal);
+                assert_eq!(lin.children.len(), 2);
+                assert_eq!(lin.children[1], models_tabs);
+                match tree.tiles.get(lin.children[0]) {
+                    Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                        assert_eq!(tabs.children, vec![plot_id]);
+                        assert_eq!(tabs.active, Some(plot_id));
+                    }
+                    _ => panic!("expected Plot Tabs on left"),
+                }
+            }
+            _ => panic!("expected Horizontal root"),
+        }
+        match tree.tiles.get(models_tabs) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.active, Some(models_id));
+            }
+            _ => panic!("expected Models Tabs on right"),
+        }
+    }
+
+    #[test]
+    fn opening_recording_into_empty_tree_and_second_recording_stacks_plot_tabs() {
+        let mut tree = empty_tree();
+        let plot1 = dock_plot_beside_analysis(&mut tree, Pane::Plot(PlotView::new(1)));
+        let root1 = tree.root.expect("root exists");
+        match tree.tiles.get(root1) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.children, vec![plot1]);
+                assert_eq!(tabs.active, Some(plot1));
+            }
+            _ => panic!("expected single Tabs root for first recording"),
+        }
+        let plot2 = dock_plot_beside_analysis(&mut tree, Pane::Plot(PlotView::new(2)));
+        assert_eq!(tree.root, Some(root1));
+        match tree.tiles.get(root1) {
+            Some(Tile::Container(egui_tiles::Container::Tabs(tabs))) => {
+                assert_eq!(tabs.children, vec![plot1, plot2]);
+                assert_eq!(tabs.active, Some(plot2));
+            }
+            _ => panic!("expected sibling Plot tab in root Tabs"),
         }
     }
 }

@@ -96,6 +96,60 @@ pub struct ModelManifest {
     pub verified: Option<serde_json::Value>,
 }
 
+/// Coordinate frame for [`InputRole::Coords`] electrode positions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum CoordFrame {
+    /// Unit sphere (`r = 1.0`, Phasic's native `topo::Electrode::pos3`).
+    #[default]
+    UnitSphere,
+    /// Head coordinates in meters (standard `0.085 m` head radius).
+    Meters,
+    /// Head coordinates in millimeters (standard `85.0 mm` MNI/10-20 head radius).
+    Millimeters,
+}
+
+impl CoordFrame {
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::UnitSphere  => 1.0,
+            Self::Meters      => 0.085,
+            Self::Millimeters => 85.0,
+        }
+    }
+}
+
+/// How to assign a single 3D coordinate to a bipolar channel (e.g. `FP1-F7`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum BipolarCoordRule {
+    /// Midpoint `0.5 * (anode + cathode)` (REVE convention).
+    #[default]
+    Midpoint,
+    /// Positive-pole (anode) electrode coordinate.
+    Anode,
+}
+
+/// How a recording is segmented into model windows.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Segmentation {
+    /// Regular sliding windows controlled by `window_s`, `hop_s`, and `pad_last`.
+    #[default]
+    Sliding,
+    /// Event-locked epochs `[onset + tmin_s, onset + tmax_s)` anchored to recording annotations
+    /// (for ERP, P300, and motor-imagery foundation models).
+    Triggered {
+        /// Annotation text labels to match (case-insensitive; empty = all non-`bad_` markers).
+        #[serde(default)]
+        labels:     Vec<String>,
+        /// Epoch start relative to event onset in seconds (may be negative, e.g. `-0.2`).
+        tmin_s:     f64,
+        /// Epoch end relative to event onset in seconds (must be `> tmin_s`).
+        tmax_s:     f64,
+        /// Optional pre-event baseline `(b0, b1)` in seconds relative to onset to subtract.
+        #[serde(default)]
+        baseline_s: Option<(f64, f64)>,
+    },
+}
+
 /// The tensor's shape, rate and per-sample preparation.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InputSpec {
@@ -149,6 +203,9 @@ pub struct InputSpec {
     /// Optional quality-control advisory flags (e.g. warn if ASR/ICA was applied).
     #[serde(default)]
     pub qc_guidance: Option<QcGuidance>,
+    /// Sliding windows (default) or annotation-locked triggered epochs.
+    #[serde(default)]
+    pub segmentation: Segmentation,
 }
 
 fn default_norm_eps() -> f32 { 1e-8 }
@@ -425,7 +482,7 @@ pub struct InputBinding {
 }
 
 /// What a bound input carries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum InputRole {
     /// The signal (or, downstream, the previous stage's output).
     Data,
@@ -437,6 +494,31 @@ pub enum InputRole {
     /// exported from a PyTorch `key_padding_mask` wants `true = padding`.  Feeding an
     /// inverted mask masks out exactly the real channels.
     Mask { padding_is_true: bool },
+    /// Per-channel 3D electrode coordinates (`[N, C, 3]` or `[C, 3]` when `unbatched`).
+    Coords {
+        #[serde(default)]
+        frame:     CoordFrame,
+        #[serde(default)]
+        bipolar:   BipolarCoordRule,
+        #[serde(default)]
+        unbatched: bool,
+    },
+    /// Per-channel integer vocabulary IDs (e.g. LaBraM 10-20/10-10 positional tokens).
+    VocabIds {
+        vocab:      Vec<String>,
+        #[serde(default)]
+        unknown_id: i64,
+        #[serde(default)]
+        unbatched:  bool,
+    },
+    /// Per-channel modality / `ChannelKind` integer IDs (keyed by kind name, e.g. `"Eeg"`).
+    ChannelKind {
+        map:        std::collections::BTreeMap<String, i64>,
+        #[serde(default)]
+        default_id: i64,
+        #[serde(default)]
+        unbatched:  bool,
+    },
 }
 
 /// The element type a graph input declares.  Not derivable from our tensor: the same
@@ -447,6 +529,7 @@ pub enum BindDtype {
     #[default]
     F32,
     Bool,
+    I64,
 }
 
 /// The semantics of the output axis.
@@ -482,6 +565,11 @@ impl ModelManifest {
         matches!(self.backend, ModelBackend::Python { .. })
     }
 
+    /// True when this manifest emits continuous window embeddings rather than class scores.
+    pub fn is_embedding(&self) -> bool {
+        self.output.kind == OutputKind::Embedding
+    }
+
     /// True when this manifest declares a warm persistent `--serve` Python worker.
     pub fn is_persistent_python(&self) -> bool {
         matches!(self.backend, ModelBackend::Python { persistent: true, .. })
@@ -501,6 +589,7 @@ impl Default for InputSpec {
             clamp: Some(16.0), dtype: Dtype::F32, input_name: String::new(),
             reference: ModelReference::Any,
             prep: None, qc_guidance: None,
+            segmentation: Segmentation::Sliding,
         }
     }
 }
@@ -679,6 +768,7 @@ mod tests {
                     repair_bad_channels:   true,
                     max_interpolated_frac: Some(0.2),
                 }),
+                segmentation: Segmentation::Sliding,
             },
             groups: vec![
                 GroupSpec { name: "eeg".into(), count: Some(2), on_missing: OnMissing::Pad,
@@ -1002,5 +1092,96 @@ mod tests {
         assert_eq!(m.input.qc_guidance, None);
         assert_eq!(m.min_groups, None);
         assert!(!m.groups[0].optional);
+        assert_eq!(m.input.segmentation, Segmentation::Sliding);
+    }
+
+    #[test]
+    fn wave1_input_roles_and_triggered_segmentation_round_trip() {
+        let mut kind_map = std::collections::BTreeMap::new();
+        kind_map.insert("Eeg".to_string(), 0);
+        kind_map.insert("Eog".to_string(), 1);
+        let mut m = ModelManifest {
+            name: "FoundationTest".into(),
+            ..Default::default()
+        };
+        m.input.segmentation = Segmentation::Triggered {
+            labels:     vec!["Target".into(), "Standard".into()],
+            tmin_s:     -0.2,
+            tmax_s:     0.8,
+            baseline_s: Some((-0.2, 0.0)),
+        };
+        m.stages = vec![StageSpec {
+            id: "enc".into(),
+            kind: StageKind::Windows {
+                graph: GraphRef {
+                    file: "encoder.onnx".into(),
+                    inputs: vec![
+                        InputBinding { name: "x".into(), role: InputRole::Data, dtype: BindDtype::F32, group: None },
+                        InputBinding {
+                            name: "coords".into(),
+                            role: InputRole::Coords {
+                                frame: CoordFrame::Millimeters,
+                                bipolar: BipolarCoordRule::Midpoint,
+                                unbatched: false,
+                            },
+                            dtype: BindDtype::F32,
+                            group: None,
+                        },
+                        InputBinding {
+                            name: "ch_ids".into(),
+                            role: InputRole::VocabIds {
+                                vocab: vec!["UNK".into(), "C3".into(), "C4".into()],
+                                unknown_id: 0,
+                                unbatched: true,
+                            },
+                            dtype: BindDtype::I64,
+                            group: None,
+                        },
+                        InputBinding {
+                            name: "kinds".into(),
+                            role: InputRole::ChannelKind { map: kind_map, default_id: 9, unbatched: true },
+                            dtype: BindDtype::I64,
+                            group: None,
+                        },
+                    ],
+                    output: "embedding".into(),
+                },
+            },
+        }];
+        m.output.kind = OutputKind::Embedding;
+        m.output.dim = 200;
+
+        let json = serde_json::to_string_pretty(&m).expect("serialize");
+        let back: ModelManifest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        assert!(back.is_embedding());
+    }
+
+    #[test]
+    fn wave1_exporter_print_manifest_outputs_parse_as_valid_manifests() {
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for script in [
+            "scripts/export_robustsleepnet.py",
+            "scripts/export_cbramod.py",
+            "scripts/export_labram.py",
+        ] {
+            let out = std::process::Command::new(py)
+                .args(["-B"])
+                .arg(root.join(script))
+                .arg("--print-manifest")
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {script}: {e}"));
+            assert!(
+                out.status.success(),
+                "{script} --print-manifest failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).expect("utf-8 manifest");
+            let parsed: ModelManifest = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("{script} emitted invalid ModelManifest: {e}\n{stdout}"));
+            assert_eq!(parsed.version, MANIFEST_VERSION);
+            assert!(!parsed.stages.is_empty());
+        }
     }
 }

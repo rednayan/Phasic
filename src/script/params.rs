@@ -7,6 +7,7 @@
 //! # phasic:param zscore bool false label="Z-score first"
 //! # phasic:param mode choice "rms" options=rms,peak,line_length label="Detector"
 //! # phasic:param channel channel 0 label="Target channel"
+//! # phasic:param run_model model "" label="Run model"
 //! # phasic:param tag str "burst" label="Annotation label"
 //! ```
 
@@ -20,6 +21,7 @@ pub enum ParamKind {
     Str,
     Choice  { options: Vec<String> },
     Channel,
+    Model,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,11 +41,12 @@ pub struct ParamSpec {
     pub default: ParamValue,
 }
 
-/// Tokenize a directive line preserving double- or single-quoted strings.
+/// Tokenize a directive line preserving double- or single-quoted strings (including `""`).
 fn tokenize(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut had_quote = false;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
@@ -58,15 +61,17 @@ fn tokenize(s: &str) -> Vec<String> {
             }
         } else if c == '"' || c == '\'' {
             quote = Some(c);
+            had_quote = true;
         } else if c.is_whitespace() {
-            if !cur.is_empty() {
+            if !cur.is_empty() || had_quote {
                 out.push(std::mem::take(&mut cur));
+                had_quote = false;
             }
         } else {
             cur.push(c);
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() || had_quote {
         out.push(cur);
     }
     out
@@ -154,6 +159,7 @@ pub fn parse_script_params(code: &str) -> Vec<ParamSpec> {
                 let idx = raw_default.parse::<usize>().unwrap_or(0);
                 (ParamKind::Channel, ParamValue::Channel(idx))
             }
+            "model" => (ParamKind::Model, ParamValue::Str(raw_default.clone())),
             _ => continue,
         };
 
@@ -203,19 +209,22 @@ mod tests {
 # phasic:param zscore bool true label="Z-score"
 # phasic:param mode choice rms options=rms,peak,line_length label="Mode"
 # phasic:param ch channel 1 label="Channel"
+# phasic:param run_model model "" label="Run model"
 # phasic:param tag str "my burst" label="Tag"
 # phasic:param broken float not_a_number
 # phasic:param missing_args
 import phasic
 "#;
         let specs = parse_script_params(code);
-        assert_eq!(specs.len(), 6);
+        assert_eq!(specs.len(), 7);
         assert_eq!(specs[0].label, "RMS multiplier");
         assert_eq!(specs[0].kind, ParamKind::Float { min: Some(0.5), max: Some(10.0) });
         assert_eq!(specs[3].kind, ParamKind::Choice {
             options: vec!["rms".into(), "peak".into(), "line_length".into()],
         });
-        assert_eq!(specs[5].default, ParamValue::Str("my burst".into()));
+        assert_eq!(specs[5].kind, ParamKind::Model);
+        assert_eq!(specs[5].default, ParamValue::Str(String::new()));
+        assert_eq!(specs[6].default, ParamValue::Str("my burst".into()));
 
         let vals = default_param_values(&specs);
         let j = params_to_json(&specs, &vals);
@@ -224,6 +233,7 @@ import phasic
         assert_eq!(j["zscore"], true);
         assert_eq!(j["mode"], "rms");
         assert_eq!(j["ch"], 1);
+        assert_eq!(j["run_model"], "");
         assert_eq!(j["tag"], "my burst");
     }
 }

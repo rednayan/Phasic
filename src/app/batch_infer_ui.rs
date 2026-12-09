@@ -1,6 +1,6 @@
-//! Batch Cohort Inference modal UI: folder / BIDS picker, model + profile selector,
-//! async zero-decode Preflight Readiness Matrix, streaming batch run with cancel &
-//! Retry failed, and `batch_inference_qc.tsv` summary.
+//! Batch Cohort Inference workspace pane (`Pane::BatchInfer`): folder / BIDS picker,
+//! model + profile selector, async zero-decode Preflight Readiness Matrix, streaming
+//! batch run with cancel & Retry failed, and `batch_inference_qc.tsv` summary.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,7 +21,6 @@ use super::batch_infer::{
     run_batch_infer, scan_cohort, BatchInferMsg, BatchInferOptions, BatchOutputLayout, CohortScan,
     FileRunRecord, FileRunStatus, PreflightRow, PreflightStatus, ProfileChoice,
 };
-use super::App;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusFilter {
@@ -45,8 +44,8 @@ struct RunJob {
     win_total:    usize,
 }
 
-/// Modal state for Batch Cohort Inference (`App::batch_infer`).
-pub(crate) struct BatchInferDialog {
+/// State owned by one `Pane::BatchInfer` workspace tab.
+pub(crate) struct BatchInferView {
     pub root:                Option<PathBuf>,
     pub model_path:          Option<PathBuf>,
     pub manifest:            Option<ModelManifest>,
@@ -80,8 +79,16 @@ fn load_manifest_file(path: &std::path::Path) -> Result<ModelManifest, String> {
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-impl BatchInferDialog {
-    fn new(initial_model: Option<PathBuf>, initial_root: Option<PathBuf>) -> Self {
+impl Drop for BatchInferView {
+    fn drop(&mut self) {
+        if let Some(job) = self.run_job.as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl BatchInferView {
+    pub(crate) fn new(initial_model: Option<PathBuf>, initial_root: Option<PathBuf>) -> Self {
         let mut available_models: Vec<(PathBuf, String)> = Vec::new();
         for p in crate::paths::installed_manifests()
             .into_iter()
@@ -255,7 +262,48 @@ impl BatchInferDialog {
         });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    pub(crate) fn active_pct(&self) -> Option<u8> {
+        let job = self.run_job.as_ref()?;
+        if job.file_total == 0 {
+            return Some(0);
+        }
+        let win_f = if job.win_total > 0 {
+            job.win_done as f32 / job.win_total as f32
+        } else {
+            0.0
+        };
+        let frac = ((job.file_pos as f32 + win_f) / job.file_total as f32).clamp(0.0, 1.0);
+        Some((frac * 100.0).round() as u8)
+    }
+
+    pub(crate) fn apply_target(
+        &mut self,
+        initial_model: Option<PathBuf>,
+        explicit_root: Option<PathBuf>,
+        fallback_root: Option<PathBuf>,
+    ) {
+        if self.run_job.is_some() {
+            return;
+        }
+        if let Some(m) = initial_model {
+            if self.model_path.as_ref() != Some(&m) {
+                self.set_model(m);
+            }
+        }
+        if let Some(r) = explicit_root {
+            if self.root.as_ref() != Some(&r) {
+                self.root = Some(r);
+                self.invalidate_preflight();
+            }
+        } else if let Some(r) = fallback_root {
+            if self.root.is_none() {
+                self.root = Some(r);
+                self.invalidate_preflight();
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         if let Some(job) = self.preflight_job.take() {
             match job.rx.try_recv() {
                 Ok((scan, rows)) => {
@@ -323,355 +371,384 @@ impl BatchInferDialog {
     }
 }
 
-impl App {
-    /// Open (or focus) the Batch Cohort Inference modal dialog.
-    pub(crate) fn open_batch_infer_dialog(
-        &mut self,
-        initial_model: Option<PathBuf>,
-        initial_root:  Option<PathBuf>,
-    ) {
-        let root = initial_root.or_else(|| self.datasets.first().map(|d| d.root.clone()));
-        if let Some(dlg) = self.batch_infer.as_mut() {
-            if let Some(m) = initial_model {
-                if dlg.model_path.as_ref() != Some(&m) && dlg.run_job.is_none() {
-                    dlg.set_model(m);
-                }
-            }
-            if let Some(r) = root {
-                if dlg.root.is_none() && dlg.run_job.is_none() {
-                    dlg.root = Some(r);
-                    dlg.invalidate_preflight();
-                }
-            }
-        } else {
-            self.batch_infer = Some(BatchInferDialog::new(initial_model, root));
-        }
+/// Render the `Pane::BatchInfer` workspace tab. Returns `true` if the user interacted with it.
+pub(crate) fn render(
+    ui:       &mut egui::Ui,
+    dlg:      &mut BatchInferView,
+    mains_hz: f64,
+) -> bool {
+    let ctx = ui.ctx().clone();
+    let resp = ui.interact(ui.max_rect(), ui.id().with("batch_infer_pane"), egui::Sense::click());
+    dlg.poll(&ctx);
+    if dlg.preflight_dirty && dlg.run_job.is_none() {
+        dlg.trigger_preflight(mains_hz, &ctx);
     }
 
-    /// Render & poll the Batch Cohort Inference modal window when open.
-    pub(crate) fn show_batch_infer_window(&mut self, ctx: &egui::Context) {
-        let mains_hz = self.mains_hz;
-        let Some(dlg) = self.batch_infer.as_mut() else { return };
-        dlg.poll(ctx);
-        if dlg.preflight_dirty && dlg.run_job.is_none() {
-            dlg.trigger_preflight(mains_hz, ctx);
+    let busy = dlg.run_job.is_some();
+    let pane_w = ui.available_width().max(320.0);
+
+    // ── Top pane bar (strictly left-to-right within pane_w) ───────────────────
+    theme::pane_bar_wrapped(ui, |ui| {
+        ui.set_max_width(pane_w);
+        ui.label(egui::RichText::new(icon::FOLDERS).size(theme::text::BODY).color(theme::accent()));
+        ui.label(egui::RichText::new("Batch Cohort Inference")
+            .size(theme::text::BODY).strong().color(theme::text_primary()));
+        if let Some(scan) = &dlg.scan {
+            let badge = if scan.is_bids { "BIDS" } else { "Plain folder" };
+            theme::chip_badge(ui, badge, theme::accent());
         }
+        theme::bar_divider(ui);
+        if ui.add_enabled(!busy, egui::Button::new("Select runnable")
+                .min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+            for (s, r) in dlg.selected.iter_mut().zip(&dlg.rows) {
+                *s = r.status != PreflightStatus::Blocked;
+            }
+        }
+        if ui.add_enabled(!busy, egui::Button::new("Select none")
+                .min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+            for s in &mut dlg.selected { *s = false; }
+        }
+        if ui.add_enabled(!busy, egui::Button::new("Refresh")
+                .min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+            dlg.invalidate_preflight();
+        }
+    });
 
-        let mut open = true;
-        let busy = dlg.run_job.is_some();
-
-        egui::Window::new(format!("{}  Batch Cohort Inference", icon::FOLDERS))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size(egui::vec2(820.0, 620.0))
-            .min_size(egui::vec2(640.0, 440.0))
-            .show(ctx, |ui| {
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(theme::space::LG, theme::space::MD))
+        .show(ui, |ui| {
+            let inner_w = (pane_w - theme::space::LG * 2.0).max(260.0);
+            ui.set_max_width(inner_w);
                 // ── Configuration card ────────────────────────────────────────────
                 theme::card(ui, |ui| {
-                    egui::Grid::new("batch_infer_cfg")
-                        .num_columns(2)
-                        .spacing([theme::space::MD, theme::space::SM])
-                        .show(ui, |ui| {
-                            // Cohort folder / BIDS root
-                            ui.label(egui::RichText::new("Folder / BIDS").color(theme::text_muted()));
-                            ui.horizontal(|ui| {
-                                let label = dlg.root.as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "No folder selected".into());
-                                ui.add(egui::Label::new(
-                                    egui::RichText::new(label).color(
-                                        if dlg.root.is_some() { theme::text_primary() } else { theme::text_faint() },
-                                    ),
-                                ).truncate());
-                                if ui.add_enabled(!busy, egui::Button::new("Choose…")).clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new()
-                                        .set_title("Choose BIDS dataset or recording folder")
-                                        .pick_folder()
-                                    {
-                                        dlg.root = Some(dir);
-                                        dlg.invalidate_preflight();
-                                    }
-                                }
-                                if let Some(scan) = &dlg.scan {
-                                    let badge = if scan.is_bids { "BIDS" } else { "Plain folder" };
-                                    ui.label(egui::RichText::new(badge).size(theme::text::MICRO)
-                                        .color(theme::accent()));
-                                }
-                            });
-                            ui.end_row();
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = theme::space::SM;
+                    let lbl_w = 82.0;
+                    let val_w = (inner_w - theme::space::PAD_X * 2.0 - lbl_w - theme::space::MD).max(160.0);
+                    let combo_w = (val_w - 96.0).clamp(140.0, 260.0);
+                    fn cfg_row(
+                        ui:    &mut egui::Ui,
+                        lbl_w: f32,
+                        val_w: f32,
+                        label: &str,
+                        body:  impl FnOnce(&mut egui::Ui),
+                    ) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::MD;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(lbl_w, theme::CONTROL_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new(label).color(theme::text_muted()));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(val_w, 0.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_max_width(val_w);
+                                    body(ui);
+                                },
+                            );
+                        });
+                    }
 
-                            // Model selector
-                            ui.label(egui::RichText::new("Model").color(theme::text_muted()));
-                            ui.horizontal(|ui| {
-                                let cur_name = dlg.manifest.as_ref()
-                                    .map(|m| m.name.clone())
-                                    .unwrap_or_else(|| "Select model…".into());
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    egui::ComboBox::from_id_salt("batch_infer_model")
-                                        .selected_text(&cur_name)
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            let choices = dlg.available_models.clone();
-                                            for (p, name) in choices {
-                                                let sel = dlg.model_path.as_ref() == Some(&p);
-                                                if ui.selectable_label(sel, &name).clicked() {
-                                                    dlg.set_model(p);
-                                                }
-                                            }
-                                        });
-                                    if ui.button("Browse…").clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .set_title("Load model manifest")
-                                            .add_filter("Model manifest", &["json"])
-                                            .pick_file()
-                                        {
-                                            dlg.set_model(p);
-                                        }
-                                    }
-                                });
-                            });
-                            ui.end_row();
-
-                            // Optional v1 `.onnx` graph file picker
-                            if dlg.needs_graph_override() {
-                                ui.label(egui::RichText::new("ONNX graph").color(theme::text_muted()));
-                                ui.horizontal(|ui| {
-                                    let lbl = dlg.graph_override.as_ref()
-                                        .and_then(|p| p.file_name())
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("Select .onnx file…");
-                                    ui.label(lbl);
-                                    if ui.add_enabled(!busy, egui::Button::new("Browse…")).clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .set_title("Select ONNX model file")
-                                            .add_filter("ONNX", &["onnx"])
-                                            .pick_file()
-                                        {
-                                            dlg.graph_override = Some(p);
-                                        }
-                                    }
-                                });
-                                ui.end_row();
+                    // Cohort folder / BIDS root
+                    cfg_row(ui, lbl_w, val_w, "Folder / BIDS", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = dlg.root.as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "No folder selected".into());
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(label).color(
+                                    if dlg.root.is_some() { theme::text_primary() } else { theme::text_faint() },
+                                ),
+                            ).truncate());
+                            if ui.add_enabled(!busy, egui::Button::new("Choose…")).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Choose BIDS dataset or recording folder")
+                                    .pick_folder()
+                                {
+                                    dlg.root = Some(dir);
+                                    dlg.invalidate_preflight();
+                                }
                             }
-
-                            // Dataset profile selector
-                            ui.label(egui::RichText::new("Profile").color(theme::text_muted()));
-                            ui.horizontal(|ui| {
-                                ui.add_enabled_ui(!busy, |ui| {
-                                    egui::ComboBox::from_id_salt("batch_infer_profile")
-                                        .selected_text(&dlg.profile_label)
-                                        .width(260.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_label(
-                                                matches!(dlg.profile_choice, ProfileChoice::AutoFolder),
-                                                "Auto (folder phasic-profile.json)",
-                                            ).clicked() {
-                                                dlg.profile_choice = ProfileChoice::AutoFolder;
-                                                dlg.profile_label = "Auto (folder phasic-profile.json)".into();
-                                                dlg.invalidate_preflight();
-                                            }
-                                            if ui.selectable_label(
-                                                matches!(dlg.profile_choice, ProfileChoice::None),
-                                                "None",
-                                            ).clicked() {
-                                                dlg.profile_choice = ProfileChoice::None;
-                                                dlg.profile_label = "None".into();
-                                                dlg.invalidate_preflight();
-                                            }
-                                            ui.separator();
-                                            for (_id, preset) in crate::profile::presets::builtin() {
-                                                let lbl = format!("Preset · {}", preset.name);
-                                                let sel = dlg.profile_label == lbl;
-                                                if ui.selectable_label(sel, &lbl).clicked() {
-                                                    dlg.profile_choice = ProfileChoice::Explicit(preset);
-                                                    dlg.profile_label = lbl;
-                                                    dlg.invalidate_preflight();
-                                                }
-                                            }
-                                            let user_files = crate::paths::user_profile_files();
-                                            if !user_files.is_empty() {
-                                                ui.separator();
-                                                for p in user_files {
-                                                    if let Ok(prof) = DatasetProfile::load_file(&p) {
-                                                        let lbl = format!("Saved · {}", prof.name);
-                                                        let sel = dlg.profile_label == lbl;
-                                                        if ui.selectable_label(sel, &lbl).clicked() {
-                                                            dlg.profile_choice = ProfileChoice::Explicit(prof);
-                                                            dlg.profile_label = lbl;
-                                                            dlg.invalidate_preflight();
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    if ui.button("Load JSON…").clicked() {
-                                        if let Some(p) = rfd::FileDialog::new()
-                                            .set_title("Load DatasetProfile JSON")
-                                            .add_filter("Profile JSON", &["json"])
-                                            .pick_file()
-                                        {
-                                            match DatasetProfile::load_file(&p) {
-                                                Ok(prof) => {
-                                                    dlg.profile_label = prof.name.clone();
-                                                    dlg.profile_choice = ProfileChoice::Explicit(prof);
-                                                    dlg.invalidate_preflight();
-                                                }
-                                                Err(e) => {
-                                                    dlg.last_error = Some(format!("profile error: {e}"));
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                            ui.end_row();
-
-                            // Output destination
-                            ui.label(egui::RichText::new("Output").color(theme::text_muted()));
-                            let is_bids = dlg.scan.as_ref().is_some_and(|s| s.is_bids);
-                            ui.vertical(|ui| {
-                                if is_bids {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("derivatives/").color(theme::text_faint()));
-                                        let resp = ui.add_enabled(
-                                            !busy,
-                                            egui::TextEdit::singleline(&mut dlg.pipeline_name)
-                                                .desired_width(200.0),
-                                        );
-                                        if resp.changed() {
-                                            dlg.invalidate_preflight();
-                                        }
-                                    });
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        if !dlg.write_beside_source {
-                                            let lbl = dlg.output_dir.as_ref()
-                                                .map(|p| p.display().to_string())
-                                                .unwrap_or_else(|| "Pick output folder (non-destructive)…".into());
-                                            ui.add(egui::Label::new(
-                                                egui::RichText::new(lbl).color(
-                                                    if dlg.output_dir.is_some() { theme::text_primary() } else { theme::warn() },
-                                                ),
-                                            ).truncate());
-                                            if ui.add_enabled(!busy, egui::Button::new("Choose…")).clicked() {
-                                                if let Some(dir) = rfd::FileDialog::new()
-                                                    .set_title("Choose output directory for _events.tsv + _events.json")
-                                                    .pick_folder()
-                                                {
-                                                    dlg.output_dir = Some(dir);
-                                                    dlg.invalidate_preflight();
-                                                }
-                                            }
-                                        }
-                                        if ui.add_enabled(
-                                            !busy,
-                                            egui::Checkbox::new(&mut dlg.write_beside_source, "Write beside source files"),
-                                        ).changed() {
-                                            dlg.invalidate_preflight();
-                                        }
-                                    });
-                                }
-                            });
-                            ui.end_row();
-
-                            // Options row
-                            ui.label(egui::RichText::new("Options").color(theme::text_muted()));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = theme::space::MD;
-                                if ui.add_enabled(
-                                    !busy,
-                                    egui::Checkbox::new(&mut dlg.allow_interp, "Spline interpolate missing (≤ 25%)"),
-                                ).changed() {
-                                    if !dlg.allow_interp {
-                                        dlg.override_interp_cap = false;
-                                    }
-                                    dlg.invalidate_preflight();
-                                }
-                                if ui.add_enabled(
-                                    !busy && dlg.allow_interp,
-                                    egui::Checkbox::new(&mut dlg.override_interp_cap, "Override 25% cap"),
-                                ).changed() {
-                                    dlg.invalidate_preflight();
-                                }
-                                ui.add_enabled(
-                                    !busy,
-                                    egui::Checkbox::new(&mut dlg.overwrite, "Overwrite existing"),
-                                );
-                                if dlg.manifest.as_ref().is_some_and(|m| m.presentation(None) == Presentation::Detection) {
-                                    ui.label("Threshold:");
-                                    ui.add_enabled(
-                                        !busy,
-                                        egui::DragValue::new(&mut dlg.threshold)
-                                            .range(0.01..=0.99)
-                                            .speed(0.01)
-                                            .fixed_decimals(2),
-                                    );
-                                }
-                            });
-                            ui.end_row();
-
-                            if dlg.manifest.as_ref().is_some_and(|m| !m.is_python()) {
-                                ui.label(egui::RichText::new("Runtime:").color(theme::text_muted()));
-                                ui.horizontal_wrapped(|ui| {
-                                    use crate::infer::onnx::{
-                                        default_intra_threads, default_max_threads,
-                                        platform_gpu_label, save_session_config, DevicePref,
-                                    };
-                                    let gpu_lbl = platform_gpu_label();
-                                    let mut changed = false;
-                                    for pref in DevicePref::all() {
-                                        let tip = match pref {
-                                            DevicePref::Auto => format!("Use {gpu_lbl} when available and fall back to CPU"),
-                                            DevicePref::Cpu  => "Force CPU execution".to_string(),
-                                            DevicePref::Gpu  => format!("Prefer {gpu_lbl} (falls back to CPU if unavailable)"),
-                                        };
-                                        let resp = ui.add_enabled_ui(!busy, |ui| {
-                                            theme::chip_toggle(ui, pref.label(), dlg.session_config.device == pref, None)
-                                        }).inner.on_hover_text(tip);
-                                        if resp.clicked() {
-                                            dlg.session_config.device = pref;
-                                            changed = true;
-                                        }
-                                    }
-                                    ui.add_space(theme::space::SM);
-                                    ui.label(egui::RichText::new("Threads:").color(theme::text_muted()));
-                                    let def_t = default_intra_threads();
-                                    let max_t = default_max_threads();
-                                    let cur_t_lbl = match dlg.session_config.intra_threads {
-                                        None => format!("Auto ({def_t})"),
-                                        Some(n) => n.clamp(1, max_t).to_string(),
-                                    };
-                                    ui.add_enabled_ui(!busy, |ui| {
-                                        egui::ComboBox::from_id_salt("batch_infer_threads")
-                                            .selected_text(cur_t_lbl)
-                                            .width(92.0)
-                                            .show_ui(ui, |ui| {
-                                                if ui.selectable_label(dlg.session_config.intra_threads.is_none(), format!("Auto ({def_t})")).clicked() {
-                                                    dlg.session_config.intra_threads = None;
-                                                    changed = true;
-                                                }
-                                                let mut presets: Vec<usize> = [1, 2, 4, 8, 16, max_t]
-                                                    .into_iter()
-                                                    .filter(|&n| n >= 1 && n <= max_t)
-                                                    .collect();
-                                                presets.sort_unstable();
-                                                presets.dedup();
-                                                for n in presets {
-                                                    if ui.selectable_label(dlg.session_config.intra_threads == Some(n), format!("{n}")).clicked() {
-                                                        dlg.session_config.intra_threads = Some(n);
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                    if changed {
-                                        let _ = save_session_config(&dlg.session_config);
-                                    }
-                                });
-                                ui.end_row();
+                            if let Some(scan) = &dlg.scan {
+                                let badge = if scan.is_bids { "BIDS" } else { "Plain folder" };
+                                ui.label(egui::RichText::new(badge).size(theme::text::MICRO)
+                                    .color(theme::accent()));
                             }
                         });
+                    });
+
+                    // Model selector
+                    cfg_row(ui, lbl_w, val_w, "Model", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_name = dlg.manifest.as_ref()
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| "Select model…".into());
+                            ui.add_enabled_ui(!busy, |ui| {
+                                egui::ComboBox::from_id_salt(ui.id().with("batch_infer_model"))
+                                    .selected_text(&cur_name)
+                                    .width(combo_w)
+                                    .show_ui(ui, |ui| {
+                                        let choices = dlg.available_models.clone();
+                                        for (p, name) in choices {
+                                            let sel = dlg.model_path.as_ref() == Some(&p);
+                                            if ui.selectable_label(sel, &name).clicked() {
+                                                dlg.set_model(p);
+                                            }
+                                        }
+                                    });
+                                if ui.button("Browse…").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Load model manifest")
+                                        .add_filter("Model manifest", &["json"])
+                                        .pick_file()
+                                    {
+                                        dlg.set_model(p);
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    // Optional v1 `.onnx` graph file picker
+                    if dlg.needs_graph_override() {
+                        cfg_row(ui, lbl_w, val_w, "ONNX graph", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let lbl = dlg.graph_override.as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Select .onnx file…");
+                                ui.label(lbl);
+                                if ui.add_enabled(!busy, egui::Button::new("Browse…")).clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Select ONNX model file")
+                                        .add_filter("ONNX", &["onnx"])
+                                        .pick_file()
+                                    {
+                                        dlg.graph_override = Some(p);
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    // Dataset profile selector
+                    cfg_row(ui, lbl_w, val_w, "Profile", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                egui::ComboBox::from_id_salt(ui.id().with("batch_infer_profile"))
+                                    .selected_text(&dlg.profile_label)
+                                    .width(combo_w)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(
+                                            matches!(dlg.profile_choice, ProfileChoice::AutoFolder),
+                                            "Auto (folder phasic-profile.json)",
+                                        ).clicked() {
+                                            dlg.profile_choice = ProfileChoice::AutoFolder;
+                                            dlg.profile_label = "Auto (folder phasic-profile.json)".into();
+                                            dlg.invalidate_preflight();
+                                        }
+                                        if ui.selectable_label(
+                                            matches!(dlg.profile_choice, ProfileChoice::None),
+                                            "None",
+                                        ).clicked() {
+                                            dlg.profile_choice = ProfileChoice::None;
+                                            dlg.profile_label = "None".into();
+                                            dlg.invalidate_preflight();
+                                        }
+                                        ui.separator();
+                                        for (_id, preset) in crate::profile::presets::builtin() {
+                                            let lbl = format!("Preset · {}", preset.name);
+                                            let sel = dlg.profile_label == lbl;
+                                            if ui.selectable_label(sel, &lbl).clicked() {
+                                                dlg.profile_choice = ProfileChoice::Explicit(preset);
+                                                dlg.profile_label = lbl;
+                                                dlg.invalidate_preflight();
+                                            }
+                                        }
+                                        let user_files = crate::paths::user_profile_files();
+                                        if !user_files.is_empty() {
+                                            ui.separator();
+                                            for p in user_files {
+                                                if let Ok(prof) = DatasetProfile::load_file(&p) {
+                                                    let lbl = format!("Saved · {}", prof.name);
+                                                    let sel = dlg.profile_label == lbl;
+                                                    if ui.selectable_label(sel, &lbl).clicked() {
+                                                        dlg.profile_choice = ProfileChoice::Explicit(prof);
+                                                        dlg.profile_label = lbl;
+                                                        dlg.invalidate_preflight();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                if ui.button("Load JSON…").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Load DatasetProfile JSON")
+                                        .add_filter("Profile JSON", &["json"])
+                                        .pick_file()
+                                    {
+                                        match DatasetProfile::load_file(&p) {
+                                            Ok(prof) => {
+                                                dlg.profile_label = prof.name.clone();
+                                                dlg.profile_choice = ProfileChoice::Explicit(prof);
+                                                dlg.invalidate_preflight();
+                                            }
+                                            Err(e) => {
+                                                dlg.last_error = Some(format!("profile error: {e}"));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    // Output destination
+                    let is_bids = dlg.scan.as_ref().is_some_and(|s| s.is_bids);
+                    cfg_row(ui, lbl_w, val_w, "Output", |ui| {
+                        if is_bids {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("derivatives/").color(theme::text_faint()));
+                                let resp = ui.add_enabled(
+                                    !busy,
+                                    egui::TextEdit::singleline(&mut dlg.pipeline_name)
+                                        .desired_width(combo_w.min(200.0)),
+                                );
+                                if resp.changed() {
+                                    dlg.invalidate_preflight();
+                                }
+                            });
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                if !dlg.write_beside_source {
+                                    let lbl = dlg.output_dir.as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|| "Pick output folder (non-destructive)…".into());
+                                    ui.add(egui::Label::new(
+                                        egui::RichText::new(lbl).color(
+                                            if dlg.output_dir.is_some() { theme::text_primary() } else { theme::warn() },
+                                        ),
+                                    ).truncate());
+                                    if ui.add_enabled(!busy, egui::Button::new("Choose…")).clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new()
+                                            .set_title("Choose output directory for _events.tsv + _events.json")
+                                            .pick_folder()
+                                        {
+                                            dlg.output_dir = Some(dir);
+                                            dlg.invalidate_preflight();
+                                        }
+                                    }
+                                }
+                                if ui.add_enabled(
+                                    !busy,
+                                    egui::Checkbox::new(&mut dlg.write_beside_source, "Write beside source files"),
+                                ).changed() {
+                                    dlg.invalidate_preflight();
+                                }
+                            });
+                        }
+                    });
+
+                    // Options row
+                    cfg_row(ui, lbl_w, val_w, "Options", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = theme::space::MD;
+                            if ui.add_enabled(
+                                !busy,
+                                egui::Checkbox::new(&mut dlg.allow_interp, "Spline interpolate missing (≤ 25%)"),
+                            ).changed() {
+                                if !dlg.allow_interp {
+                                    dlg.override_interp_cap = false;
+                                }
+                                dlg.invalidate_preflight();
+                            }
+                            if ui.add_enabled(
+                                !busy && dlg.allow_interp,
+                                egui::Checkbox::new(&mut dlg.override_interp_cap, "Override 25% cap"),
+                            ).changed() {
+                                dlg.invalidate_preflight();
+                            }
+                            ui.add_enabled(
+                                !busy,
+                                egui::Checkbox::new(&mut dlg.overwrite, "Overwrite existing"),
+                            );
+                            if dlg.manifest.as_ref().is_some_and(|m| m.presentation(None) == Presentation::Detection) {
+                                ui.label("Threshold:");
+                                ui.add_enabled(
+                                    !busy,
+                                    egui::DragValue::new(&mut dlg.threshold)
+                                        .range(0.01..=0.99)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                );
+                            }
+                        });
+                    });
+
+                    if dlg.manifest.as_ref().is_some_and(|m| !m.is_python()) {
+                        cfg_row(ui, lbl_w, val_w, "Runtime", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                use crate::infer::onnx::{
+                                    default_intra_threads, default_max_threads,
+                                    platform_gpu_label, save_session_config, DevicePref,
+                                };
+                                let gpu_lbl = platform_gpu_label();
+                                let mut changed = false;
+                                for pref in DevicePref::all() {
+                                    let tip = match pref {
+                                        DevicePref::Auto => format!("Use {gpu_lbl} when available and fall back to CPU"),
+                                        DevicePref::Cpu  => "Force CPU execution".to_string(),
+                                        DevicePref::Gpu  => format!("Prefer {gpu_lbl} (falls back to CPU if unavailable)"),
+                                    };
+                                    let resp = ui.add_enabled_ui(!busy, |ui| {
+                                        theme::chip_toggle(ui, pref.label(), dlg.session_config.device == pref, None)
+                                    }).inner.on_hover_text(tip);
+                                    if resp.clicked() {
+                                        dlg.session_config.device = pref;
+                                        changed = true;
+                                    }
+                                }
+                                ui.add_space(theme::space::SM);
+                                ui.label(egui::RichText::new("Threads:").color(theme::text_muted()));
+                                let def_t = default_intra_threads();
+                                let max_t = default_max_threads();
+                                let cur_t_lbl = match dlg.session_config.intra_threads {
+                                    None => format!("Auto ({def_t})"),
+                                    Some(n) => n.clamp(1, max_t).to_string(),
+                                };
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    egui::ComboBox::from_id_salt(ui.id().with("batch_infer_threads"))
+                                        .selected_text(cur_t_lbl)
+                                        .width(92.0)
+                                        .show_ui(ui, |ui| {
+                                            if ui.selectable_label(dlg.session_config.intra_threads.is_none(), format!("Auto ({def_t})")).clicked() {
+                                                dlg.session_config.intra_threads = None;
+                                                changed = true;
+                                            }
+                                            let mut presets: Vec<usize> = [1, 2, 4, 8, 16, max_t]
+                                                .into_iter()
+                                                .filter(|&n| n >= 1 && n <= max_t)
+                                                .collect();
+                                            presets.sort_unstable();
+                                            presets.dedup();
+                                            for n in presets {
+                                                if ui.selectable_label(dlg.session_config.intra_threads == Some(n), format!("{n}")).clicked() {
+                                                    dlg.session_config.intra_threads = Some(n);
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                                if changed {
+                                    let _ = save_session_config(&dlg.session_config);
+                                }
+                            });
+                        });
+                    }
                 });
 
                 if let Some(err) = &dlg.model_error {
@@ -711,27 +788,14 @@ impl App {
                             dlg.filter = StatusFilter::Blocked;
                         }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("Refresh")).clicked() {
-                            dlg.invalidate_preflight();
-                        }
-                        if ui.add_enabled(!busy, egui::Button::new("Select none")).clicked() {
-                            for s in &mut dlg.selected { *s = false; }
-                        }
-                        if ui.add_enabled(!busy, egui::Button::new("Select runnable")).clicked() {
-                            for (s, r) in dlg.selected.iter_mut().zip(&dlg.rows) {
-                                *s = r.status != PreflightStatus::Blocked;
-                            }
-                        }
-                    });
                 });
 
                 ui.add_space(theme::space::XS);
 
                 // ── Preflight Readiness Matrix table ──────────────────────────────
-                let table_h = (ui.available_height() - 84.0).max(160.0);
-                egui::ScrollArea::vertical()
+                let table_h = (ui.available_height() - 88.0).max(160.0);
+                egui::ScrollArea::both()
+                    .id_salt(ui.id().with("batch_infer_scroll"))
                     .max_height(table_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -834,7 +898,7 @@ impl App {
                                                     }
                                                 }
                                                 if !r.trust_warnings.is_empty() {
-                                                    parts.push(format!("⚠ {}", r.trust_warnings[0]));
+                                                    parts.push(format!("{} {}", icon::WARNING, r.trust_warnings[0]));
                                                 }
                                                 parts.join(" · ")
                                             }
@@ -964,7 +1028,7 @@ impl App {
                             }
                             run_list.sort_unstable();
                             dlg.records.clear();
-                            dlg.start_run(run_list, mains_hz, ctx);
+                            dlg.start_run(run_list, mains_hz, &ctx);
                         }
 
                         if !failed_indices.is_empty() {
@@ -972,7 +1036,7 @@ impl App {
                             if ui.button(egui::RichText::new(retry_lbl).color(theme::warn())).clicked() {
                                 let mut retry = failed_indices;
                                 retry.sort_unstable();
-                                dlg.start_run(retry, mains_hz, ctx);
+                                dlg.start_run(retry, mains_hz, &ctx);
                             }
                         }
 
@@ -1003,13 +1067,7 @@ impl App {
                         ));
                     }
                 }
-            });
+        });
 
-        if !open {
-            if let Some(job) = dlg.run_job.as_ref() {
-                job.cancel.store(true, Ordering::Relaxed);
-            }
-            self.batch_infer = None;
-        }
-    }
+    resp.clicked()
 }

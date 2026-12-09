@@ -153,11 +153,12 @@ pub fn analyze_samples(
     if let Some(target) = ctx.target_sfreq {
         if ctx.sfreq.is_finite() && ctx.sfreq > 0.0 && ctx.sfreq + 1e-3 < target {
             findings.push(QcFinding {
-                severity: QcSeverity::Warn,
+                severity: QcSeverity::Info,
                 code:     "nyquist_upsample",
-                title:    format!("Upsampling {} → {} Hz", ctx.sfreq, target),
+                title:    format!("Auto-upsample on run ({} → {} Hz)", ctx.sfreq, target),
                 detail:   format!(
-                    "Recording Nyquist is {:.1} Hz; upsampling cannot recover higher frequencies.",
+                    "Handled automatically without altering your file. Recording Nyquist is {:.1} Hz, so frequencies above {:.1} Hz are not present in the source signal (no action needed).",
+                    ctx.sfreq * 0.5,
                     ctx.sfreq * 0.5,
                 ),
                 action:   None,
