@@ -135,8 +135,12 @@ ort = { version = "=2.0.0-rc.12", optional = true, features = ["load-dynamic", "
 ort = { version = "=2.0.0-rc.12", optional = true, features = ["coreml", "half"] }
 
 # **Windows — DirectML (NVIDIA / AMD / Intel GPU without CUDA toolkit).**
+# Omit `copy-dylibs`: `ort-sys 2.0.0-rc.12` hardcodes `OUT_DIR.ancestors().nth(3)`, which
+# panics on Rust 1.94+'s `build/ort-sys/<hash>/out` layout when copying `DirectML.dll`.
+# Windows 10 1903+ / 11 ship `DirectML.dll` in System32, and packaged AI builds bundle it
+# beside `phasic.exe`.
 [target.'cfg(target_os = "windows")'.dependencies]
-ort = { version = "=2.0.0-rc.12", optional = true, features = ["directml", "half"] }
+ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24", "directml", "half"] }
 
 # **Other non-Linux targets — CPU + F16 fallback.**
 [target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
