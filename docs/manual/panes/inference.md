@@ -37,10 +37,13 @@ mismatch is stated before any work begins. Advisories also call out crop regions
 scores the full recording), hidden channels excluded by visibility filters, and incomplete
 ASR passes.
 
-- **Fits** — what will be fed to the model (`Units`, `Prep`, `Window`, resampling, scaling,
-  and any **Smart Fit** adaptations such as auto-bipolar `A − B`, auto-CAR, omitted optional
-  groups, or spherical-spline electrode synthesis)
-- **Failed** — what the recording lacks, by name, with inline fix actions where applicable
+- **Ready (`ready · N auto-prep`)** — green LED when the recording fits directly or needs only
+  routine ephemeral auto-prep (resampling, unit scaling, bandpass/notch, normalization), amber
+  when lossy adaptations apply (e.g., bipolar derivation or spline synthesis), and an inline
+  **`AUTO-PREP ON RUN (recording unchanged)`** summary listing every step that will run
+  ephemerally without altering your file
+- **Failed (`action required`)** — red LED naming what the recording lacks, with inline fix
+  actions where applicable
 - **No finite recording** — a live stream has no fixed channel set to compile against
 
 ### Dataset Profile & inline Fix-It
@@ -78,9 +81,11 @@ loudly.
 
 A lightweight background **Signal QC** probe samples `8 × 4 s` windows without decoding the
 whole file, flagging NaN/Inf bursts, flatlines, rail clipping, V/mV/µV amplitude plausibility
-(with a 1-click **`Scale ×N`** profile fix), 50/60 Hz mains peaks, and Nyquist upsampling
-loss. Click **Open as Recipe / Preview** to synthesize an undoable **Recipe v4** reproducing
-the exact ephemeral prep in the [Recipe pane](recipe.md).
+(with a 1-click **`Scale ×N`** profile fix), 50/60 Hz mains peaks, and informational
+**Auto-upsample on run** notes when the recording Nyquist is below the model's target rate
+(handled automatically without altering your file). Click **Open as Recipe / Preview** to
+synthesize an undoable **Recipe v4** reproducing the exact ephemeral prep in the
+[Recipe pane](recipe.md).
 
 A contract that cannot be satisfied is refused rather than silently zero-padded. See
 [Models](../models/#a-model-that-cannot-be-satisfied-is-refused) for why this matters.
@@ -88,14 +93,22 @@ A contract that cannot be satisfied is refused rather than silently zero-padded.
 ## Run
 
 Before running, shows a **forecast of the input tensor** — how many windows, how many rows,
-how long each window, and the total size — computed from the compiled plan. During execution,
-window batches are **streamed** directly from prepared channels (`PreparedSignal` +
-`Pipeline::run_streaming`) so peak RAM stays proportional to the batch size rather than the
-whole recording, and padded rows allocate zero memory.
+how long each window, and the total size — computed from the compiled plan, plus **Device**
+(**`Auto`**, **`CPU`**, **`GPU`** — CUDA on Linux, CoreML on macOS, DirectML on Windows, with
+automatic CPU fallback and an amber notice if a GPU provider is unavailable) and **Threads**
+selectors for ONNX models. For `OutputKind::Embedding` models, the primary action reads
+**Extract embeddings**. During execution, window batches are **streamed** directly from
+prepared channels (`PreparedSignal` + `Pipeline::run_streaming`) so peak RAM stays
+proportional to the batch size rather than the whole recording, and padded rows allocate zero
+memory.
 
-**Run** is disabled with a stated reason when it cannot proceed — no model, a failed
-contract, a live recording, an in-flight load/ASR pass, an unsupported `F16` manifest, or a
-build without ONNX support.
+Both `F32` and `F16` ONNX manifests are supported. **Run** is disabled with a stated reason
+when it cannot proceed — no model, a failed contract, a live recording, an in-flight load/ASR
+pass, or a build without ONNX support.
+
+For **local Python models (`ModelBackend::Python`)**, Phasic displays a **Python env**
+selector, prompts once with a SHA-256 **`Trust & Run`** card before executing an untrusted
+script, and captures streaming output in a collapsible **`Python logs (N)`** drawer.
 
 While running, a phase track shows **read · prepare · load · score**, with a **Cancel** button
 that stops at the next batch or graph boundary. Closing the pane mid-run also cancels the
@@ -116,9 +129,28 @@ clinical epoch, a segmented control switches between the model's native resoluti
 clinical epochs.
 
 **Detections** — seizure detection — are drawn with a **threshold slider** driving an event
-list, hover crosshair readout, and a matching thresholded probability lane under the EEG plot.
-For an uncalibrated detector, moving this slider is how you read the result at all; see
-[the zoo](../models/zoo.md) on why the raw class output can mislead.
+list, hover crosshair readout, and a matching thresholded probability lane under the EEG plot
+(with a live **`P(Class) = …`** numeric readout chip on hover and the floating plot nav bar
+lifted clear above the prediction lane). For an uncalibrated detector, moving this slider is
+how you read the result at all; see [the zoo](../models/zoo.md) on why the raw class output
+can mislead.
+
+### Foundation embeddings (`OutputKind::Embedding`) & Few-Shot Probes
+
+Foundation encoders (CBraMod, LaBraM, Universal Brain, or local Python embedding models)
+display an **`EMBEDDINGS`** card instead of raw class probabilities:
+
+- **`INPUT → EMBEDDING MATRIX`:** shows the exact mapping from raw EEG windows (`N windows × C ch`)
+  to the extracted feature matrix (`N × D features`, size, dtype, elapsed time, and active
+  execution provider).
+- **`FEATURE FINGERPRINT`:** an interactive heatmap of the `N × D` embedding matrix — hover to
+  inspect window/dimension values and click any column to seek the EEG plot to that window.
+- **`FEW-SHOT PROBE (CLASSIFY ON THIS RECORDING)`:** pure-Rust **`Cosine prototype`** and
+  **`Ridge linear`** classifiers trained directly on your recording's annotations with
+  leave-one-out (LOO) cross-validation accuracy and one-click **`Fit & project to plot lane`**
+  to project the probe's predictions onto the EEG plot and `RESULT` timeline.
+- **`EXPORT MATRIX`:** **`Save .f32 + .json…`** or **`Cache locally`** writes a SHA-256
+  verified `<stem>.embeddings.f32` + `<stem>.embeddings.json` bundle.
 
 ### Post-run trust cues & annotation comparison
 
@@ -156,11 +188,14 @@ edits changed since the run, the pane flags it as stale.
 
 ## Without the ONNX feature
 
-**The pane does not exist.** A default build has no Inference pane, no **Run model** button in
-the toolbar, and no prediction lanes on the plot. Build with the feature to get them:
+In a default build (without `--features onnx`), clicking **AI Models & Inference** on the
+welcome screen or **Run model** in the toolbar opens a read-only **AI Models** compatibility
+preview tab that checks which pretrained models fit your open recording (or BIDS folder) and
+links to the ready-to-run build (`https://phasicapp.com/download`) as well as the free
+self-build command:
 
 ```sh
-cargo run --features onnx
+cargo run --release --features onnx
 ```
 
 A build *with* the feature but **without the runtime library** is a different case: the pane is

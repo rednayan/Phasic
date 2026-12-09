@@ -146,6 +146,9 @@ pub struct SidePanelResult {
     /// Batch-score every recording in this dataset with an ONNX / Python model (by index).
     #[cfg(feature = "onnx")]
     pub batch_infer_on: Option<usize>,
+    /// Open the AI Models preview tab highlighting this BIDS dataset (non-`onnx` build).
+    #[cfg(not(feature = "onnx"))]
+    pub batch_preview_on: Option<usize>,
     /// Toggle (open / close) a processing feature's dialog.
     pub toggle_processing: Option<ProcessingTool>,
 }
@@ -337,6 +340,11 @@ fn datasets_body(ui: &mut egui::Ui, data: &SidePanelData<'_>, res: &mut SidePane
                                     #[cfg(feature = "onnx")]
                                     if ui.button(format!("{}  Batch score dataset with model…", icon::CPU)).clicked() {
                                         res.batch_infer_on = Some(di);
+                                        ui.close_menu();
+                                    }
+                                    #[cfg(not(feature = "onnx"))]
+                                    if ui.button(format!("{}  Batch score dataset with AI…", icon::CPU)).clicked() {
+                                        res.batch_preview_on = Some(di);
                                         ui.close_menu();
                                     }
                                     if ui.button(format!("{}  Close dataset", icon::X)).clicked() {

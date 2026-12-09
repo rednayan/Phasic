@@ -76,6 +76,8 @@ pub(crate) enum ScriptAction {
         doc_id:     DocId,
         model_spec: String,
     },
+    #[cfg(not(feature = "onnx"))]
+    OpenModelsPreview,
 }
 
 enum PendingReplace {
@@ -1963,6 +1965,20 @@ fn render_outputs(
                                 egui::RichText::new(format!("{}  {note}", icon::CHECK))
                                     .size(theme::text::MICRO).color(theme::success()),
                             ).wrap());
+                        }
+                        #[cfg(not(feature = "onnx"))]
+                        if out.response.run_model.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                            ui.add_space(theme::space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Model hand-off requires the Phasic AI build (--features onnx).")
+                                        .size(theme::text::MICRO)
+                                        .color(theme::text_muted()),
+                                );
+                                if ui.button(format!("{}  View AI Models…", icon::CPU)).clicked() {
+                                    *action_out = Some(ScriptAction::OpenModelsPreview);
+                                }
+                            });
                         }
                     }
 

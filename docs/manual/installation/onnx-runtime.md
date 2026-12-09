@@ -61,6 +61,21 @@ In order:
 Because the search is relative to the binary, the same build works on any machine with
 nothing for the user to install.
 
+## Hardware acceleration (GPU) & F16
+
+Both the **Inference pane** and **Batch Inference pane** expose **Device** (`Auto` / `CPU` /
+`GPU`) and **Threads** selectors (persisted in `<user_dir>/infer-runtime.json`):
+
+| Platform | GPU execution provider |
+|---|---|
+| **macOS (Apple Silicon)** | CoreML |
+| **Windows** | DirectML |
+| **Linux** | CUDA *(requires a CUDA-enabled `libonnxruntime.so` and NVIDIA driver)* |
+
+When `Auto` or `GPU` cannot initialize the hardware provider on your machine, Phasic
+automatically falls back to CPU execution and displays a concise amber notice explaining why.
+Both **`F32`** and half-precision **`F16`** ONNX graphs are supported natively.
+
 ## Version
 
 The runtime must match the version the `ort` crate wraps — currently ONNX Runtime **1.24**.

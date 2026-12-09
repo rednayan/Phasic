@@ -157,6 +157,13 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     {
                         cmd.infer_batch = true;
                     }
+                    #[cfg(not(feature = "onnx"))]
+                    if ui.button(format!("{}  AI Models", icon::CPU))
+                        .on_hover_text("Explore pretrained EEG & PSG models available in the Phasic AI build")
+                        .clicked()
+                    {
+                        cmd.open_models_preview = true;
+                    }
                 }
 
                 // View group: inspect the focused file.
@@ -395,6 +402,17 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                             }
                         });
                         #[cfg(feature = "onnx")]
+                        theme::bar_divider(ui);
+
+                        #[cfg(not(feature = "onnx"))]
+                        if ui
+                            .button(format!("{}  Run model", icon::CPU))
+                            .on_hover_text("Check which pretrained AI models fit this recording (available in the Phasic AI build)")
+                            .clicked()
+                        {
+                            cmd.open_models_preview = true;
+                        }
+                        #[cfg(not(feature = "onnx"))]
                         theme::bar_divider(ui);
 
                         // Crop mode — an on-plot interaction mode (drag to select).

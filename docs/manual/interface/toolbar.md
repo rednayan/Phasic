@@ -16,6 +16,8 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Open File…** (`Ctrl/⌘+O`) | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
 | **BIDS** | Open a BIDS dataset folder |
 | **Recipe** | Standalone button shown when a BIDS dataset is open with **no files loaded** |
+| **Script** | Standalone button (with no files loaded) to open the [Script pane](../panes/script.md) |
+| **Models** / **Batch score…** | Standalone buttons (with no files loaded, `--features onnx`) to open the **Model Library** or **Batch Inference** pane |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
 | **LSL** | Browse for and connect a live LSL stream |
 | **Replay** | Stream the focused offline file through the live engine and open BCI Studio (disabled on live streams) |
@@ -31,7 +33,7 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Annotations** (`[ / ]`, `M`) | Show the expert Annotations drawer | Annotations have finished parsing |
 | **Annotate mode** (`A`) | Click or drag on the plot to create, move, or resize markers | Annotations ready |
 | **Crop mode** (`C`) | Drag on the plot to select a region to keep | A file is open |
-| **Run model** | Open the inference pane. Its menu offers *Load model…*, *Get models…* (opens the **Models** library tab), *Re-run last*, *Batch folder / BIDS…*, and *Open panel* | A file is open, in a build with the [`onnx` feature](../installation/feature-flags.md). Absent otherwise |
+| **Run model** | Open the inference pane (in builds with `onnx`: *Load model…*, *Get models…*, *Re-run last*, *Batch folder / BIDS…*, *Open panel*). In default builds without `onnx`, opens the interactive **AI Models** live compatibility preview tab | A file is open |
 | **+ View** | Open an analysis pane | A file is open |
 | **Undo** / **Redo** (`Ctrl/⌘+Z`, `Ctrl/⌘+Shift+Z`) | Step through the edit history | There is something to undo or redo |
 | **Export** (`Ctrl/⌘+S`) | Open the Export recording confirmation dialog and save with edits applied | A file is open |
@@ -47,7 +49,7 @@ The Export label is tinted in the accent colour when the document has unsaved ed
 ## + View
 
 Opens an analysis pane for the focused recording: **Topomap**, **Spectrum**,
-**Spectrogram**, **ERP**, **ICA**, **BCI** or **Recipe**.
+**Spectrogram**, **ERP**, **ICA**, **BCI**, **Recipe**, or **Script**.
 
 **Topomap, Spectrum, ICA and BCI are disabled unless the recording contains a scalp EEG channel**,
 with the reason shown on hover:
@@ -56,7 +58,7 @@ with the reason shown on hover:
 Needs a scalp-EEG channel — this recording has none
 ```
 
-Spectrogram, ERP and Recipe are always available. See [Panes](../panes/) for the
+Spectrogram, ERP, Recipe, and Script are always available. See [Panes](../panes/) for the
 inconsistencies in this gating.
 
 Choosing a view that is already open **focuses the existing pane** rather than opening a

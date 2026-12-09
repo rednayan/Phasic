@@ -194,6 +194,9 @@ pub(crate) enum Pane {
     /// Document-independent Batch Cohort Inference workspace tab.
     #[cfg(feature = "onnx")]
     BatchInfer(Box<super::batch_infer_ui::BatchInferView>),
+    /// Interactive AI Models ready-check preview tab (default non-`onnx` build).
+    #[cfg(not(feature = "onnx"))]
+    ModelsPreview(Box<super::models_preview::ModelsPreviewView>),
     /// Document-independent Python Script workspace tab (always compiled).
     Script(Box<super::script_view::ScriptView>),
 }
@@ -216,6 +219,8 @@ impl Pane {
             Pane::ModelLibrary(v) => v.doc,
             #[cfg(feature = "onnx")]
             Pane::BatchInfer(_)   => None,
+            #[cfg(not(feature = "onnx"))]
+            Pane::ModelsPreview(v) => v.doc,
             Pane::Script(v)      => v.doc,
         }
     }
@@ -227,6 +232,10 @@ impl Pane {
     pub(crate) fn shows_load_error(&self) -> bool {
         #[cfg(feature = "onnx")]
         if matches!(self, Pane::ModelLibrary(_) | Pane::BatchInfer(_)) {
+            return false;
+        }
+        #[cfg(not(feature = "onnx"))]
+        if matches!(self, Pane::ModelsPreview(_)) {
             return false;
         }
         !matches!(self, Pane::Plot(_) | Pane::Recipe(_) | Pane::Script(_))
@@ -382,6 +391,9 @@ pub(crate) struct PaneBehavior<'a> {
     /// Set when an Inference pane clicks "Batch folder / BIDS…" (carrying the loaded model path, if any).
     #[cfg(feature = "onnx")]
     pub open_batch_infer:   &'a mut Option<Option<std::path::PathBuf>>,
+    /// Open BIDS datasets summary `(name, subjects, recordings)` for the non-`onnx` AI Models preview tab.
+    #[cfg(not(feature = "onnx"))]
+    pub bids_summaries:     &'a [super::models_preview::BidsSummary],
     /// Set when a `Pane::Script` tab requests applying annotations, derived channels, or predictions.
     pub script_action:      &'a mut Option<super::script_view::ScriptAction>,
     /// Set to the pane whose body was interacted with this frame.
@@ -541,6 +553,22 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             Pane::BatchInfer(view) => {
                 super::batch_infer_ui::render(ui, view, self.mains_hz)
             }
+            // Interactive AI Models ready-check preview tab (default non-`onnx` build).
+            #[cfg(not(feature = "onnx"))]
+            Pane::ModelsPreview(view) => {
+                if let Some(id) = view.doc {
+                    if !self.documents.iter().any(|d| d.id == id) {
+                        view.doc = self.documents.first().map(|d| d.id);
+                    }
+                } else if let Some(first) = self.documents.first() {
+                    view.doc = Some(first.id);
+                }
+                let bids = view
+                    .bids_idx
+                    .and_then(|i| self.bids_summaries.get(i))
+                    .or_else(|| self.bids_summaries.first());
+                super::models_preview::render(ui, view, self.documents, bids)
+            }
             // Document-independent Python Script workspace tab.
             Pane::Script(view) => {
                 if let Some(id) = view.doc {
@@ -614,6 +642,8 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                     format!("{} Batch", icon::FOLDERS).into()
                 }
             }
+            #[cfg(not(feature = "onnx"))]
+            Pane::ModelsPreview(_) => format!("{} AI Models", icon::CPU).into(),
             Pane::Script(v) => {
                 if let Some(pct) = v.active_pct() {
                     format!("{} Script · {pct}%", icon::CODE).into()

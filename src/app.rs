@@ -29,6 +29,8 @@ mod infer_view;
 pub(crate) mod model_install;
 #[cfg(feature = "onnx")]
 mod model_library;
+#[cfg(not(feature = "onnx"))]
+mod models_preview;
 mod spectrum_view;
 mod spawn;
 mod tools;
@@ -1403,6 +1405,10 @@ impl App {
                 .and_then(|v| v.model.as_ref().map(|m| m.path.clone()));
             self.add_batch_infer_pane(model, None);
         }
+        #[cfg(not(feature = "onnx"))]
+        if cmd.open_models_preview {
+            self.open_models_preview(self.focused_doc_id(), None);
+        }
         if cmd.open_shortcuts {
             self.show_shortcuts = !self.show_shortcuts;
         }
@@ -1826,6 +1832,10 @@ impl App {
                 self.add_batch_infer_pane(model, Some(root));
             }
         }
+        #[cfg(not(feature = "onnx"))]
+        if let Some(di) = res.batch_preview_on {
+            self.open_models_preview(self.focused_doc_id(), Some(di));
+        }
 
         // ── Files ─────────────────────────────────────────────────────────────
         if let Some(i) = res.file_activate {
@@ -1911,7 +1921,6 @@ impl App {
             let mut want_dataset = false;
             let mut want_lsl = false;
             let mut want_script = false;
-            #[cfg(feature = "onnx")]
             let mut want_models = false;
             let mut want_recent: Option<usize> = None;
             let recent_snapshot: Vec<std::path::PathBuf> = self.recent.iter().take(5).cloned().collect();
@@ -1929,7 +1938,7 @@ impl App {
                 } else {
                     34.0 + recent_snapshot.len() as f32 * 30.0
                 };
-                let n_cards = if cfg!(feature = "onnx") { 5.0 } else { 4.0 };
+                let n_cards = 5.0;
                 let block_h = 68.0 + n_cards * 64.0 + (n_cards - 1.0) * 10.0 + recent_h;
                 let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
                 let left_x = avail.center().x - card_w * 0.5;
@@ -2098,6 +2107,20 @@ impl App {
                             want_models = true;
                         }
                     }
+                    #[cfg(not(feature = "onnx"))]
+                    {
+                        ui.add_space(10.0);
+                        if action_card(
+                            ui,
+                            "welcome_models_preview",
+                            icon::CPU,
+                            "AI Models & Inference",
+                            "Check compatibility with BIOT, CBraMod, LaBraM, SleepFM & Universal Brain",
+                            false,
+                        ) {
+                            want_models = true;
+                        }
+                    }
                     ui.add_space(10.0);
                     if action_card(
                         ui,
@@ -2199,6 +2222,10 @@ impl App {
             if want_models {
                 self.add_model_library_pane(None, ctx);
             }
+            #[cfg(not(feature = "onnx"))]
+            if want_models {
+                self.open_models_preview(None, None);
+            }
             if want_script {
                 self.add_script_pane(None);
             }
@@ -2216,6 +2243,22 @@ impl App {
         let mut recipe_wholesale = false;
         let datasets_info: Vec<(usize, String)> = self.datasets.iter().enumerate()
             .map(|(i, d)| (i, d.name.clone()))
+            .collect();
+        #[cfg(not(feature = "onnx"))]
+        let bids_summaries: Vec<models_preview::BidsSummary> = self.datasets.iter()
+            .map(|d| {
+                let subjects = d
+                    .recordings
+                    .iter()
+                    .filter_map(|r| r.entities.sub.as_deref())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                models_preview::BidsSummary {
+                    name:       d.name.clone(),
+                    subjects,
+                    recordings: d.recordings.iter().filter(|r| r.is_supported()).count(),
+                }
+            })
             .collect();
         let (dataset_powerlines, dataset_sfreqs) = self.batch.as_ref()
             .map(|b| (b.summary.powerlines.clone(), b.summary.sfreqs.clone()))
@@ -2306,6 +2349,8 @@ impl App {
                     open_infer_recipe: &mut open_infer_recipe_req,
                     #[cfg(feature = "onnx")]
                     open_batch_infer: &mut open_batch_infer_req,
+                    #[cfg(not(feature = "onnx"))]
+                    bids_summaries: &bids_summaries,
                     script_action: &mut script_action_req,
                     new_focus: None,
                 };
@@ -2545,6 +2590,11 @@ impl App {
                     } else {
                         self.set_notice(format!("Model \"{model_spec}\" not found in local library."));
                     }
+                }
+                #[cfg(not(feature = "onnx"))]
+                script_view::ScriptAction::OpenModelsPreview => {
+                    self.open_models_preview(self.focused_doc_id(), None);
+                    ctx.request_repaint();
                 }
             }
         }

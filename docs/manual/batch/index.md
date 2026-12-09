@@ -100,14 +100,17 @@ complete.
 ## Batch cohort inference
 
 ```
-Opened by:  Batch folder / BIDS… in the Inference pane bar, or toolbar Run model ▾ ▸ Batch folder / BIDS…
+Tab:        Batch (shows Batch · N% while scoring)
+Opened by:  BIDS sidebar CPU icon / context menu, empty-state toolbar Batch score…, Model Library Batch…, Inference pane Batch folder / BIDS…, or toolbar Run model ▾ ▸ Batch folder / BIDS…
 Requires:   `onnx` feature (off by default) + the ONNX runtime
 Applies to: BIDS datasets and plain folders (.edf, .bdf, .vhdr, .xdf)
 ```
 
-Score a whole **BIDS dataset** (detected when `dataset_description.json` sits in the selected
-root) or a **plain folder** (recursively scanning `.edf`, `.bdf`, `.vhdr`, and `.xdf` up to
-depth 6, skipping hidden directories and symlinks) with any installed ONNX model.
+Batch cohort inference runs in its own document-independent **`Batch`** workspace pane (so
+you can keep browsing recordings or dock it side by side while a cohort scores). Score a
+whole **BIDS dataset** (detected when `dataset_description.json` sits in the selected root)
+or a **plain folder** (recursively scanning `.edf`, `.bdf`, `.vhdr`, and `.xdf` up to depth
+6, skipping hidden directories and symlinks) with any installed ONNX or local Python model.
 
 ### Zero-decode Preflight Readiness Matrix
 
@@ -134,11 +137,15 @@ select which runnable files to score.
 | **BIDS root** | `<root>/derivatives/<pipeline>/sub-*/[ses-*/]eeg/<prefix>_events.{tsv,json}` + derivative `dataset_description.json` + `<root>/derivatives/<pipeline>/batch_inference_qc.tsv` |
 | **Plain folder** | User-picked **output directory** mirroring relative subfolders (`<out>/<rel_dir>/<stem>_events.{tsv,json}` + `<out>/batch_inference_qc.tsv`, non-destructive to raw files). An optional **Write beside source files** toggle writes `<prefix>_events.{tsv,json}` beside each recording instead (merging and deduplicating existing annotations so pre-existing markers are never lost) |
 
-The ONNX `Pipeline` is loaded **once** and reused across all recordings with **streaming
-window batches** (`PreparedSignal` + `Pipeline::run_streaming`). Every scored recording writes
-both `<prefix>_events.tsv` and a valid BIDS companion **`<prefix>_events.json`** containing
-standard column descriptors plus `"PhasicProvenance"` (model, profile, `SignalProvenance`,
-adaptations, windows, elapsed time, and `TrustSummary`).
+The ONNX `Pipeline` (using your chosen **Device** `Auto`/`CPU`/`GPU` and **Threads**) is
+loaded **once** and reused across all recordings with **streaming window batches**
+(`PreparedSignal` + `Pipeline::run_streaming`). Local Python models with
+`"persistent": true` keep a single warm `phasic.serve` worker alive across the entire cohort
+so PyTorch and model weights load only once. Closing the `Batch` tab mid-run cleanly cancels
+the worker. Every scored recording writes both `<prefix>_events.tsv` and a valid BIDS
+companion **`<prefix>_events.json`** containing standard column descriptors plus
+`"PhasicProvenance"` (model, profile, `SignalProvenance`, adaptations, windows, elapsed time,
+and `TrustSummary`).
 
 Blocked and failed files are **skipped rather than aborting the cohort**, recorded with their
 status and error reason in **`batch_inference_qc.tsv`**, and can be re-run individually via

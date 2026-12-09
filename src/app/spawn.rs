@@ -249,6 +249,31 @@ impl App {
             || Pane::BatchInfer(Box::new(super::batch_infer_ui::BatchInferView::new(initial_model, root))),
         );
     }
+    /// Open (or focus) the interactive AI Models ready-check preview tab (non-`onnx` build).
+    #[cfg(not(feature = "onnx"))]
+    pub(crate) fn open_models_preview(&mut self, doc_id: Option<DocId>, bids_idx: Option<usize>) {
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::ModelsPreview(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::ModelsPreview(v))) = self.tree.tiles.get_mut(tid) {
+                if doc_id.is_some() {
+                    v.doc = doc_id;
+                }
+                if bids_idx.is_some() {
+                    v.bids_idx = bids_idx;
+                }
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        self.open_or_focus_pane(
+            |p| matches!(p, Pane::ModelsPreview(_)),
+            || Pane::ModelsPreview(Box::new(super::models_preview::ModelsPreviewView::new(doc_id, bids_idx))),
+        );
+    }
+
     /// Open (or focus) the document-independent Python Script workspace tab.
     pub(crate) fn add_script_pane(&mut self, doc_id: Option<DocId>) {
         let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {

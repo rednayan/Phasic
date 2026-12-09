@@ -203,6 +203,9 @@ pub struct AppCmd {
     /// Open the Batch Cohort Inference dialog (BIDS dataset or plain folder).
     #[cfg(feature = "onnx")]
     pub infer_batch: bool,
+    /// Open the interactive AI Models ready-check preview tab (default non-`onnx` build).
+    #[cfg(not(feature = "onnx"))]
+    pub open_models_preview: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

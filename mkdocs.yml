@@ -81,6 +81,7 @@ nav:
       - ICA Pane: panes/ica.md
       - BCI Pane: panes/bci.md
       - Recipe Pane: panes/recipe.md
+      - Script Pane: panes/script.md
       - Inference Pane: panes/inference.md
   - Formats & Editing:
       - formats/index.md
