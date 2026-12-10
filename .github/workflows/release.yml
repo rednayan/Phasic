@@ -83,11 +83,11 @@ jobs:
           chmod +x /tmp/appimagetool
           bash scripts/package_linux_appimage.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" phasic-linux-x86_64.AppImage /tmp/appimagetool
 
-      - name: Build macOS .dmg installer
+      - name: Build macOS .dmg installer and .app update bundle
         if: runner.os == 'macOS'
         run: |
           VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
-          bash scripts/package_macos_dmg.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$VER" phasic-macos-aarch64.dmg
+          bash scripts/package_macos_dmg.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$VER" phasic-macos-aarch64.dmg phasic-macos-aarch64-app.tar.gz
 
       - name: Stage and verify bundle (Windows)
         if: runner.os == 'Windows'
@@ -141,6 +141,13 @@ jobs:
           name: phasic-macos-aarch64.dmg
           path: phasic-macos-aarch64.dmg
 
+      - name: Upload macOS .app update bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-macos-aarch64-app.tar.gz
+          path: phasic-macos-aarch64-app.tar.gz
+
       - name: Upload Windows .msi artifact
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
@@ -164,8 +171,30 @@ jobs:
           sha256sum phasic-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate & sign update manifest (latest.json + latest.json.sig)
+        env:
+          PHASIC_UPDATE_SIGNING_KEY: ${{ secrets.PHASIC_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$PHASIC_UPDATE_SIGNING_KEY" ]; then
+            echo "Note: PHASIC_UPDATE_SIGNING_KEY secret is not configured; skipping latest.json signing."
+            exit 0
+          fi
+          pip install --no-cache-dir cryptography
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          python3 scripts/sign_update.py build-manifest \
+            --version "$VER" \
+            --channel standard \
+            --artifacts-dir artifacts \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --release-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --changelog CHANGELOG.md \
+            --out-dir artifacts \
+            --signing-key-env PHASIC_UPDATE_SIGNING_KEY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: artifacts/*

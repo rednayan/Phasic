@@ -3087,6 +3087,7 @@ dependencies = [
  "rayon",
  "resvg",
  "rfd",
+ "ring",
  "roxmltree",
  "rustfft",
  "serde",

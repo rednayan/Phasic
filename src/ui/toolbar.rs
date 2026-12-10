@@ -47,6 +47,12 @@ pub struct ToolbarState<'a> {
     pub recent:     &'a [PathBuf],
     /// Current light/dark preference — drives the theme toggle's icon & tooltip.
     pub theme_mode: theme::ThemeMode,
+    /// Non-skipped available update version for the subtle toolbar pill.
+    #[cfg(feature = "updater")]
+    pub update_available: Option<&'a str>,
+    /// Whether an update check is currently in flight.
+    #[cfg(feature = "updater")]
+    pub update_checking: bool,
 }
 
 pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
@@ -197,6 +203,38 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         .clicked()
                     {
                         cmd.open_shortcuts = true;
+                    }
+                    #[cfg(feature = "updater")]
+                    if let Some(ver) = s.update_available {
+                        let pill = egui::Button::new(
+                            egui::RichText::new(format!("{}  v{ver}", icon::DOWNLOAD_SIMPLE))
+                                .size(theme::text::SMALL)
+                                .strong()
+                                .color(theme::accent()),
+                        )
+                        .fill(theme::accent_weak())
+                        .stroke(egui::Stroke::new(theme::BORDER_W, theme::accent()))
+                        .rounding(theme::RADIUS_SM);
+                        if ui
+                            .add(pill)
+                            .on_hover_text(format!("Phasic v{ver} is available — click to review & install"))
+                            .clicked()
+                        {
+                            cmd.open_updates = true;
+                        }
+                    } else {
+                        let tip = if s.update_checking {
+                            "Checking for updates…"
+                        } else {
+                            "Check for updates"
+                        };
+                        if ui
+                            .add(egui::Button::new(icon::CLOUD_ARROW_DOWN).frame(false))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            cmd.open_updates = true;
+                        }
                     }
 
                     // Export the focused document to a new file.

@@ -35,6 +35,8 @@ mod spectrum_view;
 mod spawn;
 mod tools;
 mod topo_view;
+#[cfg(feature = "updater")]
+mod update_ui;
 mod view;
 
 pub(crate) use badchan::{BadChanData, BadChanKey};
@@ -295,6 +297,9 @@ pub struct App {
     pub(crate) ann_rename_buf: String,
     /// Whether the `?` keyboard shortcuts cheat-sheet modal is open.
     pub(crate) show_shortcuts: bool,
+    /// In-app signed live updater state & modal.
+    #[cfg(feature = "updater")]
+    pub(crate) updater: update_ui::UpdateManager,
     /// Recently-opened file paths, newest first (persisted across sessions).
     pub(crate) recent: Vec<std::path::PathBuf>,
     /// Crop export mode: `true` = one file per region, `false` = concatenate
@@ -468,6 +473,8 @@ impl Default for App {
             ann_class_filter: None,
             ann_rename_buf: String::new(),
             show_shortcuts: false,
+            #[cfg(feature = "updater")]
+            updater: update_ui::UpdateManager::default(),
             recent: Vec::new(),
             export_per_region: false,
             export_dialog: None,
@@ -565,6 +572,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        #[cfg(feature = "updater")]
+        self.updater.shutdown();
         #[cfg(feature = "onnx")]
         model_install::shutdown_active_job();
         crate::script::shutdown_active_scripts();
@@ -622,6 +631,11 @@ impl App {
         self.poll_lsl_describe(ctx);
         self.poll_lsl_connect(ctx);
         self.poll_lsl_doctor(ctx);
+        #[cfg(feature = "updater")]
+        {
+            self.updater.maybe_auto_check(ctx);
+            self.updater.poll(ctx);
+        }
         for tile in self.tree.tiles.tiles_mut() {
             if let Tile::Pane(Pane::Script(v)) = tile {
                 if v.poll_job() {
@@ -938,7 +952,12 @@ impl App {
         // were already dropped in `poll_asr`/`ensure_asr`; here we re-decode views).
         reprocessed.extend(asr_dirty);
         if !reprocessed.is_empty() {
-            for tile in self.tree.tiles.tiles_mut() {
+            #[cfg(feature = "updater")]
+        {
+            self.updater.maybe_auto_check(ctx);
+            self.updater.poll(ctx);
+        }
+        for tile in self.tree.tiles.tiles_mut() {
                 if let Tile::Pane(Pane::Plot(view)) = tile {
                     if reprocessed.contains(&view.doc) {
                         // Keep the current cache on screen until the re-decode
@@ -1266,6 +1285,10 @@ impl App {
                 infer_ready,
                 recent: &self.recent,
                 theme_mode: self.theme_mode,
+                #[cfg(feature = "updater")]
+                update_available: self.updater.toolbar_available_version(),
+                #[cfg(feature = "updater")]
+                update_checking: self.updater.is_checking(),
             },
         )
     }
@@ -1411,6 +1434,13 @@ impl App {
         }
         if cmd.open_shortcuts {
             self.show_shortcuts = !self.show_shortcuts;
+        }
+        #[cfg(feature = "updater")]
+        if cmd.open_updates {
+            self.updater.show_modal = true;
+            if matches!(self.updater.status, update_ui::UpdateUiStatus::Idle) {
+                self.updater.start_check(ctx, true);
+            }
         }
         if cmd.toggle_edit_mode {
             self.plot_mode = if self.plot_mode == PlotMode::Annotate {
@@ -2847,6 +2877,20 @@ impl App {
             self.show_shortcuts_window(ctx);
         }
 
+        // In-app signed Updates modal.
+        #[cfg(feature = "updater")]
+        if self.updater.show_modal {
+            let blockers = self.update_session_blockers();
+            let act = update_ui::render_modal(ctx, &mut self.updater, &blockers);
+            if act == update_ui::UpdateUiAction::QuitAndRelaunch {
+                self.updater.shutdown();
+                #[cfg(feature = "onnx")]
+                model_install::shutdown_active_job();
+                crate::script::shutdown_active_scripts();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
         // Batch-run dialog (config → progress).
         if self.batch.is_some() {
             self.show_batch_window(ctx);
@@ -3424,6 +3468,71 @@ impl App {
         view.follow = false;
     }
 
+    /// Collect active session items that should warn or block restarting to apply an update.
+    #[cfg(feature = "updater")]
+    fn update_session_blockers(&self) -> Vec<update_ui::SessionBlocker> {
+        use update_ui::{BlockerKind, SessionBlocker};
+        let mut out = Vec::new();
+        if self.documents.iter().any(|d| d.is_live()) {
+            out.push(SessionBlocker {
+                kind:   BlockerKind::Hard,
+                reason: "A live LSL stream is currently active.".into(),
+            });
+        }
+        if self.saving.is_some() || !self.rec_saving.is_empty() {
+            out.push(SessionBlocker {
+                kind:   BlockerKind::Hard,
+                reason: "A file export is currently in progress.".into(),
+            });
+        }
+        if self.batch.is_some() {
+            out.push(SessionBlocker {
+                kind:   BlockerKind::Hard,
+                reason: "A batch recipe job is currently running.".into(),
+            });
+        }
+        for tile in self.tree.tiles.tiles() {
+            if let Tile::Pane(Pane::Script(v)) = tile {
+                if v.active_pct().is_some() {
+                    out.push(SessionBlocker {
+                        kind:   BlockerKind::Hard,
+                        reason: "A Python script is currently running.".into(),
+                    });
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "onnx")]
+        {
+            if model_install::JOB.lock().ok().is_some_and(|g| g.is_some()) {
+                out.push(SessionBlocker {
+                    kind:   BlockerKind::Hard,
+                    reason: "A model download or conversion is currently in progress.".into(),
+                });
+            }
+            for tile in self.tree.tiles.tiles() {
+                if let Tile::Pane(Pane::BatchInfer(v)) = tile {
+                    if v.active_pct().is_some() {
+                        out.push(SessionBlocker {
+                            kind:   BlockerKind::Hard,
+                            reason: "A batch cohort inference job is currently running.".into(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        let dirty_docs = self.documents.iter().filter(|d| d.dirty).count();
+        if dirty_docs > 0 {
+            let noun = if dirty_docs == 1 { "recording has" } else { "recordings have" };
+            out.push(SessionBlocker {
+                kind:   BlockerKind::UnsavedEdits,
+                reason: format!("{dirty_docs} open {noun} unsaved edits or annotations."),
+            });
+        }
+        out
+    }
+
     /// Keyboard shortcuts cheat-sheet modal (`?` / `F1`, dismissed on `Escape`).
     fn show_shortcuts_window(&mut self, ctx: &egui::Context) {
         use crate::ui::theme;
@@ -3485,6 +3594,10 @@ impl App {
             return;
         }
         // When a modal dialog is open, let it own keyboard input (Escape etc.).
+        #[cfg(feature = "updater")]
+        if self.updater.show_modal {
+            return;
+        }
         if self.export_dialog.is_some()
             || self.show_lsl
             || self.batch.is_some()

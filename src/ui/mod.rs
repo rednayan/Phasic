@@ -226,6 +226,9 @@ pub struct AppCmd {
     pub ann_move_commit: Option<(u64, f64, f64)>,
     /// Toggle the keyboard shortcuts cheat-sheet modal.
     pub open_shortcuts: bool,
+    /// Open the in-app Updates dialog (check, review release notes, download & install).
+    #[cfg(feature = "updater")]
+    pub open_updates: bool,
     /// Toggle crop mode.
     pub toggle_crop_mode: bool,
     /// Toggle the crop-regions window.

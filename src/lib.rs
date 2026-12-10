@@ -26,6 +26,8 @@ pub mod recipe;
 pub mod script;
 pub mod topo;
 pub mod ui;
+#[cfg(feature = "updater")]
+pub mod update;
 
 /// Launch the GUI: build the eframe app, apply the theme, restore persisted
 /// state.  Blocks until the window closes.

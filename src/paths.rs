@@ -178,6 +178,12 @@ pub fn python_env_config_path() -> Option<PathBuf> { user_dir().map(|d| d.join("
 /// Persisted trust store mapping canonical script paths to SHA-256 digests — `<user_dir>/script-trust.json`.
 pub fn script_trust_path() -> Option<PathBuf> { user_dir().map(|d| d.join("script-trust.json")) }
 
+/// Persisted live-updater preferences & throttle timestamp — `<user_dir>/update-state.json`.
+pub fn update_state_path() -> Option<PathBuf> { user_dir().map(|d| d.join("update-state.json")) }
+
+/// Staging directory for verified update downloads — `<user_dir>/updates`.
+pub fn updates_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("updates")) }
+
 /// `*.json` profile files inside `dir`, sorted, skipping hidden / temporary / backup files.
 /// An absent or unreadable `dir` yields an empty list rather than an error.
 pub fn profiles_in(dir: &Path) -> Vec<PathBuf> {

@@ -55,10 +55,15 @@ audio = ["dep:cpal"]
 #   cargo test --features onnx
 onnx = ["dep:ort", "dep:half", "dep:sha2", "dep:ureq", "dep:flate2", "dep:tar"]
 
-# `lsl` is on by default (pure Rust, no C/CMake toolchain, and opens sockets only when the
-# user opens the LSL browser).  `audio` (system audio lib) and `onnx` (optional model
-# inference runtime) stay opt-in.
-default = ["lsl"]
+# Signed in-app live updater (Ed25519 + SHA-256 verified GitHub Releases / AI Build updates).
+# Included in `default` features alongside `lsl`; `--no-default-features` compiles out all
+# network code so the offline viewer opens zero sockets.
+updater = ["dep:ureq", "dep:sha2", "dep:ring", "dep:flate2", "dep:tar"]
+
+# `lsl` and `updater` are on by default (pure Rust, no C/CMake toolchain).  `audio` (system
+# audio lib) and `onnx` (optional model inference runtime) stay opt-in; build with
+# `--no-default-features` for a strictly offline viewer with zero network sockets.
+default = ["lsl", "updater"]
 
 [dependencies]
 # The extraction target (web-plan Phase 1).  Wired up while still empty so 1.0 proves the app
@@ -103,11 +108,12 @@ labstream  = { version = "0.2", optional = true }
 # `audio` feature (see [features]).
 cpal       = { version = "0.15", optional = true }
 
-# The model installer (model-installer-plan), all behind `onnx`: `sha2` verifies every
-# downloaded file against its pinned hash, `ureq` fetches (rustls, no OpenSSL), and
-# `flate2` + `tar` unpack the upstream source archive and the uv release.
+# The model installer (`onnx`) and live updater (`updater`) share `sha2`, `ureq`, `flate2`,
+# and `tar`; `ring` (already in the dependency tree via `ureq`/`rustls`) verifies Ed25519
+# update signatures.
 sha2       = { version = "0.10", optional = true }
 ureq       = { version = "2", optional = true }
+ring       = { version = "0.17", optional = true }
 flate2     = { version = "1", optional = true }
 tar        = { version = "0.4", optional = true }
 # IEEE 754 binary16 element type for `ort`'s `half` feature (F16 ONNX models).

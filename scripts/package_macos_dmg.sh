@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Package a macOS Phasic.app bundle and compressed .dmg installer.
-# Usage: scripts/package_macos_dmg.sh <binary-path> <version> <output-dmg>
+# Usage: scripts/package_macos_dmg.sh <binary-path> <version> <output-dmg> [output-app-tar-gz]
 set -euo pipefail
 
 BIN="${1:?missing binary path}"
 VER="${2:?missing version}"
 OUT="${3:?missing output dmg path}"
+APP_TAR="${4:-}"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -35,6 +36,13 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/phasic.icns"
 
 # Release-hygiene check (no restricted models/weights/manifests)
 bash scripts/check_release.sh "$APP"
+
+# Optional complete .app bundle tarball for in-app macOS self-updates
+if [ -n "$APP_TAR" ]; then
+  rm -f "$APP_TAR"
+  tar -czf "$APP_TAR" -C "$STAGE/dmg" Phasic.app
+  echo "Built $APP_TAR"
+fi
 
 # Drag-to-Applications symlink and compressed DMG
 ln -s /Applications "$STAGE/dmg/Applications"
