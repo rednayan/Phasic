@@ -24,3 +24,12 @@ environment configuration at all. See [File layout](../installation/file-layout.
 |---|---|
 | `RUSTFLAGS` | Standard Cargo behaviour |
 | `CARGO_TARGET_DIR` | Standard Cargo behaviour |
+
+## Debug & test-only variables
+
+The following variables are compiled **only** in debug and test builds (`cfg(any(test, debug_assertions))`) and are ignored in `--release` binaries so official releases cannot be redirected or given an untrusted public key:
+
+| Variable | Effect |
+|---|---|
+| `PHASIC_UPDATE_URL` | Overrides the update manifest URL (allows `http://127.0.0.1:` / `http://[::1]:` loopback servers for local updater testing). See [Releasing & Signing](../installation/releasing.md#testing-the-updater-locally) |
+| `PHASIC_UPDATE_PUBKEY` | Overrides the 64-hex Ed25519 public key used to verify `latest.json.sig` against a local test keypair. See [Updates](../installation/updates.md) |

@@ -25,6 +25,7 @@ figures reflect the shipped binary rather than a differently-optimised one.
 ```sh
 cargo test --workspace                   # everything except model inference
 cargo test --workspace --features onnx   # the full suite
+cargo test --lib update::                # signed updater & mock-HTTP E2E tests
 ```
 
 The suite covers the pure signal layers, the readers and writers, and a conformance suite
@@ -66,3 +67,8 @@ held to a floor for a dependency it does not have.
 The repository is deliberately **not** `rustfmt`-clean. It uses manual alignment — aligned
 fields and comments, compact match arms, intentional one-liners — that `rustfmt` would
 rewrite. Do not run `cargo fmt`; match the surrounding style by hand.
+
+## Releasing
+
+For the release checklist, Ed25519 signing key setup, manifest schema, and local updater
+testing, see [Releasing & Signing](releasing.md).

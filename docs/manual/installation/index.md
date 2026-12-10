@@ -12,10 +12,10 @@ Download the latest release from [GitHub Releases](https://github.com/rednayan/P
 | Platform | Package | Notes |
 |---|---|---|
 | **Windows (x86_64)** | `phasic-windows-x86_64.msi` *(installer)* or `phasic-windows-x86_64.zip` *(portable)* | The `.msi` installs to `Program Files\Phasic`, adds a Start Menu shortcut, and registers `.bdf`, `.edf`, `.xdf`, and `.vhdr` file associations. |
-| **macOS (Apple Silicon)** | `phasic-macos-aarch64.dmg` *(app bundle)* or `phasic-macos-aarch64.tar.gz` *(CLI binary)* | Open the `.dmg` and drag **Phasic.app** to **Applications**. *(Unsigned build: on first launch, right-click → Open or allow in System Settings → Privacy & Security.)* |
+| **macOS (Apple Silicon)** | `phasic-macos-aarch64.dmg` *(app bundle)* or `phasic-macos-aarch64.tar.gz` *(CLI binary)* | Open the `.dmg` and drag **Phasic.app** to **Applications**. *(Unsigned build: on first launch, right-click → Open or allow in System Settings → Privacy & Security.)* Releases also include `phasic-macos-aarch64-app.tar.gz` for in-app bundle updates. |
 | **Linux (x86_64)** | `phasic-linux-x86_64.deb` *(Debian/Ubuntu)*, `phasic-linux-x86_64.AppImage` *(universal)*, or `phasic-linux-x86_64.tar.gz` *(tarball)* | Install the `.deb` with `sudo apt install ./phasic-linux-x86_64.deb` (adds app launcher entry, icon, and `.bdf`/`.edf`/`.xdf`/`.vhdr` MIME associations), or `chmod +x phasic-linux-x86_64.AppImage && ./phasic-linux-x86_64.AppImage`. |
 
-Verify downloads against the accompanying `SHA256SUMS.txt`.
+Verify downloads against the accompanying `SHA256SUMS.txt`. Official builds also include signed in-app live updates (`latest.json` + Ed25519 `latest.json.sig` + SHA-256 package verification) — see [Updates](updates.md).
 
 ## Building from source
 
@@ -58,8 +58,10 @@ always welcome.
 
 ## Next steps
 
+- [Updates](updates.md) — signed in-app live updates, security verification, and opting out
 - [Building from source](building.md) — profiles, tests, the workspace layout
 - [Feature flags](feature-flags.md) — what the optional features add, and what they cost
 - [The ONNX runtime](onnx-runtime.md) — required once on Linux for model inference
 - [Sample data](sample-data.md) — generate recordings to open without supplying your own
 - [File layout](file-layout.md) — where Phasic looks for models, runtimes and assets
+- [Releasing & Signing](releasing.md) — maintainer runbook for cutting signed releases

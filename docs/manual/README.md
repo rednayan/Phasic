@@ -13,7 +13,7 @@ not hold its own copy.
 | Chapter | Covers |
 |---------|--------|
 | [About](about.md) | What Phasic is, what it is not, project status |
-| [Installation](installation/) | Platforms, building, feature flags, the ONNX runtime, sample data |
+| [Installation](installation/) | Platforms, [updates](installation/updates.md), building, feature flags, the ONNX runtime, sample data, [releasing & signing](installation/releasing.md) |
 | [Interface](interface/) | [Layout](interface/index.md), [Toolbar](interface/toolbar.md), [Inspector](interface/side-panel.md), [Tools panel](interface/tools-panel.md), [Shortcuts](interface/shortcuts.md), [Theming](interface/theming.md) |
 | [Panes](panes/) | [Plot](panes/plot.md), [Topomap](panes/topomap.md), [Spectrum](panes/spectrum.md), [Spectrogram](panes/spectrogram.md), [ERP](panes/erp.md), [ICA](panes/ica.md), [BCI](panes/bci.md), [Recipe](panes/recipe.md), [Inference](panes/inference.md), [Model Library](models/zoo.md#obtaining-models) |
 | [Data & formats](formats/) | [BDF/EDF](formats/bdf-edf.md), [XDF](formats/xdf.md), [BIDS](formats/bids.md), [Export](formats/export.md) |

@@ -60,11 +60,13 @@ nav:
       - Releases (GitHub): https://github.com/rednayan/Phasic/releases
   - Installation:
       - installation/index.md
+      - Updates: installation/updates.md
       - Building from Source: installation/building.md
       - Feature Flags: installation/feature-flags.md
       - ONNX Runtime: installation/onnx-runtime.md
       - File Layout: installation/file-layout.md
       - Sample Data: installation/sample-data.md
+      - Releasing & Signing: installation/releasing.md
   - Interface & Panes:
       - interface/index.md
       - Toolbar: interface/toolbar.md

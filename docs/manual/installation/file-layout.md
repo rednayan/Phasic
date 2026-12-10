@@ -44,10 +44,20 @@ the per-user data directory (`~/.local/share/phasic` on Linux,
 
 ```
 <user data dir>/
-  models/        models installed via the Model Library (`Models` tab)
-  profiles/      saved DatasetProfile JSON files
-  tools/         isolated uv / Python conversion environment (deletable via Free conversion tools)
+  models/               models installed via the Model Library (`Models` tab)
+  profiles/             saved DatasetProfile JSON files
+  scripts/              user Python scripts and auto-generated `phasic.py` / `phasic.pyi`
+  embeddings/           cached foundation-model embedding matrices
+  updates/              verified downloaded update packages (staged as `*.part-<pid>`)
+  update-state.json     daily auto-check toggle, last-checked timestamp, and skipped version
+  catalog-cache.json    cached remote Model Library catalog
+  catalog-sources.json  configured Model Library catalog URLs
+  python-env.json       selected Python / `uv` runner configuration
+  script-trust.json     SHA-256 trust records for local Python models
+  tools/                isolated uv / Python conversion environment (deletable via Free conversion tools)
 ```
+
+In-place updates briefly stage a sibling `.phasic-update-*` file (and `.old` backup on Windows / macOS bundles) beside the running executable and remove leftovers automatically on the next startup. See [Updates](updates.md).
 
 Dataset profiles can also live beside a recording or dataset folder as
 **`phasic-profile.json`**, where the Inference pane and Batch Cohort Inference discover them

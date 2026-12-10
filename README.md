@@ -14,6 +14,7 @@ A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace f
 - **Live LSL streaming & BCI Studio (built-in):** Pure-Rust Lab Streaming Layer ingest via [`labstream`](https://crates.io/crates/labstream) (`SHM` / `UDP` / `TCP`, dropout recovery, `select/1` channel & rate selection, `meta/1` live metadata & hardware impedance, optional `enc/1` transport encryption, and `doctor` diagnostics), **Live Replay** of offline recordings, explicit **Record / Stop** XDF capture (with `PhasicMarkers`), and real-time **BCI Studio** (causal `ecHT` Phase Tracker + Riemannian Decoder with `MDM`, `TSM+LDA`, `xDAWN+RG` pattern topomaps, `Strat`/`Block` CV, Cross-Recording Transfer `EA`/`RPA`, and live `Follow`).
 - **Python Scripting Workbench (`Script` pane, built-in):** Out-of-process zero-copy memory-mapped Python scripting (`phasic-script/v1`) with bundled `phasic.py` + PEP 484 `phasic.pyi` IDE stubs, `uv run` (PEP 723) / venv / conda environments, declarative `# phasic:param` UI controls (including live channel and model pickers), Ruff/Pyright diagnostics, external editor live-sync, and one-click annotations, plot prediction lanes, and side-by-side derived `BAKED` tabs.
 - **Optional model inference (`--features onnx`):** Run pretrained ONNX biosignal models via the **Model Library (`Models` tab)** with direct SHA-256 ONNX downloads (`BIOT`, `CBraMod`, `LaBraM` from `phasicapp` on Hugging Face Hub), built-in CC BY-NC 4.0 `LocalConvert` recipes (`SleepFM`, Meta **Universal Brain `xtiny`**), and local Python model prototyping (`ModelBackend::Python`). Includes **GPU acceleration** (CoreML / DirectML / CUDA) + **`F16`**, **Foundation Embeddings** (`OutputKind::Embedding`, interactive `FEATURE FINGERPRINT` heatmap, pure-Rust **Cosine/Ridge Few-Shot Probes**, `.f32/.json` export), **Dataset Profiles** & **Smart Fit**, **Signal QC** & ephemeral auto-prep, post-run trust cues & annotation agreement, companion BIDS `_events.tsv` + `_events.json` sidecars, and the native **`Batch`** cohort inference pane.
+- **Signed in-app live updates (built-in):** Pure-Rust Ed25519 + SHA-256 verified [in-app updates](docs/manual/installation/updates.md) across Windows, macOS, and Linux with throttled daily checks, session safety guards, and opt-out / offline (`--no-default-features`) support. Maintainer signing & release runbook: [Releasing & Signing](docs/manual/installation/releasing.md).
 
 ## Screenshots
 
@@ -34,10 +35,10 @@ A fast, GPU-accelerated desktop viewer, editor, and live acquisition workspace f
 Requires Rust **1.88+**.
 
 ```sh
-# Build & run (includes pure-Rust LSL live streaming by default)
+# Build & run (includes pure-Rust LSL live streaming and signed in-app updater by default)
 cargo run --release
 
-# Offline file viewer only (no network sockets)
+# Offline file viewer only (omits LSL and updater; zero network sockets)
 cargo run --release --no-default-features
 
 # Enable live audio monitoring (links system audio lib: ALSA / CoreAudio / WASAPI)

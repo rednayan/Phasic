@@ -35,13 +35,12 @@ the inspector's **FILES** list. The red name says *which* recording failed; the 
 A supporting sign: the toolbar goes quiet for a failed document. If Export, Undo and **+ View**
 have all disappeared while a recording is open, that recording did not load.
 
-## There is no Run model button
+## Model inference opens an "AI Models" preview instead of running locally
 
-Model inference is an optional feature and is **off by default**. A default build has no
-Inference pane, no **Run model** button and no prediction lanes. Build with it:
+Local ONNX model inference is an optional feature (`onnx`) and is **off by default**. In a default build, **Run model** / **Models** opens the interactive **AI Models** compatibility preview tab (which checks your recording against Phasic's model catalog without running ONNX Runtime). To run models locally, build with:
 
 ```sh
-cargo run --features onnx
+cargo run --release --features onnx
 ```
 
 On Linux the feature also needs the runtime library once — see
@@ -218,3 +217,13 @@ It requires a **plot** pane of the session to be focused. Focus a spectrum or to
 same session and the control vanishes.
 
 It is also disabled while the session is still recording — stop it first.
+
+## Updates
+
+See [Updates](../installation/updates.md) for the full per-platform update behaviour.
+
+- **The update downloaded a `.deb` instead of installing automatically:** When Phasic is installed under `/usr/bin` (Debian/Ubuntu `.deb`), overwriting the binary directly would desync `dpkg`. Phasic downloads and verifies the `.deb`, then shows a copyable `sudo apt install '<path>'` command and **Open folder**.
+- **AppImage or `Phasic.app` cannot replace itself:** If the directory containing `$APPIMAGE` or `Phasic.app` (for example `/Applications` on a non-admin account) is not writable, Phasic downloads and verifies the package and hands it off with **Open folder** (and a copyable `chmod +x && mv` command for AppImages).
+- **"Install & Restart" is disabled:** Phasic blocks restarting while a live LSL stream, file export, batch recipe, Python script, model download/conversion, or batch cohort inference job is active. Wait for the listed task to finish; open recordings with unsaved edits require a second confirmation click.
+- **Modal says "Developer build" or "Signing key not embedded in this build":** Cargo builds under `target/debug` or `target/release` save verified packages without overwriting the Cargo target binary; custom builds without `EMBEDDED_PUBLIC_KEY_HEX` fail closed rather than accepting unsigned manifests.
+- **Windows UAC prompt cancelled during MSI update:** If you cancel the UAC or Windows Installer prompt, `msiexec.exe` exits without upgrading and Phasic does not falsely reopen the old version. Reopen Phasic and retry from **Phasic Updates**.

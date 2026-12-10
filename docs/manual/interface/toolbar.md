@@ -38,6 +38,7 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Undo** / **Redo** (`Ctrl/⌘+Z`, `Ctrl/⌘+Shift+Z`) | Step through the edit history | There is something to undo or redo |
 | **Export** (`Ctrl/⌘+S`) | Open the Export recording confirmation dialog and save with edits applied | A file is open |
 | **Export session** | Write every stream of a session as one aligned XDF | A multi-stream session is focused **and stopped** |
+| **Updates** (cloud icon or `vX.Y.Z` pill) | Open the **Phasic Updates** modal to check, review release notes, or install a signed update ([Updates](../installation/updates.md)) | always (with `updater` feature, enabled by default) |
 | **`?` (Shortcuts)** (`?` / `F1`) | Open the two-column **Keyboard shortcuts** modal | always |
 | **Theme** | Cycle Auto → Light → Dark | always |
 
