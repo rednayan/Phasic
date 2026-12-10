@@ -54,14 +54,17 @@ if [ "$os" = "Linux" ] && ldd --version 2>&1 | grep -qi musl; then
   exit 1
 fi
 
-# Verified SHA-256 of extracted shared libraries for pinned versions.
+# Verified SHA-256 of official tarballs & extracted shared libraries for pinned versions.
 expected_lib_sha="${ORT_LIB_SHA256:-}"
-if [ "$CUDA_MODE" -eq 0 ] && [ -z "$expected_lib_sha" ]; then
+expected_tgz_sha="${ORT_TARBALL_SHA256:-}"
+if [ "$CUDA_MODE" -eq 0 ] && [ -z "$expected_lib_sha" ] && [ -z "$expected_tgz_sha" ]; then
   case "$os:$arch:$VER" in
-    Linux:x86_64:1.24.3) expected_lib_sha="12e097b0705253189cd2cde73a091febefb7348edcfe606cd54aec010a4bab2b" ;;
+    Linux:x86_64:1.24.3)
+      expected_tgz_sha="4c436a280d650f8bf32c921a2bf4de7c42cc32884c51c90e47de991708bbb5a4"
+      expected_lib_sha="bc33abfd6154771fe4cb4268d8a8323ce86ab5ee3e110f87f36d26eb1126079c"
+      ;;
   esac
 fi
-expected_tgz_sha="${ORT_TARBALL_SHA256:-}"
 
 if [ "$CUDA_MODE" -eq 1 ]; then
   if [ "$os:$arch" != "Linux:x86_64" ]; then
