@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-10
+
+### Added
+
+- **Signed in-app live updater (`updater` feature, enabled by default):** Added a pure-Rust Ed25519 + SHA-256 verified update engine (`src/update/`) checking GitHub Releases (`Standard` channel) or `phasicapp.com` (`AI Build` channel) with 24-hour background throttling, a subtle toolbar update pill (`vX.Y.Z`), a centered **Phasic Updates** modal with release notes, download progress, daily auto-check toggle (`PHASIC_NO_UPDATE_CHECK=1`), session safety guards (blocks restart during active LSL recordings, exports, scripts, or batch jobs; warns on unsaved edits), native per-OS update application (Windows MSI & portable `.zip`, macOS `Phasic.app` bundle, Linux AppImage / portable `.tar.gz`, verified `.deb` handoff), and CI manifest signing (`scripts/sign_update.py`).
+
+### Changed
+
+- **Redesigned `AI Models` preview pane (default non-`onnx` builds):** Replaced the narrow single-column list with a full-width, Bench/Console theme-aware visual gallery and Master–Detail inspector featuring painted scientific output previews (BIOT seizure curve, CBraMod 200-D fingerprint, LaBraM 10-10 scalp + tokens, Universal Brain 3D dome + 128-D barcode, SleepFM 5-stage hypnogram), interactive search/category filters, and live recording compatibility readouts.
+
+### Fixed
+
+- **Windows flashing console windows in Script pane & background tools:** Applied Win32 `CREATE_NO_WINDOW` (`0x0800_0000`) via a shared `hide_console_window` helper across all background `uv.exe`, `python.exe`, `taskkill.exe`, and `cmd.exe` invocations so GUI release builds no longer flash terminal windows when opening the `Script` tab, running scripts, cancelling jobs, or running local model conversions.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
@@ -122,7 +136,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/rednayan/Phasic/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/rednayan/Phasic/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rednayan/Phasic/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/rednayan/Phasic/compare/v0.1.2...v0.1.3

@@ -14,6 +14,7 @@ reference block.
 | Flag | Default | Adds | Cost of enabling |
 |------|---------|------|------------------|
 | `lsl` | **on** | Live stream ingest over Lab Streaming Layer | Pulls `labstream`, a pure-Rust LSL stack (no C/CMake toolchain). Opens sockets only when you browse/connect live streams |
+| `updater` | **on** | Signed in-app live updates (Ed25519 + SHA-256) | Pulls `ureq`, `sha2`, `ring`, `flate2`, `tar` (pure Rust). Throttled daily check, opt-out in UI or via `PHASIC_NO_UPDATE_CHECK=1`, omitted in `--no-default-features` |
 | `onnx` | off | Model inference — the Inference pane, the **Run model** button, prediction lanes on the plot | Pulls the `ort` crate. On Linux also needs a [runtime library fetched once](onnx-runtime.md) |
 | `audio` | off | Playback of an incoming audio stream through the speakers | Pulls `cpal`, which **links the system audio library at build time** — ALSA on Linux, CoreAudio or WASAPI elsewhere |
 | `dev-profiler` | off | A developer performance overlay, toggled with **F12**, with allocation counters | Installs a counting global allocator. Not intended for normal use |
@@ -29,8 +30,7 @@ cargo run --features onnx,audio          # flags combine
 cargo run --features dev-profiler        # performance overlay
 ```
 
-`lsl` is on by default because `labstream` is pure Rust and opens no sockets until you open the
-live-stream browser. `audio`, `onnx`, and `dev-profiler` stay opt-in.
+`lsl` and `updater` are on by default (pure Rust, no C/CMake toolchain); `--no-default-features` omits both for a strictly offline file viewer with zero network sockets. `audio`, `onnx`, and `dev-profiler` stay opt-in.
 
 ## Why these are optional
 

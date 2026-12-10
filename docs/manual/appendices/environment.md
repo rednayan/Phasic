@@ -8,7 +8,8 @@ description: The variables Phasic reads, and what each overrides.
 | Variable | Effect |
 |---|---|
 | `PHASIC_HOME` | Sets the application root — where `models/`, `runtime/` and `assets/` are found. Must be an existing directory. Overrides all other resolution |
-| `PHASIC_USER_DIR` | Sets the per-user data directory, where the **Model Library (`Models` tab)** installs models (`models/`), caches remote catalogs (`catalog-cache.json`, `catalog-sources.json`), stores saved `DatasetProfile` JSONs (`profiles/`), caches extracted embeddings (`embeddings/`), keeps user Python scripts & stubs (`scripts/`, `python-env.json`, `script-trust.json`), and caches conversion tools (`tools/`). Defaults to the platform data directory (`~/.local/share/phasic` on Linux) |
+| `PHASIC_USER_DIR` | Sets the per-user data directory, where the **Model Library (`Models` tab)** installs models (`models/`), caches remote catalogs (`catalog-cache.json`, `catalog-sources.json`), stores saved `DatasetProfile` JSONs (`profiles/`), caches extracted embeddings (`embeddings/`), keeps user Python scripts & stubs (`scripts/`, `python-env.json`, `script-trust.json`), stores updater preferences & verified downloads (`update-state.json`, `updates/`), and caches conversion tools (`tools/`). Defaults to the platform data directory (`~/.local/share/phasic` on Linux) |
+| `PHASIC_NO_UPDATE_CHECK` | Set to `1` (or `true`) to disable automatic daily startup update checks without changing the UI setting |
 | `PHASIC_CATALOG_URL` | Overrides the default remote `catalog.json` URL (`https://huggingface.co/phasicapp/catalog/resolve/main/catalog.json`) used by the **Model Library** |
 | `ORT_DYLIB_PATH` | Points at a specific ONNX Runtime library, bypassing the search. Fails loudly if the specified file does not exist |
 | `ORT_VERSION` | Read by `runtime/fetch.sh` to pin which ONNX Runtime version is downloaded. Not read by the application |
