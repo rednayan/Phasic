@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-10
+
+### Added
+
+- **Painted scientific output graphics in Phasic Pro Model Library (`--features onnx`):** Shared miniature scientific previews (`src/app/model_visuals.rs`) across both editions so every Phasic Pro gallery card and Detail inspector renders theme-aware output graphics (BIOT seizure curve, CBraMod 200-D fingerprint heatmap, LaBraM 10-20 scalp & tokens, Universal Brain 3D dome & 128-D barcode, SleepFM 5-stage hypnogram, plus category fallback visuals for custom/imported models) with accent hover borders.
+- **Phasic Pro packaging & access-key live updates:** Bundled ONNX Runtime across Linux (`.deb`, `.AppImage`, `.tar.gz`), macOS (`.dmg`, `.app`), and Windows (`.msi`, `.zip`) with in-app access-key authentication (`update-token` mode `0600` / `PHASIC_AI_ACCESS_KEY`) against signed `phasicapp.com` update manifests.
+
+### Changed
+
+- **Python Scripting workbench (`Script` pane) moved to Phasic Pro (`--features onnx`):** Gated `crate::script`, `Pane::Script`, the welcome screen **Open Python Script…** card, and toolbar **Script** buttons behind `--features onnx` so standard Phasic stays a focused pure-Rust biosignal viewer/editor while Phasic Pro bundles ONNX inference and Python scripting together.
+- **Standardized `Phasic` / `Phasic Pro` naming & updater documentation:** Unified user-facing edition naming across the app UI and reference manual, and added complete end-user and maintainer guides for live updates and Ed25519 release signing.
+
 ## [0.3.3] - 2026-12-10
 
 ### Fixed
@@ -152,7 +164,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/rednayan/Phasic/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/rednayan/Phasic/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/rednayan/Phasic/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rednayan/Phasic/compare/v0.3.0...v0.3.1
