@@ -1993,6 +1993,8 @@ impl App {
                                 .strong()
                                 .color(theme::text_primary()),
                         );
+                        ui.add_space(4.0);
+                        theme::chip_badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), theme::text_muted());
                     });
                     ui.add_space(2.0);
                     ui.label(

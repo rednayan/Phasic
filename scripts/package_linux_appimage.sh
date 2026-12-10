@@ -22,7 +22,11 @@ install -m 0755 "$BIN" "$APPDIR/usr/bin/phasic"
 install -m 0644 linux/phasic.desktop "$APPDIR/phasic.desktop"
 install -m 0644 linux/phasic.desktop "$APPDIR/usr/share/applications/phasic.desktop"
 install -m 0644 assets/icons/phasic-app-icon.svg "$APPDIR/phasic.svg"
-install -m 0644 assets/icons/phasic-app-icon.svg "$APPDIR/.DirIcon"
+if command -v convert >/dev/null 2>&1; then
+  convert -background none assets/icons/phasic-1024.png -resize 256x256 "$APPDIR/.DirIcon"
+else
+  install -m 0644 assets/icons/phasic-1024.png "$APPDIR/.DirIcon"
+fi
 install -m 0644 assets/icons/phasic-app-icon.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/phasic.svg"
 install -m 0644 LICENSE NOTICE "$APPDIR/usr/share/doc/phasic/"
 install -m 0644 assets/fonts/OFL.txt "$APPDIR/usr/share/doc/phasic/OFL-IBM-Plex.txt"

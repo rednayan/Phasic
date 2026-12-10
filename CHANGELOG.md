@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-10
+
+### Changed
+
+- **Welcome screen version badge:** Added a subtle `vX.Y.Z` chip beside the Phasic wordmark on the welcome screen so the active installed version is visible at a glance after an in-app update.
+
+### Fixed
+
+- **Linux AppImage `.DirIcon` format:** Package a PNG `.DirIcon` instead of SVG in `scripts/package_linux_appimage.sh` to satisfy `appimagetool` icon validation cleanly.
+
 ## [0.3.1] - 2026-12-10
 
 ### Added
@@ -136,7 +146,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/rednayan/Phasic/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rednayan/Phasic/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/rednayan/Phasic/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rednayan/Phasic/compare/v0.1.3...v0.2.0
