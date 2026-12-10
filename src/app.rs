@@ -29,6 +29,7 @@ mod infer_view;
 pub(crate) mod model_install;
 #[cfg(feature = "onnx")]
 mod model_library;
+mod model_visuals;
 #[cfg(not(feature = "onnx"))]
 mod models_preview;
 mod spectrum_view;

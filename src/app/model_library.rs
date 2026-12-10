@@ -26,6 +26,7 @@ use crate::signal::ChannelKind;
 use crate::ui::theme::{self, RichTextExt, UiExt};
 use super::document::DryChannels;
 use super::model_install::{self as install, InstallError, InstallProgress, Step, JOB};
+use super::model_visuals::{self, ModelVisualKind};
 use super::DocId;
 
 // ── Unified catalog model ─────────────────────────────────────────────────────────────────
@@ -1894,7 +1895,36 @@ fn render_gallery(
         });
 }
 
-const GALLERY_CARD_H: f32 = 166.0;
+const GALLERY_CARD_H: f32 = 244.0;
+
+fn visual_kind_for(e: &LibraryEntry) -> (ModelVisualKind, Option<&'static str>) {
+    let hay = format!("{} {} {}", e.id, e.dir_name, e.name).to_ascii_lowercase();
+    if hay.contains("biot") || hay.contains("chbmit") {
+        return (ModelVisualKind::BiotBipolar16, None);
+    }
+    if hay.contains("cbramod") {
+        return (ModelVisualKind::CbramodEeg, None);
+    }
+    if hay.contains("labram") {
+        return (ModelVisualKind::LabramEeg, None);
+    }
+    if hay.contains("universal-brain") || hay.contains("universal_brain") || hay.contains("universal brain") {
+        return (ModelVisualKind::UniversalBrainEeg, None);
+    }
+    if hay.contains("sleepfm") {
+        return (ModelVisualKind::SleepFmPsg, None);
+    }
+    match e.category {
+        TaskCategory::Seizure    => (ModelVisualKind::BiotBipolar16, Some("P(seizure)")),
+        TaskCategory::Sleep      => (ModelVisualKind::SleepFmPsg, Some("sleep staging")),
+        TaskCategory::Foundation => (ModelVisualKind::CbramodEeg, Some("embeddings")),
+        TaskCategory::Artifacts  => (ModelVisualKind::ArtifactDetection, None),
+        TaskCategory::Erp        => (ModelVisualKind::ErpWaveform, None),
+        TaskCategory::Bci        => (ModelVisualKind::BciMotorImagery, None),
+        TaskCategory::Pathology  => (ModelVisualKind::PathologyScore, None),
+        TaskCategory::Other      => (ModelVisualKind::GenericBiosignal, e.is_python_backend.then_some("Python model")),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn render_gallery_section(
@@ -1950,10 +1980,13 @@ fn render_gallery_card(
     let compat = view.compat_cache.get(&e.id);
     let inner_w = (card_w - 28.0 - 2.0).max(180.0);
     let inner_h = GALLERY_CARD_H - 24.0 - 2.0;
+    let card_hover_id = ui.id().with(("ml_gallery_card_hover", &e.id));
+    let hovered = ui.ctx().memory(|m| m.data.get_temp::<bool>(card_hover_id).unwrap_or(false));
+    let stroke_col = if hovered { theme::accent() } else { theme::border() };
 
-    egui::Frame::none()
+    let frame_resp = egui::Frame::none()
         .fill(theme::panel())
-        .stroke(egui::Stroke::new(theme::BORDER_W, theme::border()))
+        .stroke(egui::Stroke::new(theme::BORDER_W, stroke_col))
         .rounding(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
@@ -1970,6 +2003,11 @@ fn render_gallery_card(
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = theme::space::GAP;
+
+                            // Painted miniature scientific preview strip.
+                            let (vkind, vtag) = visual_kind_for(e);
+                            model_visuals::paint_model_preview_tagged(ui, vkind, 58.0, false, vtag);
+                            ui.add_space(theme::space::XS);
 
                             // Row 1: Title + right status badge + compat dot
                             ui.horizontal(|ui| {
@@ -2129,7 +2167,10 @@ fn render_gallery_card(
                     });
                 },
             );
-        });
+        })
+        .response;
+
+    ui.ctx().memory_mut(|m| m.data.insert_temp(card_hover_id, frame_resp.contains_pointer()));
 }
 
 fn render_list(
@@ -2555,6 +2596,29 @@ fn render_detail(
                     }
                 });
             }
+
+            // ── Output visual showcase card ──────────────────────────────────
+            let (vkind, vtag) = visual_kind_for(&entry);
+            theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("OUTPUT PREVIEW  ·  WHAT THIS MODEL ADDS TO YOUR PLOT")
+                        .size(theme::text::MICRO)
+                        .strong()
+                        .color(theme::text_faint()),
+                );
+                ui.add_space(theme::space::SM);
+                model_visuals::paint_model_preview_tagged(ui, vkind, 108.0, true, vtag);
+                ui.add_space(theme::space::SM);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(model_visuals::output_caption(vkind))
+                            .size(theme::text::SMALL)
+                            .color(theme::text_muted()),
+                    )
+                    .wrap(),
+                );
+            });
 
             // ── Requirements card ─────────────────────────────────────────────
             theme::card(ui, |ui| {
@@ -2982,5 +3046,46 @@ mod tests {
         reload_entries(&mut s);
         assert!(!s.initialized, "reload_entries must not bypass ensure_initialized()");
         assert_eq!(s.catalog_gen, 1);
+    }
+
+    #[test]
+    fn visual_kind_maps_curated_models_and_category_fallbacks() {
+        let biot = dummy_entry("biot-chbmit", "BIOT — seizure detection", TaskCategory::Seizure,
+                               &[ChannelKind::Eeg], true, true, None);
+        let chbmit = dummy_entry("chbmit", "CHB-MIT detector", TaskCategory::Seizure,
+                                 &[ChannelKind::Eeg], true, true, None);
+        let cbramod = dummy_entry("cbramod-base", "CBraMod", TaskCategory::Foundation,
+                                  &[ChannelKind::Eeg], true, true, None);
+        let labram = dummy_entry("labram-base", "LaBraM", TaskCategory::Foundation,
+                                 &[ChannelKind::Eeg], true, true, None);
+        let ubrain = dummy_entry("universal-brain-xtiny", "Universal Brain (xtiny)", TaskCategory::Foundation,
+                                 &[ChannelKind::Eeg], false, true, None);
+        let sleepfm = dummy_entry("sleepfm", "SleepFM-clinical", TaskCategory::Sleep,
+                                  &[ChannelKind::Eeg], false, false, None);
+
+        assert_eq!(visual_kind_for(&biot), (ModelVisualKind::BiotBipolar16, None));
+        assert_eq!(visual_kind_for(&chbmit), (ModelVisualKind::BiotBipolar16, None));
+        assert_eq!(visual_kind_for(&cbramod), (ModelVisualKind::CbramodEeg, None));
+        assert_eq!(visual_kind_for(&labram), (ModelVisualKind::LabramEeg, None));
+        assert_eq!(visual_kind_for(&ubrain), (ModelVisualKind::UniversalBrainEeg, None));
+        assert_eq!(visual_kind_for(&sleepfm), (ModelVisualKind::SleepFmPsg, None));
+
+        let art = dummy_entry("custom-art", "Blink Clean", TaskCategory::Artifacts,
+                              &[ChannelKind::Eeg], true, true, None);
+        let erp = dummy_entry("custom-erp", "P300 Oddball", TaskCategory::Erp,
+                              &[ChannelKind::Eeg], true, true, None);
+        let bci = dummy_entry("custom-bci", "Motor Imagery", TaskCategory::Bci,
+                              &[ChannelKind::Eeg], true, true, None);
+        let path = dummy_entry("custom-path", "TUH Abnormal", TaskCategory::Pathology,
+                               &[ChannelKind::Eeg], true, true, None);
+        let mut py_other = dummy_entry("custom-py", "My Custom Model", TaskCategory::Other,
+                                       &[ChannelKind::Eeg], true, true, None);
+        py_other.is_python_backend = true;
+
+        assert_eq!(visual_kind_for(&art), (ModelVisualKind::ArtifactDetection, None));
+        assert_eq!(visual_kind_for(&erp), (ModelVisualKind::ErpWaveform, None));
+        assert_eq!(visual_kind_for(&bci), (ModelVisualKind::BciMotorImagery, None));
+        assert_eq!(visual_kind_for(&path), (ModelVisualKind::PathologyScore, None));
+        assert_eq!(visual_kind_for(&py_other), (ModelVisualKind::GenericBiosignal, Some("Python model")));
     }
 }
