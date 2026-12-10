@@ -143,6 +143,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     {
                         cmd.open_recipe = true;
                     }
+                    #[cfg(feature = "onnx")]
                     if ui.button(format!("{}  Script", icon::CODE))
                         .on_hover_text("Open the Python Script workbench (run out-of-process Python scripts, or load & preprocess signals via Python)")
                         .clicked()
@@ -356,6 +357,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 cmd.open_recipe = true;
                                 ui.close_menu();
                             }
+                            #[cfg(feature = "onnx")]
                             if ui
                                 .button(format!("{}  Script", icon::CODE))
                                 .on_hover_text("Run an out-of-process Python script over this recording")

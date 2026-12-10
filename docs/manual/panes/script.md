@@ -8,7 +8,7 @@ description: Running out-of-process Python scripts over open recordings, buildin
 ```
 Tab:        Script
 Opened by:  + View ▸ Script, or the standalone Script toolbar button
-Requires:   (no feature flag — works in all builds)
+Requires:   --features onnx (included in Phasic Pro)
 Applies to: the focused recording, or standalone (custom file loaders)
 ```
 

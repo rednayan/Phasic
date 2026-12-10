@@ -17,6 +17,7 @@ mod loader;
 mod panes;
 mod recipe_view;
 mod replay;
+#[cfg(feature = "onnx")]
 mod script_view;
 mod spectrogram_view;
 #[cfg(feature = "onnx")]
@@ -576,8 +577,10 @@ impl eframe::App for App {
         #[cfg(feature = "updater")]
         self.updater.shutdown();
         #[cfg(feature = "onnx")]
-        model_install::shutdown_active_job();
-        crate::script::shutdown_active_scripts();
+        {
+            model_install::shutdown_active_job();
+            crate::script::shutdown_active_scripts();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -637,13 +640,13 @@ impl App {
             self.updater.maybe_auto_check(ctx);
             self.updater.poll(ctx);
         }
+        #[cfg(feature = "onnx")]
         for tile in self.tree.tiles.tiles_mut() {
             if let Tile::Pane(Pane::Script(v)) = tile {
                 if v.poll_job() {
                     ctx.request_repaint();
                 }
             }
-            #[cfg(feature = "onnx")]
             if let Tile::Pane(Pane::BatchInfer(v)) = tile {
                 v.poll(ctx);
             }
@@ -1393,6 +1396,7 @@ impl App {
         if cmd.open_recipe {
             self.add_recipe_pane(self.focused_doc_id());
         }
+        #[cfg(feature = "onnx")]
         if cmd.open_script {
             self.add_script_pane(self.focused_doc_id());
         }
@@ -1951,6 +1955,7 @@ impl App {
             let mut want_open = false;
             let mut want_dataset = false;
             let mut want_lsl = false;
+            #[cfg(feature = "onnx")]
             let mut want_script = false;
             let mut want_models = false;
             let mut want_recent: Option<usize> = None;
@@ -1969,7 +1974,7 @@ impl App {
                 } else {
                     34.0 + recent_snapshot.len() as f32 * 30.0
                 };
-                let n_cards = 5.0;
+                let n_cards = if cfg!(feature = "onnx") { 5.0 } else { 4.0 };
                 let block_h = 68.0 + n_cards * 64.0 + (n_cards - 1.0) * 10.0 + recent_h;
                 let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
                 let left_x = avail.center().x - card_w * 0.5;
@@ -2154,16 +2159,19 @@ impl App {
                             want_models = true;
                         }
                     }
-                    ui.add_space(10.0);
-                    if action_card(
-                        ui,
-                        "welcome_script",
-                        icon::CODE,
-                        "Open Python Script…",
-                        "Load, preprocess, annotate, or score signals with an out-of-process Python script",
-                        false,
-                    ) {
-                        want_script = true;
+                    #[cfg(feature = "onnx")]
+                    {
+                        ui.add_space(10.0);
+                        if action_card(
+                            ui,
+                            "welcome_script",
+                            icon::CODE,
+                            "Open Python Script…",
+                            "Load, preprocess, annotate, or score signals with an out-of-process Python script",
+                            false,
+                        ) {
+                            want_script = true;
+                        }
                     }
 
                     // ── Recent files (shown when history exists) ──────────────
@@ -2259,6 +2267,7 @@ impl App {
             if want_models {
                 self.open_models_preview(None, None);
             }
+            #[cfg(feature = "onnx")]
             if want_script {
                 self.add_script_pane(None);
             }
@@ -2313,6 +2322,7 @@ impl App {
         let mut open_infer_recipe_req: Option<(DocId, crate::recipe::Recipe)> = None;
         #[cfg(feature = "onnx")]
         let mut open_batch_infer_req: Option<Option<std::path::PathBuf>> = None;
+        #[cfg(feature = "onnx")]
         let mut script_action_req: Option<script_view::ScriptAction> = None;
         let hide_overlay = self.plot_screenshot.is_some();
         // Sessions holding more than one stream — the only ones offered a "Disconnect session".
@@ -2384,6 +2394,7 @@ impl App {
                     open_batch_infer: &mut open_batch_infer_req,
                     #[cfg(not(feature = "onnx"))]
                     bids_summaries: &bids_summaries,
+                    #[cfg(feature = "onnx")]
                     script_action: &mut script_action_req,
                     new_focus: None,
                 };
@@ -2439,6 +2450,7 @@ impl App {
             self.add_batch_infer_pane(model_path, None);
             ctx.request_repaint();
         }
+        #[cfg(feature = "onnx")]
         if let Some(action) = script_action_req {
             match action {
                 script_view::ScriptAction::MergeAnnotations { doc_id, anns, replace, label } => {
@@ -2460,9 +2472,7 @@ impl App {
                     title,
                     data,
                     anns,
-                    #[cfg(feature = "onnx")]
                     preds,
-                    #[cfg(feature = "onnx")]
                     run_model,
                 } => {
                     let meta: Vec<crate::signal::ChannelMeta> = data
@@ -2483,7 +2493,6 @@ impl App {
                     let _ = tx.send(Ok(LoadMsg::LoadedWithMarkers(Box::new(baked), anns)));
                     let mut new_doc = Document::loading(id, Some(title.clone()), None, rx);
                     new_doc.poll_loader(ctx);
-                    #[cfg(feature = "onnx")]
                     if let Some((pred_name, script_path, pred_data, elapsed)) = preds {
                         let n_items = pred_data.len();
                         let presentation = if pred_data.labels.len() == 2 {
@@ -2507,7 +2516,6 @@ impl App {
                     }
                     self.documents.push(new_doc);
                     self.add_pane_beside_script(id);
-                    #[cfg(feature = "onnx")]
                     if let Some(spec) = run_model {
                         if let Some(manifest_path) = resolve_model_spec(&spec) {
                             infer_view::push_recent(&manifest_path);
@@ -2527,11 +2535,8 @@ impl App {
                     } else {
                         self.set_notice(format!("Opened derived tab \"{title}\""));
                     }
-                    #[cfg(not(feature = "onnx"))]
-                    self.set_notice(format!("Opened derived tab \"{title}\""));
                     ctx.request_repaint();
                 }
-                #[cfg(feature = "onnx")]
                 script_view::ScriptAction::ApplyPredictions { doc_id, name, script_path, preds, elapsed } => {
                     if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
                         let n_items = preds.len();
@@ -2558,7 +2563,6 @@ impl App {
                         ctx.request_repaint();
                     }
                 }
-                #[cfg(feature = "onnx")]
                 script_view::ScriptAction::ClearPredictions { doc_id } => {
                     if let Some(doc) = self.documents.iter_mut().find(|d| d.id == doc_id) {
                         doc.predictions = None;
@@ -2609,7 +2613,6 @@ impl App {
                         ctx.request_repaint();
                     }
                 }
-                #[cfg(feature = "onnx")]
                 script_view::ScriptAction::RunModel { doc_id, model_spec } => {
                     if let Some(manifest_path) = resolve_model_spec(&model_spec) {
                         infer_view::push_recent(&manifest_path);
@@ -2623,11 +2626,6 @@ impl App {
                     } else {
                         self.set_notice(format!("Model \"{model_spec}\" not found in local library."));
                     }
-                }
-                #[cfg(not(feature = "onnx"))]
-                script_view::ScriptAction::OpenModelsPreview => {
-                    self.open_models_preview(self.focused_doc_id(), None);
-                    ctx.request_repaint();
                 }
             }
         }
@@ -2888,8 +2886,10 @@ impl App {
             if act == update_ui::UpdateUiAction::QuitAndRelaunch {
                 self.updater.shutdown();
                 #[cfg(feature = "onnx")]
-                model_install::shutdown_active_job();
-                crate::script::shutdown_active_scripts();
+                {
+                    model_install::shutdown_active_job();
+                    crate::script::shutdown_active_scripts();
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -3494,19 +3494,19 @@ impl App {
                 reason: "A batch recipe job is currently running.".into(),
             });
         }
-        for tile in self.tree.tiles.tiles() {
-            if let Tile::Pane(Pane::Script(v)) = tile {
-                if v.active_pct().is_some() {
-                    out.push(SessionBlocker {
-                        kind:   BlockerKind::Hard,
-                        reason: "A Python script is currently running.".into(),
-                    });
-                    break;
-                }
-            }
-        }
         #[cfg(feature = "onnx")]
         {
+            for tile in self.tree.tiles.tiles() {
+                if let Tile::Pane(Pane::Script(v)) = tile {
+                    if v.active_pct().is_some() {
+                        out.push(SessionBlocker {
+                            kind:   BlockerKind::Hard,
+                            reason: "A Python script is currently running.".into(),
+                        });
+                        break;
+                    }
+                }
+            }
             if model_install::JOB.lock().ok().is_some_and(|g| g.is_some()) {
                 out.push(SessionBlocker {
                     kind:   BlockerKind::Hard,

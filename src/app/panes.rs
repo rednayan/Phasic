@@ -197,7 +197,8 @@ pub(crate) enum Pane {
     /// Interactive AI Models ready-check preview tab (default non-`onnx` build).
     #[cfg(not(feature = "onnx"))]
     ModelsPreview(Box<super::models_preview::ModelsPreviewView>),
-    /// Document-independent Python Script workspace tab (always compiled).
+    /// Document-independent Python Script workspace tab (Phasic Pro / `--features onnx`).
+    #[cfg(feature = "onnx")]
     Script(Box<super::script_view::ScriptView>),
 }
 
@@ -221,6 +222,7 @@ impl Pane {
             Pane::BatchInfer(_)   => None,
             #[cfg(not(feature = "onnx"))]
             Pane::ModelsPreview(v) => v.doc,
+            #[cfg(feature = "onnx")]
             Pane::Script(v)      => v.doc,
         }
     }
@@ -231,14 +233,14 @@ impl Pane {
     /// document-independent — they work even with zero files open or beside a recording that failed.
     pub(crate) fn shows_load_error(&self) -> bool {
         #[cfg(feature = "onnx")]
-        if matches!(self, Pane::ModelLibrary(_) | Pane::BatchInfer(_)) {
+        if matches!(self, Pane::ModelLibrary(_) | Pane::BatchInfer(_) | Pane::Script(_)) {
             return false;
         }
         #[cfg(not(feature = "onnx"))]
         if matches!(self, Pane::ModelsPreview(_)) {
             return false;
         }
-        !matches!(self, Pane::Plot(_) | Pane::Recipe(_) | Pane::Script(_))
+        !matches!(self, Pane::Plot(_) | Pane::Recipe(_))
     }
 
     pub(crate) fn as_plot(&self) -> Option<&PlotView> {
@@ -395,6 +397,7 @@ pub(crate) struct PaneBehavior<'a> {
     #[cfg(not(feature = "onnx"))]
     pub bids_summaries:     &'a [super::models_preview::BidsSummary],
     /// Set when a `Pane::Script` tab requests applying annotations, derived channels, or predictions.
+    #[cfg(feature = "onnx")]
     pub script_action:      &'a mut Option<super::script_view::ScriptAction>,
     /// Set to the pane whose body was interacted with this frame.
     pub new_focus:     Option<egui_tiles::TileId>,
@@ -570,6 +573,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
                 super::models_preview::render(ui, view, self.documents, bids)
             }
             // Document-independent Python Script workspace tab.
+            #[cfg(feature = "onnx")]
             Pane::Script(view) => {
                 if let Some(id) = view.doc {
                     if !self.documents.iter().any(|d| d.id == id) {
@@ -644,6 +648,7 @@ impl egui_tiles::Behavior<Pane> for PaneBehavior<'_> {
             }
             #[cfg(not(feature = "onnx"))]
             Pane::ModelsPreview(_) => format!("{} AI Models", icon::CPU).into(),
+            #[cfg(feature = "onnx")]
             Pane::Script(v) => {
                 if let Some(pct) = v.active_pct() {
                     format!("{} Script · {pct}%", icon::CODE).into()
@@ -6485,6 +6490,7 @@ mod tests {
             ("Ica", Pane::Ica(IcaView::new(d)), true),
             ("Bci", Pane::Bci(BciView::new(d)), true),
         ];
+        #[cfg(feature = "onnx")]
         cases.push((
             "Script",
             Pane::Script(Box::new(crate::app::script_view::ScriptView::new(Some(d)))),

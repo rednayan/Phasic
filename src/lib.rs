@@ -23,6 +23,7 @@ pub mod profile;
 #[cfg(feature = "dev-profiler")]
 pub mod profiler;
 pub mod recipe;
+#[cfg(feature = "onnx")]
 pub mod script;
 pub mod topo;
 pub mod ui;

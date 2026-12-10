@@ -31,6 +31,7 @@ impl App {
 
     /// Insert a new plot pane for `doc_id` in a side pane beside any open analysis pane
     /// (`Script`, `ModelLibrary`, `Infer`, `Recipe`, …) so both remain visible together.
+    #[cfg(feature = "onnx")]
     pub(crate) fn add_pane_beside_script(&mut self, doc_id: DocId) {
         self.add_pane(doc_id);
     }
@@ -275,6 +276,7 @@ impl App {
     }
 
     /// Open (or focus) the document-independent Python Script workspace tab.
+    #[cfg(feature = "onnx")]
     pub(crate) fn add_script_pane(&mut self, doc_id: Option<DocId>) {
         let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
             matches!(t, Tile::Pane(Pane::Script(_))).then_some(tid)
@@ -420,6 +422,7 @@ mod tests {
         egui_tiles::Tree::empty("test_spawn_tree")
     }
 
+    #[cfg(feature = "onnx")]
     #[test]
     fn derived_plot_splits_horizontally_beside_standalone_script() {
         let mut tree = empty_tree();
@@ -455,6 +458,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "onnx")]
     #[test]
     fn derived_plot_docks_into_existing_plot_tabs_beside_script() {
         let mut tree = empty_tree();

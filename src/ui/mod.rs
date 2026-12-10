@@ -185,6 +185,7 @@ pub struct AppCmd {
     /// document.
     pub open_recipe: bool,
     /// Open the Python Script workspace tab (`Pane::Script`).
+    #[cfg(feature = "onnx")]
     pub open_script: bool,
     /// Open a model-inference pane (score this recording with a model) for the
     /// focused document.

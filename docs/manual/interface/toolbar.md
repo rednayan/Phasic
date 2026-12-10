@@ -16,7 +16,7 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Open File…** (`Ctrl/⌘+O`) | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
 | **BIDS** | Open a BIDS dataset folder |
 | **Recipe** | Standalone button shown when a BIDS dataset is open with **no files loaded** |
-| **Script** | Standalone button (with no files loaded) to open the [Script pane](../panes/script.md) |
+| **Script** | Standalone button (with no files loaded, `--features onnx`) to open the [Script pane](../panes/script.md) |
 | **Models** / **Batch score…** | Standalone buttons (with no files loaded, `--features onnx`) to open the **Model Library** or **Batch Inference** pane |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
 | **LSL** | Browse for and connect a live LSL stream |

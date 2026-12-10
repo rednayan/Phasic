@@ -1301,7 +1301,7 @@ fn render_comparison_strip(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Phasic's full ONNX inference engine, Model Library, Few-Shot Probes, and Batch runner are 100% open source on GitHub.",
+                        "Phasic's full ONNX inference engine, Model Library, Few-Shot Probes, Batch runner, and Python Scripting workbench are 100% open source on GitHub.",
                     )
                     .size(theme::text::SMALL)
                     .color(theme::text_muted()),
@@ -1360,7 +1360,7 @@ fn render_comparison_strip(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Signed desktop installers for Windows, macOS & Linux with ONNX Runtime pre-bundled (CoreML / DirectML / CUDA) — zero Rust toolchain or runtime setup.",
+                        "Signed desktop installers for Windows, macOS & Linux with ONNX Runtime pre-bundled (CoreML / DirectML / CUDA) and the Python Scripting workbench — zero Rust toolchain or runtime setup.",
                     )
                     .size(theme::text::SMALL)
                     .color(theme::text_muted()),
