@@ -858,7 +858,9 @@ fn find_or_fetch_uv(
 }
 
 fn uv_version(uv: &Path) -> Option<(u32, u32, u32)> {
-    let mut child = std::process::Command::new(uv)
+    let mut cmd = std::process::Command::new(uv);
+    crate::script::env::hide_console_window(&mut cmd);
+    let mut child = cmd
         .arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -951,6 +953,7 @@ fn convert(
     };
     cmd.env("TMPDIR", &tmp_dir).env("TEMP", &tmp_dir).env("TMP", &tmp_dir);
     cmd.stdout(std::process::Stdio::piped()).stderr(log).stdin(std::process::Stdio::null());
+    crate::script::env::hide_console_window(&mut cmd);
     // Its own process group, so a cancel reaches the Python process uv starts, not only uv.
     #[cfg(unix)]
     {

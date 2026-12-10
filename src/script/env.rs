@@ -71,7 +71,7 @@ fn default_env_config() -> PythonEnvConfig {
     if find_uv().is_some() {
         return PythonEnvConfig::default();
     }
-    for exe in ["python3", "python"] {
+    for exe in if cfg!(windows) { ["python.exe", "python3.exe"] } else { ["python3", "python"] } {
         let p = PathBuf::from(exe);
         if probe_command(&p, &["--version"], Duration::from_secs(2)).is_ok() {
             return PythonEnvConfig {
@@ -181,8 +181,25 @@ pub fn probe_env(env: &PythonEnv) -> Result<String, String> {
     }
 }
 
+/// Prevent Windows GUI builds (`windows_subsystem = "windows"`) from flashing a
+/// console window when spawning background console-subsystem tools (`uv.exe`,
+/// `python.exe`, `taskkill.exe`, `cmd.exe`).  `CREATE_NO_WINDOW` (`0x0800_0000`)
+/// creates an invisible console that grandchildren (e.g. `python.exe` spawned by
+/// `uv.exe`) inherit silently.
+pub(crate) fn hide_console_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 fn probe_command(program: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = Command::new(program);
+    hide_console_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

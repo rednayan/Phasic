@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::io::{Annotation, ExportChannel, ExportData};
 use crate::signal::ChannelKind;
 
-use super::env::{find_uv, PythonEnv};
+use super::env::{find_uv, hide_console_window, PythonEnv};
 use super::protocol::{
     parse_stdout_line, read_f32_mmap, write_f32_mmap, AnnotationItem, ChannelDesc,
     ModelRequestMeta, ScriptMode, ScriptRequest, ScriptResponse, StdoutEvent, PROTOCOL_VERSION,
@@ -47,7 +47,9 @@ pub fn kill_process_tree(child: &mut Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let mut cmd = Command::new("taskkill");
+        hide_console_window(&mut cmd);
+        let _ = cmd
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -312,6 +314,8 @@ fn build_python_command(
     if serve {
         cmd.env("PHASIC_SERVE", "1");
     }
+
+    hide_console_window(&mut cmd);
 
     #[cfg(unix)]
     {

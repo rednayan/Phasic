@@ -458,6 +458,7 @@ pub(crate) fn open_in_external_editor(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd");
+        crate::script::env::hide_console_window(&mut c);
         c.args(["/C", "start", ""]).arg(path);
         c
     };
