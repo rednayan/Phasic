@@ -51,16 +51,24 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-# Canonical artifact key mapping for Phasic release filenames.
+# Canonical artifact key mapping for Standard (`phasic-*`) and AI Build (`phasic-ai-*`) filenames.
 ARTIFACT_MAP: dict[str, str] = {
-    "phasic-windows-x86_64.msi":      "windows-x86_64-msi",
-    "phasic-windows-x86_64.zip":      "windows-x86_64-zip",
-    "phasic-macos-aarch64-app.tar.gz": "macos-aarch64-app",
-    "phasic-macos-aarch64.dmg":       "macos-aarch64-dmg",
-    "phasic-macos-aarch64.tar.gz":    "macos-aarch64-tar",
-    "phasic-linux-x86_64.AppImage":   "linux-x86_64-appimage",
-    "phasic-linux-x86_64.deb":        "linux-x86_64-deb",
-    "phasic-linux-x86_64.tar.gz":     "linux-x86_64-tar",
+    "phasic-windows-x86_64.msi":         "windows-x86_64-msi",
+    "phasic-ai-windows-x86_64.msi":      "windows-x86_64-msi",
+    "phasic-windows-x86_64.zip":         "windows-x86_64-zip",
+    "phasic-ai-windows-x86_64.zip":      "windows-x86_64-zip",
+    "phasic-macos-aarch64-app.tar.gz":   "macos-aarch64-app",
+    "phasic-ai-macos-aarch64-app.tar.gz": "macos-aarch64-app",
+    "phasic-macos-aarch64.dmg":          "macos-aarch64-dmg",
+    "phasic-ai-macos-aarch64.dmg":       "macos-aarch64-dmg",
+    "phasic-macos-aarch64.tar.gz":       "macos-aarch64-tar",
+    "phasic-ai-macos-aarch64.tar.gz":    "macos-aarch64-tar",
+    "phasic-linux-x86_64.AppImage":      "linux-x86_64-appimage",
+    "phasic-ai-linux-x86_64.AppImage":   "linux-x86_64-appimage",
+    "phasic-linux-x86_64.deb":           "linux-x86_64-deb",
+    "phasic-ai-linux-x86_64.deb":        "linux-x86_64-deb",
+    "phasic-linux-x86_64.tar.gz":        "linux-x86_64-tar",
+    "phasic-ai-linux-x86_64.tar.gz":     "linux-x86_64-tar",
 }
 
 
@@ -127,9 +135,17 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
 
     base_url = args.base_url.rstrip("/")
     artifacts: dict[str, dict[str, object]] = {}
+    seen_files: dict[str, str] = {}
     for fname, key in ARTIFACT_MAP.items():
         fpath = artifacts_dir / fname
         if fpath.is_file():
+            if key in seen_files:
+                print(
+                    f"ERROR: conflicting artifacts for key {key!r}: {seen_files[key]} and {fname}",
+                    file=sys.stderr,
+                )
+                return 2
+            seen_files[key] = fname
             digest, size = sha256_file(fpath)
             artifacts[key] = {
                 "url": f"{base_url}/{fname}",
@@ -161,10 +177,14 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     # Self-verify immediately before writing.
     pub.verify(sig, raw_json)
 
+    manifest_name = args.manifest_name
+    if not manifest_name:
+        manifest_name = "ai-latest.json" if args.channel == "ai" else "latest.json"
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    man_path = out_dir / "latest.json"
-    sig_path = out_dir / "latest.json.sig"
+    man_path = out_dir / manifest_name
+    sig_path = out_dir / f"{manifest_name}.sig"
     man_path.write_bytes(raw_json)
     sig_path.write_text(sig.hex() + "\n", encoding="utf-8")
 
@@ -199,6 +219,7 @@ def main() -> int:
     bm.add_argument("--changelog", default="CHANGELOG.md")
     bm.add_argument("--notes", default="")
     bm.add_argument("--out-dir", required=True)
+    bm.add_argument("--manifest-name", default="")
     bm.add_argument("--signing-key-env", default="PHASIC_UPDATE_SIGNING_KEY")
     bm.add_argument("--signing-key-hex", default="")
 

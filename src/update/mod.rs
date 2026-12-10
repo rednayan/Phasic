@@ -473,6 +473,75 @@ pub fn save_state(state: &UpdateState) -> std::io::Result<()> {
     save_state_to(&p, state)
 }
 
+// ── Persisted AI Build access key (`update-token`, 0600 on Unix) ──────────────────────────
+
+pub fn load_access_token_from(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+}
+
+pub fn save_access_token_to(path: &Path, token: Option<&str>) -> std::io::Result<()> {
+    let cleaned = token.map(str::trim).filter(|s| !s.is_empty());
+    let Some(tok) = cleaned else {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut part = path.as_os_str().to_os_string();
+    part.push(format!(".part-{}", std::process::id()));
+    let part = std::path::PathBuf::from(part);
+    std::fs::write(&part, format!("{tok}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&part, path)?;
+    Ok(())
+}
+
+/// Resolve the AI Build update access key: `PHASIC_AI_ACCESS_KEY` env override first, then
+/// `<user_dir>/update-token`.
+pub fn resolve_access_token() -> Option<String> {
+    if let Ok(v) = std::env::var("PHASIC_AI_ACCESS_KEY") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    crate::paths::update_token_path().and_then(|p| load_access_token_from(&p))
+}
+
+pub fn save_access_token(token: Option<&str>) -> std::io::Result<()> {
+    let Some(p) = crate::paths::update_token_path() else {
+        return Ok(());
+    };
+    save_access_token_to(&p, token)
+}
+
+/// Mask an access key for safe on-screen display (preserves `PHASIC-` prefix and last 4 chars).
+pub fn mask_access_token(token: &str) -> String {
+    let t = token.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() < 8 {
+        return "••••".into();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    if t.starts_with("PHASIC-") && chars.len() >= 11 {
+        format!("PHASIC-••••-{tail}")
+    } else {
+        format!("••••-{tail}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +667,37 @@ mod tests {
         assert!(!loaded.is_skipped("0.3.2"));
         assert!(!loaded.should_auto_check(1_000_000 + CHECK_INTERVAL_SECS - 1));
         assert!(loaded.should_auto_check(1_000_000 + CHECK_INTERVAL_SECS));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn access_token_round_trip_mask_and_delete() {
+        let dir = std::env::temp_dir().join(format!("phasic-upd-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("update-token");
+
+        assert_eq!(load_access_token_from(&path), None);
+        save_access_token_to(&path, Some("  PHASIC-ABCD-EFGH-IJKL-MNOP  ")).unwrap();
+        assert_eq!(
+            load_access_token_from(&path).as_deref(),
+            Some("PHASIC-ABCD-EFGH-IJKL-MNOP")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(mask_access_token("PHASIC-ABCD-EFGH-IJKL-MNOP"), "PHASIC-••••-MNOP");
+        assert_eq!(mask_access_token("custom-secret-9999"), "••••-9999");
+        assert_eq!(mask_access_token("short"), "••••");
+
+        save_access_token_to(&path, None).unwrap();
+        assert!(!path.exists());
+        assert_eq!(load_access_token_from(&path), None);
+        // Deleting an already-absent file succeeds cleanly.
+        save_access_token_to(&path, Some("   ")).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

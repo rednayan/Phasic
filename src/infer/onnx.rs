@@ -42,6 +42,7 @@ fn runtime_candidates() -> Vec<PathBuf> {
             if let Some(up) = dir.parent() {
                 roots.push(up.to_path_buf());       // <exe>/../
                 roots.push(up.join("lib"));         // <exe>/../lib (unix bundles)
+                roots.push(up.join("lib").join("phasic")); // <exe>/../lib/phasic (.deb AI bundle)
                 roots.push(up.join("Frameworks"));  // macOS Contents/Frameworks
             }
         }

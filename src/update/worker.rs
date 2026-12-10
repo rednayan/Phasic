@@ -116,6 +116,9 @@ fn fetch_bounded(
         }
     }
     let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code @ (401 | 403), _) => format!(
+            "Access key required or rejected (HTTP {code}). Check your AI Build access key or request one at phasicapp.com/download."
+        ),
         ureq::Error::Status(code, _) => format!("update server answered HTTP {code} for {url}"),
         ureq::Error::Transport(t)    => format!("could not reach update server ({t})"),
     })?;
@@ -221,6 +224,9 @@ pub fn run_download(
         }
     }
     let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code @ (401 | 403), _) => format!(
+            "Access key required or rejected (HTTP {code}). Check your AI Build access key or request one at phasicapp.com/download."
+        ),
         ureq::Error::Status(code, _) => format!("download failed with HTTP {code}"),
         ureq::Error::Transport(t)    => format!("download failed ({t})"),
     })?;
@@ -593,6 +599,139 @@ mod tests {
         .unwrap_err();
         assert!(dl_err.contains("SHA-256"), "unexpected download error: {dl_err}");
         assert!(!dir.join("bad.tar.gz").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_authenticated_ai_channel_enforces_bearer_token() {
+        let dir = std::env::temp_dir().join(format!("phasic-e2e-ai-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let elf_bytes = b"\x7fELF-phasic-ai-0.9.9";
+        let archive = make_tar_gz_elf(elf_bytes);
+        let archive_sha = encode_hex(&Sha256::digest(&archive));
+        let seed = [0x33u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let expected_auth = "authorization: bearer phasic-test-1234";
+
+        let spawn_auth_http = |routes: Vec<(String, Vec<u8>)>| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let routes = Arc::new(routes);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(16).flatten() {
+                    let routes = Arc::clone(&routes);
+                    std::thread::spawn(move || {
+                        let mut stream = stream;
+                        let mut req_buf = [0u8; 4096];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&req_buf[..n]);
+                        let authorized = req
+                            .lines()
+                            .any(|l| l.trim().eq_ignore_ascii_case(expected_auth));
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if !authorized {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        };
+
+        let base_art = spawn_auth_http(vec![(
+            "/updates/ai/v0.9.9/phasic-ai-linux-x86_64.tar.gz".into(),
+            archive.clone(),
+        )]);
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "linux-x86_64-tar".into(),
+            ArtifactSpec {
+                url:    format!("{base_art}/updates/ai/v0.9.9/phasic-ai-linux-x86_64.tar.gz"),
+                sha256: archive_sha,
+                size:   archive.len() as u64,
+            },
+        );
+        let manifest = UpdateManifest {
+            schema:      1,
+            version:     "0.9.9".into(),
+            channel:     "ai".into(),
+            pub_date:    "2026-12-10".into(),
+            notes:       "AI Build release".into(),
+            release_url: Some("https://phasicapp.com/download".into()),
+            artifacts,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let sig_hex = format!("{}\n", encode_hex(kp.sign(&manifest_bytes).as_ref()));
+        let base_man = spawn_auth_http(vec![
+            ("/updates/ai-latest.json".into(), manifest_bytes),
+            ("/updates/ai-latest.json.sig".into(), sig_hex.into_bytes()),
+        ]);
+
+        // Missing or wrong bearer token -> friendly Access key 401 error
+        for bad_tok in [None, Some("PHASIC-WRONG-KEY".to_string())] {
+            let err = run_check(&CheckOptions {
+                channel:             UpdateChannel::Ai,
+                manifest_url:        format!("{base_man}/updates/ai-latest.json"),
+                pubkey,
+                current_version:     "0.3.3".into(),
+                install_kind:        InstallKind::LinuxPortable,
+                bearer_token:        bad_tok,
+                allow_loopback_http: true,
+            })
+            .unwrap_err();
+            assert!(err.contains("Access key"), "unexpected error: {err}");
+        }
+
+        // Valid bearer token -> check + download succeed end-to-end
+        let avail = match run_check(&CheckOptions {
+            channel:             UpdateChannel::Ai,
+            manifest_url:        format!("{base_man}/updates/ai-latest.json"),
+            pubkey,
+            current_version:     "0.3.3".into(),
+            install_kind:        InstallKind::LinuxPortable,
+            bearer_token:        Some("PHASIC-TEST-1234".into()),
+            allow_loopback_http: true,
+        })
+        .unwrap()
+        {
+            CheckOutcome::Available(a) => a,
+            other => panic!("expected Available, got {other:?}"),
+        };
+        let dl_path = run_download(
+            &avail.artifact,
+            &dir,
+            "phasic-ai-linux-x86_64.tar.gz",
+            &DownloadOptions {
+                bearer_token:        Some("PHASIC-TEST-1234".into()),
+                allow_loopback_http: true,
+            },
+            &UpdateProgress::new(avail.artifact.size),
+            &|| {},
+        )
+        .unwrap();
+        assert!(dl_path.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

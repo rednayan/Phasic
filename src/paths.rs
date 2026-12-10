@@ -181,6 +181,9 @@ pub fn script_trust_path() -> Option<PathBuf> { user_dir().map(|d| d.join("scrip
 /// Persisted live-updater preferences & throttle timestamp — `<user_dir>/update-state.json`.
 pub fn update_state_path() -> Option<PathBuf> { user_dir().map(|d| d.join("update-state.json")) }
 
+/// Persisted AI Build update access key (mode `0600` on Unix) — `<user_dir>/update-token`.
+pub fn update_token_path() -> Option<PathBuf> { user_dir().map(|d| d.join("update-token")) }
+
 /// Staging directory for verified update downloads — `<user_dir>/updates`.
 pub fn updates_dir() -> Option<PathBuf> { user_dir().map(|d| d.join("updates")) }
 

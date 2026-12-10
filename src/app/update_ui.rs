@@ -17,8 +17,9 @@ use crate::update::worker::{
     UpdateProgress,
 };
 use crate::update::{
-    allow_loopback_http_default, load_state, now_unix_secs, resolve_manifest_url,
-    resolve_public_key, save_state, UpdateChannel, UpdateState, CURRENT_VERSION,
+    allow_loopback_http_default, load_state, mask_access_token, now_unix_secs,
+    resolve_access_token, resolve_manifest_url, resolve_public_key, save_access_token, save_state,
+    UpdateChannel, UpdateState, CURRENT_VERSION,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub(crate) enum UpdateUiStatus {
     Idle,
     Checking,
     Unconfigured,
+    NeedsAccessKey,
     UpToDate { latest: String },
     Available(AvailableUpdate),
     Downloading {
@@ -67,6 +69,10 @@ pub(crate) struct UpdateManager {
     pub show_modal:            bool,
     pub install_kind:          InstallKind,
     pub status:                UpdateUiStatus,
+    access_token:              Option<String>,
+    token_draft:               String,
+    editing_token:             bool,
+    token_error:               Option<String>,
     check_rx:                  Option<Receiver<Result<CheckOutcome, String>>>,
     dl_rx:                     Option<Receiver<Result<PathBuf, String>>>,
     dl_update:                 Option<AvailableUpdate>,
@@ -77,11 +83,20 @@ pub(crate) struct UpdateManager {
 
 impl Default for UpdateManager {
     fn default() -> Self {
+        let access_token = if UpdateChannel::current() == UpdateChannel::Ai {
+            resolve_access_token()
+        } else {
+            None
+        };
         Self {
             state:                 load_state(),
             show_modal:            false,
             install_kind:          detect_install_kind(),
             status:                UpdateUiStatus::Idle,
+            access_token,
+            token_draft:           String::new(),
+            editing_token:         false,
+            token_error:           None,
             check_rx:              None,
             dl_rx:                 None,
             dl_update:             None,
@@ -123,6 +138,9 @@ impl UpdateManager {
         if !self.state.should_auto_check(now_unix_secs()) {
             return;
         }
+        if UpdateChannel::current() == UpdateChannel::Ai && self.access_token.is_none() {
+            return;
+        }
         if matches!(resolve_public_key(), Ok(Some(_))) {
             self.start_check(ctx, false);
         }
@@ -131,6 +149,18 @@ impl UpdateManager {
     pub(crate) fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
         if self.check_rx.is_some() || self.dl_rx.is_some() {
             return;
+        }
+        let channel = UpdateChannel::current();
+        if channel == UpdateChannel::Ai {
+            if self.access_token.is_none() {
+                self.access_token = resolve_access_token();
+            }
+            if self.access_token.is_none() {
+                if manual {
+                    self.status = UpdateUiStatus::NeedsAccessKey;
+                }
+                return;
+            }
         }
         let pubkey = match resolve_public_key() {
             Ok(Some(pk)) => pk,
@@ -145,14 +175,13 @@ impl UpdateManager {
                 return;
             }
         };
-        let channel = UpdateChannel::current();
         let opts = CheckOptions {
             channel,
             manifest_url:        resolve_manifest_url(channel),
             pubkey,
             current_version:     CURRENT_VERSION.to_string(),
             install_kind:        self.install_kind,
-            bearer_token:        None,
+            bearer_token:        self.access_token.clone(),
             allow_loopback_http: allow_loopback_http_default(),
         };
         self.confirm_discard_dirty = false;
@@ -180,7 +209,7 @@ impl UpdateManager {
             dest_dir,
             filename,
             DownloadOptions {
-                bearer_token:        None,
+                bearer_token:        self.access_token.clone(),
                 allow_loopback_http: allow_loopback_http_default(),
             },
         );
@@ -319,6 +348,112 @@ pub(crate) fn render_modal(
             });
             ui.add_space(theme::space::SM);
 
+            // AI Build access key bar (never shown in Standard builds).
+            if UpdateChannel::current() == UpdateChannel::Ai {
+                let mut save_token_now = false;
+                let mut clear_token_now = false;
+                theme::card(ui, |ui| {
+                    if let Some(tok) = mgr.access_token.as_deref() {
+                        if !mgr.editing_token {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Access key")
+                                        .size(theme::text::SMALL)
+                                        .color(theme::text_muted()),
+                                );
+                                ui.label(
+                                    egui::RichText::new(mask_access_token(tok))
+                                        .monospace()
+                                        .size(theme::text::SMALL)
+                                        .color(theme::text_primary()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Clear").clicked() {
+                                            clear_token_now = true;
+                                        }
+                                        if ui.button("Change").clicked() {
+                                            mgr.editing_token = true;
+                                            mgr.token_draft.clear();
+                                            mgr.token_error = None;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+                    if mgr.access_token.is_none() || mgr.editing_token {
+                        ui.label(
+                            egui::RichText::new("AI Build access key")
+                                .size(theme::text::SMALL)
+                                .strong()
+                                .color(theme::text_primary()),
+                        );
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut mgr.token_draft)
+                                    .password(true)
+                                    .desired_width(290.0)
+                                    .hint_text("PHASIC-XXXX-XXXX-XXXX-XXXX"),
+                            );
+                            let enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let can_save = !mgr.token_draft.trim().is_empty();
+                            if ui
+                                .add_enabled(can_save, egui::Button::new("Save & Check"))
+                                .clicked()
+                                || (enter && can_save)
+                            {
+                                save_token_now = true;
+                            }
+                            if mgr.access_token.is_some() && ui.button("Cancel").clicked() {
+                                mgr.editing_token = false;
+                                mgr.token_draft.clear();
+                                mgr.token_error = None;
+                            }
+                        });
+                    }
+                    if let Some(err) = &mgr.token_error {
+                        ui.label(
+                            egui::RichText::new(err)
+                                .size(theme::text::MICRO)
+                                .color(theme::error()),
+                        );
+                    }
+                });
+                ui.add_space(theme::space::XS);
+
+                if save_token_now {
+                    let trimmed = mgr.token_draft.trim().to_string();
+                    match save_access_token(Some(&trimmed)) {
+                        Ok(()) => {
+                            mgr.access_token = Some(trimmed);
+                            mgr.token_draft.clear();
+                            mgr.editing_token = false;
+                            mgr.token_error = None;
+                            trigger_check = true;
+                        }
+                        Err(e) => {
+                            mgr.token_error = Some(format!("Could not save access key: {e}"));
+                        }
+                    }
+                } else if clear_token_now {
+                    match save_access_token(None) {
+                        Ok(()) => {
+                            mgr.access_token = None;
+                            mgr.token_draft.clear();
+                            mgr.editing_token = false;
+                            mgr.token_error = None;
+                            mgr.status = UpdateUiStatus::NeedsAccessKey;
+                        }
+                        Err(e) => {
+                            mgr.token_error = Some(format!("Could not remove access key: {e}"));
+                        }
+                    }
+                }
+            }
+
             match &mgr.status {
                 UpdateUiStatus::Idle => {
                     theme::card(ui, |ui| {
@@ -367,6 +502,37 @@ pub(crate) fn render_modal(
                             ui.ctx().output_mut(|o| {
                                 o.open_url = Some(egui::OpenUrl::new_tab(
                                     "https://github.com/rednayan/Phasic/releases",
+                                ));
+                            });
+                        }
+                    });
+                }
+                UpdateUiStatus::NeedsAccessKey => {
+                    theme::card(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}  Enter your AI Build access key", icon::KEY))
+                                .size(theme::text::BODY)
+                                .strong()
+                                .color(theme::text_primary()),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "AI Build live updates authenticate against phasicapp.com using your \
+                                     access key. Phasic continues to run fully offline without a key.",
+                                )
+                                .size(theme::text::SMALL)
+                                .color(theme::text_muted()),
+                            )
+                            .wrap(),
+                        );
+                        if ui
+                            .link(egui::RichText::new("Get an access key at phasicapp.com/download").size(theme::text::SMALL))
+                            .clicked()
+                        {
+                            ui.ctx().output_mut(|o| {
+                                o.open_url = Some(egui::OpenUrl::new_tab(
+                                    "https://phasicapp.com/download",
                                 ));
                             });
                         }

@@ -238,6 +238,24 @@ pub fn extract_tar_gz_binary(
     dest:              &Path,
     max_bytes:         u64,
 ) -> Result<(), String> {
+    if extract_tar_gz_optional_file(archive, expected_filename, dest, max_bytes)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "archive {} did not contain expected binary {expected_filename:?}",
+            archive.display()
+        ))
+    }
+}
+
+/// Extract an optional regular file whose basename matches `expected_filename` from a `.tar.gz`
+/// archive into `dest`, returning `Ok(true)` if extracted or `Ok(false)` if absent.
+pub fn extract_tar_gz_optional_file(
+    archive:           &Path,
+    expected_filename: &str,
+    dest:              &Path,
+    max_bytes:         u64,
+) -> Result<bool, String> {
     let file = std::fs::File::open(archive)
         .map_err(|e| format!("cannot open archive {}: {e}", archive.display()))?;
     let mut ar = tar::Archive::new(GzDecoder::new(file));
@@ -245,7 +263,6 @@ pub fn extract_tar_gz_binary(
         .entries()
         .map_err(|e| format!("invalid tar.gz archive: {e}"))?;
 
-    let mut found = false;
     let mut buf = vec![0u8; 1 << 16];
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("corrupt tar entry: {e}"))?;
@@ -272,12 +289,12 @@ pub fn extract_tar_gz_binary(
                 .map_err(|e| format!("cannot create staging directory: {e}"))?;
         }
         let mut out = std::fs::File::create(dest)
-            .map_err(|e| format!("cannot create staged binary {}: {e}", dest.display()))?;
+            .map_err(|e| format!("cannot create staged file {}: {e}", dest.display()))?;
         let mut total = 0u64;
         loop {
             let n = entry
                 .read(&mut buf)
-                .map_err(|e| format!("failed reading binary from archive: {e}"))?;
+                .map_err(|e| format!("failed reading file from archive: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -285,23 +302,16 @@ pub fn extract_tar_gz_binary(
             if total > max_bytes {
                 drop(out);
                 let _ = std::fs::remove_file(dest);
-                return Err(format!("extracted binary exceeds {max_bytes} byte safety limit"));
+                return Err(format!("extracted file exceeds {max_bytes} byte safety limit"));
             }
             out.write_all(&buf[..n])
-                .map_err(|e| format!("failed writing staged binary: {e}"))?;
+                .map_err(|e| format!("failed writing staged file: {e}"))?;
         }
         out.flush().map_err(|e| e.to_string())?;
-        found = true;
-        break;
+        return Ok(true);
     }
 
-    if !found {
-        return Err(format!(
-            "archive {} did not contain expected binary {expected_filename:?}",
-            archive.display()
-        ));
-    }
-    Ok(())
+    Ok(false)
 }
 
 /// Safely unpack a `Phasic.app` bundle from a `.tar.gz` archive into `dest_dir`, rejecting
@@ -552,28 +562,34 @@ fn append_os(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Atomically replace `target_exe` on Unix (Linux portable / AppImage / macOS portable) by
-/// staging in `target_exe`'s own directory (same filesystem), setting `0o755`, and renaming.
-pub fn apply_unix_binary_swap(new_bin: &Path, target_exe: &Path) -> Result<(), String> {
-    let parent = target_exe
+fn apply_unix_file_swap(new_file: &Path, target: &Path, mode: u32) -> Result<(), String> {
+    let parent = target
         .parent()
-        .ok_or_else(|| format!("target path {} has no parent directory", target_exe.display()))?;
+        .ok_or_else(|| format!("target path {} has no parent directory", target.display()))?;
     let staged = parent.join(format!(".phasic-update-{}.bin", std::process::id()));
-    std::fs::copy(new_bin, &staged)
+    std::fs::copy(new_file, &staged)
         .map_err(|e| format!("cannot stage update in {}: {e}", parent.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
+        if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode)) {
             let _ = std::fs::remove_file(&staged);
-            return Err(format!("cannot set executable permissions: {e}"));
+            return Err(format!("cannot set file permissions: {e}"));
         }
     }
-    if let Err(e) = std::fs::rename(&staged, target_exe) {
+    #[cfg(not(unix))]
+    let _ = mode;
+    if let Err(e) = std::fs::rename(&staged, target) {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("atomic replace of {} failed: {e}", target_exe.display()));
+        return Err(format!("atomic replace of {} failed: {e}", target.display()));
     }
     Ok(())
+}
+
+/// Atomically replace `target_exe` on Unix (Linux portable / AppImage / macOS portable) by
+/// staging in `target_exe`'s own directory (same filesystem), setting `0o755`, and renaming.
+pub fn apply_unix_binary_swap(new_bin: &Path, target_exe: &Path) -> Result<(), String> {
+    apply_unix_file_swap(new_bin, target_exe, 0o755)
 }
 
 /// Atomically swap a Windows portable executable (Windows allows renaming a running `.exe`
@@ -897,6 +913,18 @@ pub fn apply_downloaded_update(
             let tmp_bin = downloaded.with_extension("extracted");
             extract_tar_gz_binary(downloaded, "phasic", &tmp_bin, MAX_ARTIFACT_BYTES)?;
             validate_executable_magic(&tmp_bin, TargetOs::Linux)?;
+            // AI Build portable tarballs also ship `libonnxruntime.so`; refresh it atomically if present.
+            let tmp_ort = downloaded.with_extension("extracted.ort.so");
+            if extract_tar_gz_optional_file(downloaded, "libonnxruntime.so", &tmp_ort, MAX_ARTIFACT_BYTES)? {
+                validate_executable_magic(&tmp_ort, TargetOs::Linux)?;
+                if let Some(parent) = exe.parent() {
+                    let swap_res = apply_unix_file_swap(&tmp_ort, &parent.join("libonnxruntime.so"), 0o644);
+                    let _ = std::fs::remove_file(&tmp_ort);
+                    swap_res?;
+                } else {
+                    let _ = std::fs::remove_file(&tmp_ort);
+                }
+            }
             apply_unix_binary_swap(&tmp_bin, &exe)?;
             let _ = std::fs::remove_file(&tmp_bin);
             Ok(ApplyOutcome::RestartNow { relaunch_path: Some(exe) })
@@ -1120,6 +1148,35 @@ mod tests {
         let too_big = dir.join("too_big");
         assert!(extract_tar_gz_binary(&tgz, "phasic", &too_big, 8).is_err());
         assert!(!too_big.exists());
+
+        // Optional file absent -> Ok(false)
+        let missing_ort = dir.join("missing.so");
+        assert!(!extract_tar_gz_optional_file(&tgz, "libonnxruntime.so", &missing_ort, 1024).unwrap());
+        assert!(!missing_ort.exists());
+
+        // Optional file present (AI Build portable tarball) -> Ok(true) + ELF valid
+        let ai_tgz = dir.join("phasic-ai.tar.gz");
+        let ort_payload = b"\x7fELFfake-onnxruntime-so";
+        {
+            let f = std::fs::File::create(&ai_tgz).unwrap();
+            let enc = GzEncoder::new(f, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            for (name, bytes, mode) in [
+                ("phasic/phasic", &payload[..], 0o755),
+                ("phasic/libonnxruntime.so", &ort_payload[..], 0o644),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(bytes.len() as u64);
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let extracted_ort = dir.join("extracted_ort.so");
+        assert!(extract_tar_gz_optional_file(&ai_tgz, "libonnxruntime.so", &extracted_ort, 1024).unwrap());
+        assert_eq!(std::fs::read(&extracted_ort).unwrap(), ort_payload);
+        validate_executable_magic(&extracted_ort, TargetOs::Linux).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

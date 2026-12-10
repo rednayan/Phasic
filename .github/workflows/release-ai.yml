@@ -1,0 +1,287 @@
+name: Release AI Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_r2:
+        description: "Upload signed AI Build artifacts and ai-latest.json to private Cloudflare R2"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional tag override (defaults to v<Cargo.toml version>, e.g. v0.3.3)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and verify Cargo.toml version
+        id: ver
+        run: |
+          VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${VER}"
+          fi
+          if [ "${TAG#v}" != "$VER" ]; then
+            echo "ERROR: release_tag ($TAG) does not match Cargo.toml version ($VER)" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "AI Build version=$VER tag=$TAG upload_to_r2=${{ inputs.upload_to_r2 }}"
+
+  build:
+    needs: resolve-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: phasic-ai-linux-x86_64.tar.gz
+            bin: phasic
+            is_unix: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: phasic-ai-macos-aarch64.tar.gz
+            bin: phasic
+            is_unix: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: phasic-ai-windows-x86_64.zip
+            bin: phasic.exe
+            is_unix: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux dependencies & fetch verified ONNX Runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwayland-dev libxkbcommon-dev libgtk-3-dev
+          bash runtime/fetch.sh
+
+      - name: Build AI Build release binary (--features onnx)
+        run: cargo build --release --features onnx --target ${{ matrix.target }} --bin phasic
+
+      - name: Stage and verify bundle (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/phasic
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/phasic/
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp runtime/libonnxruntime.so dist/phasic/
+          fi
+          cp LICENSE NOTICE dist/phasic/
+          cp assets/fonts/OFL.txt dist/phasic/OFL-IBM-Plex.txt
+          bash scripts/check_release.sh dist/phasic
+          tar -czf "${{ matrix.archive }}" -C dist phasic
+
+      - name: Build Linux AI .deb and .AppImage packages (bundled ONNX Runtime)
+        if: runner.os == 'Linux'
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          bash scripts/package_linux_deb.sh \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            "$VER" \
+            phasic-ai-linux-x86_64.deb \
+            amd64 \
+            --runtime-dir runtime \
+            --ai
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          bash scripts/package_linux_appimage.sh \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            phasic-ai-linux-x86_64.AppImage \
+            /tmp/appimagetool \
+            --runtime-dir runtime
+
+      - name: Build macOS AI .dmg installer and .app update bundle
+        if: runner.os == 'macOS'
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          bash scripts/package_macos_dmg.sh \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            "$VER" \
+            phasic-ai-macos-aarch64.dmg \
+            phasic-ai-macos-aarch64-app.tar.gz
+
+      - name: Stage and verify bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/phasic
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/phasic/
+          cp LICENSE NOTICE dist/phasic/
+          cp assets/fonts/OFL.txt dist/phasic/OFL-IBM-Plex.txt
+          bash scripts/check_release.sh dist/phasic
+          7z a "${{ matrix.archive }}" ./dist/phasic
+
+      - name: Build Windows AI .msi installer (WiX v5)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wix extension add -g WixToolset.UI.wixext/5.0.2
+          $ver = "${{ needs.resolve-version.outputs.version }}"
+          & $wix build wix/phasic.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext/5.0.2 `
+            -d "Version=$ver" `
+            -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            -out phasic-ai-windows-x86_64.msi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          retention-days: 7
+
+      - name: Upload Linux AI .deb artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-ai-linux-x86_64.deb
+          path: phasic-ai-linux-x86_64.deb
+          retention-days: 7
+
+      - name: Upload Linux AI .AppImage artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-ai-linux-x86_64.AppImage
+          path: phasic-ai-linux-x86_64.AppImage
+          retention-days: 7
+
+      - name: Upload macOS AI .dmg artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-ai-macos-aarch64.dmg
+          path: phasic-ai-macos-aarch64.dmg
+          retention-days: 7
+
+      - name: Upload macOS AI .app update bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-ai-macos-aarch64-app.tar.gz
+          path: phasic-ai-macos-aarch64-app.tar.gz
+          retention-days: 7
+
+      - name: Upload Windows AI .msi artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phasic-ai-windows-x86_64.msi
+          path: phasic-ai-windows-x86_64.msi
+          retention-days: 7
+
+  sign-and-publish:
+    needs: [resolve-version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum phasic-ai-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate & sign AI update manifest (ai-latest.json + ai-latest.json.sig)
+        env:
+          PHASIC_UPDATE_SIGNING_KEY: ${{ secrets.PHASIC_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$PHASIC_UPDATE_SIGNING_KEY" ]; then
+            echo "Note: PHASIC_UPDATE_SIGNING_KEY secret is not configured; skipping ai-latest.json signing."
+            exit 0
+          fi
+          pip install --no-cache-dir cryptography
+          VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          python3 scripts/sign_update.py build-manifest \
+            --version "$VER" \
+            --channel ai \
+            --artifacts-dir artifacts \
+            --base-url "https://phasicapp.com/updates/ai/${TAG}" \
+            --release-url "https://phasicapp.com/download" \
+            --changelog CHANGELOG.md \
+            --out-dir artifacts \
+            --signing-key-env PHASIC_UPDATE_SIGNING_KEY
+
+      - name: Upload signed AI manifest & checksums for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-manifest-and-sums
+          path: |
+            artifacts/SHA256SUMS.txt
+            artifacts/ai-latest.json
+            artifacts/ai-latest.json.sig
+          retention-days: 7
+
+      - name: Upload to private Cloudflare R2 bucket
+        if: ${{ inputs.upload_to_r2 }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_ACCOUNT_ID R2_BUCKET; do
+            if [ -z "${!v}" ]; then
+              echo "ERROR: required secret $v is not set" >&2
+              exit 1
+            fi
+          done
+          if [ ! -f artifacts/ai-latest.json ] || [ ! -f artifacts/ai-latest.json.sig ]; then
+            echo "ERROR: ai-latest.json / ai-latest.json.sig missing (is PHASIC_UPDATE_SIGNING_KEY set?)" >&2
+            exit 1
+          fi
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+
+          # 1. Upload versioned packages & checksums first so binaries exist before manifest cutover.
+          for f in artifacts/phasic-ai-* artifacts/SHA256SUMS.txt; do
+            name="$(basename "$f")"
+            echo "Uploading ${TAG}/${name}..."
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${TAG}/${name}" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "private, max-age=31536000, immutable"
+          done
+
+          # 2. Cut over top-level signed manifest & signature last.
+          aws s3 cp artifacts/ai-latest.json "s3://${R2_BUCKET}/ai-latest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "private, no-store"
+          aws s3 cp artifacts/ai-latest.json.sig "s3://${R2_BUCKET}/ai-latest.json.sig" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "text/plain" \
+            --cache-control "private, no-store"
+          echo "Published AI Build ${TAG} to R2 bucket ${R2_BUCKET}."
