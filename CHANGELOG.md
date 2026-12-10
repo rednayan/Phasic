@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-10
+
+### Fixed
+
+- **Windows in-app update auto-restart (MSI & Portable):** Replaced the direct `msiexec.exe` launch and immediate portable spawn in `src/update/install.rs` with a hidden, detached post-exit PowerShell helper (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`, env-var driven) that waits for the exiting `phasic.exe` PID to close, runs `msiexec.exe /i "<msi>" /qb /norestart` (or cleans up `phasic.exe.old` on Portable installs), and relaunches Phasic unelevated once the upgrade succeeds.
+
 ## [0.3.2] - 2026-12-10
 
 ### Changed
@@ -146,7 +152,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/rednayan/Phasic/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/rednayan/Phasic/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/rednayan/Phasic/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/rednayan/Phasic/compare/v0.2.0...v0.3.0

@@ -3,6 +3,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 
 use flate2::read::{DeflateDecoder, GzDecoder};
 use flate2::Crc;
@@ -619,23 +620,196 @@ pub fn apply_macos_app_swap(new_app: &Path, current_app: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Launch the Windows MSI installer with native progress UI (`/qb`).
+/// Strip a Windows `\\?\` or `\\?\UNC\` verbatim prefix so paths can be passed safely to
+/// `msiexec.exe` and `Start-Process` (`ShellExecuteEx`).
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 6 && &bytes[..4] == br"\\?\" && bytes[4].is_ascii_alphabetic() && bytes[5] == b':' {
+        return PathBuf::from(&s[4..]);
+    }
+    path.to_path_buf()
+}
+
+fn windows_powershell_path_from(system_root: Option<&Path>) -> PathBuf {
+    if let Some(root) = system_root {
+        let candidate = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+fn windows_powershell_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    windows_powershell_path_from(root.as_deref())
+}
+
+fn process_stem_for(exe: &Path) -> String {
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("phasic")
+        .to_string()
+}
+
+fn configure_hidden_detached_helper(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+fn configure_detached_gui(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Inline Windows PowerShell script that waits for the exiting Phasic process, runs
+/// `msiexec.exe /i "<msi>" /qb /norestart`, and relaunches Phasic as the current user
+/// if the installer succeeds (exit code 0 or 3010).
+///
+/// All dynamic values (`PHASIC_UPDATE_PID`, `PHASIC_UPDATE_PROC_NAME`, `PHASIC_UPDATE_MSI`,
+/// `PHASIC_UPDATE_EXE`) are supplied via environment variables — never interpolated into script
+/// text — and the script contains no double quotes or newlines so Win32 argv quoting passes it
+/// verbatim.
+pub(crate) const WINDOWS_MSI_RELAUNCH_SCRIPT: &str = "\
+Get-Process -Id $env:PHASIC_UPDATE_PID -ErrorAction SilentlyContinue \
+| Where-Object { $_.ProcessName -ieq $env:PHASIC_UPDATE_PROC_NAME } \
+| Wait-Process -Timeout 15 -ErrorAction SilentlyContinue; \
+$msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
+if (-not (Test-Path -LiteralPath $msiexec)) { $msiexec = 'msiexec.exe' }; \
+$p = Start-Process -FilePath $msiexec -ArgumentList ('/i ' + [char]34 + $env:PHASIC_UPDATE_MSI + [char]34 + ' /qb /norestart') -Wait -PassThru; \
+if ($p -and ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)) { \
+$exe = $env:PHASIC_UPDATE_EXE; \
+if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:ProgramFiles 'Phasic\\phasic.exe' }; \
+if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Normal } \
+}";
+
+/// Inline Windows PowerShell script for Portable installs that waits for the exiting Phasic
+/// process, deletes the `.old` backup once unlocked, and relaunches the new `phasic.exe`.
+pub(crate) const WINDOWS_PORTABLE_RELAUNCH_SCRIPT: &str = "\
+Get-Process -Id $env:PHASIC_UPDATE_PID -ErrorAction SilentlyContinue \
+| Where-Object { $_.ProcessName -ieq $env:PHASIC_UPDATE_PROC_NAME } \
+| Wait-Process -Timeout 15 -ErrorAction SilentlyContinue; \
+if ($env:PHASIC_UPDATE_OLD -and (Test-Path -LiteralPath $env:PHASIC_UPDATE_OLD)) { \
+Remove-Item -LiteralPath $env:PHASIC_UPDATE_OLD -Force -ErrorAction SilentlyContinue \
+}; \
+if ($env:PHASIC_UPDATE_EXE -and (Test-Path -LiteralPath $env:PHASIC_UPDATE_EXE)) { \
+Start-Process -FilePath $env:PHASIC_UPDATE_EXE -WorkingDirectory (Split-Path -Parent $env:PHASIC_UPDATE_EXE) -WindowStyle Normal \
+}";
+
+/// Launch the Windows MSI installer directly with native progress UI (`/qb /norestart`).
 pub fn launch_windows_msi(msi_path: &Path) -> Result<(), String> {
-    std::process::Command::new("msiexec.exe")
-        .arg("/i")
-        .arg(msi_path)
+    let clean_msi = strip_windows_verbatim_prefix(msi_path);
+    let mut cmd = std::process::Command::new("msiexec.exe");
+    cmd.arg("/i")
+        .arg(&clean_msi)
         .arg("/qb")
-        .spawn()
+        .arg("/norestart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_detached_gui(&mut cmd);
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("could not launch msiexec.exe: {e}"))
+}
+
+/// Launch a hidden detached Windows PowerShell helper that waits for the exiting Phasic process,
+/// runs `msiexec.exe /i "<msi>" /qb /norestart`, and relaunches `relaunch_exe` unelevated once
+/// the upgrade succeeds. Falls back to [`launch_windows_msi`] if PowerShell cannot be spawned.
+pub fn launch_windows_msi_and_relaunch(msi_path: &Path, relaunch_exe: &Path) -> Result<(), String> {
+    let clean_msi = strip_windows_verbatim_prefix(msi_path);
+    let clean_exe = strip_windows_verbatim_prefix(relaunch_exe);
+    let mut cmd = std::process::Command::new(windows_powershell_path());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        WINDOWS_MSI_RELAUNCH_SCRIPT,
+    ])
+    .env("PHASIC_UPDATE_PID", std::process::id().to_string())
+    .env("PHASIC_UPDATE_PROC_NAME", process_stem_for(&clean_exe))
+    .env("PHASIC_UPDATE_MSI", &clean_msi)
+    .env("PHASIC_UPDATE_EXE", &clean_exe)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    configure_hidden_detached_helper(&mut cmd);
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(_) => launch_windows_msi(&clean_msi),
+    }
+}
+
+fn launch_windows_portable_relaunch(relaunch_exe: &Path) -> Result<(), String> {
+    let clean_exe = strip_windows_verbatim_prefix(relaunch_exe);
+    let clean_old = strip_windows_verbatim_prefix(&append_os(relaunch_exe, ".old"));
+    let mut cmd = std::process::Command::new(windows_powershell_path());
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        WINDOWS_PORTABLE_RELAUNCH_SCRIPT,
+    ])
+    .env("PHASIC_UPDATE_PID", std::process::id().to_string())
+    .env("PHASIC_UPDATE_PROC_NAME", process_stem_for(&clean_exe))
+    .env("PHASIC_UPDATE_EXE", &clean_exe)
+    .env("PHASIC_UPDATE_OLD", &clean_old)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    configure_hidden_detached_helper(&mut cmd);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not spawn Windows relaunch helper: {e}"))
 }
 
 /// Best-effort startup cleanup of leftover `.old` backups and `.phasic-update-*` staging files.
 pub fn cleanup_stale_backups() {
     let Ok(exe) = std::env::current_exe() else { return };
     let old = append_os(&exe, ".old");
-    if old.is_file() {
-        let _ = std::fs::remove_file(&old);
+    if old.is_file() && std::fs::remove_file(&old).is_err() {
+        #[cfg(windows)]
+        {
+            let old_retry = old.clone();
+            let _ = std::thread::Builder::new()
+                .name("phasic-old-cleanup".into())
+                .spawn(move || {
+                    for _ in 0..5 {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        if !old_retry.exists() || std::fs::remove_file(&old_retry).is_ok() {
+                            break;
+                        }
+                    }
+                });
+        }
     }
     if let Some(parent) = exe.parent() {
         if let Ok(rd) = std::fs::read_dir(parent) {
@@ -687,7 +861,7 @@ pub fn apply_downloaded_update(
 
     match (kind, artifact_key) {
         (InstallKind::WindowsMsi, "windows-x86_64-msi") => {
-            launch_windows_msi(downloaded)?;
+            launch_windows_msi_and_relaunch(downloaded, &exe)?;
             Ok(ApplyOutcome::RestartNow { relaunch_path: None })
         }
         (InstallKind::WindowsPortable, "windows-x86_64-zip") => {
@@ -787,6 +961,22 @@ pub fn relaunch_executable(kind: InstallKind, path: &Path) -> Result<(), String>
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("could not relaunch {}: {e}", path.display()))
+    } else if kind == InstallKind::WindowsPortable {
+        if launch_windows_portable_relaunch(path).is_ok() {
+            return Ok(());
+        }
+        let clean_path = strip_windows_verbatim_prefix(path);
+        let mut cmd = std::process::Command::new(&clean_path);
+        if let Some(parent) = clean_path.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_detached_gui(&mut cmd);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not relaunch {}: {e}", clean_path.display()))
     } else {
         std::process::Command::new(path)
             .spawn()
@@ -1042,6 +1232,73 @@ mod tests {
         apply_windows_portable_swap(&wnew, &wtarget).unwrap();
         assert_eq!(std::fs::read(&wtarget).unwrap(), b"MZ-new");
         assert_eq!(std::fs::read(append_os(&wtarget, ".old")).unwrap(), b"MZ-old");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Program Files\Phasic\phasic.exe")),
+            PathBuf::from(r"C:\Program Files\Phasic\phasic.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\Phasic\phasic.exe")),
+            PathBuf::from(r"\\server\share\Phasic\phasic.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\Program Files\Phasic\phasic.exe")),
+            PathBuf::from(r"C:\Program Files\Phasic\phasic.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/home/user/phasic")),
+            PathBuf::from("/home/user/phasic")
+        );
+    }
+
+    #[test]
+    fn windows_relaunch_scripts_are_safe_single_line_and_env_driven() {
+        for script in [WINDOWS_MSI_RELAUNCH_SCRIPT, WINDOWS_PORTABLE_RELAUNCH_SCRIPT] {
+            assert!(!script.contains('"'), "script must not contain double quotes: {script}");
+            assert!(!script.contains('\n'), "script must be single-line: {script}");
+            assert!(!script.contains('\r'), "script must not contain CR: {script}");
+            assert!(script.contains("$env:PHASIC_UPDATE_PID"));
+            assert!(script.contains("$env:PHASIC_UPDATE_PROC_NAME"));
+            assert!(script.contains("$env:PHASIC_UPDATE_EXE"));
+            assert!(script.contains("Wait-Process"));
+            assert!(script.contains("Start-Process"));
+        }
+        assert!(WINDOWS_MSI_RELAUNCH_SCRIPT.contains("$env:PHASIC_UPDATE_MSI"));
+        assert!(WINDOWS_MSI_RELAUNCH_SCRIPT.contains("msiexec.exe"));
+        assert!(WINDOWS_MSI_RELAUNCH_SCRIPT.contains("/qb /norestart"));
+        assert!(WINDOWS_MSI_RELAUNCH_SCRIPT.contains("-Wait -PassThru"));
+        assert!(WINDOWS_MSI_RELAUNCH_SCRIPT.contains("ExitCode"));
+
+        assert!(WINDOWS_PORTABLE_RELAUNCH_SCRIPT.contains("$env:PHASIC_UPDATE_OLD"));
+        assert!(WINDOWS_PORTABLE_RELAUNCH_SCRIPT.contains("Remove-Item"));
+    }
+
+    #[test]
+    fn windows_powershell_path_prefers_existing_system_binary() {
+        let dir = std::env::temp_dir().join(format!("phasic-pspath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ps = dir
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        std::fs::create_dir_all(ps.parent().unwrap()).unwrap();
+        std::fs::write(&ps, b"MZ").unwrap();
+
+        assert_eq!(windows_powershell_path_from(Some(&dir)), ps);
+        assert_eq!(
+            windows_powershell_path_from(Some(&dir.join("missing"))),
+            PathBuf::from("powershell.exe")
+        );
+        assert_eq!(
+            windows_powershell_path_from(None),
+            PathBuf::from("powershell.exe")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
