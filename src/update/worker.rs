@@ -117,7 +117,7 @@ fn fetch_bounded(
     }
     let resp = req.call().map_err(|e| match e {
         ureq::Error::Status(code @ (401 | 403), _) => format!(
-            "Access key required or rejected (HTTP {code}). Check your AI Build access key or request one at phasicapp.com/download."
+            "Access key required or rejected (HTTP {code}). Check your Phasic Pro access key or request one at phasicapp.com/download."
         ),
         ureq::Error::Status(code, _) => format!("update server answered HTTP {code} for {url}"),
         ureq::Error::Transport(t)    => format!("could not reach update server ({t})"),
@@ -225,7 +225,7 @@ pub fn run_download(
     }
     let resp = req.call().map_err(|e| match e {
         ureq::Error::Status(code @ (401 | 403), _) => format!(
-            "Access key required or rejected (HTTP {code}). Check your AI Build access key or request one at phasicapp.com/download."
+            "Access key required or rejected (HTTP {code}). Check your Phasic Pro access key or request one at phasicapp.com/download."
         ),
         ureq::Error::Status(code, _) => format!("download failed with HTTP {code}"),
         ureq::Error::Transport(t)    => format!("download failed ({t})"),

@@ -385,7 +385,7 @@ pub(crate) fn render_modal(
                     }
                     if mgr.access_token.is_none() || mgr.editing_token {
                         ui.label(
-                            egui::RichText::new("AI Build access key")
+                            egui::RichText::new("Phasic Pro access key")
                                 .size(theme::text::SMALL)
                                 .strong()
                                 .color(theme::text_primary()),
@@ -510,7 +510,7 @@ pub(crate) fn render_modal(
                 UpdateUiStatus::NeedsAccessKey => {
                     theme::card(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(format!("{}  Enter your AI Build access key", icon::KEY))
+                            egui::RichText::new(format!("{}  Enter your Phasic Pro access key", icon::KEY))
                                 .size(theme::text::BODY)
                                 .strong()
                                 .color(theme::text_primary()),
@@ -518,7 +518,7 @@ pub(crate) fn render_modal(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "AI Build live updates authenticate against phasicapp.com using your \
+                                    "Phasic Pro live updates authenticate against phasicapp.com using your \
                                      access key. Phasic continues to run fully offline without a key.",
                                 )
                                 .size(theme::text::SMALL)

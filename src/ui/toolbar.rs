@@ -165,7 +165,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     }
                     #[cfg(not(feature = "onnx"))]
                     if ui.button(format!("{}  AI Models", icon::CPU))
-                        .on_hover_text("Explore pretrained EEG & PSG models available in the Phasic AI build")
+                        .on_hover_text("Explore pretrained EEG & PSG models available in Phasic Pro")
                         .clicked()
                     {
                         cmd.open_models_preview = true;
@@ -445,7 +445,7 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                         #[cfg(not(feature = "onnx"))]
                         if ui
                             .button(format!("{}  Run model", icon::CPU))
-                            .on_hover_text("Check which pretrained AI models fit this recording (available in the Phasic AI build)")
+                            .on_hover_text("Check which pretrained models fit this recording (available in Phasic Pro)")
                             .clicked()
                         {
                             cmd.open_models_preview = true;

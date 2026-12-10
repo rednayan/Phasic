@@ -125,12 +125,12 @@ Because release builds trust only their compiled-in `EMBEDDED_PUBLIC_KEY_HEX`:
 | `phasic-linux-x86_64.deb` | `linux-x86_64-deb` | `LinuxDeb` |
 | `phasic-linux-x86_64.tar.gz` | `linux-x86_64-tar` | `LinuxPortable` |
 
-### `Standard` vs `AI Build` channel
+### `Standard` vs `Phasic Pro` channel
 
 - **`standard`** (default builds): `https://github.com/rednayan/Phasic/releases/latest/download/latest.json`
-- **`ai`** (`--features onnx` builds): `https://phasicapp.com/updates/ai-latest.json`
+- **`ai`** (**Phasic Pro**, `--features onnx` builds): `https://phasicapp.com/updates/ai-latest.json`
 
-`CheckOptions` and `DownloadOptions` (`src/update/worker.rs`) include an optional `bearer_token` field so future commercial AI Build releases hosted on `phasicapp.com` can authenticate manifest and artifact fetches with an `Authorization: Bearer <token>` header without changing the manifest format or signature verification flow.
+`CheckOptions` and `DownloadOptions` (`src/update/worker.rs`) include an optional `bearer_token` field so Phasic Pro releases hosted on `phasicapp.com` authenticate manifest and artifact fetches with an `Authorization: Bearer <token>` header without changing the manifest format or signature verification flow.
 
 ## Testing the updater locally
 

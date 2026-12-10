@@ -75,7 +75,7 @@ impl UpdateChannel {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Standard => "Standard",
-            Self::Ai       => "AI Build",
+            Self::Ai       => "Pro",
         }
     }
 

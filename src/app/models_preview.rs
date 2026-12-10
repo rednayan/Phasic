@@ -1111,14 +1111,14 @@ fn render_hero_banner(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     let cta_clicked = if dark {
-                        ui.primary_button(format!("{}  Get Phasic AI Build", icon::DOWNLOAD_SIMPLE))
+                        ui.primary_button(format!("{}  Get Phasic Pro", icon::DOWNLOAD_SIMPLE))
                             .on_hover_text(DOWNLOAD_URL)
                             .clicked()
                     } else {
                         ui.add(
                             egui::Button::new(
                                 egui::RichText::new(format!(
-                                    "{}  Get Phasic AI Build",
+                                    "{}  Get Phasic Pro",
                                     icon::DOWNLOAD_SIMPLE
                                 ))
                                 .strong()
@@ -1408,7 +1408,7 @@ fn render_model_card(
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(format!("{}  Get AI Build", icon::DOWNLOAD_SIMPLE))
+                                egui::RichText::new(format!("{}  Get Phasic Pro", icon::DOWNLOAD_SIMPLE))
                                     .size(theme::text::SMALL)
                                     .color(theme::accent()),
                             )
@@ -1472,7 +1472,7 @@ fn render_detail_inspector(
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .primary_button(format!("{}  Get Phasic AI Build", icon::DOWNLOAD_SIMPLE))
+            .primary_button(format!("{}  Get Phasic Pro", icon::DOWNLOAD_SIMPLE))
             .on_hover_text(DOWNLOAD_URL)
             .clicked()
         {
@@ -1719,7 +1719,7 @@ fn render_comparison_strip(
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("{}  Phasic AI Build", icon::SHIELD_CHECK))
+                    egui::RichText::new(format!("{}  Phasic Pro", icon::SHIELD_CHECK))
                         .size(theme::text::BODY)
                         .strong()
                         .color(theme::text_primary()),
@@ -1834,7 +1834,7 @@ pub(crate) fn render(
         if bar_w >= 420.0 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .primary_button(format!("{}  Get Phasic AI Build", icon::DOWNLOAD_SIMPLE))
+                    .primary_button(format!("{}  Get Phasic Pro", icon::DOWNLOAD_SIMPLE))
                     .on_hover_text(DOWNLOAD_URL)
                     .clicked()
                 {

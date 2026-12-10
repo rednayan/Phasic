@@ -9,7 +9,7 @@ description: Signed in-app live updates, security verification, per-platform beh
 Control:    Toolbar (right group, cloud icon or vX.Y.Z badge)
 Modal:      Phasic Updates
 Requires:   updater (enabled by default; omitted in --no-default-features)
-Channels:   Standard (GitHub Releases) · AI Build (phasicapp.com)
+Channels:   Standard (GitHub Releases) · Phasic Pro (phasicapp.com)
 ```
 
 Official Phasic desktop builds include a pure-Rust, cryptographically signed live updater. Once installed, Phasic checks for new releases automatically in the background and lets you review release notes, download, verify, and apply updates without visiting GitHub manually.
@@ -70,9 +70,9 @@ You can control or remove update checks at three levels:
 Phasic keeps the two build tracks strictly isolated:
 
 - **Standard (`default` features):** Checks `https://github.com/rednayan/Phasic/releases/latest/download/latest.json` (`channel: "standard"`).
-- **AI Build (`--features onnx`):** Checks `https://phasicapp.com/updates/ai-latest.json` (`channel: "ai"`).
+- **Phasic Pro (`--features onnx`):** Checks `https://phasicapp.com/updates/ai-latest.json` (internal manifest `channel: "ai"`).
 
-Because the updater enforces `manifest.channel == build.channel`, an AI Build will never accidentally replace itself with a non-ONNX Standard release (or vice versa).
+Because the updater enforces `manifest.channel == build.channel`, Phasic Pro will never accidentally replace itself with a non-ONNX Standard release (or vice versa).
 
 ## Related pages
 

@@ -1972,7 +1972,7 @@ fn render_outputs(
                             ui.add_space(theme::space::XS);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Model hand-off requires the Phasic AI build (--features onnx).")
+                                    egui::RichText::new("Model hand-off requires Phasic Pro (--features onnx).")
                                         .size(theme::text::MICRO)
                                         .color(theme::text_muted()),
                                 );
