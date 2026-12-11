@@ -588,13 +588,14 @@ pub const UV_MIN: (u32, u32, u32) = (0, 9, 21);
 /// The uv release downloaded when none is on PATH.  MIT / Apache-2.0.
 pub const UV_PIN: &str = "0.9.21";
 
-/// Pinned uv archives, by Rust target triple.  Windows is absent on purpose: its archive is
-/// a zip and that platform's build is unverified, so a Windows user is asked to install uv.
+/// Pinned uv archives, by Rust target triple (Linux, macOS, and Windows).
 pub const UV_ARCHIVES: &[(&str, &str)] = &[
     ("x86_64-unknown-linux-gnu",  "0a1ab27383c28ef1c041f85cbbc609d8e3752dfb4b238d2ad97b208a52232baf"),
     ("aarch64-unknown-linux-gnu", "416984484783a357170c43f98e7d2d203f1fb595d6b3b95131513c53e50986ef"),
     ("x86_64-apple-darwin",       "26390da48bd55e21ab62451a80ad240ef6df10d4c48ec199cbb34c18b4288983"),
     ("aarch64-apple-darwin",      "473977236ef8ac5937c80de08a3599cb6ed6021d0e015e10f88076767877a153"),
+    ("x86_64-pc-windows-msvc",    "d27952e73183ef8f6ee8c2a50cf8b3f2e08e01b6a9279a00a85cb261ea8d8337"),
+    ("aarch64-pc-windows-msvc",   "54f66a44108b1b68583c9da0a515195d011189874ec9547710c032801726e042"),
 ];
 
 /// This build's target triple, as uv names its archives — `None` where no archive is pinned.
@@ -603,10 +604,12 @@ pub fn uv_triple() -> Option<&'static str> {
         return None;
     }
     let t = match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("x86_64",  "linux") => "x86_64-unknown-linux-gnu",
-        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
-        ("x86_64",  "macos") => "x86_64-apple-darwin",
-        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64",  "linux")   => "x86_64-unknown-linux-gnu",
+        ("aarch64", "linux")   => "aarch64-unknown-linux-gnu",
+        ("x86_64",  "macos")   => "x86_64-apple-darwin",
+        ("aarch64", "macos")   => "aarch64-apple-darwin",
+        ("x86_64",  "windows") => "x86_64-pc-windows-msvc",
+        ("aarch64", "windows") => "aarch64-pc-windows-msvc",
         _ => return None,
     };
     Some(t)
@@ -635,7 +638,8 @@ pub fn platform_convert_note() -> Option<&'static str> {
 /// Download URL and pinned sha256 of the uv archive for `triple`.
 pub fn uv_archive(triple: &str) -> Option<(String, &'static str)> {
     UV_ARCHIVES.iter().find(|(t, _)| *t == triple).map(|(t, h)| {
-        (format!("https://github.com/astral-sh/uv/releases/download/{UV_PIN}/uv-{t}.tar.gz"), *h)
+        let ext = if t.contains("windows") { "zip" } else { "tar.gz" };
+        (format!("https://github.com/astral-sh/uv/releases/download/{UV_PIN}/uv-{t}.{ext}"), *h)
     })
 }
 
@@ -887,9 +891,12 @@ mod tests {
         assert!((0, 9, 21) >= UV_MIN && (0, 9, 20) < UV_MIN && (0, 6, 0) < UV_MIN);
         for (t, h) in UV_ARCHIVES {
             assert!(is_hex(h, 64), "{t}");
-            assert!(uv_archive(t).unwrap().0.ends_with(&format!("uv-{t}.tar.gz")));
+            let ext = if t.contains("windows") { "zip" } else { "tar.gz" };
+            assert!(uv_archive(t).unwrap().0.ends_with(&format!("uv-{t}.{ext}")));
         }
-        assert!(uv_archive("x86_64-pc-windows-msvc").is_none());
+        assert!(uv_archive("x86_64-pc-windows-msvc").is_some());
+        assert!(uv_archive("aarch64-pc-windows-msvc").is_some());
+        assert!(uv_archive("unknown-target").is_none());
     }
 
     #[test]

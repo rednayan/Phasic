@@ -84,17 +84,22 @@ impl Step {
 /// Shared between the worker and the UI.
 #[derive(Default)]
 pub(crate) struct InstallProgress {
-    step:   AtomicU8,
+    step:       AtomicU8,
     /// Overall fraction 0..=1, as `f32` bits.
-    frac:   AtomicU32,
-    detail: Mutex<String>,
-    cancel: AtomicBool,
-    direct: AtomicBool,
+    frac:       AtomicU32,
+    detail:     Mutex<String>,
+    cancel:     AtomicBool,
+    direct:     AtomicBool,
+    tools_only: AtomicBool,
 }
 
 impl InstallProgress {
     pub(crate) fn new_direct() -> Self {
         Self { direct: AtomicBool::new(true), ..Default::default() }
+    }
+
+    pub(crate) fn new_tools_only() -> Self {
+        Self { tools_only: AtomicBool::new(true), ..Default::default() }
     }
 
     pub(crate) fn step(&self) -> Step     { Step::from_u8(self.step.load(Relaxed)) }
@@ -105,7 +110,11 @@ impl InstallProgress {
 
     /// Enter `step`, at `within` (0..=1) of its span, with a one-line detail.
     fn set(&self, step: Step, within: f32, detail: impl Into<String>) {
-        let (a, b) = step.span_for(self.direct.load(Relaxed));
+        let (a, b) = if self.tools_only.load(Relaxed) {
+            (0.0, 1.0)
+        } else {
+            step.span_for(self.direct.load(Relaxed))
+        };
         self.step.store(step as u8, Relaxed);
         self.frac.store((a + (b - a) * within.clamp(0.0, 1.0)).to_bits(), Relaxed);
         if let Ok(mut d) = self.detail.lock() { *d = detail.into(); }
@@ -779,6 +788,162 @@ fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
 
 // ── uv ────────────────────────────────────────────────────────────────────────────────────
 
+/// Ensure a hash-verified `uv` binary is available (in `<user_dir>/tools/uv/` or on `PATH`),
+/// downloading it if needed. Returns `(path, "uv X.Y.Z")`.
+pub(crate) fn install_uv(
+    progress: &InstallProgress,
+    tick:     &dyn Fn(),
+) -> Result<(PathBuf, String), InstallError> {
+    let tools = crate::paths::tools_dir()
+        .ok_or_else(|| fail(Step::Tools, "could not locate Phasic tools directory"))?;
+    let check = || if progress.cancelled() { Err(InstallError::Cancelled) } else { Ok(()) };
+    let uv_path = find_or_fetch_uv(&tools, true, progress, tick, &check)?;
+    let ver = uv_version(&uv_path)
+        .map(|(a, b, c)| format!("uv {a}.{b}.{c}"))
+        .unwrap_or_else(|| format!("uv {}", catalog::UV_PIN));
+    Ok((uv_path, ver))
+}
+
+/// Pure-Rust ZIP single-file extractor (Stored method 0 and Deflate method 8) with
+/// CRC-32 verification, path-traversal rejection, and zip-bomb size cap.
+fn extract_uv_zip_entry(
+    archive:           &Path,
+    expected_filename: &str,
+    dest:              &Path,
+    max_bytes:         u64,
+) -> Result<(), String> {
+    let mut f = std::fs::File::open(archive)
+        .map_err(|e| format!("cannot open zip archive: {e}"))?;
+    let file_len = f.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < 22 {
+        return Err("zip archive is too small".into());
+    }
+
+    let tail_len = file_len.min(65_557) as usize;
+    f.seek(SeekFrom::Start(file_len - tail_len as u64)).map_err(|e| e.to_string())?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+
+    let eocd_rel = (0..=tail_len.saturating_sub(22))
+        .rev()
+        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "invalid zip: End of Central Directory not found".to_string())?;
+
+    let cd_entries = u16::from_le_bytes([tail[eocd_rel + 10], tail[eocd_rel + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        tail[eocd_rel + 12], tail[eocd_rel + 13], tail[eocd_rel + 14], tail[eocd_rel + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        tail[eocd_rel + 16], tail[eocd_rel + 17], tail[eocd_rel + 18], tail[eocd_rel + 19],
+    ]) as u64;
+    if cd_size > 16 * 1024 * 1024 || cd_offset.saturating_add(cd_size as u64) > file_len {
+        return Err("invalid zip: central directory bounds out of range".into());
+    }
+
+    f.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
+    let mut cd = vec![0u8; cd_size];
+    f.read_exact(&mut cd).map_err(|e| e.to_string())?;
+
+    let mut pos = 0usize;
+    for _ in 0..cd_entries {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return Err("invalid zip: corrupt central directory header".into());
+        }
+        let method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([cd[pos + 16], cd[pos + 17], cd[pos + 18], cd[pos + 19]]);
+        let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as u64;
+        let uncomp_size = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let local_offset = u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end + extra_len + comment_len > cd.len() {
+            return Err("invalid zip: central directory entry truncated".into());
+        }
+        let raw_name = std::str::from_utf8(&cd[name_start..name_end])
+            .map_err(|_| "invalid zip: non-UTF8 filename".to_string())?;
+        pos = name_end + extra_len + comment_len;
+
+        if raw_name.ends_with('/') {
+            continue;
+        }
+        let rel_path = Path::new(raw_name);
+        let safe = !raw_name.is_empty()
+            && !raw_name.starts_with('/')
+            && !raw_name.starts_with('\\')
+            && !raw_name.contains('\\')
+            && rel_path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe {
+            return Err(format!("refusing unsafe zip path: {raw_name}"));
+        }
+        let matches = rel_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(expected_filename));
+        if !matches {
+            continue;
+        }
+        if uncomp_size > max_bytes || comp_size > max_bytes {
+            return Err("extracted uv binary exceeds size limit".into());
+        }
+
+        f.seek(SeekFrom::Start(local_offset)).map_err(|e| e.to_string())?;
+        let mut lfh = [0u8; 30];
+        f.read_exact(&mut lfh).map_err(|e| e.to_string())?;
+        if &lfh[0..4] != b"PK\x03\x04" {
+            return Err("invalid zip: corrupt local file header".into());
+        }
+        let l_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
+        let l_extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
+        let data_offset = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(l_name_len))
+            .and_then(|v| v.checked_add(l_extra_len))
+            .ok_or_else(|| "invalid zip: data offset overflow".to_string())?;
+        if data_offset.saturating_add(comp_size) > file_len {
+            return Err("invalid zip: compressed payload exceeds archive size".into());
+        }
+
+        f.seek(SeekFrom::Start(data_offset)).map_err(|e| e.to_string())?;
+        let limited = std::io::Read::by_ref(&mut f).take(comp_size);
+        let mut decoder: Box<dyn Read> = match method {
+            0 => Box::new(limited),
+            8 => Box::new(flate2::read::DeflateDecoder::new(limited)),
+            m => return Err(format!("unsupported zip compression method {m}")),
+        };
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+        let mut crc = flate2::Crc::new();
+        let mut written = 0u64;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = decoder.read(&mut buf).map_err(|e| format!("failed decompressing zip entry: {e}"))?;
+            if n == 0 { break; }
+            written = written.saturating_add(n as u64);
+            if written > max_bytes {
+                return Err("extracted uv binary exceeds size limit".into());
+            }
+            crc.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        if written != uncomp_size {
+            return Err(format!("zip entry size mismatch: expected {uncomp_size}, got {written}"));
+        }
+        if crc.sum() != expected_crc {
+            return Err("zip entry CRC-32 mismatch".into());
+        }
+        return Ok(());
+    }
+    Err(format!("the uv download did not contain {expected_filename}"))
+}
+
 /// A uv we can use: a previously fetched (hash-verified) copy first, then one on PATH
 /// (new enough), or the pinned release downloaded now and verified against its hash.
 fn find_or_fetch_uv(
@@ -800,58 +965,73 @@ fn find_or_fetch_uv(
         }
     }
     let Some((url, sha)) = catalog::uv_triple().and_then(catalog::uv_archive) else {
-        return Err(fail(Step::Tools, "uv is needed to convert models and could not be found. \
+        return Err(fail(Step::Tools, "uv is not available for this platform. \
                                       Install it from https://docs.astral.sh/uv/ and try again"));
     };
+    std::fs::create_dir_all(tools).map_err(|e| fail(Step::Tools, e.to_string()))?;
     progress.set(Step::Tools, 0.1, format!("downloading uv {}", catalog::UV_PIN));
     tick();
-    let archive = tools.join(format!("uv-{}-{}.tar.gz", catalog::UV_PIN, std::process::id()));
+    let is_zip = url.ends_with(".zip");
+    let ext = if is_zip { "zip" } else { "tar.gz" };
+    let archive = tools.join(format!("uv-{}-{}.{ext}", catalog::UV_PIN, std::process::id()));
     let _archive_guard = FileGuard(Some(archive.clone()));
     download(&url, &archive, MAX_UV_ARCHIVE_BYTES, https_only, Step::Tools, progress, tick, check)?;
     let got_sha = sha256_file_hex(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
     if got_sha != sha {
         return Err(fail(Step::Tools, "the uv download does not match its pinned hash"));
     }
-    let f = std::fs::File::open(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
-    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
-    let mut found = false;
-    let mut buf = vec![0u8; 1 << 16];
-    for entry in ar.entries().map_err(|e| fail(Step::Tools, e.to_string()))? {
-        let entry = entry.map_err(|e| fail(Step::Tools, e.to_string()))?;
-        if !entry.header().entry_type().is_file() { continue; }
-        let is_uv = entry.path().ok().and_then(|p| p.file_name().map(|n| n == exe)).unwrap_or(false);
-        if !is_uv { continue; }
+    if is_zip {
         std::fs::create_dir_all(cached.parent().unwrap_or(tools)).map_err(|e| fail(Step::Tools, e.to_string()))?;
         let tmp = append_os(&cached, &format!(".tmp-{}", std::process::id()));
         let mut tmp_guard = FileGuard(Some(tmp.clone()));
-        let mut out_file = std::fs::File::create(&tmp).map_err(|e| fail(Step::Tools, e.to_string()))?;
-        let mut written: u64 = 0;
-        let mut limited = entry.take(MAX_UV_BINARY_BYTES + 1);
-        loop {
-            let n = limited.read(&mut buf).map_err(|e| fail(Step::Tools, e.to_string()))?;
-            if n == 0 { break; }
-            written = written.saturating_add(n as u64);
-            if written > MAX_UV_BINARY_BYTES {
-                return Err(fail(Step::Tools, "extracted uv binary exceeds size limit"));
-            }
-            out_file.write_all(&buf[..n]).map_err(|e| fail(Step::Tools, e.to_string()))?;
-        }
-        out_file.flush().map_err(|e| fail(Step::Tools, e.to_string()))?;
-        drop(out_file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| fail(Step::Tools, e.to_string()))?;
-        }
+        extract_uv_zip_entry(&archive, exe, &tmp, MAX_UV_BINARY_BYTES)
+            .map_err(|e| fail(Step::Tools, e))?;
         #[cfg(windows)]
         let _ = std::fs::remove_file(&cached);
         std::fs::rename(&tmp, &cached).map_err(|e| fail(Step::Tools, e.to_string()))?;
         tmp_guard.0 = None;
-        found = true;
-        break;
+    } else {
+        let f = std::fs::File::open(&archive).map_err(|e| fail(Step::Tools, e.to_string()))?;
+        let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(f));
+        let mut found = false;
+        let mut buf = vec![0u8; 1 << 16];
+        for entry in ar.entries().map_err(|e| fail(Step::Tools, e.to_string()))? {
+            let entry = entry.map_err(|e| fail(Step::Tools, e.to_string()))?;
+            if !entry.header().entry_type().is_file() { continue; }
+            let is_uv = entry.path().ok().and_then(|p| p.file_name().map(|n| n == exe)).unwrap_or(false);
+            if !is_uv { continue; }
+            std::fs::create_dir_all(cached.parent().unwrap_or(tools)).map_err(|e| fail(Step::Tools, e.to_string()))?;
+            let tmp = append_os(&cached, &format!(".tmp-{}", std::process::id()));
+            let mut tmp_guard = FileGuard(Some(tmp.clone()));
+            let mut out_file = std::fs::File::create(&tmp).map_err(|e| fail(Step::Tools, e.to_string()))?;
+            let mut written: u64 = 0;
+            let mut limited = entry.take(MAX_UV_BINARY_BYTES + 1);
+            loop {
+                let n = limited.read(&mut buf).map_err(|e| fail(Step::Tools, e.to_string()))?;
+                if n == 0 { break; }
+                written = written.saturating_add(n as u64);
+                if written > MAX_UV_BINARY_BYTES {
+                    return Err(fail(Step::Tools, "extracted uv binary exceeds size limit"));
+                }
+                out_file.write_all(&buf[..n]).map_err(|e| fail(Step::Tools, e.to_string()))?;
+            }
+            out_file.flush().map_err(|e| fail(Step::Tools, e.to_string()))?;
+            drop(out_file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| fail(Step::Tools, e.to_string()))?;
+            }
+            #[cfg(windows)]
+            let _ = std::fs::remove_file(&cached);
+            std::fs::rename(&tmp, &cached).map_err(|e| fail(Step::Tools, e.to_string()))?;
+            tmp_guard.0 = None;
+            found = true;
+            break;
+        }
+        if !found { return Err(fail(Step::Tools, "the uv download did not contain uv")); }
     }
-    if !found { return Err(fail(Step::Tools, "the uv download did not contain uv")); }
     progress.set(Step::Tools, 1.0, format!("uv {} ready", catalog::UV_PIN));
     tick();
     Ok(cached)
@@ -2691,6 +2871,82 @@ mod tests {
         assert_eq!(idx.models[0].id, "biot-chbmit");
         assert_eq!(idx.models[0].files.len(), 3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_uv_zip_entry_handles_stored_deflate_and_rejects_traversal() {
+        fn build_zip(name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
+            let mut crc = flate2::Crc::new();
+            crc.update(payload);
+            let crc_val = crc.sum();
+            let (method, comp): (u16, Vec<u8>) = if deflate {
+                let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(payload).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, payload.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            let mut zip = Vec::new();
+            zip.extend_from_slice(b"PK\x03\x04");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&method.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&crc_val.to_le_bytes());
+            zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+            zip.extend_from_slice(&comp);
+
+            let cd_offset = zip.len() as u32;
+            zip.extend_from_slice(b"PK\x01\x02");
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&method.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&crc_val.to_le_bytes());
+            zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(name_bytes);
+
+            let cd_size = zip.len() as u32 - cd_offset;
+            zip.extend_from_slice(b"PK\x05\x06");
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&1u16.to_le_bytes());
+            zip.extend_from_slice(&cd_size.to_le_bytes());
+            zip.extend_from_slice(&cd_offset.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip
+        }
+
+        let dir = std::env::temp_dir().join(format!("phasic-uv-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = b"MZ-fake-uv-executable-payload";
+        for (idx, deflate) in [false, true].into_iter().enumerate() {
+            let zpath = dir.join(format!("uv-{idx}.zip"));
+            let out = dir.join(format!("out-{idx}.exe"));
+            std::fs::write(&zpath, build_zip("uv.exe", payload, deflate)).unwrap();
+            extract_uv_zip_entry(&zpath, "uv.exe", &out, 4096).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), payload);
+        }
+        let evil = dir.join("evil.zip");
+        std::fs::write(&evil, build_zip("../uv.exe", payload, false)).unwrap();
+        assert!(extract_uv_zip_entry(&evil, "uv.exe", &dir.join("never.exe"), 4096).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

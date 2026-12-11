@@ -132,7 +132,7 @@ pub fn detect_python_envs(saved: &[PathBuf]) -> Vec<(String, PythonEnv)> {
     if find_uv().is_some() {
         push("uv run (PEP 723)".into(), PythonEnv::UvRun);
     } else {
-        push("uv run (PEP 723 · not found on PATH)".into(), PythonEnv::UvRun);
+        push("uv run (PEP 723 · not installed)".into(), PythonEnv::UvRun);
     }
 
     for var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {

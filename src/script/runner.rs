@@ -99,11 +99,12 @@ pub fn shutdown_active_scripts() {
 // ── Progress & error types ────────────────────────────────────────────────────────────────
 
 pub struct ScriptProgress {
-    frac:      AtomicU32,
-    cancel:    Arc<AtomicBool>,
-    status:    Mutex<String>,
-    logs:      Mutex<VecDeque<String>>,
-    log_bytes: Mutex<usize>,
+    frac:           AtomicU32,
+    cancel:         Arc<AtomicBool>,
+    script_started: AtomicBool,
+    status:         Mutex<String>,
+    logs:           Mutex<VecDeque<String>>,
+    log_bytes:      Mutex<usize>,
 }
 
 impl Default for ScriptProgress {
@@ -119,12 +120,21 @@ impl ScriptProgress {
 
     pub fn with_cancel(cancel: Arc<AtomicBool>) -> Self {
         Self {
-            frac:      AtomicU32::new(0.0f32.to_bits()),
+            frac:           AtomicU32::new(0.0f32.to_bits()),
             cancel,
-            status:    Mutex::new(String::new()),
-            logs:      Mutex::new(VecDeque::new()),
-            log_bytes: Mutex::new(0),
+            script_started: AtomicBool::new(false),
+            status:         Mutex::new(String::new()),
+            logs:           Mutex::new(VecDeque::new()),
+            log_bytes:      Mutex::new(0),
         }
+    }
+
+    pub fn is_preparing(&self) -> bool {
+        !self.script_started.load(Relaxed)
+    }
+
+    pub fn mark_running(&self) {
+        self.script_started.store(true, Relaxed);
     }
 
     pub fn fraction(&self) -> f32 {
@@ -279,13 +289,25 @@ fn build_python_command(
         PythonEnv::UvRun => {
             let Some(uv) = find_uv() else {
                 return Err(ScriptError::Launch(
-                    "uv not found. Install uv (https://docs.astral.sh/uv/) or choose an existing Python executable.".into(),
+                    "uv not found — click \"Install uv\" in the Script toolbar or choose an existing Python executable.".into(),
                 ));
             };
             let mut c = Command::new(uv);
             c.args(["run", "--no-config", "--script"])
                 .arg(script_path)
-                .env("UV_NO_PROGRESS", "1");
+                .env("UV_NO_PROGRESS", "1")
+                .env("NO_COLOR", "1");
+            if let Some(tools) = crate::paths::tools_dir() {
+                if std::env::var_os("UV_CACHE_DIR").is_none() {
+                    c.env("UV_CACHE_DIR", tools.join("uv-cache"));
+                }
+                if std::env::var_os("UV_PYTHON_INSTALL_DIR").is_none() {
+                    c.env("UV_PYTHON_INSTALL_DIR", tools.join("python"));
+                }
+            }
+            if std::env::var_os("UV_PYTHON_DOWNLOADS").is_none() {
+                c.env("UV_PYTHON_DOWNLOADS", "automatic");
+            }
             if serve {
                 c.arg("--serve");
             }
@@ -434,6 +456,56 @@ fn finalize_response(
     })
 }
 
+fn strip_ansi_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if ('@'..='~').contains(&nc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_uv_stderr_status(line: &str) -> Option<(f32, String)> {
+    let cleaned = strip_ansi_csi(line);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trunc: String = if trimmed.chars().count() > 96 {
+        format!("{}…", trimmed.chars().take(95).collect::<String>())
+    } else {
+        trimmed.to_string()
+    };
+    if trimmed.starts_with("Reading inline script metadata") {
+        Some((0.08, "Reading script dependencies…".into()))
+    } else if trimmed.starts_with("Using CPython") || trimmed.starts_with("Creating virtual environment") {
+        Some((0.10, trunc))
+    } else if trimmed.starts_with("Downloading ") {
+        Some((0.12, trunc))
+    } else if trimmed.starts_with("Resolved ") {
+        Some((0.13, format!("{trunc} — downloading packages…")))
+    } else if trimmed.starts_with("Built ") {
+        Some((0.15, trunc))
+    } else if trimmed.starts_with("Prepared ") {
+        Some((0.17, format!("{trunc} — installing…")))
+    } else if trimmed.starts_with("Audited ") || trimmed.starts_with("Uninstalled ") {
+        Some((0.18, trunc))
+    } else if trimmed.starts_with("Installed ") {
+        Some((0.20, format!("{trunc} — starting script…")))
+    } else {
+        None
+    }
+}
+
 /// Execute a Python script out-of-process against `signal_rows`, streaming progress/logs
 /// and cleaning up the temporary mmap workspace on exit, crash, or cancel.
 #[allow(clippy::too_many_arguments)]
@@ -504,7 +576,12 @@ pub fn run_script_blocking(
     cmd.env("PHASIC_REQUEST", &req_path)
         .env("PHASIC_OUT_DIR", &out_dir);
 
-    progress.set(0.05, "Starting Python");
+    let init_msg = if matches!(opts.env, PythonEnv::UvRun) {
+        "Preparing Python environment (uv)…"
+    } else {
+        "Starting Python"
+    };
+    progress.set(0.05, init_msg);
     tick();
     let mut child = cmd
         .spawn()
@@ -538,19 +615,23 @@ pub fn run_script_blocking(
         }
     });
 
+    let is_uv = matches!(opts.env, PythonEnv::UvRun);
     let mut stdout_resp: Option<ScriptResponse> = None;
     let handle_msg = |msg: PipeMsg, stdout_resp: &mut Option<ScriptResponse>| {
         match msg {
             PipeMsg::Stdout(line) => match parse_stdout_line(&line) {
                 StdoutEvent::Progress { frac, msg } => {
+                    progress.mark_running();
                     progress.set(0.05 + 0.90 * frac, msg);
                     tick();
                 }
                 StdoutEvent::Log(msg) => {
+                    progress.mark_running();
                     progress.push_log(&msg);
                     tick();
                 }
                 StdoutEvent::Response(r) => {
+                    progress.mark_running();
                     *stdout_resp = Some(*r);
                 }
                 StdoutEvent::Raw(raw) => {
@@ -563,6 +644,11 @@ pub fn run_script_blocking(
             PipeMsg::Stderr(line) => {
                 if !line.is_empty() {
                     progress.push_log(&format!("[stderr] {line}"));
+                    if is_uv && progress.is_preparing() {
+                        if let Some((frac, status_msg)) = parse_uv_stderr_status(&line) {
+                            progress.set(frac.max(progress.fraction()), status_msg);
+                        }
+                    }
                     tick();
                 }
             }
@@ -1207,5 +1293,25 @@ phasic.serve(handle)
         assert_eq!(o2.response.metrics[1].value, "2");
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_uv_stderr_status_tracks_uv_phases() {
+        assert_eq!(
+            parse_uv_stderr_status("Reading inline script metadata from `mne_preprocess.py`"),
+            Some((0.08, "Reading script dependencies…".into()))
+        );
+        assert_eq!(
+            parse_uv_stderr_status("\x1b[2mDownloading cpython-3.12.8-linux-x86_64\x1b[0m"),
+            Some((0.12, "Downloading cpython-3.12.8-linux-x86_64".into()))
+        );
+        let (f_res, m_res) = parse_uv_stderr_status("Resolved 28 packages in 1.4s").unwrap();
+        assert!((f_res - 0.13).abs() < 1e-6 && m_res.contains("downloading packages"));
+        let (f_prep, m_prep) = parse_uv_stderr_status("Prepared 28 packages in 9.2s").unwrap();
+        assert!((f_prep - 0.17).abs() < 1e-6 && m_prep.contains("installing"));
+        let (f_inst, m_inst) = parse_uv_stderr_status("Installed 28 packages in 1.1s").unwrap();
+        assert!((f_inst - 0.20).abs() < 1e-6 && m_inst.contains("starting script"));
+        assert!(parse_uv_stderr_status("Traceback (most recent call last):").is_none());
+        assert!(parse_uv_stderr_status("   ").is_none());
     }
 }

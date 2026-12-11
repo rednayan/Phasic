@@ -94,6 +94,12 @@ struct RunningScript {
     script_path:  PathBuf,
 }
 
+struct UvInstallJob {
+    progress:  Arc<crate::app::model_install::InstallProgress>,
+    rx:        Receiver<Result<(PathBuf, String), crate::app::model_install::InstallError>>,
+    run_after: bool,
+}
+
 /// State owned by one `Pane::Script` workspace tab.
 pub(crate) struct ScriptView {
     pub doc:                  Option<DocId>,
@@ -107,7 +113,10 @@ pub(crate) struct ScriptView {
     use_edited_signal:        bool,
     env_config:               PythonEnvConfig,
     detected_envs:            Vec<(String, PythonEnv)>,
-    bg_envs:                  Option<Receiver<Vec<(String, PythonEnv)>>>,
+    uv_available:             Option<bool>,
+    bg_envs:                  Option<Receiver<(bool, Vec<(String, PythonEnv)>)>>,
+    uv_install:               Option<UvInstallJob>,
+    pending_run_after_uv:     bool,
     bg_probe:                 Option<Receiver<Result<String, String>>>,
     env_probe_msg:            Option<(bool, String)>,
     pending_trust:            Option<(PathBuf, String)>,
@@ -133,11 +142,12 @@ fn hash_code(s: &str) -> u64 {
     h.finish()
 }
 
-fn spawn_env_detect(saved: Vec<PathBuf>) -> Receiver<Vec<(String, PythonEnv)>> {
+fn spawn_env_detect(saved: Vec<PathBuf>) -> Receiver<(bool, Vec<(String, PythonEnv)>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let uv_ok = crate::script::env::find_uv().is_some();
         let envs = detect_python_envs(&saved);
-        let _ = tx.send(envs);
+        let _ = tx.send((uv_ok, envs));
     });
     rx
 }
@@ -164,7 +174,10 @@ impl ScriptView {
             use_edited_signal: true,
             env_config,
             detected_envs: seed_envs,
+            uv_available: None,
             bg_envs,
+            uv_install: None,
+            pending_run_after_uv: false,
             bg_probe: None,
             env_probe_msg: None,
             pending_trust: None,
@@ -192,6 +205,9 @@ impl ScriptView {
     /// Progress percentage `0..=100` while a script is running (for the tab title).
     pub(crate) fn active_pct(&self) -> Option<u8> {
         let j = self.job.as_ref()?;
+        if j.progress.is_preparing() {
+            return None;
+        }
         Some((j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8)
     }
 
@@ -236,8 +252,9 @@ impl ScriptView {
 
         if let Some(rx) = self.bg_envs.as_ref() {
             match rx.try_recv() {
-                Ok(envs) => {
+                Ok((uv_ok, envs)) => {
                     self.bg_envs = None;
+                    self.uv_available = Some(uv_ok);
                     if !envs.is_empty() {
                         self.detected_envs = envs;
                     }
@@ -245,6 +262,43 @@ impl ScriptView {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.bg_envs = None;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(inst) = self.uv_install.as_ref() {
+            match inst.rx.try_recv() {
+                Ok(res) => {
+                    let done = self.uv_install.take().unwrap();
+                    match res {
+                        Ok((_path, ver)) => {
+                            self.uv_available = Some(true);
+                            self.env_config.active = PythonEnv::UvRun;
+                            let _ = save_env_config(&self.env_config);
+                            self.refresh_envs();
+                            self.env_probe_msg = Some((
+                                true,
+                                format!("Installed {ver} — ready to run Python scripts."),
+                            ));
+                            self.last_error = None;
+                            if done.run_after {
+                                self.pending_run_after_uv = true;
+                            }
+                        }
+                        Err(crate::app::model_install::InstallError::Cancelled) => {
+                            self.env_probe_msg = Some((false, "uv installation cancelled.".into()));
+                        }
+                        Err(e) => {
+                            self.env_probe_msg = Some((false, format!("Could not install uv: {e}")));
+                        }
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.uv_install = None;
+                    self.env_probe_msg = Some((false, "uv installer terminated unexpectedly.".into()));
                     changed = true;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -442,6 +496,24 @@ impl ScriptView {
         self.env_probe_msg = None;
         self.bg_probe = Some(rx);
     }
+
+    fn spawn_uv_install(&mut self, ctx: &egui::Context, run_after: bool) {
+        if self.uv_install.is_some() {
+            return;
+        }
+        let progress = Arc::new(crate::app::model_install::InstallProgress::new_tools_only());
+        let prog_bg = Arc::clone(&progress);
+        let ctx_bg = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tick = || ctx_bg.request_repaint();
+            let res = crate::app::model_install::install_uv(&prog_bg, &tick);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        self.env_probe_msg = None;
+        self.uv_install = Some(UvInstallJob { progress, rx, run_after });
+    }
 }
 
 /// Open a saved `.py` script file with the operating system's default editor.
@@ -511,12 +583,12 @@ pub(crate) fn render(
     view.poll_external_reload();
     view.sync_params();
 
-    if view.job.is_some() || view.bg_envs.is_some() || view.bg_probe.is_some() {
+    if view.job.is_some() || view.bg_envs.is_some() || view.bg_probe.is_some() || view.uv_install.is_some() {
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     let target_doc = view.doc.and_then(|id| documents.iter().find(|d| d.id == id));
-    let busy = view.job.is_some();
+    let busy = view.job.is_some() || view.uv_install.is_some();
     // Capture true pane width BEFORE rendering any toolbars so wrapped controls never
     // inflate `available_width()` or shift the pane leftward in side-by-side splits.
     let pane_w = ui.available_width().max(260.0);
@@ -527,6 +599,9 @@ pub(crate) fn render(
     let loading_doc = target_doc.is_some_and(|d| d.source.is_none());
     let mod_k = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
     let mut trigger_run = false;
+    if !busy && !loading_doc && std::mem::take(&mut view.pending_run_after_uv) {
+        trigger_run = true;
+    }
     if !busy
         && !loading_doc
         && ui.memory(|m| m.has_focus(editor_id))
@@ -801,35 +876,48 @@ pub(crate) fn render(
         }
 
         if let Some(j) = &view.job {
-            let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
-            if ui.add(egui::Button::new(format!("{}  Cancel ({pct}%)", icon::STOP))
+            let preparing = j.progress.is_preparing();
+            let cancel_lbl = if preparing {
+                format!("{}  Cancel", icon::STOP)
+            } else {
+                let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
+                format!("{}  Cancel ({pct}%)", icon::STOP)
+            };
+            if ui.add(egui::Button::new(cancel_lbl)
                 .min_size(egui::vec2(0.0, theme::CONTROL_H)))
                 .clicked()
             {
                 j.progress.cancel();
             }
+            if preparing {
+                ui.spinner();
+            }
             ui.label(egui::RichText::new(format!("{:.1}s", j.started.elapsed().as_secs_f32()))
                 .size(theme::text::SMALL).color(theme::accent()));
-        } else {
-            let run_resp = if !loading_doc {
-                let lbl = if target_doc.is_none() {
-                    format!("{}  Run standalone", icon::PLAY)
-                } else {
-                    format!("{}  Run", icon::PLAY)
-                };
-                ui.primary_button(lbl)
-                    .on_hover_text(format!("Run script  ·  {mod_k}+Enter"))
+        } else if !loading_doc && view.uv_install.is_none() {
+            let lbl = if target_doc.is_none() {
+                format!("{}  Run standalone", icon::PLAY)
             } else {
-                ui.add_enabled(
-                    false,
-                    egui::Button::new(format!("{}  Run", icon::PLAY))
-                        .min_size(egui::vec2(0.0, theme::CONTROL_H)),
-                )
-                .on_disabled_hover_text("Waiting for recording to finish loading")
+                format!("{}  Run", icon::PLAY)
             };
-            if run_resp.clicked() {
+            if ui.primary_button(lbl)
+                .on_hover_text(format!("Run script  ·  {mod_k}+Enter"))
+                .clicked()
+            {
                 trigger_run = true;
             }
+        } else {
+            let tip = if view.uv_install.is_some() {
+                "Installing uv…"
+            } else {
+                "Waiting for recording to finish loading"
+            };
+            let _ = ui.add_enabled(
+                false,
+                egui::Button::new(format!("{}  Run", icon::PLAY))
+                    .min_size(egui::vec2(0.0, theme::CONTROL_H)),
+            )
+            .on_disabled_hover_text(tip);
         }
     });
 
@@ -881,6 +969,27 @@ pub(crate) fn render(
             .clicked()
         {
             view.spawn_probe(&ctx);
+        }
+
+        if let Some(inst) = &view.uv_install {
+            let pct = (inst.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
+            ui.label(egui::RichText::new(format!("Installing uv… {pct}%"))
+                .size(theme::text::SMALL).color(theme::accent()));
+            if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, theme::CONTROL_H))).clicked() {
+                inst.progress.cancel();
+            }
+        } else if view.uv_available == Some(false) {
+            let uv_lbl = format!("{}  Install uv", icon::DOWNLOAD_SIMPLE);
+            let uv_tip = "Download uv (~15 MB, SHA-256 verified) into Phasic's tools folder so scripts run automatically without installing Python";
+            let uv_resp = if view.env_config.active == PythonEnv::UvRun {
+                ui.primary_button(uv_lbl).on_hover_text(uv_tip)
+            } else {
+                ui.add_enabled(!busy, egui::Button::new(uv_lbl).min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                    .on_hover_text(uv_tip)
+            };
+            if uv_resp.clicked() {
+                view.spawn_uv_install(&ctx, false);
+            }
         }
 
         if target_doc.is_some() {
@@ -1087,6 +1196,45 @@ pub(crate) fn render(
         });
     }
 
+    if let Some(inst) = &view.uv_install {
+        let detail = inst.progress.detail();
+        let frac = inst.progress.fraction().clamp(0.0, 1.0);
+        theme::pane_bar_wrapped(ui, |ui| {
+            ui.label(
+                egui::RichText::new(if detail.is_empty() { "Installing uv…".into() } else { detail })
+                    .size(theme::text::SMALL)
+                    .color(theme::text_muted()),
+            );
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(140.0)
+                    .show_percentage(),
+            );
+        });
+    } else if view.uv_available == Some(false) && view.env_config.active == PythonEnv::UvRun {
+        theme::pane_bar_wrapped(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}  uv is not installed yet — install Phasic's managed uv (~15 MB) to run scripts automatically without installing Python.",
+                    icon::INFO
+                ))
+                .size(theme::text::SMALL)
+                .color(theme::text_muted()),
+            );
+            if ui.add_enabled(!busy, egui::Button::new(format!("{}  Install uv", icon::DOWNLOAD_SIMPLE))
+                .min_size(egui::vec2(0.0, theme::CONTROL_H)))
+                .clicked()
+            {
+                view.spawn_uv_install(&ctx, false);
+            }
+            if !loading_doc
+                && ui.primary_button(format!("{}  Install uv & Run", icon::PLAY)).clicked()
+            {
+                view.spawn_uv_install(&ctx, true);
+            }
+        });
+    }
+
     if let Some((ok, msg)) = view.env_probe_msg.clone() {
         theme::pane_bar_wrapped(ui, |ui| {
             ui.label(egui::RichText::new(&msg)
@@ -1105,6 +1253,14 @@ pub(crate) fn render(
                 view.note = None;
             }
         });
+    }
+
+    if trigger_run && view.uv_available == Some(false) && view.env_config.active == PythonEnv::UvRun {
+        trigger_run = false;
+        view.env_probe_msg = Some((
+            false,
+            "uv is not installed yet — click \"Install uv & Run\" above or select an existing Python executable.".into(),
+        ));
     }
 
     // Check first-run trust for externally opened scripts.
@@ -1169,9 +1325,19 @@ pub(crate) fn render(
                             view.output_open = true;
                         }
                         if let Some(j) = &view.job {
-                            let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
-                            ui.label(egui::RichText::new(format!("Running… {pct}%"))
-                                .size(theme::text::MICRO).color(theme::accent()));
+                            if j.progress.is_preparing() {
+                                ui.spinner();
+                                let st = j.progress.status();
+                                let lbl = if st.is_empty() { "Preparing environment…".into() } else { st };
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(lbl)
+                                        .size(theme::text::MICRO).color(theme::accent()),
+                                ).truncate());
+                            } else {
+                                let pct = (j.progress.fraction().clamp(0.0, 1.0) * 100.0).round() as u8;
+                                ui.label(egui::RichText::new(format!("Running… {pct}%"))
+                                    .size(theme::text::MICRO).color(theme::accent()));
+                            }
                         } else if view.last_error.is_some() {
                             ui.label(egui::RichText::new(format!("{}  Error", icon::WARNING_CIRCLE))
                                 .size(theme::text::MICRO).color(theme::error()));
@@ -1556,10 +1722,42 @@ fn render_outputs(
             if let Some(j) = &view.job {
                 theme::card(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let preparing = j.progress.is_preparing();
                     let st = j.progress.status();
-                    ui.label(egui::RichText::new(if st.is_empty() { "Running script…".into() } else { st })
-                        .size(theme::text::SMALL).color(theme::accent()));
-                    ui.add(egui::ProgressBar::new(j.progress.fraction()).show_percentage());
+                    let elapsed = j.started.elapsed();
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(if st.is_empty() { "Running script…".into() } else { st })
+                                .size(theme::text::SMALL).color(theme::accent()),
+                        ).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new(format!("{:.1}s", elapsed.as_secs_f32()))
+                                .size(theme::text::MICRO).color(theme::text_faint()));
+                        });
+                    });
+                    if preparing {
+                        ui.add(
+                            egui::ProgressBar::new(j.progress.fraction().max(0.12))
+                                .animate(true)
+                                .text("Installing / preparing…"),
+                        );
+                        if view.env_config.active == PythonEnv::UvRun && elapsed >= Duration::from_secs(3) {
+                            ui.label(
+                                egui::RichText::new(
+                                    "First run downloads & caches Python and declared # /// script packages into Phasic's tools folder; subsequent runs reuse the cache.",
+                                )
+                                .size(theme::text::MICRO)
+                                .color(theme::text_faint()),
+                            );
+                        }
+                    } else {
+                        ui.add(
+                            egui::ProgressBar::new(j.progress.fraction())
+                                .animate(true)
+                                .show_percentage(),
+                        );
+                    }
                 });
             }
 
