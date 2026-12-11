@@ -1,6 +1,6 @@
 [package]
 name    = "phasic-core-wasm"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 license = "Apache-2.0"
 # Matches `phasic-core`, which this crate wraps; `wasm-bindgen` itself only needs 1.77.

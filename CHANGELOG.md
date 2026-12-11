@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-11
+
+### Added
+
+- **Interactive Script Workbench Preview & `PRO` badges (standard Phasic):** Full-height split-pane IDE preview (`src/app/script_preview.rs`) running Phasic's real zero-phase `FilterChain` + CAR preprocessing and sliding-window RMS burst detection on the open recording (`mne_preprocess.py`, `burst_detector.py`), interactive 2D PCA / UMAP latent-space clustering & 128-D embedding fingerprint (`universal_brain_latent.py`), custom loader and warm worker previews, plus inline `PRO` badges on the welcome screen.
+- **MNE-Python & Meta Universal Brain script templates (Phasic Pro):** Added `mne_preprocess.py` (PEP 723 MNE-Python bandpass, notch, CAR, outlier bad-channel detection, derived `BAKED` tab, and optional model hand-off) and `universal_brain_latent.py` (Meta Universal Brain 128-D embeddings → 2D PCA + K-Means latent state clustering and timeline overlay).
+- **One-click managed `uv` installer across Linux, macOS, and Windows (Phasic Pro):** Added pinned SHA-256-verified `uv 0.9.21` `.zip` archives on Windows alongside Linux/macOS `.tar.gz`, pure-Rust CRC-32-verified ZIP extraction, self-contained `<user_dir>/tools/` `UV_CACHE_DIR` / `UV_PYTHON_INSTALL_DIR` / `UV_PYTHON_DOWNLOADS=automatic` defaults (zero pre-installed Python needed), and **`Install uv`** / **`Install uv & Run`** controls in the Script pane.
+- **Live `uv` environment-preparation progress:** Parses `uv` `stderr` phase lines (`Reading inline script metadata`, `Downloading`, `Resolved`, `Prepared`, `Installed`) into an animated spinner, live status bar, and first-run cache hint so large package downloads (`mne`, `scipy`, `torch`) show active progress instead of appearing stalled.
+
+### Changed
+
+- **Updated reference manual & `README.md`:** Documented one-click managed `uv` installation across all desktop OSes, the new MNE-Python and Universal Brain templates, `<user_dir>/tools/` layout, `UV_*` defaults, and standard-build interactive previews.
+
 ## [0.3.4] - 2026-12-10
 
 ### Added
@@ -164,7 +177,8 @@ Initial public release of Phasic.
 - **Shared core & WebAssembly (`phasic-core`, `phasic-core-wasm`):** Extracted pure signal/format core compiling to `wasm32-unknown-unknown`.
 - **Licensing & release automation:** Apache-2.0 `LICENSE`, `NOTICE`, and GitHub Actions CI + cross-platform release workflows.
 
-[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/rednayan/Phasic/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/rednayan/Phasic/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/rednayan/Phasic/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/rednayan/Phasic/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/rednayan/Phasic/compare/v0.3.1...v0.3.2

@@ -7,7 +7,7 @@ description: GPU-accelerated multimodal biosignal viewer, editor, and live LSL a
 
 **A fast, GPU-accelerated desktop viewer, editor, and live LSL acquisition workspace for multimodal biosignals — built in Rust.**
 
-[Download v0.3.4](https://github.com/rednayan/Phasic/releases/latest){ .md-button .md-button--primary }
+[Download v0.3.5](https://github.com/rednayan/Phasic/releases/latest){ .md-button .md-button--primary }
 [Installation Guide](installation/index.md){ .md-button }
 [GitHub Repository](https://github.com/rednayan/Phasic){ .md-button }
 
