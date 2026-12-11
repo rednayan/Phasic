@@ -212,7 +212,7 @@ Phasic supports two installation routes depending on a model's licence:
 
 | Step | What happens |
 |------|--------------|
-| Getting conversion tools | Uses `uv` from your `PATH` (0.9.21 or newer, the version the converter is tested with); otherwise downloads a pinned uv release and checks its hash. On Windows, install uv yourself |
+| Getting conversion tools | Uses `uv` from `<user_dir>/tools/uv/` or `PATH` (0.9.21 or newer, the version the converter is tested with); otherwise downloads the pinned `uv` archive (`.tar.gz` on Linux/macOS, `.zip` on Windows) and verifies its SHA-256 hash |
 | Downloading from the authors | Fetches the authors' source archive at the pinned commit (and pinned Hugging Face weights when applicable) |
 | Verifying files | Unpacks **only** the pinned files and checks each against its hash. A mismatch stops the install; nothing unverified is ever run |
 | Converting and checking accuracy | Runs the converter in an isolated Python environment (`UV_CACHE_DIR` and `HF_HOME` scoped inside `<user_dir>/tools`). It exports ONNX and compares every graph against the original PyTorch model; a mismatch is not installed |

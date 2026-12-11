@@ -54,7 +54,7 @@ the per-user data directory (`~/.local/share/phasic` on Linux,
   catalog-sources.json  configured Model Library catalog URLs
   python-env.json       selected Python / `uv` runner configuration
   script-trust.json     SHA-256 trust records for local Python models
-  tools/                isolated uv / Python conversion environment (deletable via Free conversion tools)
+  tools/                managed uv binary (`uv/`), standalone Python (`python/`), `uv` package cache (`uv-cache/`), and Hugging Face conversion cache (`hf-cache/`) — shared by Script pane and Model Library converter, reclaimable via Free conversion tools
 ```
 
 In-place updates briefly stage a sibling `.phasic-update-*` file (and `.old` backup on Windows / macOS bundles) beside the running executable and remove leftovers automatically on the next startup. See [Updates](updates.md).

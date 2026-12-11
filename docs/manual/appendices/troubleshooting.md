@@ -227,3 +227,11 @@ See [Updates](../installation/updates.md) for the full per-platform update behav
 - **"Install & Restart" is disabled:** Phasic blocks restarting while a live LSL stream, file export, batch recipe, Python script, model download/conversion, or batch cohort inference job is active. Wait for the listed task to finish; open recordings with unsaved edits require a second confirmation click.
 - **Modal says "Developer build" or "Signing key not embedded in this build":** Cargo builds under `target/debug` or `target/release` save verified packages without overwriting the Cargo target binary; custom builds without `EMBEDDED_PUBLIC_KEY_HEX` fail closed rather than accepting unsigned manifests.
 - **Windows UAC prompt cancelled during MSI update:** If you cancel the UAC or Windows Installer prompt, `msiexec.exe` exits without upgrading and Phasic does not falsely reopen the old version. Reopen Phasic and retry from **Phasic Updates**.
+
+## Python scripting & `uv`
+
+See [Script pane](../panes/script.md) for the full scripting reference.
+
+- **No Python installed on this machine:** You do not need to install Python, Conda, or a virtualenv manually. In the Script pane, click **`Install uv`** (or **`Install uv & Run`**) to download Phasic's SHA-256-verified `uv` binary (~15 MB) into `<user_dir>/tools/uv/`. On the first script run, `uv` downloads a standalone Python interpreter and any declared `# /// script` packages into `<user_dir>/tools/` automatically (requires internet once; subsequent runs reuse the local cache offline).
+- **`ModuleNotFoundError` under `uv run`:** `uv run` executes each script in an isolated environment containing only the packages listed in its `# /// script` `dependencies = [...]` header. Add the missing package to that header so `uv` resolves and caches it automatically, or switch the Python environment picker to an existing venv/conda environment that already has the package installed.
+- **Reclaiming disk space:** Managed `uv`, standalone Python, and cached wheels live under `<user_dir>/tools/` and can be removed at any time via **Free conversion tools** in the Model Library (or by deleting `<user_dir>/tools/`). Your saved scripts under `<user_dir>/scripts/` are untouched.

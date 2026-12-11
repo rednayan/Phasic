@@ -23,7 +23,7 @@ independently — and panes for different recordings can sit side by side.
 | [ICA](ica.md) | Independent components and artifact rejection | **yes** |
 | [BCI](bci.md) | Causal phase tracking (ecHT) & Riemannian BCI decoding | **yes** |
 | [Recipe](recipe.md) | Ordered multi-step processing pipeline workbench (Recipe v4) | no |
-| [Script](script.md) | Out-of-process Python scripting workbench (`phasic.py` / `uv run`) — only in a build with the `onnx` feature | no |
+| [Script](script.md) | Out-of-process Python scripting workbench (`phasic.py` / `uv run`) in builds with `onnx` (Phasic Pro); interactive DSP & latent-space preview in standard builds | no |
 | [Inference](inference.md) | Model predictions & foundation embeddings — only in a build with the `onnx` feature | no |
 | [Model Library](../models/zoo.md#obtaining-models) | Master–Detail model catalog, compatibility filter, and installer — only with `onnx` | no |
 | [Batch Inference](../batch/index.md#batch-cohort-inference) | Cohort preflight & BIDS/folder scoring workspace — only with `onnx` | no |

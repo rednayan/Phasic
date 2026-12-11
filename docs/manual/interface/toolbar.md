@@ -16,8 +16,8 @@ document, and much of it is hidden entirely until a recording has finished loadi
 | **Open File…** (`Ctrl/⌘+O`) | Open a `.bdf`, `.edf`, `.xdf` or `.vhdr` (BrainVision) recording |
 | **BIDS** | Open a BIDS dataset folder |
 | **Recipe** | Standalone button shown when a BIDS dataset is open with **no files loaded** |
-| **Script** | Standalone button (with no files loaded, `--features onnx`) to open the [Script pane](../panes/script.md) |
-| **Models** / **Batch score…** | Standalone buttons (with no files loaded, `--features onnx`) to open the **Model Library** or **Batch Inference** pane |
+| **Script** | Standalone button (with no files loaded) to open the [Script pane](../panes/script.md) in builds with `onnx` (Phasic Pro), or the interactive **Script Workbench Preview** in standard builds |
+| **Models** / **Batch score…** | Standalone buttons (with no files loaded, `--features onnx`) to open the **Model Library** or **Batch Inference** pane. In standard builds without `onnx`, **AI Models** opens the interactive model compatibility preview |
 | **Recent files** | Reopen a recent recording. **Shown only once something has been opened before** |
 | **LSL** | Browse for and connect a live LSL stream |
 | **Replay** | Stream the focused offline file through the live engine and open BCI Studio (disabled on live streams) |
@@ -59,8 +59,9 @@ with the reason shown on hover:
 Needs a scalp-EEG channel — this recording has none
 ```
 
-Spectrogram, ERP, Recipe, and Script are always available. See [Panes](../panes/) for the
-inconsistencies in this gating.
+Spectrogram, ERP, Recipe, and Script are always available (**Script** opens the live Script
+pane in builds with `onnx` / Phasic Pro, and the interactive Script Workbench Preview in
+standard builds). See [Panes](../panes/) for the inconsistencies in this gating.
 
 Choosing a view that is already open **focuses the existing pane** rather than opening a
 second one.

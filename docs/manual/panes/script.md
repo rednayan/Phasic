@@ -14,7 +14,8 @@ Applies to: the focused recording, or standalone (custom file loaders)
 
 The **Script pane** runs out-of-process Python scripts directly against the focused recording
 (or standalone, with no file open, to load custom formats such as `.mat`, `.fif`, `.set`, or
-`.npy` and open them as a Phasic tab).
+`.npy` and open them as a Phasic tab). In standard **Phasic** builds without `--features onnx`,
+opening **Script** shows the interactive [Script Workbench Preview](#standard-build-preview-without---features-onnx).
 
 Because every script runs in a separate Python subprocess, Phasic itself stays a pure-Rust
 binary with no embedded interpreter, and you can use any scientific Python stack (`numpy`,
@@ -52,11 +53,29 @@ with phasic.open() as rec:
 
 Use the environment picker in the Script toolbar to select how scripts execute:
 
-- **`uv run (PEP 723)`** *(default when `uv` is installed)* — reads `# /// script` headers
-  and resolves isolated dependencies automatically per script without touching your system
-  Python.
+- **`uv run (PEP 723)`** *(recommended — zero manual Python setup)* — reads `# /// script`
+  headers and resolves isolated dependencies automatically per script without touching your
+  system Python.
+  - **One-click managed `uv` install:** If `uv` is not found on `PATH` or in
+    `<user_dir>/tools/uv/`, the Script pane shows an **`Install uv`** button in the toolbar
+    and an **`Install uv` / `Install uv & Run`** prompt banner. Clicking it explicitly
+    downloads a pinned, SHA-256-verified `uv` binary (~15 MB) into `<user_dir>/tools/uv/` on
+    **Linux, macOS, and Windows** (no network download happens until you click Install).
+  - **Automatic standalone Python & caching:** When launching `uv run`, Phasic defaults
+    `UV_CACHE_DIR` (`<user_dir>/tools/uv-cache`), `UV_PYTHON_INSTALL_DIR`
+    (`<user_dir>/tools/python`), and `UV_PYTHON_DOWNLOADS=automatic` unless already set in
+    your environment. On a machine with no Python installed at all, `uv` downloads a standalone
+    Python interpreter and any declared `# /// script` packages (`mne`, `numpy`,
+    `scikit-learn`, `torch`, …) automatically on first run.
+  - **Shared with Model Library:** `<user_dir>/tools/` is shared with the Model Library's
+    converter, so `uv` is fetched at most once and the entire cache can be reclaimed via
+    **Free conversion tools**.
+  - **Offline & custom-import notes:** The first run that fetches `uv`, standalone Python, or
+    new packages requires internet access once; subsequent runs reuse the local cache offline.
+    Custom scripts importing third-party packages under `uv run` must declare them in a
+    `# /// script` `dependencies = [...]` block (or use an existing venv/conda environment).
 - **Venv / Conda / System Python** — auto-discovers active `VIRTUAL_ENV` and `CONDA_PREFIX`
-  interpreters, or lets you browse to any Python executable.
+  interpreters, or lets you browse to any Python executable and verify it with **Test**.
 
 ## Formatting, diagnostics & external editors
 
@@ -104,7 +123,39 @@ preview in the Output drawer with one-click apply actions and persistent **`✓ 
 
 ## Starter templates
 
-Open **File ▸ Templates** to start from built-in examples covering stdlib-only QC, band-power
-and artifact flagging, SciPy/MNE filtering into a derived tab, event-locked epoch summaries,
-and **`load_and_infer.py`** (loading an arbitrary custom file into a side-by-side derived tab
-and handing it straight to a Phasic ONNX model).
+Open **File ▸ Templates** to start from built-in examples:
+
+- **`mne_preprocess.py`** *(PEP 723: `mne`, `numpy`)* — runs MNE-Python zero-phase bandpass,
+  notch (`50` / `60` / `Off`), average reference (CAR), and outlier bad-channel detection,
+  opens a side-by-side **`BAKED`** derived tab, and optionally hands off to an ONNX model.
+- **`universal_brain_latent.py`** *(PEP 723: `numpy`, `scikit-learn`)* — triggers or loads
+  Meta Universal Brain 128-D window embeddings, projects them into 2D PCA latent space, runs
+  K-Means (`k = 2..5`) with silhouette scoring, and paints soft state probabilities onto
+  Phasic's timeline.
+- **`burst_detector.py`** *(stdlib)* — sliding-window RMS burst detector emitting undoable
+  annotations and a seek target.
+- **`bandpass_copy.py`** *(stdlib)* — filters traces and opens a side-by-side derived
+  **`BAKED`** tab.
+- **`spectral_qc.py`** *(stdlib)* — per-channel QC metrics and bad-channel flagging.
+- **`load_and_infer.py`** *(standalone)* — loads arbitrary custom formats (`.mat`, `.fif`,
+  `.set`, `.npy`, `.h5`) into a side-by-side derived tab and hands off directly to a Phasic
+  ONNX model.
+- **`predict.py`** *(persistent worker)* — template for local Python models (`phasic.serve`)
+  that keep weights warm in one Python PID across runs.
+
+## Standard-build preview (without `--features onnx`)
+
+Standard **Phasic** builds contain zero Python execution or ONNX runtime code. Opening
+**Script** (from the welcome screen's `PRO`-badged **Python Scripting Workbench** button, the
+standalone **Script** toolbar button, or **+ View ▸ Script**) opens an interactive **Script
+Workbench Preview** with read-only syntax-highlighted scripts and live `# phasic:param`
+controls:
+
+- **`mne_preprocess.py`** runs Phasic's real zero-phase `FilterChain` + CAR on the currently
+  open recording (or a labeled Sample EEG when no file is open) and displays side-by-side
+  **RAW INPUT → PREPROCESSED** waveforms with live RMS before/after metrics.
+- **`universal_brain_latent.py`** runs live 2D K-Means (`k = 2..5`) and Euclidean silhouette
+  scoring over example 2D PCA / UMAP projections alongside a 128-D embedding fingerprint and
+  state timeline, showing the window count for the open recording.
+- **`burst_detector.py`** runs real sliding-window RMS burst detection on channel 0 of the
+  open recording.
