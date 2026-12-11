@@ -171,6 +171,13 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                     {
                         cmd.open_models_preview = true;
                     }
+                    #[cfg(not(feature = "onnx"))]
+                    if ui.button(format!("{}  Script", icon::CODE))
+                        .on_hover_text("Explore the Python Scripting Workbench available in Phasic Pro")
+                        .clicked()
+                    {
+                        cmd.open_script_preview = true;
+                    }
                 }
 
                 // View group: inspect the focused file.
@@ -364,6 +371,15 @@ pub fn show(ctx: &egui::Context, s: &ToolbarState<'_>) -> AppCmd {
                                 .clicked()
                             {
                                 cmd.open_script = true;
+                                ui.close_menu();
+                            }
+                            #[cfg(not(feature = "onnx"))]
+                            if ui
+                                .button(format!("{}  Script", icon::CODE))
+                                .on_hover_text("Preview the Python Scripting Workbench on this recording (available in Phasic Pro)")
+                                .clicked()
+                            {
+                                cmd.open_script_preview = true;
                                 ui.close_menu();
                             }
                         })

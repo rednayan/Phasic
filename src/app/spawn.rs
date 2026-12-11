@@ -275,6 +275,28 @@ impl App {
         );
     }
 
+    /// Open (or focus) the interactive Python Scripting preview tab (default non-`onnx` builds).
+    #[cfg(not(feature = "onnx"))]
+    pub(crate) fn open_script_preview(&mut self, doc_id: Option<DocId>) {
+        let existing = self.tree.tiles.iter().find_map(|(&tid, t)| {
+            matches!(t, Tile::Pane(Pane::ScriptPreview(_))).then_some(tid)
+        });
+        if let Some(tid) = existing {
+            if let Some(Tile::Pane(Pane::ScriptPreview(v))) = self.tree.tiles.get_mut(tid) {
+                if doc_id.is_some() {
+                    v.doc = doc_id;
+                }
+            }
+            self.tree.make_active(|id, _| id == tid);
+            self.focused = Some(tid);
+            return;
+        }
+        self.open_or_focus_pane(
+            |p| matches!(p, Pane::ScriptPreview(_)),
+            || Pane::ScriptPreview(Box::new(super::script_preview::ScriptPreviewView::new(doc_id))),
+        );
+    }
+
     /// Open (or focus) the document-independent Python Script workspace tab.
     #[cfg(feature = "onnx")]
     pub(crate) fn add_script_pane(&mut self, doc_id: Option<DocId>) {

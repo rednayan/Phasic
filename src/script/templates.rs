@@ -222,4 +222,150 @@ with phasic.open() as rec:
     rec.set_summary(f"Loaded 2 EEG channels ({dur_s:.1f} s @ {sfreq:.0f} Hz)")
 "#,
     },
+    ScriptTemplate {
+        name:        "MNE-Python preprocess + model hand-off",
+        description: "PEP 723 MNE-Python pipeline: bandpass + notch + CAR + bad-channel check → BAKED tab + optional model run.",
+        filename:    "mne_preprocess.py",
+        code: r#"# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mne", "numpy"]
+# ///
+# phasic:param hp_hz float 1.0 min=0.1 max=10.0 label="High-pass (Hz)"
+# phasic:param lp_hz float 40.0 min=10.0 max=100.0 label="Low-pass (Hz)"
+# phasic:param notch_hz float 50.0 min=0.0 max=60.0 label="Notch (Hz, 0=off)"
+# phasic:param car bool true label="Average reference (CAR)"
+# phasic:param run_model model "" label="Run model"
+import mne
+import numpy as np
+import phasic
+
+with phasic.open() as rec:
+    if rec.n_channels == 0 or rec.n_samples == 0:
+        raise RuntimeError("Open an EEG recording before running MNE preprocessing.")
+
+    sig_uv = rec.numpy().astype(np.float64)
+    rms_before = float(np.sqrt(np.mean(sig_uv ** 2)))
+
+    info = mne.create_info(rec.channel_names, sfreq=rec.sfreq, ch_types="eeg")
+    raw = mne.io.RawArray(sig_uv * 1e-6, info, verbose=False)
+
+    hp = float(rec.params.get("hp_hz", 1.0))
+    lp = float(rec.params.get("lp_hz", 40.0))
+    raw.filter(l_freq=hp if hp > 0.05 else None, h_freq=lp if lp < rec.sfreq * 0.49 else None, verbose=False)
+
+    notch = float(rec.params.get("notch_hz", 50.0))
+    if notch > 0.0 and notch < rec.sfreq * 0.49:
+        raw.notch_filter([notch], verbose=False)
+
+    if bool(rec.params.get("car", True)) and rec.n_channels >= 2:
+        raw.set_eeg_reference("average", projection=False, verbose=False)
+
+    cleaned_uv = (raw.get_data() * 1e6).astype(np.float32)
+    rms_after = float(np.sqrt(np.mean(cleaned_uv.astype(np.float64) ** 2)))
+
+    # Flag channels with extreme RMS z-score (> 3.5) for review in Phasic.
+    ch_rms = np.sqrt(np.mean(cleaned_uv ** 2, axis=1))
+    med = float(np.median(ch_rms))
+    mad = float(np.median(np.abs(ch_rms - med))) + 1e-6
+    bad = [rec.channel_names[i] for i, v in enumerate(ch_rms) if (v - med) / (1.4826 * mad) > 3.5]
+    if bad:
+        rec.flag_bad_channels(bad)
+
+    rec.set_derived(cleaned_uv, rec.sfreq, channels=rec.channels, title="MNE Preprocessed")
+    rec.add_metric("RMS before", f"{rms_before:.1f} uV")
+    rec.add_metric("RMS after", f"{rms_after:.1f} uV")
+    rec.add_metric("Flagged bad ch", len(bad))
+
+    model_id = str(rec.params.get("run_model", "")).strip()
+    if model_id:
+        rec.run_model(model_id)
+    rec.set_summary(f"MNE filtered {rec.n_channels} ch ({hp:.1f}–{lp:.0f} Hz) → BAKED tab")
+"#,
+    },
+    ScriptTemplate {
+        name:        "Universal Brain embeddings → 2D latent space",
+        description: "PEP 723 scikit-learn pipeline: PCA + k-means clustering over exported Universal Brain 128-D embeddings → state lane.",
+        filename:    "universal_brain_latent.py",
+        code: r#"# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy", "scikit-learn"]
+# ///
+# phasic:param emb_path str "" label="Embeddings .f32 (blank = run model)"
+# phasic:param n_clusters int 3 min=2 max=5 label="Latent clusters (k)"
+# phasic:param projection str "pca" label="Projection (pca / spectral)"
+import json
+from pathlib import Path
+import numpy as np
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score
+import phasic
+
+with phasic.open() as rec:
+    emb_path = str(rec.params.get("emb_path", "")).strip()
+    k = max(2, min(5, int(rec.params.get("n_clusters", 3))))
+
+    if not emb_path:
+        rec.run_model("universal-brain-xtiny")
+        rec.set_summary("Launched Meta Universal Brain (xtiny) — export .f32 embeddings and pass path to cluster.")
+    else:
+        p = Path(emb_path)
+        meta = json.loads(p.with_suffix(".json").read_text()) if p.with_suffix(".json").exists() else {}
+        dim = int(meta.get("dim", 128))
+        hop_s = float(meta.get("hop_s", 4.0))
+        win_s = float(meta.get("window_s", 8.0))
+
+        X = np.fromfile(p, dtype="<f4").reshape(-1, dim)
+        X_norm = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
+
+        pca = PCA(n_components=2, random_state=0)
+        Z = pca.fit_transform(X_norm)
+        km = KMeans(n_clusters=k, n_init="auto", random_state=0).fit(Z)
+        sil = float(silhouette_score(Z, km.labels_)) if len(Z) > k else 0.0
+
+        # Convert distances to soft state probabilities and attach to the recording timeline.
+        dists = np.linalg.norm(Z[:, None, :] - km.cluster_centers_[None, :, :], axis=2)
+        logits = -dists * 2.5
+        logits -= logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        probs /= probs.sum(axis=1, keepdims=True)
+
+        labels = [f"State {i + 1}" for i in range(k)]
+        rec.set_predictions(
+            labels,
+            values=probs.astype("<f4"),
+            kind="Probs",
+            name="Universal Brain States",
+            start_s=rec.time_offset_s,
+            window_s=win_s,
+            hop_s=hop_s,
+        )
+        for i in range(1, len(km.labels_)):
+            if km.labels_[i] != km.labels_[i - 1]:
+                rec.add_annotation(rec.time_offset_s + i * hop_s, 0.0, f"→ {labels[km.labels_[i]]}")
+
+        rec.add_metric("Windows clustered", len(Z))
+        rec.add_metric("Silhouette (2D)", f"{sil:.2f}")
+        rec.add_metric("PCA var (PC1+PC2)", f"{pca.explained_variance_ratio_.sum() * 100:.1f}%")
+        rec.set_summary(f"Clustered {len(Z)} × {dim}-D Universal Brain windows into {k} latent states")
+"#,
+    },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_templates_have_valid_metadata_and_parseable_params() {
+        assert!(TEMPLATES.len() >= 7);
+        for tpl in TEMPLATES {
+            assert!(!tpl.name.is_empty());
+            assert!(tpl.filename.ends_with(".py"));
+            assert!(!tpl.code.is_empty());
+            let _ = super::super::params::parse_script_params(tpl.code);
+        }
+        assert_eq!(TEMPLATES[5].filename, "mne_preprocess.py");
+        assert_eq!(TEMPLATES[6].filename, "universal_brain_latent.py");
+    }
+}

@@ -33,6 +33,8 @@ mod model_library;
 mod model_visuals;
 #[cfg(not(feature = "onnx"))]
 mod models_preview;
+#[cfg(not(feature = "onnx"))]
+mod script_preview;
 mod spectrum_view;
 mod spawn;
 mod tools;
@@ -1437,6 +1439,10 @@ impl App {
         if cmd.open_models_preview {
             self.open_models_preview(self.focused_doc_id(), None);
         }
+        #[cfg(not(feature = "onnx"))]
+        if cmd.open_script_preview {
+            self.open_script_preview(self.focused_doc_id());
+        }
         if cmd.open_shortcuts {
             self.show_shortcuts = !self.show_shortcuts;
         }
@@ -1957,6 +1963,8 @@ impl App {
             let mut want_lsl = false;
             #[cfg(feature = "onnx")]
             let mut want_script = false;
+            #[cfg(not(feature = "onnx"))]
+            let mut want_script_preview = false;
             let mut want_models = false;
             let mut want_recent: Option<usize> = None;
             let recent_snapshot: Vec<std::path::PathBuf> = self.recent.iter().take(5).cloned().collect();
@@ -1974,7 +1982,7 @@ impl App {
                 } else {
                     34.0 + recent_snapshot.len() as f32 * 30.0
                 };
-                let n_cards = if cfg!(feature = "onnx") { 5.0 } else { 4.0 };
+                let n_cards = 5.0;
                 let block_h = 68.0 + n_cards * 64.0 + (n_cards - 1.0) * 10.0 + recent_h;
                 let top_y = (avail.top() + (avail.height() - block_h) * 0.44).max(avail.top() + 24.0);
                 let left_x = avail.center().x - card_w * 0.5;
@@ -2016,7 +2024,8 @@ impl App {
                                        glyph: &str,
                                        title: &str,
                                        subtitle: &str,
-                                       primary: bool|
+                                       primary: bool,
+                                       badge: Option<&str>|
                      -> bool {
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(card_w, 58.0),
@@ -2065,16 +2074,50 @@ impl App {
                             icon_col,
                         );
 
-                        // Title + subtitle
+                        // Title + optional PRO feature tag + clipped subtitle
                         let text_x = badge_rect.right() + 14.0;
-                        p.text(
-                            egui::pos2(text_x, rect.center().y - 9.0),
-                            egui::Align2::LEFT_CENTER,
-                            title,
+                        let title_y = rect.center().y - 9.0;
+                        let title_galley = p.layout_no_wrap(
+                            title.to_owned(),
                             egui::FontId::proportional(13.5),
                             theme::text_primary(),
                         );
-                        p.text(
+                        let title_w = title_galley.size().x;
+                        p.galley(
+                            egui::pos2(text_x, title_y - title_galley.size().y * 0.5),
+                            title_galley,
+                            theme::text_primary(),
+                        );
+
+                        if let Some(tag) = badge {
+                            let tag_galley = p.layout_no_wrap(
+                                tag.to_owned(),
+                                theme::num_font(9.5),
+                                theme::accent(),
+                            );
+                            let pad = egui::vec2(6.0, 2.0);
+                            let tag_size = tag_galley.size() + pad * 2.0;
+                            let tag_x = text_x + title_w + 8.0;
+                            if tag_x + tag_size.x < rect.right() - 24.0 {
+                                let tag_rect = egui::Rect::from_min_size(
+                                    egui::pos2(tag_x, title_y - tag_size.y * 0.5),
+                                    tag_size,
+                                );
+                                p.rect(
+                                    tag_rect,
+                                    3.5,
+                                    theme::accent().gamma_multiply(0.14),
+                                    egui::Stroke::new(0.9, theme::accent().gamma_multiply(0.45)),
+                                );
+                                p.galley(tag_rect.min + pad, tag_galley, theme::accent());
+                            }
+                        }
+
+                        let sub_clip = egui::Rect::from_min_max(
+                            egui::pos2(text_x, rect.center().y),
+                            egui::pos2((rect.right() - 28.0).max(text_x + 20.0), rect.bottom() - 4.0),
+                        );
+                        p.with_clip_rect(sub_clip).text(
                             egui::pos2(text_x, rect.center().y + 10.0),
                             egui::Align2::LEFT_CENTER,
                             subtitle,
@@ -2104,6 +2147,7 @@ impl App {
                         "Open Recording…",
                         "EDF, BDF, XDF, or BrainVision (.vhdr) — or drag & drop a file anywhere",
                         true,
+                        None,
                     ) {
                         want_open = true;
                     }
@@ -2116,6 +2160,7 @@ impl App {
                         "Open BIDS Dataset…",
                         "Browse subjects, sessions, and runs from a BIDS folder",
                         false,
+                        None,
                     ) {
                         want_dataset = true;
                     }
@@ -2128,6 +2173,7 @@ impl App {
                         "Connect Live Stream (LSL)",
                         "Stream and record real-time EEG or biosignals via Lab Streaming Layer",
                         false,
+                        None,
                     ) {
                         want_lsl = true;
                     }
@@ -2141,6 +2187,7 @@ impl App {
                             "Manage / Get Models…",
                             "Install, import, or manage local ONNX biosignal models",
                             false,
+                            None,
                         ) {
                             want_models = true;
                         }
@@ -2155,8 +2202,21 @@ impl App {
                             "AI Models & Inference",
                             "Check compatibility with BIOT, CBraMod, LaBraM, SleepFM & Universal Brain",
                             false,
+                            Some("PRO"),
                         ) {
                             want_models = true;
+                        }
+                        ui.add_space(10.0);
+                        if action_card(
+                            ui,
+                            "welcome_script_preview",
+                            icon::CODE,
+                            "Python Scripting Workbench",
+                            "Zero-copy Python scripting, custom loaders, and live plot overlays",
+                            false,
+                            Some("PRO"),
+                        ) {
+                            want_script_preview = true;
                         }
                     }
                     #[cfg(feature = "onnx")]
@@ -2169,6 +2229,7 @@ impl App {
                             "Open Python Script…",
                             "Load, preprocess, annotate, or score signals with an out-of-process Python script",
                             false,
+                            None,
                         ) {
                             want_script = true;
                         }
@@ -2270,6 +2331,10 @@ impl App {
             #[cfg(feature = "onnx")]
             if want_script {
                 self.add_script_pane(None);
+            }
+            #[cfg(not(feature = "onnx"))]
+            if want_script_preview {
+                self.open_script_preview(None);
             }
             if let Some(idx) = want_recent {
                 if let Some(path) = self.recent.get(idx).cloned() {

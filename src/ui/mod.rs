@@ -207,6 +207,9 @@ pub struct AppCmd {
     /// Open the interactive AI Models ready-check preview tab (default non-`onnx` build).
     #[cfg(not(feature = "onnx"))]
     pub open_models_preview: bool,
+    /// Open the interactive Python Scripting preview tab (default non-`onnx` build).
+    #[cfg(not(feature = "onnx"))]
+    pub open_script_preview: bool,
     /// Undo / redo the active document's last edit.
     pub undo:         bool,
     pub redo:         bool,

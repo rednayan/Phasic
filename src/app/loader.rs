@@ -797,6 +797,8 @@ impl super::App {
                 egui_tiles::Tile::Pane(super::Pane::ModelLibrary(_)) => None,
                 #[cfg(feature = "onnx")]
                 egui_tiles::Tile::Pane(super::Pane::BatchInfer(_)) => None,
+                #[cfg(not(feature = "onnx"))]
+                egui_tiles::Tile::Pane(super::Pane::ModelsPreview(_) | super::Pane::ScriptPreview(_)) => None,
                 egui_tiles::Tile::Pane(v) if v.doc() == Some(id) => Some(*tid),
                 _ => None,
             })
@@ -821,6 +823,18 @@ impl super::App {
                 }
                 #[cfg(feature = "onnx")]
                 egui_tiles::Tile::Pane(super::Pane::ModelLibrary(v)) => {
+                    if v.doc == Some(id) {
+                        v.doc = fallback_doc;
+                    }
+                }
+                #[cfg(not(feature = "onnx"))]
+                egui_tiles::Tile::Pane(super::Pane::ModelsPreview(v)) => {
+                    if v.doc == Some(id) {
+                        v.doc = fallback_doc;
+                    }
+                }
+                #[cfg(not(feature = "onnx"))]
+                egui_tiles::Tile::Pane(super::Pane::ScriptPreview(v)) => {
                     if v.doc == Some(id) {
                         v.doc = fallback_doc;
                     }
